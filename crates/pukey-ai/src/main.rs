@@ -1,0 +1,1749 @@
+mod cpu_infer;
+mod distill;
+mod eval;
+mod model;
+mod search;
+mod train;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+use cpu_infer::CpuNet;
+use pukey_sim::{ChallengeState, GAMMA_INTRA, GAMMA_ROUND, GameData, NUM_ACTIONS, OBS_DIM, Rng};
+use rayon::prelude::*;
+use std::path::PathBuf;
+use std::time::Instant;
+use tch::{Device, Tensor};
+
+use crate::distill::{DistillConfig, run_distillation};
+use crate::eval::{AgentMode, diagnose_model, eval_agent};
+use crate::model::{PolicyValueNet, select_device};
+use crate::train::{TrainConfig, run_training};
+
+#[derive(Parser)]
+#[command(
+    name = "pukey-ai",
+    about = "Challenge Mode AI for PUKEY GODDESS SHOT TRICK"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EvalModeArg {
+    Random,
+    Policy,
+    Search,
+    All,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Benchmark simulator speed and CPU vs MPS network inference throughput.
+    Bench {
+        #[arg(long, default_value_t = 500)]
+        episodes: usize,
+    },
+    /// Train the PPO policy+value network in 99-round Challenge Mode (starting Lv.1).
+    Train {
+        #[arg(long, default_value_t = 12_000_000)]
+        steps: usize,
+        #[arg(long, default_value_t = 64)]
+        envs: usize,
+        #[arg(long, default_value_t = 512)]
+        rollout_steps: usize,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value_t = 3e-4)]
+        lr: f64,
+        #[arg(long, default_value_t = 0.015)]
+        ent_start: f64,
+        #[arg(long, default_value_t = 0.002)]
+        ent_end: f64,
+        #[arg(long, default_value_t = 15)]
+        eval_every: usize,
+        #[arg(long, default_value_t = 128)]
+        eval_episodes: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        resume: Option<PathBuf>,
+        #[arg(long, default_value = "checkpoints/challenge")]
+        out_dir: PathBuf,
+    },
+    /// Distill Belief Expectimax Search oracle via AlphaZero Policy+Value Iteration (PVI).
+    Distill {
+        #[arg(long, default_value_t = 4)]
+        iters: usize,
+        #[arg(long, default_value_t = 600)]
+        policy_episodes: usize,
+        #[arg(long, default_value_t = 16)]
+        anchor_episodes: usize,
+        #[arg(long, default_value_t = 4)]
+        epochs: usize,
+        #[arg(long, default_value_t = 512)]
+        batch_size: usize,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value_t = 2e-4)]
+        lr: f64,
+        #[arg(long, default_value_t = 200)]
+        eval_episodes: usize,
+        #[arg(long, default_value_t = 500_000)]
+        seed: u64,
+        #[arg(long)]
+        resume: PathBuf,
+        #[arg(long, default_value = "checkpoints/challenge_dagger")]
+        out_dir: PathBuf,
+    },
+    /// Evaluate Random, Policy, and/or Belief Expectimax Search agents over fixed seeds.
+    Eval {
+        #[arg(long, value_enum, default_value_t = EvalModeArg::All)]
+        mode: EvalModeArg,
+        #[arg(long)]
+        model: Option<PathBuf>,
+        #[arg(long, default_value_t = 100)]
+        episodes: usize,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value_t = 10_000)]
+        seed: u64,
+        #[arg(long, default_value_t = false)]
+        autopsy: bool,
+        #[arg(long)]
+        trace_from_round: Option<usize>,
+    },
+    /// Run Critic calibration and Policy-vs-Search disagreement diagnostics.
+    Diagnose {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value_t = 200)]
+        episodes: usize,
+        #[arg(long, default_value_t = 20)]
+        search_episodes: usize,
+        #[arg(long, default_value = "cpu")]
+        device: String,
+        #[arg(long, default_value_t = 20_000)]
+        seed: u64,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let data = GameData::load_default()?;
+
+    match cli.cmd {
+        Command::Bench { episodes } => {
+            let start = Instant::now();
+            let stats: Vec<(usize, usize)> = (0..episodes)
+                .into_par_iter()
+                .map(|ep| {
+                    let mut st = ChallengeState::new(&data, ep as u64 + 1);
+                    let mut rng = Rng::new(1000 + ep as u64);
+                    let mut mask = [false; NUM_ACTIONS];
+                    let mut steps = 0usize;
+                    while !st.is_terminal() {
+                        st.legal_action_mask(&data, &mut mask);
+                        let legal: Vec<usize> = mask
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &ok)| ok.then_some(i))
+                            .collect();
+                        st.step(&data, legal[rng.gen_range(legal.len())]);
+                        steps += 1;
+                    }
+                    (steps, st.round)
+                })
+                .collect();
+            let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+            let total_steps: usize = stats.iter().map(|s| s.0).sum();
+            let mean_r = stats.iter().map(|s| s.1 as f64).sum::<f64>() / (episodes as f64);
+            println!(
+                "Sim bench ({episodes} random eps, Lv.1->20): {total_steps} steps in {elapsed:.3}s ({:.0} steps/s), mean_round={mean_r:.2}",
+                (total_steps as f64) / elapsed
+            );
+
+            // Compare CpuNet, tch Cpu, and tch Mps 51.2k-step inference batch throughput (200 x 256).
+            let batch = 256usize;
+            let iters = 200usize;
+            let total_samples = (iters * batch) as f64;
+            let mut bench_obs = vec![0.0f32; batch * OBS_DIM];
+            let mut bench_mask = vec![false; batch * NUM_ACTIONS];
+            let mut st_rng = Rng::new(7777);
+            let mut b_st = ChallengeState::new(&data, 1);
+            for row in 0..batch {
+                if b_st.is_terminal() {
+                    b_st = ChallengeState::new(&data, 100 + row as u64);
+                }
+                b_st.write_obs(&data, &mut bench_obs[row * OBS_DIM..(row + 1) * OBS_DIM]);
+                b_st.legal_action_mask(
+                    &data,
+                    &mut bench_mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS],
+                );
+                let legal: Vec<usize> = bench_mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &ok)| ok.then_some(i))
+                    .collect();
+                b_st.step(&data, legal[st_rng.gen_range(legal.len())]);
+            }
+
+            {
+                let net = PolicyValueNet::new(Device::Cpu);
+                let cpu_net = CpuNet::from_net(&net);
+                let mut lp_out = vec![0.0f32; batch * NUM_ACTIONS];
+                let mut v_out = vec![0.0f32; batch];
+                let mut cp_out = vec![0.0f32; batch];
+                cpu_net.infer_batch_full(
+                    &bench_obs,
+                    &bench_mask,
+                    batch,
+                    &mut lp_out,
+                    &mut v_out,
+                    &mut cp_out,
+                );
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    cpu_net.infer_batch_full(
+                        &bench_obs,
+                        &bench_mask,
+                        batch,
+                        &mut lp_out,
+                        &mut v_out,
+                        &mut cp_out,
+                    );
+                }
+                let dt = t0.elapsed().as_secs_f64().max(1e-6);
+                println!(
+                    "NN bench (CpuNet full, 200x256=51.2k fwd): {dt:.3}s ({:.0} samples/s)",
+                    total_samples / dt
+                );
+
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    cpu_net.infer_batch_actor(&bench_obs, &bench_mask, batch, &mut lp_out);
+                }
+                let dt_a = t1.elapsed().as_secs_f64().max(1e-6);
+                println!(
+                    "NN bench (CpuNet actor, 200x256=51.2k fwd): {dt_a:.3}s ({:.0} samples/s)",
+                    total_samples / dt_a
+                );
+
+                let t2 = Instant::now();
+                for _ in 0..iters {
+                    cpu_net.infer_batch_critic(&bench_obs, batch, &mut v_out, &mut cp_out);
+                }
+                let dt_c = t2.elapsed().as_secs_f64().max(1e-6);
+                println!(
+                    "NN bench (CpuNet critic, 200x256=51.2k fwd): {dt_c:.3}s ({:.0} samples/s)",
+                    total_samples / dt_c
+                );
+            }
+
+            for dev in [Device::Cpu, Device::Mps] {
+                if dev == Device::Mps && !tch::utils::has_mps() {
+                    continue;
+                }
+                let net = PolicyValueNet::new(dev);
+                let obs = Tensor::from_slice(&bench_obs)
+                    .view([batch as i64, OBS_DIM as i64])
+                    .to_device(dev);
+                let mask = Tensor::from_slice(&bench_mask)
+                    .view([batch as i64, NUM_ACTIONS as i64])
+                    .to_device(dev);
+                let _ = tch::no_grad(|| net.forward_all(&obs, &mask));
+                let t0 = Instant::now();
+                tch::no_grad(|| {
+                    for _ in 0..iters {
+                        let (lp, _, v, clr_l) = net.forward_all(&obs, &mask);
+                        let _ = f64::try_from((v + clr_l).sum(tch::Kind::Float));
+                        let _ = lp;
+                    }
+                });
+                let dt = t0.elapsed().as_secs_f64().max(1e-6);
+                println!(
+                    "NN bench ({dev:?}, 200x256=51.2k fwd): {dt:.3}s ({:.0} samples/s)",
+                    total_samples / dt
+                );
+            }
+        }
+        Command::Train {
+            steps,
+            envs,
+            rollout_steps,
+            device,
+            lr,
+            ent_start,
+            ent_end,
+            eval_every,
+            eval_episodes,
+            seed,
+            resume,
+            out_dir,
+        } => {
+            let dev = select_device(&device)?;
+            println!(
+                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}"
+            );
+            let cfg = TrainConfig {
+                total_steps: steps,
+                num_envs: envs,
+                rollout_steps,
+                device: dev,
+                lr,
+                gamma_intra: GAMMA_INTRA,
+                gamma_round: GAMMA_ROUND,
+                gae_lambda: 0.95,
+                epochs: 4,
+                minibatch_size: 2048,
+                clip_eps: 0.2,
+                value_coef: 1.0,
+                clear_coef: 2.0,
+                ent_start,
+                ent_end,
+                eval_every_updates: eval_every,
+                eval_episodes,
+                seed,
+                out_dir,
+            };
+            run_training(&data, &cfg, resume.as_deref())?;
+        }
+        Command::Distill {
+            iters,
+            policy_episodes,
+            anchor_episodes,
+            epochs,
+            batch_size,
+            device,
+            lr,
+            eval_episodes,
+            seed,
+            resume,
+            out_dir,
+        } => {
+            let dev = select_device(&device)?;
+            println!(
+                "Starting AlphaZero PVI distillation on {dev:?}: Challenge Lv.1->20, iters={iters}, pol_eps={policy_episodes}, anchor_eps={anchor_episodes}, epochs={epochs}, resume={}",
+                resume.display()
+            );
+            let cfg = DistillConfig {
+                iters,
+                policy_episodes,
+                anchor_episodes,
+                epochs,
+                batch_size,
+                device: dev,
+                lr,
+                eval_episodes,
+                seed,
+                out_dir,
+            };
+            run_distillation(&data, &cfg, &resume)?;
+        }
+        Command::Eval {
+            mode,
+            model,
+            episodes,
+            device,
+            seed,
+            autopsy,
+            trace_from_round,
+        } => {
+            let dev = select_device(&device)?;
+            let net_opt = if let Some(path) = &model {
+                let mut net = PolicyValueNet::new(dev);
+                net.load(path)?;
+                Some(net)
+            } else {
+                None
+            };
+
+            let modes = match mode {
+                EvalModeArg::Random => vec![AgentMode::Random],
+                EvalModeArg::Policy => vec![AgentMode::Policy],
+                EvalModeArg::Search => vec![AgentMode::Search],
+                EvalModeArg::All => {
+                    let mut v = vec![AgentMode::Random];
+                    if net_opt.is_some() {
+                        v.push(AgentMode::Policy);
+                        v.push(AgentMode::Search);
+                    }
+                    v
+                }
+            };
+
+            for m in modes {
+                let s = eval_agent(
+                    &data,
+                    m,
+                    net_opt.as_ref(),
+                    episodes,
+                    seed,
+                    autopsy,
+                    trace_from_round,
+                );
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            }
+        }
+        Command::Diagnose {
+            model,
+            episodes,
+            search_episodes,
+            device,
+            seed,
+        } => {
+            let dev = select_device(&device)?;
+            let mut net = PolicyValueNet::new(dev);
+            net.load(&model)?;
+            diagnose_model(&data, &net, episodes, search_episodes, seed);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pukey_sim::action::{Action, CardKind};
+    use pukey_sim::belief::BoardBelief;
+    use pukey_sim::state::{
+        FAM_DOUBLE, HandBuf, HandCard, Phase, TRICK_CHECK, TRICK_COOL_OFF, TRICK_DOUBLE_FIST,
+        TRICK_HEAVEN_OR_HELL, TRICK_PUKEY_KISS,
+    };
+
+    #[test]
+    fn model_forward_shapes_and_masking() {
+        use crate::model::NUM_VALUE_BINS;
+        use pukey_sim::{
+            GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
+        };
+
+        let net = PolicyValueNet::new(Device::Cpu);
+        let obs = Tensor::randn([4, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
+        let mut mask_raw = [false; 4 * NUM_ACTIONS];
+        mask_raw[0] = true;
+        mask_raw[NUM_ACTIONS + 2] = true;
+        mask_raw[2 * NUM_ACTIONS + Action::LeaveSoulShop.to_index()] = true;
+        mask_raw[3 * NUM_ACTIONS + 24] = true;
+        let mask_t = Tensor::from_slice(&mask_raw).view([4, NUM_ACTIONS as i64]);
+        let (lp, v_logits, vals, clr_l) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
+        assert_eq!(lp.size(), [4, NUM_ACTIONS as i64]);
+        assert_eq!(v_logits.size(), [4, NUM_VALUE_BINS]);
+        assert_eq!(vals.size(), [4]);
+        assert_eq!(clr_l.size(), [4]);
+        let probs = lp.exp();
+        let row_sums =
+            Vec::<f32>::try_from(&probs.sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float))
+                .unwrap();
+        for s in row_sums {
+            assert!((s - 1.0).abs() < 1e-4, "row sum={s}");
+        }
+        let illegal_prob = probs.double_value(&[0, 1]);
+        assert!(illegal_prob < 1e-6);
+
+        // Verify slot & offer permutation equivariance across both PolicyValueNet and CpuNet,
+        // plus GROUP_DECAY (2D weights) vs GROUP_NO_DECAY (biases & LayerNorms).
+        for vs in [&net.actor_vs, &net.critic_vs] {
+            let vars = vs.variables_.lock().unwrap();
+            for v in &vars.trainable_variables {
+                let expected_group = if v.tensor.size().len() >= 2 {
+                    crate::model::GROUP_DECAY
+                } else {
+                    crate::model::GROUP_NO_DECAY
+                };
+                assert_eq!(v.group, expected_group);
+            }
+        }
+
+        let mut obs_vec = vec![0.2f32; OBS_DIM];
+        for s in 0..3 {
+            let base = GLOBAL_DIM + s * SLOT_DIM;
+            for j in 0..SLOT_DIM {
+                obs_vec[base + j] = (s as f32 + 1.0) * 0.1 + (j as f32) * 0.01;
+            }
+            obs_vec[base + SLOT_INTACT_OFFSET] = 1.0;
+            let ob = GLOBAL_DIM + 3 * SLOT_DIM + s * OFFER_DIM;
+            for j in 0..OFFER_DIM {
+                obs_vec[ob + j] = (s as f32 + 1.0) * 0.05 + (j as f32) * 0.005;
+            }
+            obs_vec[ob + OFFER_PRESENT_OFFSET] = 1.0;
+        }
+        let mut swapped_slot = obs_vec.clone();
+        for j in 0..SLOT_DIM {
+            swapped_slot.swap(GLOBAL_DIM + j, GLOBAL_DIM + 2 * SLOT_DIM + j);
+        }
+        let mut swapped_offer = obs_vec.clone();
+        for j in 0..OFFER_DIM {
+            swapped_offer.swap(
+                GLOBAL_DIM + 3 * SLOT_DIM + j,
+                GLOBAL_DIM + 3 * SLOT_DIM + 2 * OFFER_DIM + j,
+            );
+        }
+        let all_legal = [true; NUM_ACTIONS * 3];
+        let mut tri_obs = Vec::with_capacity(OBS_DIM * 3);
+        tri_obs.extend_from_slice(&obs_vec);
+        tri_obs.extend_from_slice(&swapped_slot);
+        tri_obs.extend_from_slice(&swapped_offer);
+        let (tri_lp, tri_v, tri_c) = net.infer_batch_full(&tri_obs, &all_legal, 3);
+        let cpu_net = CpuNet::from_net(&net);
+        let mut cpu_lp = vec![0.0f32; NUM_ACTIONS * 3];
+        let mut cpu_v = [0.0f32; 3];
+        let mut cpu_c = [0.0f32; 3];
+        cpu_net.infer_batch_full(&tri_obs, &all_legal, 3, &mut cpu_lp, &mut cpu_v, &mut cpu_c);
+
+        for (lp, v, c) in [
+            (&tri_lp[..], &tri_v[..], &tri_c[..]),
+            (&cpu_lp[..], &cpu_v[..], &cpu_c[..]),
+        ] {
+            assert!((v[0] - v[1]).abs() < 1e-4 && (v[0] - v[2]).abs() < 1e-4);
+            assert!((c[0] - c[1]).abs() < 1e-4 && (c[0] - c[2]).abs() < 1e-4);
+            for action_type in 0..6 {
+                let a0 = 9 + action_type * 3;
+                let a2 = 9 + action_type * 3 + 2;
+                assert!((lp[a0] - lp[NUM_ACTIONS + a2]).abs() < 1e-4);
+                assert!((lp[a2] - lp[NUM_ACTIONS + a0]).abs() < 1e-4);
+            }
+            assert!((lp[44] - lp[2 * NUM_ACTIONS + 46]).abs() < 1e-4);
+            assert!((lp[46] - lp[2 * NUM_ACTIONS + 44]).abs() < 1e-4);
+            assert!((lp[47] - lp[2 * NUM_ACTIONS + 47]).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn ppo_smoke_training_step() {
+        let data = GameData::load_default().unwrap();
+        let tmp_dir = std::env::temp_dir().join("pukey_ppo_smoke");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cfg = TrainConfig {
+            total_steps: 512,
+            num_envs: 8,
+            rollout_steps: 32,
+            device: Device::Cpu,
+            lr: 3e-4,
+            gamma_intra: GAMMA_INTRA,
+            gamma_round: GAMMA_ROUND,
+            gae_lambda: 0.95,
+            epochs: 2,
+            minibatch_size: 128,
+            clip_eps: 0.2,
+            value_coef: 1.0,
+            clear_coef: 2.0,
+            ent_start: 0.01,
+            ent_end: 0.01,
+            eval_every_updates: 1,
+            eval_episodes: 2,
+            seed: 77,
+            out_dir: tmp_dir.clone(),
+        };
+        run_training(&data, &cfg, None).expect("ppo smoke training completes");
+        let ckpt = tmp_dir.join("best.ot");
+        assert!(ckpt.exists());
+        run_training(&data, &cfg, Some(&ckpt)).expect("ppo resume training completes");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn belief_search_picks_lethal_guaranteed_glass() {
+        let data = GameData::load_default().unwrap();
+        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+
+        // Round 99 (final round, lp = 0): Slot 0 is guaranteed suicide -> P_clear = 0.0.
+        // Slot 1 (Water) or Slot 2 (Hellmouth) gives Fam 50% chance to drink Slot 0 and win
+        // (1.0) plus 50% surviving leaf P_clear >> 0.0.
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 99;
+        st.phase = Phase::SelectGlass;
+        st.lp = 0;
+        st.player_alcohol = 0;
+        st.player_alcohol_max = 15;
+        st.fam_alcohol = 2;
+        st.fam_alcohol_max = 6;
+        let hell = data.hellspirytus_idx as u8;
+        let water = data.water_idx as u8;
+        let mouth = 0u8;
+        st.glass_drinks = [hell, water, mouth];
+        st.glass_mult = [2, 1, 1];
+        st.glass_opened = [true, true, true];
+        st.belief = BoardBelief::from_dealt([hell, water, mouth]);
+        st.belief.observe_original_slot(0, hell);
+        st.belief.observe_original_slot(1, water);
+
+        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        assert_ne!(chosen, Action::SelectGlass(0).to_index());
+        assert!(
+            chosen == Action::SelectGlass(1).to_index()
+                || chosen == Action::SelectGlass(2).to_index()
+        );
+    }
+
+    #[test]
+    fn search_trick_phase_avoids_double_fist_suicide_with_pukey_kiss() {
+        let data = GameData::load_default().unwrap();
+        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+
+        // Reproduce guaranteed bust without Pukey Kiss: pl=64/69 with 3x +5 drinks.
+        // Double-Fist (+5 halved or +10 full) and EndTrickPhase (+5) all >= 69 bust;
+        // only UsePukeyKiss redirects turn intoxication to Fam and avoids the bust.
+        let mut st = ChallengeState::new(&data, 20007);
+        st.round = 60;
+        st.phase = Phase::TrickPhase;
+        st.player_level = 20;
+        st.max_lp = 3;
+        st.lp = 3;
+        st.player_alcohol = 65;
+        st.player_alcohol_max = 69;
+        st.fam_alcohol = 102;
+        st.fam_alcohol_max = 134;
+        st.skill_ranks = [3; pukey_sim::data::NUM_ACTIVE_TRICKS];
+        let beelz = 7u8; // ID 110 Beelzebourbon (+5)
+        st.glass_drinks = [beelz, beelz, beelz];
+        st.glass_opened = [true, false, false];
+        st.belief = BoardBelief::from_dealt([beelz, beelz, beelz]);
+        st.belief.observe_original_slot(0, beelz);
+        st.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_PUKEY_KISS as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+
+        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        assert_ne!(chosen, Action::UseDoubleFist.to_index());
+        assert_eq!(chosen, Action::UsePukeyKiss.to_index());
+    }
+
+    #[test]
+    fn search_select_glass_never_sacrifices_lp_when_safe_glass_exists() {
+        let data = GameData::load_default().unwrap();
+        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+
+        // Even with lp=3 (full lives), Zero-Death search marks any bust branch P_nodeath=0.0,
+        // never picking the lethal Hellspirytus glass when a safe Water/Hellmouth glass exists.
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 50;
+        st.phase = Phase::SelectGlass;
+        st.player_level = 20;
+        st.max_lp = 3;
+        st.lp = 3;
+        st.player_alcohol = 30;
+        st.player_alcohol_max = 34;
+        st.fam_alcohol = 10;
+        st.fam_alcohol_max = 100;
+        let hell = data.hellspirytus_idx as u8;
+        let water = data.water_idx as u8;
+        let mouth = 0u8;
+        st.glass_drinks = [hell, water, mouth];
+        st.glass_opened = [true, true, true];
+        st.belief = BoardBelief::from_dealt([hell, water, mouth]);
+        st.belief.observe_original_slot(0, hell);
+        st.belief.observe_original_slot(1, water);
+
+        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        assert_ne!(chosen, Action::SelectGlass(0).to_index());
+    }
+
+    #[test]
+    fn search_all_phases_return_legal_actions() {
+        let data = GameData::load_default().unwrap();
+        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let mut mask = [false; NUM_ACTIONS];
+
+        let check_legal = |st: &ChallengeState, mask: &mut [bool]| {
+            st.legal_action_mask(&data, mask);
+            let act = crate::search::select_best_action(&data, &cpu_net, st);
+            assert!(
+                mask[act],
+                "illegal action {act} chosen in phase {:?}",
+                st.phase
+            );
+        };
+
+        // 1. BoardReroll
+        let st_br = ChallengeState::new(&data, 10);
+        check_legal(&st_br, &mut mask);
+
+        // 2. TrickPhase
+        let mut st_tr = st_br.clone();
+        st_tr.phase = Phase::TrickPhase;
+        check_legal(&st_tr, &mut mask);
+
+        // 3. SelectGlass
+        let mut st_sg = st_br.clone();
+        st_sg.phase = Phase::SelectGlass;
+        check_legal(&st_sg, &mut mask);
+
+        // 4. DiscardExcess
+        let mut st_de = st_br.clone();
+        st_de.phase = Phase::DiscardExcess;
+        while st_de.hand.len() <= st_de.hand_limit as usize {
+            st_de.hand.push(HandCard {
+                kind: CardKind::Active(TRICK_COOL_OFF as u8),
+                remain_turns: -1,
+                sealed: false,
+            });
+        }
+        check_legal(&st_de, &mut mask);
+
+        // 5. FamRuleSuggest
+        let mut st_fr = st_br.clone();
+        st_fr.phase = Phase::FamRuleSuggest;
+        st_fr.set_pending_fam_rules(&[FAM_DOUBLE]);
+        st_fr.pending_fam_base_cost = 50;
+        check_legal(&st_fr, &mut mask);
+
+        // 6. SoulShop
+        let mut st_ss = st_br;
+        st_ss.phase = Phase::SoulShop;
+        st_ss.shop_searches_left = 2;
+        st_ss.coins = 300;
+        st_ss.shop_offers = [Some(0), Some(1), Some(2)];
+        check_legal(&st_ss, &mut mask);
+    }
+
+    #[test]
+    fn search_board_reroll_and_fam_rule_evaluate_nonzero_branches() {
+        let data = GameData::load_default().unwrap();
+        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let mut mask = [false; NUM_ACTIONS];
+
+        let mut st_br = ChallengeState::new(&data, 77);
+        st_br.round = 85;
+        st_br.free_changes_left = 1;
+        st_br.phase = Phase::BoardReroll;
+        st_br.legal_action_mask(&data, &mut mask);
+        let dec_br = crate::search::select_action_for_distill(&data, &cpu_net, &st_br);
+        assert!(mask[dec_br.action]);
+        let sum_br: f32 = dec_br.pi.iter().sum();
+        assert!((sum_br - 1.0).abs() < 1e-4, "BoardReroll pi sum={sum_br}");
+        for (i, &p) in dec_br.pi.iter().enumerate() {
+            assert!(p == 0.0 || mask[i], "illegal pi mass at {i}");
+        }
+
+        let mut st_fr = ChallengeState::new(&data, 88);
+        st_fr.round = 85;
+        st_fr.phase = Phase::FamRuleSuggest;
+        st_fr.set_pending_fam_rules(&[FAM_DOUBLE]);
+        st_fr.pending_fam_base_cost = 50;
+        st_fr.legal_action_mask(&data, &mut mask);
+        let dec_fr = crate::search::select_action_for_distill(&data, &cpu_net, &st_fr);
+        assert!(mask[dec_fr.action]);
+        let sum_fr: f32 = dec_fr.pi.iter().sum();
+        assert!(
+            (sum_fr - 1.0).abs() < 1e-4,
+            "FamRuleSuggest pi sum={sum_fr}"
+        );
+        for (i, &p) in dec_fr.pi.iter().enumerate() {
+            assert!(p == 0.0 || mask[i], "illegal pi mass at {i}");
+        }
+    }
+
+    #[test]
+    fn distill_smoke_iteration() {
+        let data = GameData::load_default().unwrap();
+        let tmp = std::env::temp_dir().join("pukey_distill_smoke");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let init_net = PolicyValueNet::new(Device::Cpu);
+        let probe = Tensor::zeros([1, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
+        let mask_probe = Tensor::ones([1, NUM_ACTIONS as i64], (tch::Kind::Bool, Device::Cpu));
+        let resume = tmp.join("init.ot");
+        init_net.save(&resume).unwrap();
+
+        let cfg = DistillConfig {
+            iters: 1,
+            policy_episodes: 4,
+            anchor_episodes: 1,
+            epochs: 1,
+            batch_size: 64,
+            device: Device::Cpu,
+            lr: 1.5e-4,
+            eval_episodes: 2,
+            seed: 42,
+            out_dir: tmp.clone(),
+        };
+        run_distillation(&data, &cfg, &resume).unwrap();
+        assert!(tmp.join("latest.ot").exists());
+        assert!(tmp.join("best.ot").exists());
+        assert!(tmp.join("best_metrics.json").exists());
+        assert!(!tmp.join("_iter_actor.ot").exists());
+
+        let mut after_net = PolicyValueNet::new(Device::Cpu);
+        after_net.load(&tmp.join("latest.ot")).unwrap();
+        let (lp, vl, v, c) = tch::no_grad(|| after_net.forward_all(&probe, &mask_probe));
+        assert!(bool::try_from(&lp.isfinite().all()).unwrap());
+        assert!(bool::try_from(&vl.isfinite().all()).unwrap());
+        assert!(bool::try_from(&v.isfinite().all()).unwrap());
+        assert!(bool::try_from(&c.isfinite().all()).unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn search_discard_excess_keeps_survival_tricks_at_lv1_danger() {
+        let data = GameData::load_default().unwrap();
+        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+
+        // Reproduce R9 T4 danger DiscardExcess: lv=1, pl=13/15, lp=0, hand_limit=2,
+        // hand=[HoH, DL1 x4, Check]. Keeping DL1x2 (-2) still loses if dealt +5 next turn,
+        // while keeping [Check, HoH] enables 2-ply Check -> HoH(Water) escape on T5.
+        let mut st = ChallengeState::new(&data, 20034);
+        st.round = 9;
+        st.turn_in_round = 4;
+        st.phase = Phase::DiscardExcess;
+        st.player_level = 1;
+        st.hand_limit = 2;
+        st.max_lp = 0;
+        st.lp = 0;
+        st.player_alcohol = 13;
+        st.player_alcohol_max = 15;
+        st.fam_alcohol = 16;
+        st.fam_alcohol_max = 23;
+        st.coins = 280;
+        st.fam_rule_gauge = 0;
+        st.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_HEAVEN_OR_HELL as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 2,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 2,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 2,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 2,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+
+        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        assert_eq!(
+            chosen,
+            Action::DiscardCardType(CardKind::DemonsLiver(1)).to_index(),
+            "must discard Demon's Liver Lv.1 instead of Check/HoH in R9* danger zone"
+        );
+    }
+
+    #[test]
+    fn search_board_reroll_rerolls_lethal_majority_strong_board() {
+        let data = GameData::load_default().unwrap();
+        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+
+        // Reproduce R9 T5 lethal BoardReroll: lv=1, pl=13/15, lp=0, coins=310,
+        // hand=[DL1, DL1], glasses=[+5, +5, +1] (AcceptBoard has 66.7% instant bust,
+        // while exact 4-pattern stratified Expectimax reroll drops expected bust to 50.0%).
+        let mut st = ChallengeState::new(&data, 20034);
+        st.round = 9;
+        st.turn_in_round = 5;
+        st.phase = Phase::BoardReroll;
+        st.player_level = 1;
+        st.hand_limit = 2;
+        st.max_lp = 0;
+        st.lp = 0;
+        st.player_alcohol = 13;
+        st.player_alcohol_max = 15;
+        st.fam_alcohol = 16;
+        st.fam_alcohol_max = 23;
+        st.coins = 310;
+        st.free_changes_left = 0;
+        st.reroll_count = 1;
+        st.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 1,
+                sealed: false,
+            },
+        ]);
+        let strong = 7u8; // +5 Beelzebourbon
+        let weak = 0u8; // +1 Hellmouth
+        st.glass_drinks = [strong, strong, weak];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [false; 3];
+        st.glass_mult = [1; 3];
+        st.belief = BoardBelief::from_dealt([strong, strong, weak]);
+
+        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        assert_eq!(chosen, Action::RerollBoard.to_index());
+    }
+
+    #[test]
+    fn search_board_reroll_rerolls_r1_two_strong_suicide_board() {
+        let data = GameData::load_default().unwrap();
+        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+
+        // Reproduce seed=20038 R1 T3: lv=1, pl=10/15, lp=0, coins=300,
+        // hand=[Double-Fist], glasses=[+1, +5, +5] (AcceptBoard has 66.7% instant bust;
+        // stratified 4-pattern Expectimax deterministically gives 50.0% < 66.7% -> RerollBoard).
+        let mut st = ChallengeState::new(&data, 20038);
+        st.round = 1;
+        st.turn_in_round = 3;
+        st.phase = Phase::BoardReroll;
+        st.player_level = 1;
+        st.hand_limit = 2;
+        st.max_lp = 0;
+        st.lp = 0;
+        st.player_alcohol = 10;
+        st.player_alcohol_max = 15;
+        st.fam_alcohol = 2;
+        st.fam_alcohol_max = 6;
+        st.coins = 300;
+        st.free_changes_left = 0;
+        st.reroll_count = 0;
+        st.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+        let strong = 1u8; // +5 Hellquila
+        let weak = 0u8; // +1 Hellmouth
+        st.glass_drinks = [weak, strong, strong];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [false; 3];
+        st.glass_mult = [1; 3];
+        st.belief = BoardBelief::from_dealt([weak, strong, strong]);
+
+        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        assert_eq!(chosen, Action::RerollBoard.to_index());
+    }
+
+    #[test]
+    fn kl_policy_improvement_preserves_prior_on_uniform_utility() {
+        let data = GameData::load_default().unwrap();
+        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+
+        // Three unopened identical Water glasses have exact equal utility and identical class
+        // signature, so KL policy improvement must assign uniform 1/3 probability across all 3.
+        let mut st = ChallengeState::new(&data, 11);
+        st.phase = Phase::SelectGlass;
+        st.player_alcohol = 0;
+        st.player_alcohol_max = 20;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 20;
+        let water = data.water_idx as u8;
+        st.glass_drinks = [water, water, water];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [false; 3];
+        st.belief = BoardBelief::from_dealt([water, water, water]);
+
+        let dec = crate::search::select_action_for_distill(&data, &cpu_net, &st);
+        for s in 24..=26 {
+            assert!(
+                (dec.pi[s] - (1.0 / 3.0)).abs() < 1e-4,
+                "expected uniform 1/3 symmetry on identical slots, got {:?}",
+                &dec.pi[24..27]
+            );
+        }
+    }
+
+    #[test]
+    fn trick_phase_finds_two_ply_check_then_hoh_water_escape() {
+        let data = GameData::load_default().unwrap();
+        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+
+        // pl=13/15, lp=0, board=[+1, +5, +5] all unopened, hand=[Check, HoH(Lv.2: 70% water)].
+        // Checking first finds whether slot 0 is safe (+1 -> 14<15, 0% bust) or +5 (convert to
+        // Water with 70% hit), strictly dominating blind HoH(Water) or EndTrickPhase!
+        let mut st = ChallengeState::new(&data, 22);
+        st.round = 9;
+        st.phase = Phase::TrickPhase;
+        st.player_level = 1;
+        st.lp = 0;
+        st.max_lp = 0;
+        st.player_alcohol = 13;
+        st.player_alcohol_max = 15;
+        st.fam_alcohol = 10;
+        st.fam_alcohol_max = 23;
+        st.coins = 300;
+        st.skill_ranks = [2; pukey_sim::data::NUM_ACTIVE_TRICKS];
+        let mouth = 0u8; // +1
+        let beelz = 7u8; // +5
+        st.glass_drinks = [mouth, beelz, beelz];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [false; 3];
+        st.belief = BoardBelief::from_dealt([mouth, beelz, beelz]);
+        st.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_HEAVEN_OR_HELL as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+
+        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        assert!(
+            matches!(chosen, 9..=11),
+            "expected Check first before blind HoH in 2-ply danger board, got {chosen}"
+        );
+    }
+
+    #[test]
+    fn fam_rule_suggest_no_fake_zero_bust_exploit() {
+        let data = GameData::load_default().unwrap();
+        let mut net = PolicyValueNet::new(Device::Cpu);
+        // Slightly bias AcceptFamRule over ChangeFamRule when both outcomes have equal bust=1.0.
+        tch::no_grad(|| {
+            if let Some(bs) = &mut net.actor_fam_rule.bs {
+                bs.copy_(&Tensor::from_slice(&[1.0f32, 0.0]));
+            }
+        });
+        let cpu_net = CpuNet::from_net(&net);
+
+        // Direction A: pl=13/15, FAM_DOUBLE makes even +1 deal +2 (100% bust on all patterns),
+        // whereas ChangeFamRule can replace FAM_DOUBLE with non-doubling rules (<100% bust).
+        let mut st_escape = ChallengeState::new(&data, 33);
+        st_escape.round = 10;
+        st_escape.phase = Phase::FamRuleSuggest;
+        st_escape.lp = 0;
+        st_escape.player_alcohol = 13;
+        st_escape.player_alcohol_max = 15;
+        st_escape.fam_alcohol = 10;
+        st_escape.fam_alcohol_max = 30;
+        st_escape.coins = 500;
+        st_escape.set_pending_fam_rules(&[FAM_DOUBLE]);
+        st_escape.pending_fam_base_cost = 50;
+        st_escape.hand.clear();
+        assert_eq!(
+            crate::search::select_action_for_distill(&data, &cpu_net, &st_escape).action,
+            Action::ChangeFamRule.to_index()
+        );
+
+        // Direction B (anti-exploit): pl=14/15, lp=0, fam=0/999, +4 BadBuzz -> even Water
+        // (-3 + 4 = +1) deals >= 15 (100% bust on BOTH AcceptFamRule and EVERY ChangeFamRule
+        // proposal). Without fake Leaf(bust=0.0), search never wastes coins on ChangeFamRule!
+        let mut st_doomed = st_escape;
+        st_doomed.player_alcohol = 14;
+        st_doomed.fam_alcohol = 0;
+        st_doomed.fam_alcohol_max = 999;
+        st_doomed.hand_limit = 4;
+        st_doomed.hand.clear();
+        for _ in 0..4 {
+            st_doomed.hand.push(HandCard {
+                kind: CardKind::BadBuzz,
+                remain_turns: 2,
+                sealed: false,
+            });
+        }
+        assert_eq!(
+            crate::search::select_action_for_distill(&data, &cpu_net, &st_doomed).action,
+            Action::AcceptFamRule.to_index()
+        );
+    }
+
+    #[test]
+    fn soul_shop_credits_all_slots_and_no_log_gap_pruning() {
+        let data = GameData::load_default().unwrap();
+        let mut net = PolicyValueNet::new(Device::Cpu);
+        // Heavily bias actor toward LeaveSoulShop (-0.03 vs Buy -4.2) — far beyond old 2.3 gap.
+        tch::no_grad(|| {
+            let _ = net.actor_shop_decision.ws.fill_(0.0);
+            if let Some(bs) = &mut net.actor_shop_decision.bs {
+                bs.copy_(&Tensor::from_slice(&[-3.5f32, 0.0]));
+            }
+        });
+        let cpu_net = CpuNet::from_net(&net);
+
+        let mut st = ChallengeState::new(&data, 44);
+        st.phase = Phase::SoulShop;
+        st.shop_searches_left = 2;
+        st.coins = 500;
+        st.shop_offers = [Some(0), Some(0), None]; // Identical offers in slots 0 and 1.
+
+        let dec = crate::search::select_action_for_distill(&data, &cpu_net, &st);
+        assert!(
+            dec.pi[44] > 1e-4 && dec.pi[45] > 1e-4,
+            "Buy offers must not be pruned by log-gap heuristic (pi={:?})",
+            &dec.pi[44..48]
+        );
+        assert!(
+            (dec.pi[44] - dec.pi[45]).abs() < 1e-5,
+            "identical offers must receive equal credit (pi[44]={}, pi[45]={})",
+            dec.pi[44],
+            dec.pi[45]
+        );
+    }
+
+    #[test]
+    fn no_additive_head_collapse_select_glass_and_soul_shop() {
+        use pukey_sim::{
+            GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
+        };
+        use tch::nn::OptimizerConfig;
+
+        let mut net = PolicyValueNet::new(Device::Cpu);
+
+        // 1. SelectGlass: keep slot features identical, vary only global context.
+        let mut obs_a = vec![0.0f32; OBS_DIM];
+        let mut obs_b = vec![0.0f32; OBS_DIM];
+        obs_a[2] = 1.0; // Phase::SelectGlass
+        obs_b[2] = 1.0;
+        obs_a[6..22].fill(0.1);
+        obs_a[22..38].fill(0.9);
+        obs_b[6..22].fill(0.9);
+        obs_b[22..38].fill(0.1);
+        for s in 0..3 {
+            let base = GLOBAL_DIM + s * SLOT_DIM;
+            obs_a[base + SLOT_INTACT_OFFSET] = 1.0;
+            obs_a[base + 20] = (s as f32) * 0.25;
+            obs_a[base + 21] = (2 - s) as f32 * 0.3;
+            obs_b[base + SLOT_INTACT_OFFSET] = 1.0;
+            obs_b[base + 20] = obs_a[base + 20];
+            obs_b[base + 21] = obs_a[base + 21];
+        }
+        let mut sg_mask = [false; NUM_ACTIONS * 2];
+        for s in 24..27 {
+            sg_mask[s] = true;
+            sg_mask[NUM_ACTIONS + s] = true;
+        }
+        let mut sg_pair = Vec::with_capacity(OBS_DIM * 2);
+        sg_pair.extend_from_slice(&obs_a);
+        sg_pair.extend_from_slice(&obs_b);
+
+        // Verify SelectGlass produces non-zero gradient on actor_trunk.in_proj weights.
+        let obs_t = Tensor::from_slice(&obs_a).view([1, OBS_DIM as i64]);
+        let mask_t = Tensor::from_slice(&sg_mask[..NUM_ACTIONS]).view([1, NUM_ACTIONS as i64]);
+        let lp_t = net.forward_actor(&obs_t, &mask_t);
+        let loss = lp_t.select(1, 24).sum(tch::Kind::Float);
+        net.actor_trunk.in_proj.ws.zero_grad();
+        loss.backward();
+        let trunk_grad = net
+            .actor_trunk
+            .in_proj
+            .ws
+            .grad()
+            .abs()
+            .max()
+            .double_value(&[]);
+        assert!(
+            trunk_grad > 1e-6,
+            "SelectGlass must backprop non-zero gradient into actor trunk (got {trunk_grad})"
+        );
+
+        // 2. SoulShop: keep offer features identical, vary only global context.
+        let mut shop_a = vec![0.0f32; OBS_DIM];
+        let mut shop_b = vec![0.0f32; OBS_DIM];
+        shop_a[5] = 1.0; // Phase::SoulShop
+        shop_b[5] = 1.0;
+        shop_a[6..22].fill(0.15);
+        shop_a[22..38].fill(0.85);
+        shop_b[6..22].fill(0.85);
+        shop_b[22..38].fill(0.15);
+        for k in 0..3 {
+            let ob = GLOBAL_DIM + 3 * SLOT_DIM + k * OFFER_DIM;
+            shop_a[ob + OFFER_PRESENT_OFFSET] = 1.0;
+            shop_a[ob + 2] = (k as f32 + 1.0) * 0.3;
+            shop_a[ob + 12 + k] = 1.0;
+            shop_b[ob + OFFER_PRESENT_OFFSET] = 1.0;
+            shop_b[ob + 2] = shop_a[ob + 2];
+            shop_b[ob + 12 + k] = 1.0;
+        }
+        let mut ss_mask = [false; NUM_ACTIONS * 2];
+        for a in 44..48 {
+            ss_mask[a] = true;
+            ss_mask[NUM_ACTIONS + a] = true;
+        }
+        let mut ss_pair = Vec::with_capacity(OBS_DIM * 2);
+        ss_pair.extend_from_slice(&shop_a);
+        ss_pair.extend_from_slice(&shop_b);
+
+        // Take 5 gradient steps trying to reverse pairwise preference across contexts;
+        // an additive head mathematically cancels `h_a` and stays pinned at 0.0 forever.
+        let mut opt = tch::nn::AdamW::default()
+            .build(&net.actor_vs, 1e-2)
+            .unwrap();
+        let sg_obs_t = Tensor::from_slice(&sg_pair).view([2, OBS_DIM as i64]);
+        let sg_mask_t = Tensor::from_slice(&sg_mask).view([2, NUM_ACTIONS as i64]);
+        let ss_obs_t = Tensor::from_slice(&ss_pair).view([2, OBS_DIM as i64]);
+        let ss_mask_t = Tensor::from_slice(&ss_mask).view([2, NUM_ACTIONS as i64]);
+        for _ in 0..5 {
+            let lp_sg = net.forward_actor(&sg_obs_t, &sg_mask_t);
+            let sg_gap = (lp_sg.select(1, 24).get(0) - lp_sg.select(1, 25).get(0))
+                - (lp_sg.select(1, 24).get(1) - lp_sg.select(1, 25).get(1));
+            let lp_ss = net.forward_actor(&ss_obs_t, &ss_mask_t);
+            let ss_gap = (lp_ss.select(1, 44).get(0) - lp_ss.select(1, 45).get(0))
+                - (lp_ss.select(1, 44).get(1) - lp_ss.select(1, 45).get(1));
+            let obj = -(sg_gap + ss_gap);
+            opt.zero_grad();
+            obj.backward();
+            opt.step();
+        }
+
+        let (lp_sg, _, _) = net.infer_batch_full(&sg_pair, &sg_mask, 2);
+        let diff_a = lp_sg[24] - lp_sg[25];
+        let diff_b = lp_sg[NUM_ACTIONS + 24] - lp_sg[NUM_ACTIONS + 25];
+        assert!(
+            (diff_a - diff_b).abs() > 0.05,
+            "SelectGlass pairwise preference must be context-expressive (diff_a={diff_a}, diff_b={diff_b})"
+        );
+
+        let (lp_ss, _, _) = net.infer_batch_full(&ss_pair, &ss_mask, 2);
+        let sdiff_a = lp_ss[44] - lp_ss[45];
+        let sdiff_b = lp_ss[NUM_ACTIONS + 44] - lp_ss[NUM_ACTIONS + 45];
+        assert!(
+            (sdiff_a - sdiff_b).abs() > 0.05,
+            "SoulShop offer preference must be context-expressive (sdiff_a={sdiff_a}, sdiff_b={sdiff_b})"
+        );
+    }
+
+    #[test]
+    fn masked_padding_zero_leakage() {
+        use pukey_sim::{
+            GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
+        };
+
+        tch::manual_seed(202);
+        let net = PolicyValueNet::new(Device::Cpu);
+        // Explicitly set non-zero LayerNorm biases to test worst-case LayerNorm(bias) leakage.
+        tch::no_grad(|| {
+            for trunk in [&net.actor_trunk, &net.critic_trunk] {
+                for ln in [
+                    &trunk.attn_ln,
+                    &trunk.tok_ffn_ln,
+                    &trunk.res1_ln,
+                    &trunk.res2_ln,
+                    &trunk.final_ln,
+                ] {
+                    if let Some(bs) = &ln.bs {
+                        let _ = bs.shallow_clone().fill_(0.75);
+                    }
+                }
+            }
+        });
+
+        let mut clean = vec![0.0f32; OBS_DIM];
+        clean[5] = 1.0;
+        clean[10] = 0.4;
+        // Offers 0 and 1 present; offer 2 absent; all 3 slots absent.
+        for k in 0..2 {
+            let ob = GLOBAL_DIM + 3 * SLOT_DIM + k * OFFER_DIM;
+            clean[ob + OFFER_PRESENT_OFFSET] = 1.0;
+            clean[ob + 2] = 0.5;
+        }
+
+        let mut dirty = clean.clone();
+        // Inject extreme garbage into inactive slots (0..3) and inactive offer 2, keeping flags = 0.
+        for s in 0..3 {
+            let sb = GLOBAL_DIM + s * SLOT_DIM;
+            for j in 0..SLOT_DIM {
+                if j != SLOT_INTACT_OFFSET {
+                    dirty[sb + j] = if (s + j) % 2 == 0 { 123.4 } else { -987.6 };
+                }
+            }
+        }
+        let ob2 = GLOBAL_DIM + 3 * SLOT_DIM + 2 * OFFER_DIM;
+        for j in 0..OFFER_DIM {
+            if j != OFFER_PRESENT_OFFSET {
+                dirty[ob2 + j] = 42.0;
+            }
+        }
+
+        let mut mask = [false; NUM_ACTIONS * 2];
+        mask[44] = true;
+        mask[45] = true;
+        mask[47] = true;
+        mask[NUM_ACTIONS + 44] = true;
+        mask[NUM_ACTIONS + 45] = true;
+        mask[NUM_ACTIONS + 47] = true;
+
+        let mut pair = Vec::with_capacity(OBS_DIM * 2);
+        pair.extend_from_slice(&clean);
+        pair.extend_from_slice(&dirty);
+        let (lp, v, c) = net.infer_batch_full(&pair, &mask, 2);
+        assert!(
+            (v[0] - v[1]).abs() < 1e-5,
+            "value leaked: {} vs {}",
+            v[0],
+            v[1]
+        );
+        assert!(
+            (c[0] - c[1]).abs() < 1e-5,
+            "clear leaked: {} vs {}",
+            c[0],
+            c[1]
+        );
+        for a in [44, 45, 47] {
+            assert!(
+                (lp[a] - lp[NUM_ACTIONS + a]).abs() < 1e-5,
+                "action {a} leaked: {} vs {}",
+                lp[a],
+                lp[NUM_ACTIONS + a]
+            );
+        }
+
+        let cpu_net = CpuNet::from_net(&net);
+        let mut cpu_lp = vec![0.0f32; NUM_ACTIONS * 2];
+        let mut cpu_v = [0.0f32; 2];
+        let mut cpu_c = [0.0f32; 2];
+        cpu_net.infer_batch_full(&pair, &mask, 2, &mut cpu_lp, &mut cpu_v, &mut cpu_c);
+        assert!((cpu_v[0] - cpu_v[1]).abs() < 1e-5);
+        assert!((cpu_c[0] - cpu_c[1]).abs() < 1e-5);
+        for a in [44, 45, 47] {
+            assert!((cpu_lp[a] - cpu_lp[NUM_ACTIONS + a]).abs() < 1e-5);
+        }
+
+        // Also test all 3 offers invalid (slots 0..3 intact, offers 0..3 all garbage with flag=0).
+        let mut board_clean = vec![0.0f32; OBS_DIM];
+        board_clean[2] = 1.0;
+        for s in 0..3 {
+            let sb = GLOBAL_DIM + s * SLOT_DIM;
+            board_clean[sb + SLOT_INTACT_OFFSET] = 1.0;
+            board_clean[sb + 20] = 0.2 * (s as f32);
+        }
+        let mut board_dirty = board_clean.clone();
+        for k in 0..3 {
+            let ob = GLOBAL_DIM + 3 * SLOT_DIM + k * OFFER_DIM;
+            for j in 0..OFFER_DIM {
+                if j != OFFER_PRESENT_OFFSET {
+                    board_dirty[ob + j] = if (k + j) % 2 == 0 { 88.8 } else { -777.7 };
+                }
+            }
+        }
+        let mut bmask = [false; NUM_ACTIONS * 2];
+        for s in 24..27 {
+            bmask[s] = true;
+            bmask[NUM_ACTIONS + s] = true;
+        }
+        let mut bpair = Vec::with_capacity(OBS_DIM * 2);
+        bpair.extend_from_slice(&board_clean);
+        bpair.extend_from_slice(&board_dirty);
+        let (blp, bv, bc) = net.infer_batch_full(&bpair, &bmask, 2);
+        assert!((bv[0] - bv[1]).abs() < 1e-5);
+        assert!((bc[0] - bc[1]).abs() < 1e-5);
+        for s in 24..27 {
+            assert!((blp[s] - blp[NUM_ACTIONS + s]).abs() < 1e-5);
+        }
+        cpu_net.infer_batch_full(&bpair, &bmask, 2, &mut cpu_lp, &mut cpu_v, &mut cpu_c);
+        assert!((cpu_v[0] - cpu_v[1]).abs() < 1e-5);
+        assert!((cpu_c[0] - cpu_c[1]).abs() < 1e-5);
+        for s in 24..27 {
+            assert!((cpu_lp[s] - cpu_lp[NUM_ACTIONS + s]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn hierarchical_policy_unbiased_init_and_two_stage_greedy() {
+        use crate::model::select_greedy_action;
+
+        tch::manual_seed(303);
+        let net = PolicyValueNet::new(Device::Cpu);
+        let mut obs = vec![0.0f32; OBS_DIM];
+        obs[1] = 1.0;
+
+        // TrickPhase with EndTrickPhase + 3x UseCheck legal: verify total Check family mass ~ End mass (~0.5 each).
+        let mut mask_tr = [false; NUM_ACTIONS];
+        mask_tr[2] = true;
+        mask_tr[9] = true;
+        mask_tr[10] = true;
+        mask_tr[11] = true;
+        let (lp_tr, _, _) = net.infer_batch_full(&obs, &mask_tr, 1);
+        let p_end = lp_tr[2].exp();
+        let p_check_fam = lp_tr[9].exp() + lp_tr[10].exp() + lp_tr[11].exp();
+        assert!((p_end + p_check_fam - 1.0).abs() < 1e-4);
+        assert!(
+            (p_check_fam - p_end).abs() < 0.08,
+            "3-slot family must not have 3x multiplicity bias at init (p_check={p_check_fam}, p_end={p_end})"
+        );
+
+        // Synthetic 2-stage greedy test: TrickPhase End=0.40 vs 3 slots x 0.20 = 0.60 total.
+        let mut syn_lp = [-1.0e9f32; NUM_ACTIONS];
+        syn_lp[2] = 0.40f32.ln();
+        syn_lp[9] = 0.19f32.ln();
+        syn_lp[10] = 0.21f32.ln();
+        syn_lp[11] = 0.20f32.ln();
+        assert_eq!(select_greedy_action(&syn_lp, &mask_tr), 10);
+
+        // SoulShop: Leave=0.40 vs 3 offers summing to 0.60.
+        let mut mask_ss = [false; NUM_ACTIONS];
+        mask_ss[44] = true;
+        mask_ss[45] = true;
+        mask_ss[46] = true;
+        mask_ss[47] = true;
+        let mut ss_lp = [-1.0e9f32; NUM_ACTIONS];
+        ss_lp[44] = 0.18f32.ln();
+        ss_lp[45] = 0.22f32.ln();
+        ss_lp[46] = 0.20f32.ln();
+        ss_lp[47] = 0.40f32.ln();
+        assert_eq!(select_greedy_action(&ss_lp, &mask_ss), 45);
+    }
+
+    #[test]
+    fn cpu_net_matches_tch_across_all_phases() {
+        let data = GameData::load_default().unwrap();
+        tch::manual_seed(404);
+        let net = PolicyValueNet::new(Device::Cpu);
+        // Perturb all LayerNorm biases slightly so LN parity is thoroughly stressed.
+        tch::no_grad(|| {
+            for trunk in [&net.actor_trunk, &net.critic_trunk] {
+                if let Some(bs) = &trunk.attn_ln.bs {
+                    let _ = bs.shallow_clone().fill_(0.15);
+                }
+                if let Some(bs) = &trunk.tok_ffn_ln.bs {
+                    let _ = bs.shallow_clone().fill_(-0.12);
+                }
+                if let Some(bs) = &trunk.final_ln.bs {
+                    let _ = bs.shallow_clone().fill_(0.08);
+                }
+            }
+        });
+        let cpu_net = CpuNet::from_net(&net);
+
+        // Build explicit states covering all 6 phases.
+        let mut st_br = ChallengeState::new(&data, 10);
+        st_br.phase = Phase::BoardReroll;
+        let mut st_tr = st_br.clone();
+        st_tr.phase = Phase::TrickPhase;
+        st_tr.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+        let mut st_sg = st_tr.clone();
+        st_sg.phase = Phase::SelectGlass;
+        let mut st_de = st_br.clone();
+        st_de.phase = Phase::DiscardExcess;
+        while st_de.hand.len() <= st_de.hand_limit as usize {
+            st_de.hand.push(HandCard {
+                kind: CardKind::Active(TRICK_COOL_OFF as u8),
+                remain_turns: -1,
+                sealed: false,
+            });
+        }
+        let mut st_fr = st_br.clone();
+        st_fr.phase = Phase::FamRuleSuggest;
+        st_fr.set_pending_fam_rules(&[FAM_DOUBLE]);
+        st_fr.pending_fam_base_cost = 50;
+        let mut st_ss = st_br.clone();
+        st_ss.phase = Phase::SoulShop;
+        st_ss.coins = 300;
+        st_ss.shop_offers = [Some(0), Some(1), None];
+
+        let states = [
+            st_br.clone(),
+            st_tr.clone(),
+            st_sg.clone(),
+            st_de.clone(),
+            st_fr.clone(),
+            st_ss.clone(),
+            st_br,
+            st_tr,
+            st_sg,
+            st_ss,
+        ];
+        let n = states.len();
+        let mut obs_flat = vec![0.0f32; n * OBS_DIM];
+        let mut mask_flat = vec![false; n * NUM_ACTIONS];
+        for (i, st) in states.iter().enumerate() {
+            st.write_obs(&data, &mut obs_flat[i * OBS_DIM..(i + 1) * OBS_DIM]);
+            st.legal_action_mask(
+                &data,
+                &mut mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+            );
+        }
+
+        let (tch_lp, tch_v, tch_c) = net.infer_batch_full(&obs_flat, &mask_flat, n);
+        let mut cpu_lp = vec![0.0f32; n * NUM_ACTIONS];
+        let mut cpu_v = vec![0.0f32; n];
+        let mut cpu_c = vec![0.0f32; n];
+        cpu_net.infer_batch_full(
+            &obs_flat,
+            &mask_flat,
+            n,
+            &mut cpu_lp,
+            &mut cpu_v,
+            &mut cpu_c,
+        );
+
+        let mut actor_lp = vec![0.0f32; n * NUM_ACTIONS];
+        cpu_net.infer_batch_actor(&obs_flat, &mask_flat, n, &mut actor_lp);
+        let mut critic_v = vec![0.0f32; n];
+        let mut critic_c = vec![0.0f32; n];
+        cpu_net.infer_batch_critic(&obs_flat, n, &mut critic_v, &mut critic_c);
+
+        let mut single_scratch = crate::cpu_infer::CpuScratch::new();
+        let mut single_lp = vec![0.0f32; NUM_ACTIONS];
+
+        for i in 0..n {
+            assert!(
+                (tch_v[i] - cpu_v[i]).abs() < 1e-4 && (tch_v[i] - critic_v[i]).abs() < 1e-4,
+                "phase {i} value mismatch: tch={} cpu={} critic={}",
+                tch_v[i],
+                cpu_v[i],
+                critic_v[i]
+            );
+            assert!(
+                (tch_c[i] - cpu_c[i]).abs() < 1e-4 && (tch_c[i] - critic_c[i]).abs() < 1e-4,
+                "phase {i} clear mismatch: tch={} cpu={} critic={}",
+                tch_c[i],
+                cpu_c[i],
+                critic_c[i]
+            );
+            let (sv, sc) = cpu_net.infer_full_one(
+                &obs_flat[i * OBS_DIM..(i + 1) * OBS_DIM],
+                &mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                &mut single_lp,
+                &mut single_scratch,
+            );
+            assert!((tch_v[i] - sv).abs() < 1e-4);
+            assert!((tch_c[i] - sc).abs() < 1e-4);
+
+            for (a, &slp) in single_lp.iter().enumerate() {
+                let idx = i * NUM_ACTIONS + a;
+                if mask_flat[idx] {
+                    assert!(
+                        (tch_lp[idx] - cpu_lp[idx]).abs() < 1e-4
+                            && (tch_lp[idx] - actor_lp[idx]).abs() < 1e-4
+                            && (tch_lp[idx] - slp).abs() < 1e-4,
+                        "phase {i} act {a} lp mismatch: tch={} cpu={} actor={} one={}",
+                        tch_lp[idx],
+                        cpu_lp[idx],
+                        actor_lp[idx],
+                        slp
+                    );
+                } else {
+                    assert_eq!(cpu_lp[idx], -1.0e9);
+                    assert_eq!(actor_lp[idx], -1.0e9);
+                    assert_eq!(slp, -1.0e9);
+                }
+            }
+        }
+
+        // Verify batch=0 no-ops, batch=1 path, partial TrickPhase slot subset, Leave-only SoulShop,
+        // and multi-phase mask parity.
+        let mut empty_lp = Vec::new();
+        let mut empty_v = Vec::new();
+        let mut empty_c = Vec::new();
+        cpu_net.infer_batch_full(&[], &[], 0, &mut empty_lp, &mut empty_v, &mut empty_c);
+        let (ev_zero, _) = crate::eval::eval_greedy_policy_cpu(&data, &cpu_net, 0, 1, None);
+        assert_eq!(ev_zero.episodes, 0);
+
+        let mut special_masks = [false; NUM_ACTIONS * 3];
+        special_masks[9] = true; // Partial TrickPhase: UseCheck(0)
+        special_masks[14] = true; // UseDemonsBlessing(2)
+        special_masks[NUM_ACTIONS + 47] = true; // Leave-only SoulShop
+        special_masks[2 * NUM_ACTIONS] = true; // Synthetic multi-phase: BoardReroll
+        special_masks[2 * NUM_ACTIONS + 2] = true; // + TrickPhase End
+        special_masks[2 * NUM_ACTIONS + 47] = true; // + LeaveSoulShop
+        let special_obs = &obs_flat[..3 * OBS_DIM];
+        let (stch_lp, stch_v, stch_c) = net.infer_batch_full(special_obs, &special_masks, 3);
+        let mut scpu_lp = vec![0.0f32; 3 * NUM_ACTIONS];
+        let mut scpu_v = [0.0f32; 3];
+        let mut scpu_c = [0.0f32; 3];
+        cpu_net.infer_batch_full(
+            special_obs,
+            &special_masks,
+            3,
+            &mut scpu_lp,
+            &mut scpu_v,
+            &mut scpu_c,
+        );
+        let mut one_lp = vec![0.0f32; NUM_ACTIONS];
+        let mut one_v = [0.0f32; 1];
+        let mut one_c = [0.0f32; 1];
+        cpu_net.infer_batch_full(
+            &special_obs[..OBS_DIM],
+            &special_masks[..NUM_ACTIONS],
+            1,
+            &mut one_lp,
+            &mut one_v,
+            &mut one_c,
+        );
+        assert!((stch_v[0] - one_v[0]).abs() < 1e-4);
+        assert!((stch_c[0] - one_c[0]).abs() < 1e-4);
+        for i in 0..3 {
+            assert!((stch_v[i] - scpu_v[i]).abs() < 1e-4);
+            assert!((stch_c[i] - scpu_c[i]).abs() < 1e-4);
+            for a in 0..NUM_ACTIONS {
+                let idx = i * NUM_ACTIONS + a;
+                if special_masks[idx] {
+                    assert!((stch_lp[idx] - scpu_lp[idx]).abs() < 1e-4);
+                } else {
+                    assert_eq!(scpu_lp[idx], -1.0e9);
+                }
+            }
+        }
+        assert!(
+            crate::model::select_greedy_action(
+                &scpu_lp[2 * NUM_ACTIONS..3 * NUM_ACTIONS],
+                &special_masks[2 * NUM_ACTIONS..3 * NUM_ACTIONS],
+            ) < NUM_ACTIONS
+        );
+
+        // Verify batched (>= 8) eval_greedy_policy_cpu matches unbatched (< 8) single-episode results.
+        let (batch_sum, batch_diags) =
+            crate::eval::eval_greedy_policy_cpu(&data, &cpu_net, 10, 500, None);
+        assert_eq!(batch_sum.episodes, 10);
+        for (e, bdiag) in batch_diags.iter().enumerate() {
+            let (s_sum, s_diag) =
+                crate::eval::eval_greedy_policy_cpu(&data, &cpu_net, 1, 500 + e as u64, None);
+            assert_eq!(bdiag.coins, s_diag[0].coins);
+            assert_eq!(bdiag.lp, s_diag[0].lp);
+            assert_eq!(s_sum.episodes, 1);
+        }
+    }
+
+    #[test]
+    fn hl_gauss_targets_unbiased_expectation_and_gradients() {
+        use crate::model::{hl_gauss_targets, make_value_bin_centers, make_value_bin_edges};
+
+        let mut devices = vec![Device::Cpu];
+        if tch::utils::has_mps() {
+            devices.push(Device::Mps);
+        }
+
+        for dev in devices {
+            let centers = make_value_bin_centers(dev);
+            let edges = make_value_bin_edges(dev);
+            let ys = Tensor::from_slice(&[-50.0f32, -25.0, -10.0, 0.0, 37.5, 110.0]).to_device(dev);
+            let probs = hl_gauss_targets(&ys, &edges);
+            let row_sums = Vec::<f32>::try_from(
+                &probs
+                    .sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float)
+                    .to_device(Device::Cpu),
+            )
+            .unwrap();
+            for s in row_sums {
+                assert!((s - 1.0).abs() < 1e-4);
+            }
+            let exp_vals =
+                Vec::<f32>::try_from(&probs.matmul(&centers).to_device(Device::Cpu)).unwrap();
+            for (pred, &target) in exp_vals
+                .iter()
+                .zip([-50.0f32, -25.0, -10.0, 0.0, 37.5, 110.0].iter())
+            {
+                assert!(
+                    (pred - target).abs() < 0.02,
+                    "HL-Gauss expectation drift on {dev:?}: pred={pred}, target={target}"
+                );
+            }
+
+            // Bimodal 80%/20% mixture should expect 0.8*100 + 0.2*(-25) = 75.0 (not median 100.0).
+            let bimodal = hl_gauss_targets(
+                &Tensor::from_slice(&[100.0f32, -25.0]).to_device(dev),
+                &edges,
+            );
+            let w = Tensor::from_slice(&[0.8f32, 0.2])
+                .view([2, 1])
+                .to_device(dev);
+            let mix = (&bimodal * &w).sum_dim_intlist([0].as_slice(), false, tch::Kind::Float);
+            let mix_exp = f32::try_from(&mix.matmul(&centers).to_device(Device::Cpu)).unwrap();
+            assert!((mix_exp - 75.0).abs() < 0.05, "mix_exp={mix_exp}");
+
+            // Check backward gradients across all 6 phases + all-false empty mask row.
+            let net = PolicyValueNet::new(dev);
+            let obs = Tensor::randn([7, OBS_DIM as i64], (tch::Kind::Float, dev));
+            let mut m = [false; 7 * NUM_ACTIONS];
+            m[0] = true;
+            m[1] = true;
+            m[NUM_ACTIONS + 2] = true;
+            m[NUM_ACTIONS + 9] = true;
+            m[2 * NUM_ACTIONS + 24] = true;
+            m[2 * NUM_ACTIONS + 25] = true;
+            m[3 * NUM_ACTIONS + 27] = true;
+            m[4 * NUM_ACTIONS + 42] = true;
+            m[4 * NUM_ACTIONS + 43] = true;
+            m[5 * NUM_ACTIONS + 44] = true;
+            m[5 * NUM_ACTIONS + 47] = true;
+            // Row 6 intentionally left all-false.
+            let mask_t = Tensor::from_slice(&m)
+                .view([7, NUM_ACTIONS as i64])
+                .to_device(dev);
+
+            let (lp, v_logits, _, clr_l) = net.forward_all(&obs, &mask_t);
+            let tgt = hl_gauss_targets(
+                &Tensor::from_slice(&[-25.0f32, 10.0, 20.0, 50.0, 80.0, 110.0, 0.0]).to_device(dev),
+                &edges,
+            );
+            let zero_t = Tensor::zeros([1], (tch::Kind::Float, dev));
+            let actor_loss = -(&lp * &mask_t.to_kind(tch::Kind::Float))
+                .where_self(&mask_t, &zero_t)
+                .mean(tch::Kind::Float);
+            let critic_loss = -(tgt * v_logits.log_softmax(-1, tch::Kind::Float))
+                .sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float)
+                .mean(tch::Kind::Float)
+                + (clr_l.clamp_min(0.0) - &clr_l * 0.5 + (-clr_l.abs()).exp().log1p())
+                    .mean(tch::Kind::Float);
+
+            actor_loss.backward();
+            critic_loss.backward();
+            for vs in [&net.actor_vs, &net.critic_vs] {
+                for v in vs.trainable_variables() {
+                    let g = v.grad();
+                    assert!(g.defined(), "expected defined grad on {dev:?}");
+                    let finite =
+                        bool::try_from(&g.isfinite().all().to_device(Device::Cpu)).unwrap();
+                    assert!(finite, "non-finite grad detected on {dev:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn save_load_roundtrip_actor_and_critic_vs() {
+        tch::manual_seed(505);
+        let tmp = std::env::temp_dir().join("pukey_ckpt_roundtrip.ot");
+        let _ = std::fs::remove_file(&tmp);
+
+        let net1 = PolicyValueNet::new(Device::Cpu);
+        let obs = Tensor::randn([3, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
+        let mut m = [false; 3 * NUM_ACTIONS];
+        m[0] = true;
+        m[1] = true;
+        m[NUM_ACTIONS + 24] = true;
+        m[NUM_ACTIONS + 25] = true;
+        m[2 * NUM_ACTIONS + 47] = true;
+        let mask_t = Tensor::from_slice(&m).view([3, NUM_ACTIONS as i64]);
+        let (lp1, vl1, v1, c1) = tch::no_grad(|| net1.forward_all(&obs, &mask_t));
+
+        net1.save(&tmp).expect("save joint actor+critic checkpoint");
+        let mut net2 = PolicyValueNet::new(Device::Cpu);
+        net2.load(&tmp).expect("load joint actor+critic checkpoint");
+        let (lp2, vl2, v2, c2) = tch::no_grad(|| net2.forward_all(&obs, &mask_t));
+
+        assert!(f32::try_from(&(lp1 - lp2).abs().max()).unwrap() < 1e-6);
+        assert!(f32::try_from(&(vl1 - vl2).abs().max()).unwrap() < 1e-6);
+        assert!(f32::try_from(&(v1 - v2).abs().max()).unwrap() < 1e-6);
+        assert!(f32::try_from(&(c1 - c2).abs().max()).unwrap() < 1e-6);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

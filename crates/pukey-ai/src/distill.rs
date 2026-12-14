@@ -1,0 +1,1016 @@
+use anyhow::Result;
+use pukey_sim::{
+    Action, ChallengeState, GAMMA_INTRA, GAMMA_ROUND, GameData, NUM_ACTIONS, OBS_DIM, Phase, Rng,
+};
+use rayon::prelude::*;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use tch::{Device, Kind, Tensor, nn, nn::OptimizerConfig};
+
+use crate::cpu_infer::CpuNet;
+use crate::eval::{eval_greedy_policy_cpu, write_metrics_json};
+use crate::model::{
+    GROUP_DECAY, GROUP_NO_DECAY, PolicyValueNet, hl_gauss_targets, make_value_bin_edges,
+    select_greedy_action,
+};
+use crate::search::select_action_for_distill;
+
+const MAX_DAGGER_POOL: usize = 120_000;
+const ROUND_CRISIS_TAIL: usize = 128;
+const DAGGER_POOL_DECAY: f32 = 0.70;
+const DISTILL_VAL_SEED: u64 = 9_200_000;
+const CRITIC_REFIT_EPOCHS: usize = 2;
+const RECENT_SHOP_ROUNDS: usize = 1;
+const ROUND_HEAD_STRIDE1_STEPS: usize = 16;
+const MAX_CLIFF_ANCHOR_EPISODES: usize = 32;
+const MAX_ROUND_REPEAT: usize = 2;
+
+pub struct DistillConfig {
+    pub iters: usize,
+    pub policy_episodes: usize,
+    pub anchor_episodes: usize,
+    pub epochs: usize,
+    pub batch_size: usize,
+    pub device: Device,
+    pub lr: f64,
+    pub eval_episodes: usize,
+    pub seed: u64,
+    pub out_dir: PathBuf,
+}
+
+#[derive(Default, Clone)]
+struct PhaseStats {
+    tot: [usize; 6],
+    dis: [usize; 6],
+    lp0_tot: usize,
+    lp0_dis: usize,
+    lp_pos_tot: usize,
+    lp_pos_dis: usize,
+}
+
+impl PhaseStats {
+    fn phase_index(phase: Phase) -> Option<usize> {
+        match phase {
+            Phase::BoardReroll => Some(0),
+            Phase::TrickPhase => Some(1),
+            Phase::SelectGlass => Some(2),
+            Phase::DiscardExcess => Some(3),
+            Phase::FamRuleSuggest => Some(4),
+            Phase::SoulShop => Some(5),
+            Phase::Terminal { .. } => None,
+        }
+    }
+
+    fn record(&mut self, phase: Phase, lp: i32, disagreed: bool) {
+        if let Some(i) = Self::phase_index(phase) {
+            self.tot[i] += 1;
+            if disagreed {
+                self.dis[i] += 1;
+            }
+        }
+        if lp == 0 {
+            self.lp0_tot += 1;
+            if disagreed {
+                self.lp0_dis += 1;
+            }
+        } else {
+            self.lp_pos_tot += 1;
+            if disagreed {
+                self.lp_pos_dis += 1;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for i in 0..6 {
+            self.tot[i] += other.tot[i];
+            self.dis[i] += other.dis[i];
+        }
+        self.lp0_tot += other.lp0_tot;
+        self.lp0_dis += other.lp0_dis;
+        self.lp_pos_tot += other.lp_pos_tot;
+        self.lp_pos_dis += other.lp_pos_dis;
+    }
+
+    fn fmt_line(&self, label: &str) -> String {
+        let names = ["BR", "Tr", "SG", "DE", "FR", "SS"];
+        let mut parts = Vec::with_capacity(8);
+        for (i, nm) in names.iter().enumerate() {
+            let t = self.tot[i];
+            let pct = if t > 0 {
+                (self.dis[i] as f64) * 100.0 / (t as f64)
+            } else {
+                0.0
+            };
+            parts.push(format!("{nm}={pct:4.1}%({})", t));
+        }
+        let lp0_pct = if self.lp0_tot > 0 {
+            (self.lp0_dis as f64) * 100.0 / (self.lp0_tot as f64)
+        } else {
+            0.0
+        };
+        let lpp_pct = if self.lp_pos_tot > 0 {
+            (self.lp_pos_dis as f64) * 100.0 / (self.lp_pos_tot as f64)
+        } else {
+            0.0
+        };
+        format!(
+            "  {label:6} dis%: {} | lp0={lp0_pct:4.1}%({}) lp+={lpp_pct:4.1}%({})",
+            parts.join(" "),
+            self.lp0_tot,
+            self.lp_pos_tot,
+        )
+    }
+}
+
+#[derive(Default)]
+struct SampleBatch {
+    obs: Vec<f32>,
+    mask: Vec<bool>,
+    pi: Vec<f32>,
+    pw: Vec<f32>,
+}
+
+impl SampleBatch {
+    fn len(&self) -> usize {
+        self.pw.len()
+    }
+
+    fn push(&mut self, obs: &[f32], mask: &[bool], pi: &[f32], pw: f32) {
+        self.obs.extend_from_slice(obs);
+        self.mask.extend_from_slice(mask);
+        self.pi.extend_from_slice(pi);
+        self.pw.push(pw);
+    }
+
+    fn extend(&mut self, other: &SampleBatch) {
+        self.obs.extend_from_slice(&other.obs);
+        self.mask.extend_from_slice(&other.mask);
+        self.pi.extend_from_slice(&other.pi);
+        self.pw.extend_from_slice(&other.pw);
+    }
+
+    fn trim_oldest_to(&mut self, cap: usize) {
+        let cur = self.len();
+        if cur > cap {
+            let drop = cur - cap;
+            self.obs.drain(..drop * OBS_DIM);
+            self.mask.drain(..drop * NUM_ACTIONS);
+            self.pi.drain(..drop * NUM_ACTIONS);
+            self.pw.drain(..drop);
+        }
+    }
+
+    fn to_device_tensors(&self, device: Device) -> (Tensor, Tensor, Tensor, Tensor) {
+        let n = self.len() as i64;
+        (
+            Tensor::from_slice(&self.obs)
+                .view([n, OBS_DIM as i64])
+                .to_device(device),
+            Tensor::from_slice(&self.mask)
+                .view([n, NUM_ACTIONS as i64])
+                .to_device(device),
+            Tensor::from_slice(&self.pi)
+                .view([n, NUM_ACTIONS as i64])
+                .to_device(device),
+            Tensor::from_slice(&self.pw).to_device(device),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct McTraceStep {
+    obs_slot: Option<usize>,
+    round: u8,
+    reward: f32,
+    round_cleared: bool,
+    player_busted: bool,
+    done: bool,
+    cleared: bool,
+}
+
+struct PolEpState {
+    st: ChallengeState,
+    round_start_snap: ChallengeState,
+    round_actions: Vec<usize>,
+    cur_round_shop: Vec<ChallengeState>,
+    recent_round_shops: VecDeque<Vec<ChallengeState>>,
+    bust_rounds: Vec<usize>,
+    harvested: Vec<ChallengeState>,
+    mc_obs: Vec<f32>,
+    mc_trace: Vec<McTraceStep>,
+    step_count: usize,
+    round_step_count: usize,
+    cleared: bool,
+    step_obs: [f32; OBS_DIM],
+    step_mask: [bool; NUM_ACTIONS],
+    legal_count: usize,
+    forced_act: Option<usize>,
+}
+
+impl PolEpState {
+    fn new(data: &GameData, seed: u64) -> Self {
+        let st = ChallengeState::new(data, seed);
+        Self {
+            round_start_snap: st.clone(),
+            st,
+            round_actions: Vec::with_capacity(64),
+            cur_round_shop: Vec::with_capacity(4),
+            recent_round_shops: VecDeque::with_capacity(RECENT_SHOP_ROUNDS + 1),
+            bust_rounds: Vec::with_capacity(4),
+            harvested: Vec::new(),
+            mc_obs: Vec::new(),
+            mc_trace: Vec::with_capacity(256),
+            step_count: 0,
+            round_step_count: 0,
+            cleared: false,
+            step_obs: [0.0; OBS_DIM],
+            step_mask: [false; NUM_ACTIONS],
+            legal_count: 0,
+            forced_act: None,
+        }
+    }
+}
+
+fn replay_round_tail_on_bust(
+    data: &GameData,
+    round_start: &ChallengeState,
+    round_actions: &[usize],
+    cool_act: usize,
+    cool_limit: u8,
+    out_harvested: &mut Vec<ChallengeState>,
+) {
+    let mut rep = round_start.clone();
+    let mut mask = [false; NUM_ACTIONS];
+    let mut candidates: Vec<ChallengeState> = Vec::with_capacity(round_actions.len());
+    for &act in round_actions {
+        rep.legal_action_mask(data, &mut mask);
+        let legal_count = mask.iter().filter(|&&ok| ok).count();
+        if legal_count > 1 && (rep.phase != Phase::SoulShop || rep.shop_is_lose) {
+            let fatal_cool = rep.phase == Phase::TrickPhase
+                && rep.cool_off_uses + 1 >= cool_limit
+                && mask[cool_act];
+            if !fatal_cool {
+                candidates.push(rep.clone());
+            }
+        }
+        rep.step(data, act);
+    }
+    let start = candidates.len().saturating_sub(ROUND_CRISIS_TAIL);
+    out_harvested.extend(candidates.drain(start..));
+}
+
+struct McDataset {
+    obs: Vec<f32>,
+    ret: Vec<f32>,
+    nodeath: Vec<f32>,
+    round: Vec<u8>,
+    bust_round_counts: [usize; 100],
+    bust_rounds: Vec<usize>,
+}
+
+impl Default for McDataset {
+    fn default() -> Self {
+        Self {
+            obs: Vec::new(),
+            ret: Vec::new(),
+            nodeath: Vec::new(),
+            round: Vec::new(),
+            bust_round_counts: [0; 100],
+            bust_rounds: Vec::new(),
+        }
+    }
+}
+
+impl McDataset {
+    fn len(&self) -> usize {
+        self.ret.len()
+    }
+
+    /// Empirical 75th-percentile bust round (`None` if zero busts occurred).
+    fn p75_bust_round(&self) -> Option<usize> {
+        if self.bust_rounds.is_empty() {
+            return None;
+        }
+        let mut sorted = self.bust_rounds.clone();
+        sorted.sort_unstable();
+        let idx = ((sorted.len() * 3) / 4).min(sorted.len() - 1);
+        Some(sorted[idx])
+    }
+}
+
+fn collect_policy_episodes_batched(
+    data: &GameData,
+    cpu_net: &CpuNet,
+    episodes: usize,
+    base_seed: u64,
+) -> (Vec<ChallengeState>, McDataset, f64) {
+    if episodes == 0 {
+        return (Vec::new(), McDataset::default(), 0.0);
+    }
+    let cool_act = Action::UseCoolOff.to_index();
+    let cool_limit = data.self_destruct_use_count;
+    let mc_stride = if episodes <= 64 { 1 } else { 8 };
+
+    let mut eps: Vec<PolEpState> = (0..episodes)
+        .into_par_iter()
+        .map(|e| PolEpState::new(data, base_seed + e as u64))
+        .collect();
+
+    let mut nn_indices: Vec<usize> = Vec::with_capacity(episodes);
+    let mut batch_obs: Vec<f32> = Vec::with_capacity(episodes * OBS_DIM);
+    let mut batch_mask: Vec<bool> = Vec::with_capacity(episodes * NUM_ACTIONS);
+    let mut batch_lp: Vec<f32> = Vec::with_capacity(episodes * NUM_ACTIONS);
+    let mut actions: Vec<usize> = vec![0; episodes];
+
+    loop {
+        // 1. Prepare masks & observations in parallel, skipping NN on forced 1-action steps.
+        eps.par_iter_mut()
+            .filter(|ep| !ep.st.is_terminal())
+            .for_each(|ep| {
+                ep.st.legal_action_mask(data, &mut ep.step_mask);
+                let mut cnt = 0usize;
+                let mut first = 0usize;
+                for (i, &ok) in ep.step_mask.iter().enumerate() {
+                    if ok {
+                        if cnt == 0 {
+                            first = i;
+                        }
+                        cnt += 1;
+                    }
+                }
+                ep.legal_count = cnt;
+                let capture_mc = ep.round_step_count < ROUND_HEAD_STRIDE1_STEPS
+                    || ep.st.lp == 0
+                    || ep.st.phase == Phase::SoulShop
+                    || ep.step_count.is_multiple_of(mc_stride);
+                if cnt > 1 || capture_mc {
+                    ep.st.write_obs(data, &mut ep.step_obs);
+                }
+                ep.forced_act = if cnt <= 1 { Some(first) } else { None };
+            });
+
+        nn_indices.clear();
+        batch_obs.clear();
+        batch_mask.clear();
+        for (idx, ep) in eps.iter().enumerate() {
+            if ep.st.is_terminal() {
+                continue;
+            }
+            if let Some(a) = ep.forced_act {
+                actions[idx] = a;
+            } else {
+                nn_indices.push(idx);
+                batch_obs.extend_from_slice(&ep.step_obs);
+                batch_mask.extend_from_slice(&ep.step_mask);
+            }
+        }
+
+        if nn_indices.is_empty() && eps.iter().all(|ep| ep.st.is_terminal()) {
+            break;
+        }
+
+        // 2. Run batched micro-tiled CpuNet only on choice states (`legal_count > 1`).
+        let nn_n = nn_indices.len();
+        if nn_n > 0 {
+            batch_lp.resize(nn_n * NUM_ACTIONS, 0.0);
+            cpu_net.infer_batch_actor(&batch_obs, &batch_mask, nn_n, &mut batch_lp);
+            for (row, &ep_idx) in nn_indices.iter().enumerate() {
+                let lp_row = &batch_lp[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                let mask_row = &batch_mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                actions[ep_idx] = select_greedy_action(lp_row, mask_row);
+            }
+        }
+
+        // 3. Step all active episodes in parallel & replay only when a bust occurs.
+        eps.par_iter_mut()
+            .zip(actions.par_iter())
+            .filter(|(ep, _)| !ep.st.is_terminal())
+            .for_each(|(ep, &act)| {
+                let cur_round = ep.st.round;
+                let capture_mc = ep.round_step_count < ROUND_HEAD_STRIDE1_STEPS
+                    || ep.st.lp == 0
+                    || ep.st.phase == Phase::SoulShop
+                    || ep.step_count.is_multiple_of(mc_stride);
+                let obs_slot = if capture_mc {
+                    let s = ep.mc_obs.len() / OBS_DIM;
+                    ep.mc_obs.extend_from_slice(&ep.step_obs);
+                    Some(s)
+                } else {
+                    None
+                };
+
+                if ep.legal_count > 1 {
+                    if ep.st.phase == Phase::SoulShop && !ep.st.shop_is_lose {
+                        ep.cur_round_shop.push(ep.st.clone());
+                    } else if ep.st.phase == Phase::TrickPhase
+                        && ep.st.cool_off_uses + 1 >= cool_limit
+                        && ep.step_mask[cool_act]
+                    {
+                        ep.harvested.push(ep.st.clone());
+                    }
+                }
+                ep.round_actions.push(act);
+
+                let res = ep.st.step(data, act);
+                ep.cleared = res.cleared;
+                ep.step_count += 1;
+                ep.round_step_count += 1;
+                ep.mc_trace.push(McTraceStep {
+                    obs_slot,
+                    round: cur_round.min(99) as u8,
+                    reward: res.reward,
+                    round_cleared: res.round_cleared,
+                    player_busted: res.player_busted,
+                    done: res.done,
+                    cleared: res.cleared,
+                });
+
+                if res.player_busted {
+                    ep.bust_rounds.push(cur_round.min(99));
+                    replay_round_tail_on_bust(
+                        data,
+                        &ep.round_start_snap,
+                        &ep.round_actions,
+                        cool_act,
+                        cool_limit,
+                        &mut ep.harvested,
+                    );
+                    // Harvest rolling window of recent Win SoulShop decisions leading into ANY bust.
+                    for mut shop_states in ep.recent_round_shops.drain(..) {
+                        ep.harvested.append(&mut shop_states);
+                    }
+                    ep.round_start_snap = ep.st.clone();
+                    ep.round_actions.clear();
+                    ep.round_step_count = 0;
+                } else if res.round_advanced {
+                    let finished_shop = std::mem::take(&mut ep.cur_round_shop);
+                    if !finished_shop.is_empty() {
+                        if ep.recent_round_shops.len() >= RECENT_SHOP_ROUNDS {
+                            ep.recent_round_shops.pop_front();
+                        }
+                        ep.recent_round_shops.push_back(finished_shop);
+                    }
+                    ep.round_start_snap = ep.st.clone();
+                    ep.round_actions.clear();
+                    ep.round_step_count = 0;
+                }
+            });
+    }
+
+    let zero_deaths = eps
+        .iter()
+        .filter(|ep| ep.cleared && ep.st.total_busts == 0)
+        .count();
+    let pol_col_nd = (zero_deaths as f64) * 100.0 / (episodes.max(1) as f64);
+
+    let mut all_harvested = Vec::new();
+    let mut mc = McDataset::default();
+    for ep in eps {
+        all_harvested.extend(ep.harvested);
+        for &br in &ep.bust_rounds {
+            if br < mc.bust_round_counts.len() {
+                mc.bust_round_counts[br] += 1;
+            }
+            mc.bust_rounds.push(br);
+        }
+
+        let mut g_ret = 0.0f32;
+        let mut future_ok = ep.cleared;
+        for step in ep.mc_trace.iter().rev() {
+            let non_term = if step.done { 0.0 } else { 1.0 };
+            let gamma = if step.round_cleared {
+                GAMMA_ROUND
+            } else {
+                GAMMA_INTRA
+            };
+            g_ret = step.reward + gamma * non_term * g_ret;
+
+            let cur_ok = if step.cleared {
+                true
+            } else if step.player_busted || step.done {
+                false
+            } else {
+                future_ok
+            };
+            future_ok = cur_ok;
+
+            if let Some(slot) = step.obs_slot {
+                mc.obs
+                    .extend_from_slice(&ep.mc_obs[slot * OBS_DIM..(slot + 1) * OBS_DIM]);
+                mc.ret.push(g_ret);
+                mc.nodeath.push(if cur_ok { 1.0 } else { 0.0 });
+                mc.round.push(step.round);
+            }
+        }
+    }
+
+    (all_harvested, mc, pol_col_nd)
+}
+
+fn collect_anchor_search_episode(
+    data: &GameData,
+    cpu_net: &CpuNet,
+    ep_seed: u64,
+    max_round: Option<usize>,
+    cliff_round: Option<usize>,
+) -> (bool, PhaseStats, SampleBatch) {
+    let mut st = ChallengeState::new(data, ep_seed);
+    let mut obs_tmp = [0.0f32; OBS_DIM];
+    let mut mask_tmp = [false; NUM_ACTIONS];
+    let mut keep_rng = Rng::new(ep_seed ^ 0x517c_c1b7_2722_0a95);
+    let mut batch = SampleBatch::default();
+    let mut stats = PhaseStats::default();
+    let mut cleared = false;
+
+    while !st.is_terminal() && max_round.is_none_or(|mr| st.round <= mr) {
+        st.legal_action_mask(data, &mut mask_tmp);
+        let legal_count = mask_tmp.iter().filter(|&&ok| ok).count();
+        let dec = select_action_for_distill(data, cpu_net, &st);
+
+        if legal_count > 1 {
+            stats.record(st.phase, st.lp, dec.disagreed);
+            let is_strategic = matches!(st.phase, Phase::FamRuleSuggest | Phase::SoulShop);
+            let is_cliff_or_zero_lp = st.lp == 0 || cliff_round.is_some_and(|cr| st.round <= cr);
+            let is_critical = dec.disagreed
+                || dec.low_conf
+                || dec.has_bust_risk
+                || is_strategic
+                || is_cliff_or_zero_lp;
+            let pw = if is_critical {
+                Some(if dec.disagreed && is_cliff_or_zero_lp {
+                    4.0
+                } else if dec.disagreed {
+                    3.0
+                } else if is_cliff_or_zero_lp {
+                    2.5
+                } else if dec.has_bust_risk {
+                    2.0
+                } else {
+                    1.5
+                })
+            } else if keep_rng.chance_f32(0.20) {
+                Some(1.0)
+            } else {
+                None
+            };
+            if let Some(w) = pw {
+                st.write_obs(data, &mut obs_tmp);
+                batch.push(&obs_tmp, &mask_tmp, &dec.pi, w);
+            }
+        }
+
+        let res = st.step(data, dec.action);
+        cleared = res.cleared;
+    }
+
+    let survived_zero_death = match max_round {
+        Some(mr) => st.total_busts == 0 && (cleared || st.round > mr),
+        None => cleared && st.total_busts == 0,
+    };
+    (survived_zero_death, stats, batch)
+}
+
+fn fill_cyclic_indices(out: &mut Vec<i64>, perm: &[i64], cursor: &mut usize, count: usize) {
+    out.clear();
+    let len = perm.len();
+    for _ in 0..count {
+        out.push(perm[*cursor]);
+        *cursor += 1;
+        if *cursor >= len {
+            *cursor = 0;
+        }
+    }
+}
+
+/// Runs AlphaZero Policy+Value Iteration (PVI):
+/// batched `CpuNet` episode collection + bust action-replay DAgger + Greedy MC Critic refit,
+/// stratified 50/50 actor updates with decayed pool weights and grouped `AdamW`.
+pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path) -> Result<()> {
+    std::fs::create_dir_all(&cfg.out_dir)?;
+    let mut net = PolicyValueNet::new(cfg.device);
+    net.load(resume_path)?;
+    net.save(&cfg.out_dir.join("best.ot"))?;
+
+    let (base_sum, _) = eval_greedy_policy_cpu(
+        data,
+        &CpuNet::from_net(&net),
+        cfg.eval_episodes,
+        DISTILL_VAL_SEED,
+        None,
+    );
+    let mut best_zero_death_rate = base_sum.zero_death_rate;
+    let mut best_clear_rate = base_sum.clear_rate;
+    let mut best_eval_lp = base_sum.mean_lp_remaining;
+    let mut best_eval_round = base_sum.mean_round;
+    write_metrics_json(&cfg.out_dir.join("best_metrics.json"), &base_sum)?;
+    println!(
+        "iter=0/{} baseline pol_nd={:5.1}% pol_clr={:5.1}% pol_lp={:.3} pol_lvl={:4.1} ev_r={:.2}",
+        cfg.iters,
+        base_sum.zero_death_rate * 100.0,
+        base_sum.clear_rate * 100.0,
+        base_sum.mean_lp_remaining,
+        base_sum.mean_final_level,
+        base_sum.mean_round,
+    );
+
+    let mut actor_opt = nn::AdamW::default()
+        .eps(1.0e-5)
+        .wd(1.0e-4)
+        .build(&net.actor_vs, cfg.lr)?;
+    let mut critic_opt = nn::AdamW::default()
+        .eps(1.0e-5)
+        .wd(1.0e-4)
+        .build(&net.critic_vs, cfg.lr * 0.5)?;
+    actor_opt.set_weight_decay_group(GROUP_NO_DECAY, 0.0);
+    critic_opt.set_weight_decay_group(GROUP_NO_DECAY, 0.0);
+
+    let mut rng = Rng::new(cfg.seed ^ 0x9e37_79b9_7f4a_7c15);
+    let start = Instant::now();
+    let total_epochs = (cfg.iters * cfg.epochs).max(1);
+    let zero_t = Tensor::zeros([1], (Kind::Float, cfg.device));
+    let bin_edges_t = make_value_bin_edges(cfg.device);
+    let mut global_epoch = 0usize;
+    let mut dagger_pool = SampleBatch::default();
+
+    for iter in 0..cfg.iters {
+        let pol_cpu_net = CpuNet::from_net(&net);
+        let pol_seed = cfg.seed + (iter as u64) * 100_000;
+        let (harvested, mc_data, pol_col_nd) =
+            collect_policy_episodes_batched(data, &pol_cpu_net, cfg.policy_episodes, pol_seed);
+
+        let cliff_round = mc_data.p75_bust_round();
+
+        // Policy Evaluation BEFORE Policy Improvement: refit the separate critic VarStore
+        // on fresh on-policy Greedy MC returns & Zero-Death labels using dynamic per-round
+        // downsampling (`base_cap = p25(N_r)` across active rounds, plus at most `MAX_ROUND_REPEAT`
+        // gentle emphasis on empirical bust rounds). Subsampling long rounds rather than heavily
+        // oversampling small rounds equalizes R1..R99 without memorizing small early-round datasets.
+        let mut last_vf = 0.0f64;
+        let mut last_bce = 0.0f64;
+        let n_mc = mc_data.len();
+        if n_mc > 0 {
+            let c_prog = (iter as f64) / (cfg.iters.max(1) as f64);
+            let c_cos = 0.5 * (1.0 + (std::f64::consts::PI * c_prog.clamp(0.0, 1.0)).cos());
+            let c_lr = cfg.lr * 0.05 + (cfg.lr * 0.5 - cfg.lr * 0.05) * c_cos;
+            critic_opt.set_lr_group(GROUP_DECAY, c_lr);
+            critic_opt.set_lr_group(GROUP_NO_DECAY, c_lr);
+
+            let mc_obs_t = Tensor::from_slice(&mc_data.obs)
+                .view([n_mc as i64, OBS_DIM as i64])
+                .to_device(cfg.device);
+            let mc_ret_t = Tensor::from_slice(&mc_data.ret).to_device(cfg.device);
+            let mc_y_t = Tensor::from_slice(&mc_data.nodeath).to_device(cfg.device);
+
+            let mut round_slots: Vec<Vec<i64>> = vec![Vec::new(); 100];
+            for (idx, &r) in mc_data.round.iter().enumerate() {
+                round_slots[(r as usize).min(99)].push(idx as i64);
+            }
+            let mut active_rounds: Vec<(usize, Vec<i64>)> = round_slots
+                .into_iter()
+                .enumerate()
+                .filter(|(_, v)| !v.is_empty())
+                .collect();
+            let n_active = active_rounds.len();
+            let mut round_sizes: Vec<usize> = active_rounds.iter().map(|(_, v)| v.len()).collect();
+            round_sizes.sort_unstable();
+            let base_cap = round_sizes[round_sizes.len() / 4].max(1);
+            let total_busts: usize = active_rounds
+                .iter()
+                .map(|&(r, _)| mc_data.bust_round_counts[r])
+                .sum();
+
+            let mb = cfg.batch_size.min(n_mc).max(1);
+            let mut vf_acc = Tensor::zeros([], (Kind::Float, cfg.device));
+            let mut bce_acc = Tensor::zeros([], (Kind::Float, cfg.device));
+            let mut c_batches = 0usize;
+            let mut epoch_indices = Vec::new();
+
+            for _ in 0..CRITIC_REFIT_EPOCHS {
+                epoch_indices.clear();
+                for (r, bucket) in &mut active_rounds {
+                    rng.shuffle(bucket);
+                    let bust_boost = if total_busts > 0 {
+                        let frac = (mc_data.bust_round_counts[*r] as f64) / (total_busts as f64);
+                        ((base_cap as f64) * frac * (n_active as f64) * 0.25).round() as usize
+                    } else {
+                        0
+                    };
+                    let target = (base_cap + bust_boost).min(bucket.len() * MAX_ROUND_REPEAT);
+                    let full_passes = target / bucket.len();
+                    let rem = target % bucket.len();
+                    for _ in 0..full_passes {
+                        epoch_indices.extend_from_slice(bucket);
+                    }
+                    epoch_indices.extend_from_slice(&bucket[..rem]);
+                }
+                rng.shuffle(&mut epoch_indices);
+
+                let perm_t = Tensor::from_slice(&epoch_indices).to_device(cfg.device);
+                let shuf_obs = mc_obs_t.index_select(0, &perm_t);
+                let shuf_ret = mc_ret_t.index_select(0, &perm_t);
+                let shuf_y = mc_y_t.index_select(0, &perm_t);
+                let n_ep = epoch_indices.len() as i64;
+
+                let mut start_idx = 0i64;
+                while start_idx < n_ep {
+                    let len = (mb as i64).min(n_ep - start_idx);
+                    let b_obs = shuf_obs.narrow(0, start_idx, len);
+                    let b_ret = shuf_ret.narrow(0, start_idx, len);
+                    let b_y = shuf_y.narrow(0, start_idx, len);
+
+                    let (value_logits, _, clear_logits) = net.forward_critic(&b_obs);
+                    let target_probs = hl_gauss_targets(&b_ret, &bin_edges_t);
+                    let value_loss = -(target_probs * value_logits.log_softmax(-1, Kind::Float))
+                        .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
+                        .mean(Kind::Float);
+                    let bce_elem = clear_logits.clamp_min(0.0) - &clear_logits * &b_y
+                        + (-clear_logits.abs()).exp().log1p();
+                    let clear_loss = bce_elem.mean(Kind::Float);
+                    let critic_loss = &value_loss + &clear_loss * 2.0;
+
+                    critic_opt.zero_grad();
+                    critic_loss.backward();
+                    critic_opt.clip_grad_norm(0.5);
+                    critic_opt.step();
+
+                    vf_acc += value_loss.detach();
+                    bce_acc += clear_loss.detach();
+                    c_batches += 1;
+                    start_idx += len;
+                }
+            }
+
+            let cbf = c_batches.max(1) as f64;
+            last_vf = f64::try_from(&vf_acc).unwrap_or(0.0) / cbf;
+            last_bce = f64::try_from(&bce_acc).unwrap_or(0.0) / cbf;
+        }
+
+        // Rebuild CpuNet with freshly calibrated critic before running Search Oracle.
+        let cpu_net = CpuNet::from_net(&net);
+
+        struct LabeledCrisis {
+            stats: PhaseStats,
+            obs: [f32; OBS_DIM],
+            mask: [bool; NUM_ACTIONS],
+            pi: [f32; NUM_ACTIONS],
+            pw: f32,
+            disagreed: bool,
+        }
+
+        // Oracle-label harvested crisis states in parallel across CpuNet workers.
+        let labeled: Vec<LabeledCrisis> = harvested
+            .par_iter()
+            .map(|hst| {
+                let mut o = [0.0f32; OBS_DIM];
+                let mut m = [false; NUM_ACTIONS];
+                hst.write_obs(data, &mut o);
+                hst.legal_action_mask(data, &mut m);
+                let dec = select_action_for_distill(data, &cpu_net, hst);
+                let mut st = PhaseStats::default();
+                st.record(hst.phase, hst.lp, dec.disagreed);
+                let pw = if dec.disagreed { 6.0 } else { 1.5 };
+                LabeledCrisis {
+                    stats: st,
+                    obs: o,
+                    mask: m,
+                    pi: dec.pi,
+                    pw,
+                    disagreed: dec.disagreed,
+                }
+            })
+            .collect();
+
+        let anchor_res: Vec<_> = (0..cfg.anchor_episodes)
+            .into_par_iter()
+            .map(|ep| {
+                let ep_seed = cfg.seed + 50_000 + (iter as u64) * 100_000 + ep as u64;
+                collect_anchor_search_episode(data, &cpu_net, ep_seed, None, cliff_round)
+            })
+            .collect();
+
+        let cliff_eps = match cliff_round {
+            Some(cr) if cr < 99 && cfg.anchor_episodes > 0 => {
+                let base = (cfg.anchor_episodes * 4).min(MAX_CLIFF_ANCHOR_EPISODES);
+                (base * 18 / cr.max(9)).clamp(cfg.anchor_episodes.min(8), MAX_CLIFF_ANCHOR_EPISODES)
+            }
+            _ => 0,
+        };
+        let cliff_res: Vec<_> = (0..cliff_eps)
+            .into_par_iter()
+            .map(|ep| {
+                let ep_seed = cfg.seed + 75_000 + (iter as u64) * 100_000 + ep as u64;
+                collect_anchor_search_episode(data, &cpu_net, ep_seed, cliff_round, cliff_round)
+            })
+            .collect();
+
+        // Decay previous DAgger pool weights before merging fresh crisis states.
+        for w in &mut dagger_pool.pw {
+            *w *= DAGGER_POOL_DECAY;
+        }
+        let dagger_new = labeled.len();
+        let mut dagger_dis = 0usize;
+        let mut dag_stats = PhaseStats::default();
+        for item in labeled {
+            dag_stats.merge(&item.stats);
+            if item.disagreed {
+                dagger_dis += 1;
+            }
+            dagger_pool.push(&item.obs, &item.mask, &item.pi, item.pw);
+        }
+        dagger_pool.trim_oldest_to(MAX_DAGGER_POOL);
+        let dag_dis_pct = (dagger_dis as f64) * 100.0 / (dagger_new.max(1) as f64);
+
+        let n_anch = anchor_res.len().max(1) as f64;
+        let srch_nd = (anchor_res.iter().filter(|r| r.0).count() as f64) * 100.0 / n_anch;
+        let cliff_nd = if cliff_res.is_empty() {
+            0.0
+        } else {
+            (cliff_res.iter().filter(|r| r.0).count() as f64) * 100.0 / (cliff_res.len() as f64)
+        };
+        let mut anch_stats = PhaseStats::default();
+        let mut anchor_batch = SampleBatch::default();
+        for (_, st_a, b) in anchor_res.into_iter().chain(cliff_res) {
+            anch_stats.merge(&st_a);
+            anchor_batch.extend(&b);
+        }
+
+        // Stratified 50/50 actor updates on &net.actor_vs (forward_actor only).
+        let n_dag = dagger_pool.len();
+        let n_anc = anchor_batch.len();
+        let mut last_ce = 0.0f64;
+        let mut last_ent = 0.0f64;
+
+        if n_dag + n_anc > 0 {
+            let dag_tensors = (n_dag > 0).then(|| dagger_pool.to_device_tensors(cfg.device));
+            let anc_tensors = (n_anc > 0).then(|| anchor_batch.to_device_tensors(cfg.device));
+            let mut dag_perm: Vec<i64> = (0..n_dag as i64).collect();
+            let mut anc_perm: Vec<i64> = (0..n_anc as i64).collect();
+
+            let mb = cfg.batch_size.max(2);
+            let steps_per_epoch = (n_dag + n_anc).div_ceil(mb).max(1);
+            let mut d_idx_buf = Vec::with_capacity(mb);
+            let mut a_idx_buf = Vec::with_capacity(mb);
+
+            for _epoch in 0..cfg.epochs {
+                let progress = (global_epoch as f64) / (total_epochs as f64);
+                let cosine = 0.5 * (1.0 + (std::f64::consts::PI * progress.clamp(0.0, 1.0)).cos());
+                let cur_lr = cfg.lr * 0.1 + (cfg.lr - cfg.lr * 0.1) * cosine;
+                actor_opt.set_lr_group(GROUP_DECAY, cur_lr);
+                actor_opt.set_lr_group(GROUP_NO_DECAY, cur_lr);
+                global_epoch += 1;
+
+                rng.shuffle(&mut dag_perm);
+                rng.shuffle(&mut anc_perm);
+                let mut d_cur = 0usize;
+                let mut a_cur = 0usize;
+
+                let mut ce_acc = Tensor::zeros([], (Kind::Float, cfg.device));
+                let mut ent_acc = Tensor::zeros([], (Kind::Float, cfg.device));
+                let mut batches = 0usize;
+
+                for _step in 0..steps_per_epoch {
+                    let (b_obs, b_mask, b_pi, b_pw) = match (&dag_tensors, &anc_tensors) {
+                        (Some((do_, dm, dp, dw)), Some((ao, am, ap, aw))) => {
+                            let d_take = (mb / 2).max(1);
+                            let a_take = mb.saturating_sub(d_take).max(1);
+                            fill_cyclic_indices(&mut d_idx_buf, &dag_perm, &mut d_cur, d_take);
+                            fill_cyclic_indices(&mut a_idx_buf, &anc_perm, &mut a_cur, a_take);
+                            let d_idx = Tensor::from_slice(&d_idx_buf).to_device(cfg.device);
+                            let a_idx = Tensor::from_slice(&a_idx_buf).to_device(cfg.device);
+                            (
+                                Tensor::cat(
+                                    &[do_.index_select(0, &d_idx), ao.index_select(0, &a_idx)],
+                                    0,
+                                ),
+                                Tensor::cat(
+                                    &[dm.index_select(0, &d_idx), am.index_select(0, &a_idx)],
+                                    0,
+                                ),
+                                Tensor::cat(
+                                    &[dp.index_select(0, &d_idx), ap.index_select(0, &a_idx)],
+                                    0,
+                                ),
+                                Tensor::cat(
+                                    &[dw.index_select(0, &d_idx), aw.index_select(0, &a_idx)],
+                                    0,
+                                ),
+                            )
+                        }
+                        (Some((do_, dm, dp, dw)), None) => {
+                            fill_cyclic_indices(
+                                &mut d_idx_buf,
+                                &dag_perm,
+                                &mut d_cur,
+                                mb.min(n_dag),
+                            );
+                            let d_idx = Tensor::from_slice(&d_idx_buf).to_device(cfg.device);
+                            (
+                                do_.index_select(0, &d_idx),
+                                dm.index_select(0, &d_idx),
+                                dp.index_select(0, &d_idx),
+                                dw.index_select(0, &d_idx),
+                            )
+                        }
+                        (None, Some((ao, am, ap, aw))) => {
+                            fill_cyclic_indices(
+                                &mut a_idx_buf,
+                                &anc_perm,
+                                &mut a_cur,
+                                mb.min(n_anc),
+                            );
+                            let a_idx = Tensor::from_slice(&a_idx_buf).to_device(cfg.device);
+                            (
+                                ao.index_select(0, &a_idx),
+                                am.index_select(0, &a_idx),
+                                ap.index_select(0, &a_idx),
+                                aw.index_select(0, &a_idx),
+                            )
+                        }
+                        (None, None) => unreachable!(),
+                    };
+
+                    let log_probs = net.forward_actor(&b_obs, &b_mask);
+                    let ce_elem = -(&b_pi * &log_probs)
+                        .where_self(&b_mask, &zero_t)
+                        .sum_dim_intlist([-1].as_slice(), false, Kind::Float);
+                    let pw_sum = b_pw.sum(Kind::Float).clamp_min(1.0);
+                    let loss = (&ce_elem * &b_pw).sum(Kind::Float) / &pw_sum;
+
+                    let probs = log_probs.exp();
+                    let entropy = -(&probs * &log_probs)
+                        .where_self(&b_mask, &zero_t)
+                        .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
+                        .mean(Kind::Float);
+
+                    actor_opt.zero_grad();
+                    loss.backward();
+                    actor_opt.clip_grad_norm(0.5);
+                    actor_opt.step();
+
+                    ce_acc += loss.detach();
+                    ent_acc += entropy.detach();
+                    batches += 1;
+                }
+
+                let bf = batches.max(1) as f64;
+                last_ce = f64::try_from(&ce_acc).unwrap_or(0.0) / bf;
+                last_ent = f64::try_from(&ent_acc).unwrap_or(0.0) / bf;
+            }
+        }
+
+        let (summary, _) = eval_greedy_policy_cpu(
+            data,
+            &CpuNet::from_net(&net),
+            cfg.eval_episodes,
+            DISTILL_VAL_SEED,
+            None,
+        );
+        println!(
+            "iter={}/{} pol_col_nd={:5.1}% dag_new={:5} dag_pool={:6} dag_dis={:4.1}% srch_nd={:5.1}% cliff=R{:2}({:5.1}%/{}) mc={:6} | pol_nd={:5.1}% pol_clr={:5.1}% pol_lp={:.3} pol_lvl={:4.1} | ce={:.4} ent={:.3} vf={:.3} p_bce={:.3} elapsed={:.1}s",
+            iter + 1,
+            cfg.iters,
+            pol_col_nd,
+            dagger_new,
+            dagger_pool.len(),
+            dag_dis_pct,
+            srch_nd,
+            cliff_round.unwrap_or(0),
+            cliff_nd,
+            cliff_eps,
+            n_mc,
+            summary.zero_death_rate * 100.0,
+            summary.clear_rate * 100.0,
+            summary.mean_lp_remaining,
+            summary.mean_final_level,
+            last_ce,
+            last_ent,
+            last_vf,
+            last_bce,
+            start.elapsed().as_secs_f64(),
+        );
+        println!("{}", dag_stats.fmt_line("DAgger"));
+        println!("{}", anch_stats.fmt_line("Anchor"));
+
+        net.save(&cfg.out_dir.join("latest.ot"))?;
+        let eps = 1e-12;
+        let better = summary.zero_death_rate > best_zero_death_rate + eps
+            || ((summary.zero_death_rate - best_zero_death_rate).abs() <= eps
+                && (summary.clear_rate > best_clear_rate + eps
+                    || ((summary.clear_rate - best_clear_rate).abs() <= eps
+                        && (summary.mean_lp_remaining > best_eval_lp + 1e-9
+                            || ((summary.mean_lp_remaining - best_eval_lp).abs() <= 1e-9
+                                && summary.mean_round >= best_eval_round)))));
+        if better {
+            best_zero_death_rate = summary.zero_death_rate;
+            best_clear_rate = summary.clear_rate;
+            best_eval_lp = summary.mean_lp_remaining;
+            best_eval_round = summary.mean_round;
+            net.save(&cfg.out_dir.join("best.ot"))?;
+            write_metrics_json(&cfg.out_dir.join("best_metrics.json"), &summary)?;
+        }
+    }
+
+    Ok(())
+}

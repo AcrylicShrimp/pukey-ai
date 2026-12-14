@@ -1,0 +1,4326 @@
+use crate::action::{Action, CardKind, NUM_ACTIONS};
+use crate::belief::BoardBelief;
+use crate::data::{
+    GameData, HEAVEN_OR_HELL_HIT_PROB, NUM_ACTIVE_TRICKS, NUM_DRINKS, NUM_FAM_SKILLS, SoulAppearOn,
+    SoulCategory, WeightScaling,
+};
+use crate::rng::Rng;
+use std::ops::{Index, IndexMut};
+
+pub const GAMMA_INTRA: f32 = 0.9998;
+pub const GAMMA_ROUND: f32 = 0.995;
+pub const FEMME_BLESSING_MAX_PENALTY: i32 = 10;
+
+const HAND_INLINE_CAP: usize = 16;
+const EMPTY_HAND_CARD: HandCard = HandCard {
+    kind: CardKind::Active(0),
+    remain_turns: -1,
+    sealed: false,
+};
+
+pub const FAM_DOUBLE: usize = 0;
+pub const FAM_TRIPLE: usize = 1;
+pub const FAM_WATER_CHASER: usize = 2;
+pub const FAM_HELLSPIRYTUS: usize = 3;
+pub const FAM_ASTAQUILA: usize = 5;
+pub const FAM_CHAOS_TRICK: usize = 6;
+pub const FAM_SUDDEN_DEATH: usize = 7;
+pub const FAM_BRAIN_FOG: usize = 8;
+pub const FAM_ARMAGEDDON: usize = 10;
+pub const FAM_LIMIT: usize = 11;
+pub const FAM_DEMONS_DECREE: usize = 12;
+pub const FAM_LAST_CALL: usize = 13;
+pub const FAM_HANGOVER: usize = 14;
+pub const FAM_FEMMES_BLESSING: usize = 16;
+pub const FAM_PROHIBITION: usize = 17;
+pub const FAM_TRICK_TAX: usize = 18;
+
+pub const TRICK_CHECK: usize = 0;
+pub const TRICK_DOUBLE_FIST: usize = 1;
+pub const TRICK_COOL_OFF: usize = 2;
+pub const TRICK_DEMONS_BLESSING: usize = 3;
+pub const TRICK_BELL_OF_CONFUSION: usize = 4;
+pub const TRICK_BREAKTHROUGH: usize = 5;
+pub const TRICK_DOPING: usize = 6;
+pub const TRICK_HEAVEN_OR_HELL: usize = 7;
+pub const TRICK_PUKEY_KISS: usize = 8;
+pub const TRICK_RESETTING_SHOT: usize = 9;
+
+const MAX_TURNS_PER_ROUND: u16 = 80;
+const MAX_FAM_CHANGES_PER_TRIGGER: u8 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    BoardReroll,
+    TrickPhase,
+    SelectGlass,
+    DiscardExcess,
+    FamRuleSuggest,
+    SoulShop,
+    Terminal { cleared: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandCard {
+    pub kind: CardKind,
+    pub remain_turns: i8,
+    pub sealed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepResult {
+    pub reward: f32,
+    pub done: bool,
+    pub cleared: bool,
+    pub round_reached: usize,
+    pub round_advanced: bool,
+    pub round_cleared: bool,
+    pub player_busted: bool,
+}
+
+/// Inline small-buffer hand container avoiding heap allocations up to 16 cards.
+#[derive(Debug, Clone)]
+pub struct HandBuf {
+    inline: [HandCard; HAND_INLINE_CAP],
+    inline_len: u8,
+    overflow: Vec<HandCard>,
+}
+
+impl Default for HandBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HandBuf {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            inline: [EMPTY_HAND_CARD; HAND_INLINE_CAP],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    pub fn from_slice(cards: &[HandCard]) -> Self {
+        let mut buf = Self::new();
+        for &c in cards {
+            buf.push(c);
+        }
+        buf
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.inline_len as usize + self.overflow.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.overflow.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.inline_len = 0;
+        if !self.overflow.is_empty() {
+            self.overflow = Vec::new();
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, card: HandCard) {
+        let il = self.inline_len as usize;
+        if il < HAND_INLINE_CAP {
+            self.inline[il] = card;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(card);
+        }
+    }
+
+    pub fn remove(&mut self, index: usize) -> HandCard {
+        let il = self.inline_len as usize;
+        debug_assert!(self.overflow.is_empty() || il == HAND_INLINE_CAP);
+        if index < il {
+            let removed = self.inline[index];
+            for i in index..(il - 1) {
+                self.inline[i] = self.inline[i + 1];
+            }
+            if !self.overflow.is_empty() {
+                self.inline[il - 1] = self.overflow.remove(0);
+                if self.overflow.is_empty() {
+                    self.overflow = Vec::new();
+                }
+            } else {
+                self.inline_len -= 1;
+            }
+            removed
+        } else {
+            let removed = self.overflow.remove(index - il);
+            if self.overflow.is_empty() {
+                self.overflow = Vec::new();
+            }
+            removed
+        }
+    }
+
+    pub fn retain_mut<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&mut HandCard) -> bool,
+    {
+        let mut write = 0usize;
+        let il = self.inline_len as usize;
+        for read in 0..il {
+            let mut card = self.inline[read];
+            if f(&mut card) {
+                self.inline[write] = card;
+                write += 1;
+            }
+        }
+        self.inline_len = write as u8;
+        if !self.overflow.is_empty() {
+            let mut i = 0usize;
+            while i < self.overflow.len() {
+                if f(&mut self.overflow[i]) {
+                    let il_cur = self.inline_len as usize;
+                    if il_cur < HAND_INLINE_CAP {
+                        let c = self.overflow.remove(i);
+                        self.inline[il_cur] = c;
+                        self.inline_len += 1;
+                        continue;
+                    }
+                    i += 1;
+                } else {
+                    self.overflow.remove(i);
+                }
+            }
+            if self.overflow.is_empty() {
+                self.overflow = Vec::new();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn iter(
+        &self,
+    ) -> std::iter::Chain<std::slice::Iter<'_, HandCard>, std::slice::Iter<'_, HandCard>> {
+        self.inline[..self.inline_len as usize]
+            .iter()
+            .chain(self.overflow.iter())
+    }
+
+    #[inline]
+    pub fn iter_mut(
+        &mut self,
+    ) -> std::iter::Chain<std::slice::IterMut<'_, HandCard>, std::slice::IterMut<'_, HandCard>>
+    {
+        self.inline[..self.inline_len as usize]
+            .iter_mut()
+            .chain(self.overflow.iter_mut())
+    }
+}
+
+impl Index<usize> for HandBuf {
+    type Output = HandCard;
+
+    #[inline]
+    fn index(&self, idx: usize) -> &Self::Output {
+        let il = self.inline_len as usize;
+        if idx < il {
+            &self.inline[idx]
+        } else {
+            &self.overflow[idx - il]
+        }
+    }
+}
+
+impl IndexMut<usize> for HandBuf {
+    #[inline]
+    fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
+        let il = self.inline_len as usize;
+        if idx < il {
+            &mut self.inline[idx]
+        } else {
+            &mut self.overflow[idx - il]
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a HandBuf {
+    type Item = &'a HandCard;
+    type IntoIter =
+        std::iter::Chain<std::slice::Iter<'a, HandCard>, std::slice::Iter<'a, HandCard>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut HandBuf {
+    type Item = &'a mut HandCard;
+    type IntoIter =
+        std::iter::Chain<std::slice::IterMut<'a, HandCard>, std::slice::IterMut<'a, HandCard>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl From<Vec<HandCard>> for HandBuf {
+    fn from(v: Vec<HandCard>) -> Self {
+        Self::from_slice(&v)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChallengeState {
+    pub rng: Rng,
+    pub player_level: usize,
+    pub phase: Phase,
+
+    /// Current Challenge round (1..=99).
+    pub round: usize,
+    pub turn_in_round: u16,
+
+    // Player persistent stats across the Challenge run
+    pub total_battle_xp: i32,
+    pub run_alcohol_consumed: i32,
+    pub passive_alcohol_max_bonus: i32,
+    pub persistent_alcohol_max_bonus: i32,
+    pub passive_hand_limit_bonus: i32,
+    pub base_player_alcohol_max: i32,
+    pub player_alcohol_max: i32,
+    pub player_alcohol: i32,
+    pub hand_limit: i32,
+    pub max_lp: i32,
+    pub lp: i32,
+    pub total_busts: u16,
+    pub coins: i32,
+    pub unlocked_drinks: u16,
+    pub skill_ranks: [u8; NUM_ACTIVE_TRICKS],
+    pub owned_unique_souls: u64,
+    pub passive_free_change_bonus: i32,
+
+    // Next-round buffs bought from Common Souls
+    pub next_round_alc_bonus: i32,
+    pub next_round_req_offset: i32,
+    pub next_round_coin_mult: f32,
+    pub next_round_free_change: i32,
+    pub next_round_draw_soul: Option<u8>,
+    pub next_round_draw_count: usize,
+    pub next_round_drink_boosts: [f32; NUM_DRINKS],
+
+    // Active round buffs copied from next_round at start of round
+    pub round_alc_bonus: i32,
+    pub round_femme_penalty: i32,
+    pub round_free_change_bonus: i32,
+    pub round_req_alcohol_offset: i32,
+    pub round_coin_multiplier: f32,
+    pub round_drink_boosts: [f32; NUM_DRINKS],
+
+    // Fam opponent state
+    pub fam_alcohol_max: i32,
+    pub fam_alcohol: i32,
+    pub fam_rule_gauge: i32,
+    pub active_fam_rules: u32,
+    pub fam_triple_forced_next: bool,
+
+    // Hand and turn state
+    pub hand: HandBuf,
+    pub reroll_count: i32,
+    pub free_changes_left: i32,
+    pub player_drinks_drunk_round: i32,
+    pub cool_off_uses: u8,
+
+    // Board & belief state
+    pub glass_drinks: [u8; 3],
+    pub glass_intact: [bool; 3],
+    pub glass_opened: [bool; 3],
+    pub glass_mult: [i32; 3],
+    pub belief: BoardBelief,
+
+    // Turn-local active trick modifiers
+    pub double_fist_remaining: u8,
+    pub double_fist_proc_pct: u8,
+    pub first_player_pick: Option<usize>,
+    pub bell_of_confusion_active: bool,
+    pub bell_proc_pct: u8,
+    pub skip_player_pick: bool,
+    pub pukey_kiss_active: bool,
+    pub pukey_kiss_keep_checks: i32,
+    pub pending_draw_checks: i32,
+    pub pending_doping_livers: [u8; 4],
+    pub locked_trick_type: Option<u8>,
+    pub req_alcohol_addition: i32,
+    pub trick_coin_cost: i32,
+
+    // Pending Fam rule suggest state
+    pub pending_fam_rules: [u8; 2],
+    pub pending_fam_rules_len: u8,
+    pub pending_fam_base_cost: i32,
+    pub fam_change_count: u8,
+
+    // Pending Soul shop state
+    pub shop_searches_left: i32,
+    pub shop_is_lose: bool,
+    pub shop_offers: [Option<usize>; 3],
+}
+
+impl ChallengeState {
+    pub fn new(data: &GameData, seed: u64) -> Self {
+        let lvl = data.player_level(1);
+        let max_lp = lvl.lp.clamp(0, 5);
+        let mut unlocked_drinks = 0u16;
+        for &d_idx in &data.initial_unlocked_drinks {
+            debug_assert!(d_idx < NUM_DRINKS);
+            unlocked_drinks |= 1u16 << d_idx;
+        }
+        let mut state = Self {
+            rng: Rng::new(seed),
+            player_level: lvl.level as usize,
+            phase: Phase::BoardReroll,
+            round: 1,
+            turn_in_round: 0,
+            total_battle_xp: 0,
+            run_alcohol_consumed: 0,
+            passive_alcohol_max_bonus: 0,
+            persistent_alcohol_max_bonus: 0,
+            passive_hand_limit_bonus: 0,
+            base_player_alcohol_max: lvl.alcohol_max.clamp(1, data.max_alcohol_max),
+            player_alcohol_max: lvl.alcohol_max.clamp(1, data.max_alcohol_max),
+            player_alcohol: 0,
+            hand_limit: lvl.hand_limit,
+            max_lp,
+            lp: max_lp,
+            total_busts: 0,
+            coins: data.challenge_initial_coins.clamp(0, data.max_coins),
+            unlocked_drinks,
+            skill_ranks: [0; NUM_ACTIVE_TRICKS],
+            owned_unique_souls: 0,
+            passive_free_change_bonus: 0,
+            next_round_alc_bonus: 0,
+            next_round_req_offset: 0,
+            next_round_coin_mult: 1.0,
+            next_round_free_change: 0,
+            next_round_draw_soul: None,
+            next_round_draw_count: 0,
+            next_round_drink_boosts: [1.0; NUM_DRINKS],
+            round_alc_bonus: 0,
+            round_femme_penalty: 0,
+            round_free_change_bonus: 0,
+            round_req_alcohol_offset: 0,
+            round_coin_multiplier: 1.0,
+            round_drink_boosts: [1.0; NUM_DRINKS],
+            fam_alcohol_max: 6,
+            fam_alcohol: 0,
+            fam_rule_gauge: 0,
+            active_fam_rules: 0,
+            fam_triple_forced_next: false,
+            hand: HandBuf::new(),
+            reroll_count: 0,
+            free_changes_left: 0,
+            player_drinks_drunk_round: 0,
+            cool_off_uses: 0,
+            glass_drinks: [0; 3],
+            glass_intact: [true; 3],
+            glass_opened: [false; 3],
+            glass_mult: [1; 3],
+            belief: BoardBelief::from_dealt([0; 3]),
+            double_fist_remaining: 0,
+            double_fist_proc_pct: 0,
+            first_player_pick: None,
+            bell_of_confusion_active: false,
+            bell_proc_pct: 0,
+            skip_player_pick: false,
+            pukey_kiss_active: false,
+            pukey_kiss_keep_checks: 0,
+            pending_draw_checks: 0,
+            pending_doping_livers: [0; 4],
+            locked_trick_type: None,
+            req_alcohol_addition: 0,
+            trick_coin_cost: 0,
+            pending_fam_rules: [0; 2],
+            pending_fam_rules_len: 0,
+            pending_fam_base_cost: 0,
+            fam_change_count: 0,
+            shop_searches_left: 0,
+            shop_is_lose: false,
+            shop_offers: [None; 3],
+        };
+        state.start_new_round(data, 1);
+        state
+    }
+
+    #[inline]
+    pub fn is_drink_unlocked(&self, idx: usize) -> bool {
+        idx < NUM_DRINKS && (self.unlocked_drinks & (1u16 << idx)) != 0
+    }
+
+    #[inline]
+    pub fn set_drink_unlocked(&mut self, idx: usize) {
+        if idx < NUM_DRINKS {
+            self.unlocked_drinks |= 1u16 << idx;
+        }
+    }
+
+    pub fn unlocked_drinks_array(&self) -> [bool; NUM_DRINKS] {
+        let mut out = [false; NUM_DRINKS];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.is_drink_unlocked(i);
+        }
+        out
+    }
+
+    #[inline]
+    pub fn owns_soul(&self, idx: usize) -> bool {
+        idx < 64 && (self.owned_unique_souls & (1u64 << idx)) != 0
+    }
+
+    #[inline]
+    pub fn insert_owned_soul(&mut self, idx: usize) {
+        debug_assert!(idx < 64);
+        if idx < 64 {
+            self.owned_unique_souls |= 1u64 << idx;
+        }
+    }
+
+    #[inline]
+    pub fn owned_unique_soul_count(&self) -> usize {
+        self.owned_unique_souls.count_ones() as usize
+    }
+
+    #[inline]
+    pub fn has_active_fam_rule(&self, rule_idx: usize) -> bool {
+        rule_idx < NUM_FAM_SKILLS && (self.active_fam_rules & (1u32 << rule_idx)) != 0
+    }
+
+    #[inline]
+    pub fn add_active_fam_rule(&mut self, rule_idx: usize) {
+        if rule_idx < NUM_FAM_SKILLS {
+            self.active_fam_rules |= 1u32 << rule_idx;
+        }
+    }
+
+    #[inline]
+    pub fn clear_active_fam_rules(&mut self) {
+        self.active_fam_rules = 0;
+    }
+
+    pub fn active_fam_rules_vec(&self) -> Vec<usize> {
+        (0..NUM_FAM_SKILLS)
+            .filter(|&r| self.has_active_fam_rule(r))
+            .collect()
+    }
+
+    #[inline]
+    pub fn pending_fam_rules_slice(&self) -> &[u8] {
+        &self.pending_fam_rules[..self.pending_fam_rules_len as usize]
+    }
+
+    pub fn set_pending_fam_rules(&mut self, rules: &[usize]) {
+        let n = rules.len().min(2);
+        for i in 0..n {
+            self.pending_fam_rules[i] = rules[i] as u8;
+        }
+        self.pending_fam_rules_len = n as u8;
+    }
+
+    #[inline]
+    pub fn clear_pending_fam_rules(&mut self) {
+        self.pending_fam_rules_len = 0;
+    }
+
+    #[inline]
+    pub fn is_board_phase(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::BoardReroll | Phase::TrickPhase | Phase::SelectGlass
+        )
+    }
+
+    #[inline]
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.phase, Phase::Terminal { .. })
+    }
+
+    /// Challenge Mode triggers Level-4 milestone bosses whenever `InternalLevel` steps up
+    /// (`{9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99}`).
+    pub fn is_level4_milestone(&self, data: &GameData) -> bool {
+        if self.round < 2 || self.round > data.challenge.rounds.len() {
+            return false;
+        }
+        let cur = &data.challenge.rounds[self.round - 1];
+        let prev = &data.challenge.rounds[self.round - 2];
+        cur.internal_level > prev.internal_level
+    }
+
+    pub fn next_round_is_level4_milestone(&self, data: &GameData) -> bool {
+        if self.round >= data.challenge.rounds.len() {
+            return false;
+        }
+        let nxt = &data.challenge.rounds[self.round];
+        let cur = &data.challenge.rounds[self.round - 1];
+        nxt.internal_level > cur.internal_level
+    }
+
+    pub fn effective_fam_table_level(&self, data: &GameData) -> usize {
+        if self.is_level4_milestone(data) {
+            return 4;
+        }
+        let r = &data.challenge.rounds[(self.round - 1).min(data.challenge.rounds.len() - 1)];
+        (r.fam_table_level as usize).clamp(1, 4)
+    }
+
+    pub fn next_round_fam_table_level(&self, data: &GameData) -> usize {
+        if self.round >= data.challenge.rounds.len() {
+            return 0;
+        }
+        if self.next_round_is_level4_milestone(data) {
+            return 4;
+        }
+        (data.challenge.rounds[self.round].fam_table_level as usize).clamp(1, 4)
+    }
+
+    #[inline]
+    pub fn unlocked_special_drink_count(&self, data: &GameData) -> i32 {
+        (self.unlocked_drinks & data.special_drink_mask).count_ones() as i32
+    }
+
+    pub fn current_board_reroll_cost(&self, data: &GameData) -> i32 {
+        if self.free_changes_left > 0 {
+            return 0;
+        }
+        let r = &data.challenge.rounds[(self.round - 1).min(data.challenge.rounds.len() - 1)];
+        let base = if r.reroll_cost_override > 0 {
+            r.reroll_cost_override
+        } else {
+            data.challenge.reroll_cost_base
+        };
+        let paid_step = (self.reroll_count + 1).max(1);
+        let mult = self.coin_cost_rule_mult();
+        (((paid_step * base) as f32 * mult).floor() as i32).max(0)
+    }
+
+    pub fn recompute_player_alcohol_max(&mut self, data: &GameData) {
+        let lvl_max = data.player_level(self.player_level).alcohol_max;
+        self.base_player_alcohol_max =
+            (lvl_max + self.passive_alcohol_max_bonus + self.persistent_alcohol_max_bonus)
+                .clamp(1, data.max_alcohol_max);
+        let pre_femme = (lvl_max
+            + self.passive_alcohol_max_bonus
+            + self.persistent_alcohol_max_bonus
+            + self.round_alc_bonus)
+            .clamp(1, data.max_alcohol_max);
+        self.player_alcohol_max =
+            (pre_femme - self.round_femme_penalty).clamp(1, data.max_alcohol_max);
+    }
+
+    pub fn current_fam_change_cost(&self) -> i32 {
+        let base = self.pending_fam_base_cost * ((self.fam_change_count as i32) + 1);
+        let mult = self.coin_cost_rule_mult();
+        ((base as f32 * mult).floor() as i32).max(0)
+    }
+
+    fn coin_cost_rule_mult(&self) -> f32 {
+        if self.has_active_fam_rule(FAM_TRIPLE) {
+            3.0
+        } else if self.has_active_fam_rule(FAM_DOUBLE) {
+            2.0
+        } else {
+            1.0
+        }
+    }
+
+    pub fn glass_alcohol_rule_mult(&self) -> i32 {
+        if self.has_active_fam_rule(FAM_TRIPLE) {
+            3
+        } else if self.has_active_fam_rule(FAM_DOUBLE) {
+            2
+        } else {
+            1
+        }
+    }
+
+    pub fn hand_alcohol_offset(&self) -> i32 {
+        self.hand.iter().map(|c| c.kind.alcohol_offset()).sum()
+    }
+
+    pub fn effective_threshold(&self, data: &GameData, trick_idx: usize, rank: u8) -> i32 {
+        let def = &data.active_tricks[trick_idx];
+        let base_val = def.rank_required_alcohol[rank as usize];
+        let mut req = match def.rank_mode {
+            crate::data::RankReqMode::Fixed => base_val,
+            crate::data::RankReqMode::OffsetFromAlcoholMax => self.player_alcohol_max + base_val,
+        };
+        req += self.req_alcohol_addition + self.round_req_alcohol_offset;
+        req.max(0)
+    }
+
+    pub fn effective_rank(&self, data: &GameData, trick_idx: usize) -> u8 {
+        let mut rank = self.skill_ranks[trick_idx].min(3);
+        while rank > 0 && self.player_alcohol < self.effective_threshold(data, trick_idx, rank) {
+            rank -= 1;
+        }
+        rank
+    }
+
+    pub fn has_usable_active_trick(&self, data: &GameData, trick_idx: usize) -> bool {
+        if !data.active_tricks[trick_idx].is_enabled {
+            return false;
+        }
+        if let Some(locked) = self.locked_trick_type
+            && locked as usize != trick_idx
+        {
+            return false;
+        }
+        if self.coins < self.trick_coin_cost {
+            return false;
+        }
+        if self.player_alcohol < self.effective_threshold(data, trick_idx, 0) {
+            return false;
+        }
+        if trick_idx == TRICK_DOPING && self.player_drinks_drunk_round <= 0 {
+            return false;
+        }
+        let target_kind = CardKind::Active(trick_idx as u8);
+        let has_unsealed = self.hand.iter().any(|c| c.kind == target_kind && !c.sealed);
+        if !has_unsealed {
+            return false;
+        }
+        if trick_idx == TRICK_RESETTING_SHOT {
+            let other_active = self
+                .hand
+                .iter()
+                .filter(|c| matches!(c.kind, CardKind::Active(_)))
+                .count();
+            if other_active <= 1 {
+                return false;
+            }
+        }
+        if data.active_tricks[trick_idx].requires_unopened_glass {
+            return (0..3).any(|s| self.glass_intact[s] && !self.glass_opened[s]);
+        }
+        if matches!(
+            trick_idx,
+            TRICK_DEMONS_BLESSING | TRICK_BREAKTHROUGH | TRICK_HEAVEN_OR_HELL
+        ) {
+            return self.glass_intact.iter().any(|&x| x);
+        }
+        true
+    }
+
+    pub fn legal_action_mask(&self, data: &GameData, out: &mut [bool]) {
+        assert_eq!(out.len(), NUM_ACTIONS);
+        out.fill(false);
+        match self.phase {
+            Phase::BoardReroll => {
+                out[0] = true;
+                if self.coins >= self.current_board_reroll_cost(data) {
+                    out[1] = true;
+                }
+            }
+            Phase::TrickPhase => {
+                out[2] = true;
+                let can_act = |idx: usize| self.has_usable_active_trick(data, idx);
+                if can_act(TRICK_DOUBLE_FIST) {
+                    out[Action::UseDoubleFist.to_index()] = true;
+                }
+                if can_act(TRICK_COOL_OFF) {
+                    out[Action::UseCoolOff.to_index()] = true;
+                }
+                if can_act(TRICK_BELL_OF_CONFUSION) {
+                    out[Action::UseBellOfConfusion.to_index()] = true;
+                }
+                if can_act(TRICK_DOPING) {
+                    out[Action::UseDoping.to_index()] = true;
+                }
+                if can_act(TRICK_PUKEY_KISS) {
+                    out[Action::UsePukeyKiss.to_index()] = true;
+                }
+                if can_act(TRICK_RESETTING_SHOT) {
+                    out[Action::UseResettingShot.to_index()] = true;
+                }
+                if can_act(TRICK_CHECK) {
+                    for s in 0..3 {
+                        if self.glass_intact[s] && !self.glass_opened[s] {
+                            out[Action::UseCheck(s).to_index()] = true;
+                        }
+                    }
+                }
+                if can_act(TRICK_DEMONS_BLESSING) {
+                    for s in 0..3 {
+                        if self.glass_intact[s] {
+                            out[Action::UseDemonsBlessing(s).to_index()] = true;
+                        }
+                    }
+                }
+                if can_act(TRICK_BREAKTHROUGH) {
+                    for s in 0..3 {
+                        if self.glass_intact[s] {
+                            out[Action::UseBreakthrough(s).to_index()] = true;
+                        }
+                    }
+                }
+                if can_act(TRICK_HEAVEN_OR_HELL) {
+                    let allow_hell = self.effective_rank(data, TRICK_HEAVEN_OR_HELL) >= 1;
+                    for s in 0..3 {
+                        if self.glass_intact[s] {
+                            out[Action::UseHeavenOrHell {
+                                slot: s,
+                                want_hell: false,
+                            }
+                            .to_index()] = true;
+                            if allow_hell {
+                                out[Action::UseHeavenOrHell {
+                                    slot: s,
+                                    want_hell: true,
+                                }
+                                .to_index()] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Phase::SelectGlass => {
+                for s in 0..3 {
+                    if self.glass_intact[s] && self.first_player_pick != Some(s) {
+                        out[Action::SelectGlass(s).to_index()] = true;
+                    }
+                }
+            }
+            Phase::DiscardExcess => {
+                for card in &self.hand {
+                    out[Action::DiscardCardType(card.kind).to_index()] = true;
+                }
+            }
+            Phase::FamRuleSuggest => {
+                out[Action::AcceptFamRule.to_index()] = true;
+                if self.fam_change_count < MAX_FAM_CHANGES_PER_TRIGGER
+                    && self.coins >= self.current_fam_change_cost()
+                {
+                    out[Action::ChangeFamRule.to_index()] = true;
+                }
+            }
+            Phase::SoulShop => {
+                out[Action::LeaveSoulShop.to_index()] = true;
+                if self.shop_searches_left > 0 {
+                    for (k, offer) in self.shop_offers.iter().enumerate() {
+                        if let Some(s_idx) = offer
+                            && self.coins >= data.souls[*s_idx].required_coin
+                        {
+                            out[Action::BuySoulOffer(k).to_index()] = true;
+                        }
+                    }
+                }
+            }
+            Phase::Terminal { .. } => {}
+        }
+    }
+
+    #[inline]
+    pub fn preview_fam_drink_delta_at(
+        &self,
+        drink: &crate::data::DrinkDef,
+        rule_mult: i32,
+        glass_mult: i32,
+        current_fam_alcohol: i32,
+    ) -> i32 {
+        let base_alc = if drink.alcohol_follows_bartender {
+            current_fam_alcohol
+        } else {
+            drink.alcohol
+        };
+        if drink.ignore_per_glass_effects {
+            base_alc
+        } else {
+            (base_alc * rule_mult * glass_mult).clamp(-99, 99)
+        }
+    }
+
+    #[inline]
+    pub fn preview_fam_drink_delta(
+        &self,
+        drink: &crate::data::DrinkDef,
+        rule_mult: i32,
+        glass_mult: i32,
+    ) -> i32 {
+        self.preview_fam_drink_delta_at(drink, rule_mult, glass_mult, self.fam_alcohol)
+    }
+
+    #[inline]
+    pub fn preview_fam_drink_effective_delta(
+        &self,
+        data: &GameData,
+        current_fam: i32,
+        raw_delta: i32,
+    ) -> i32 {
+        let mut delta = raw_delta;
+        if self.has_active_fam_rule(FAM_DEMONS_DECREE) {
+            if delta > 0 {
+                delta = -delta.min(current_fam.max(0));
+            } else if delta < 0 {
+                delta = (-delta).clamp(-99, 99);
+            }
+        }
+        let next = (current_fam + delta).max(0);
+        if self.has_active_fam_rule(FAM_LAST_CALL)
+            && next >= self.fam_alcohol_max
+            && next < self.fam_alcohol_max + data.overkill_alcohol_margin.max(1)
+        {
+            return (self.fam_alcohol_max - 6).max(0) - current_fam;
+        }
+        delta
+    }
+
+    #[inline]
+    pub fn preview_fam_after_drink_from(
+        &self,
+        data: &GameData,
+        current_fam: i32,
+        delta: i32,
+    ) -> i32 {
+        let eff_delta = self.preview_fam_drink_effective_delta(data, current_fam, delta);
+        (current_fam + eff_delta).max(0)
+    }
+
+    fn clear_turn_local_state(&mut self) {
+        self.double_fist_remaining = 0;
+        self.double_fist_proc_pct = 0;
+        self.first_player_pick = None;
+        self.bell_of_confusion_active = false;
+        self.bell_proc_pct = 0;
+        self.skip_player_pick = false;
+        self.pukey_kiss_active = false;
+        self.pukey_kiss_keep_checks = 0;
+        self.pending_draw_checks = 0;
+        self.pending_doping_livers = [0; 4];
+        self.locked_trick_type = None;
+        self.req_alcohol_addition = 0;
+        self.trick_coin_cost = 0;
+    }
+
+    fn start_new_round(&mut self, data: &GameData, round: usize) {
+        self.round = round;
+        self.turn_in_round = 0;
+        let round_def = &data.challenge.rounds[round - 1];
+        self.fam_alcohol_max = round_def.fam_alcohol_max.max(1);
+        self.fam_alcohol = 0;
+        self.fam_rule_gauge = 0;
+        self.clear_active_fam_rules();
+        self.fam_triple_forced_next = false;
+
+        self.player_alcohol = 0;
+        self.round_alc_bonus = self.next_round_alc_bonus;
+        self.round_femme_penalty = 0;
+        self.round_free_change_bonus = self.next_round_free_change;
+        self.round_req_alcohol_offset = self.next_round_req_offset;
+        self.round_coin_multiplier = self.next_round_coin_mult;
+        self.round_drink_boosts = self.next_round_drink_boosts;
+        self.next_round_drink_boosts = [1.0; NUM_DRINKS];
+
+        let draw_soul = self.next_round_draw_soul.take();
+        let draw_count = self.next_round_draw_count;
+
+        self.next_round_alc_bonus = 0;
+        self.next_round_req_offset = 0;
+        self.next_round_coin_mult = 1.0;
+        self.next_round_free_change = 0;
+        self.next_round_draw_count = 0;
+
+        self.recompute_player_alcohol_max(data);
+        self.reroll_count = 0;
+        self.player_drinks_drunk_round = 0;
+        self.cool_off_uses = 0;
+        self.hand.clear();
+
+        // Initial starting tricks from DT_PlayerLevelStatus::TrickCount
+        let lvl = data.player_level(self.player_level);
+        let init_count = lvl.trick_count.clamp(0, 5).min(self.hand_limit) as usize;
+        for _ in 0..init_count {
+            if let Some(trick_idx) = self.draw_random_trick_from_unlocked_base(data) {
+                self.hand.push(HandCard {
+                    kind: CardKind::Active(trick_idx as u8),
+                    remain_turns: -1,
+                    sealed: false,
+                });
+            }
+        }
+        // Common Blessed Soul extra starting trick(s)
+        if let Some(s_idx) = draw_soul {
+            let cands = &data.souls[s_idx as usize].next_draw_candidates;
+            for _ in 0..draw_count {
+                if !cands.is_empty() && (self.hand.len() as i32) < self.hand_limit {
+                    let w_idx = self.rng.weighted_index(cands.len(), |i| cands[i].1 as f32);
+                    self.hand.push(HandCard {
+                        kind: CardKind::Active(cands[w_idx].0 as u8),
+                        remain_turns: -1,
+                        sealed: false,
+                    });
+                }
+            }
+        }
+
+        self.setup_turn_board(data);
+    }
+
+    fn setup_turn_board(&mut self, data: &GameData) {
+        self.turn_in_round += 1;
+        self.clear_turn_local_state();
+        self.reroll_count = 0;
+        self.free_changes_left = self.passive_free_change_bonus + self.round_free_change_bonus;
+        self.req_alcohol_addition = if self.has_active_fam_rule(FAM_BRAIN_FOG) {
+            20
+        } else {
+            0
+        };
+        self.trick_coin_cost = if self.has_active_fam_rule(FAM_TRICK_TAX) {
+            (100.0 * self.coin_cost_rule_mult()).floor() as i32
+        } else {
+            0
+        };
+
+        self.deal_board(data);
+        self.phase = Phase::BoardReroll;
+    }
+
+    fn deal_board(&mut self, data: &GameData) {
+        let pat_idx = self.rng.weighted_index(data.deck_patterns.len(), |i| {
+            data.deck_patterns[i].weight as f32
+        });
+        self.deal_board_for_pattern(data, pat_idx);
+    }
+
+    fn deal_board_for_pattern(&mut self, data: &GameData, pat_idx: usize) {
+        let mut dealt = self.sample_three_drinks_for_pattern(data, pat_idx);
+        for d in &mut dealt {
+            *d = self.apply_drink_transforms(data, *d);
+        }
+        self.belief = BoardBelief::from_dealt(dealt);
+        self.rng.shuffle(&mut dealt);
+        self.glass_drinks = dealt;
+        self.glass_intact = [true; 3];
+        self.glass_opened = [false; 3];
+        self.glass_mult = [1; 3];
+    }
+
+    fn sample_three_drinks_for_pattern(&mut self, data: &GameData, pat_idx: usize) -> [u8; 3] {
+        let sudden_death = self.has_active_fam_rule(FAM_SUDDEN_DEATH);
+        let armageddon = self.has_active_fam_rule(FAM_ARMAGEDDON);
+        let pat = &data.deck_patterns[pat_idx];
+        let mut out = [0u8; 3];
+        let mut k = 0usize;
+        for _ in 0..pat.strong_count {
+            if k < 3 {
+                out[k] = self.sample_single_drink(data, true, sudden_death, armageddon);
+                k += 1;
+            }
+        }
+        for _ in 0..pat.weak_count {
+            if k < 3 {
+                out[k] = if sudden_death {
+                    self.sample_single_drink(data, true, true, armageddon)
+                } else {
+                    self.sample_single_drink(data, false, false, armageddon)
+                };
+                k += 1;
+            }
+        }
+        while k < 3 {
+            let is_strong = sudden_death || self.rng.gen_range(2) == 0;
+            out[k] = self.sample_single_drink(data, is_strong, sudden_death, armageddon);
+            k += 1;
+        }
+        out
+    }
+
+    fn sample_single_drink(
+        &mut self,
+        data: &GameData,
+        is_strong: bool,
+        sudden_death: bool,
+        armageddon: bool,
+    ) -> u8 {
+        if armageddon {
+            return if is_strong {
+                data.hellspirytus_idx as u8
+            } else {
+                data.water_idx as u8
+            };
+        }
+
+        let mut base_candidates = [0u8; 4];
+        let mut base_len = 0usize;
+        let mut special_candidates = [(0u8, 0.0f32); 8];
+        let mut special_len = 0usize;
+        for (idx, d) in data.drinks.iter().enumerate() {
+            if !d.is_enabled || d.draw_only_by_transform || !self.is_drink_unlocked(idx) {
+                continue;
+            }
+            if sudden_death && d.alcohol < 5 {
+                continue;
+            }
+            if d.is_strong() != is_strong {
+                continue;
+            }
+            if d.is_special {
+                let boost = self.round_drink_boosts[idx];
+                let tier_weight = if is_strong {
+                    data.strong_special_drink_weight
+                } else {
+                    data.weak_special_drink_weight
+                } as f32;
+                if special_len < special_candidates.len() {
+                    special_candidates[special_len] = (idx as u8, tier_weight * boost);
+                    special_len += 1;
+                }
+            } else if base_len < base_candidates.len() {
+                base_candidates[base_len] = idx as u8;
+                base_len += 1;
+            }
+        }
+
+        let n_sp = special_len as i32;
+        if special_len == 0 || base_len == 0 {
+            if base_len > 0 {
+                return base_candidates[self.rng.gen_range(base_len)];
+            }
+            if special_len > 0 {
+                let pick = self
+                    .rng
+                    .weighted_index(special_len, |i| special_candidates[i].1);
+                return special_candidates[pick].0;
+            }
+            return if is_strong { 1 } else { 0 };
+        }
+
+        let base_rate = (100 - n_sp * data.special_drink_rate_per_kind)
+            .min(100)
+            .max(data.base_drink_min_rate) as f32;
+        let special_sum: f32 = special_candidates[..special_len].iter().map(|x| x.1).sum();
+        let total = base_rate + special_sum;
+        if self.rng.next_f32() * total < base_rate {
+            base_candidates[self.rng.gen_range(base_len)]
+        } else {
+            let pick = self
+                .rng
+                .weighted_index(special_len, |i| special_candidates[i].1);
+            special_candidates[pick].0
+        }
+    }
+
+    fn apply_drink_transforms(&mut self, data: &GameData, drink_idx: u8) -> u8 {
+        let d = data.drink(drink_idx as usize);
+
+        // Active Fam rule transform overrides evaluated before MainGameRule rules.
+        if self.has_active_fam_rule(FAM_ARMAGEDDON) {
+            return if d.is_strong() {
+                data.hellspirytus_idx as u8
+            } else {
+                data.water_idx as u8
+            };
+        }
+        if self.has_active_fam_rule(FAM_ASTAQUILA) && d.id == 20 {
+            return data.astaquila_idx as u8;
+        }
+        if self.has_active_fam_rule(FAM_HELLSPIRYTUS)
+            && ((d.id == 10 && self.rng.chance_percent(100))
+                || (d.is_strong() && self.rng.chance_percent(20)))
+        {
+            return data.hellspirytus_idx as u8;
+        }
+        if self.has_active_fam_rule(FAM_WATER_CHASER)
+            && !d.is_strong()
+            && self.rng.chance_percent(30)
+        {
+            return data.water_idx as u8;
+        }
+
+        for rule in &data.transform_rules {
+            if let Some(src) = rule.source_drink_idx
+                && src != drink_idx as usize
+            {
+                continue;
+            }
+            if rule.require_target_unlocked && !self.is_drink_unlocked(rule.target_drink_idx) {
+                continue;
+            }
+            if self.rng.chance_percent(rule.rate) {
+                return rule.target_drink_idx as u8;
+            }
+        }
+        drink_idx
+    }
+
+    fn draw_random_trick_from_unlocked_base(&mut self, data: &GameData) -> Option<usize> {
+        let mut pool = [(0usize, 0i32); 16];
+        let mut pool_len = 0usize;
+        for idx in 0..NUM_DRINKS {
+            let d = data.drink(idx);
+            if self.is_drink_unlocked(idx) && !d.is_special && !d.draw_only_by_transform {
+                for &entry in &d.additional_skills {
+                    if pool_len < pool.len() {
+                        pool[pool_len] = entry;
+                        pool_len += 1;
+                    }
+                }
+            }
+        }
+        if pool_len == 0 {
+            return Some(TRICK_CHECK);
+        }
+        let pick = self.rng.weighted_index(pool_len, |i| {
+            let (sk, base_w) = pool[i];
+            let count = self
+                .hand
+                .iter()
+                .filter(|c| c.kind == CardKind::Active(sk as u8))
+                .count() as i32;
+            let decay = data.active_tricks[sk].hand_count_draw_decay.clamp(0.0, 1.0);
+            (base_w as f32) * decay.powi(count)
+        });
+        Some(pool[pick].0)
+    }
+
+    fn draw_random_active_from_pool(&mut self, data: &GameData) -> usize {
+        let mut pool = [0usize; NUM_ACTIVE_TRICKS];
+        pool[0] = TRICK_CHECK;
+        pool[1] = TRICK_DOUBLE_FIST;
+        pool[2] = TRICK_COOL_OFF;
+        let mut pool_len = 3usize;
+        for (idx, d) in data.drinks.iter().enumerate() {
+            if self.is_drink_unlocked(idx)
+                && let Some(sp) = d.additional_special_skill
+                && !pool[..pool_len].contains(&sp)
+                && pool_len < pool.len()
+            {
+                pool[pool_len] = sp;
+                pool_len += 1;
+            }
+        }
+        pool[self.rng.gen_range(pool_len)]
+    }
+
+    pub fn step(&mut self, data: &GameData, action_idx: usize) -> StepResult {
+        if self.is_terminal() {
+            return StepResult {
+                reward: 0.0,
+                done: true,
+                cleared: matches!(self.phase, Phase::Terminal { cleared: true }),
+                round_reached: self.round,
+                round_advanced: false,
+                round_cleared: false,
+                player_busted: false,
+            };
+        }
+
+        let prev_round = self.round;
+        let prev_phase = self.phase;
+        let prev_busts = self.total_busts;
+        let was_milestone = self.is_level4_milestone(data);
+
+        let action = Action::from_index(action_idx).expect("invalid action index");
+        self.apply_action(data, action);
+
+        let cleared = matches!(self.phase, Phase::Terminal { cleared: true });
+        let player_busted = self.total_busts > prev_busts;
+        let won_entering_shop =
+            !self.shop_is_lose && self.phase == Phase::SoulShop && prev_phase != Phase::SoulShop;
+        let won_skipping_shop = self.round > prev_round && prev_phase != Phase::SoulShop;
+        let round_cleared = cleared || won_entering_shop || won_skipping_shop;
+        let round_advanced = self.round > prev_round || cleared;
+
+        let reward = match self.phase {
+            Phase::Terminal { cleared: true } => {
+                if self.total_busts == 0 {
+                    40.0
+                } else {
+                    25.0
+                }
+            }
+            Phase::Terminal { cleared: false } => {
+                let unforced_death = self.cool_off_uses >= data.self_destruct_use_count
+                    || self.turn_in_round >= MAX_TURNS_PER_ROUND;
+                if prev_busts == 0 || unforced_death {
+                    -25.0
+                } else {
+                    -1.0
+                }
+            }
+            _ if player_busted => {
+                if prev_busts == 0 {
+                    -25.0
+                } else {
+                    -1.0
+                }
+            }
+            _ if won_entering_shop || won_skipping_shop => {
+                if was_milestone {
+                    2.5
+                } else {
+                    1.0
+                }
+            }
+            _ => 0.0,
+        };
+
+        StepResult {
+            reward,
+            done: self.is_terminal(),
+            cleared,
+            round_reached: self.round,
+            round_advanced,
+            round_cleared,
+            player_busted,
+        }
+    }
+
+    fn apply_action(&mut self, data: &GameData, action: Action) {
+        match (self.phase, action) {
+            (Phase::BoardReroll, Action::AcceptBoard) => {
+                self.phase = Phase::TrickPhase;
+            }
+            (Phase::BoardReroll, Action::RerollBoard) => {
+                let cost = self.current_board_reroll_cost(data);
+                self.coins = (self.coins - cost).max(0);
+                if self.free_changes_left > 0 {
+                    self.free_changes_left -= 1;
+                } else {
+                    self.reroll_count += 1;
+                }
+                self.deal_board(data);
+            }
+            (Phase::TrickPhase, Action::EndTrickPhase) => {
+                self.phase = Phase::SelectGlass;
+            }
+            (Phase::TrickPhase, act) => {
+                self.apply_trick_action(data, act);
+            }
+            (Phase::SelectGlass, Action::SelectGlass(slot)) => {
+                if self.double_fist_remaining == 2 {
+                    self.double_fist_remaining = 1;
+                    self.first_player_pick = Some(slot);
+                } else if let Some(first) = self.first_player_pick.take() {
+                    let picks = [first, slot];
+                    self.resolve_cheer_and_advance(data, &picks);
+                } else {
+                    let picks = [slot];
+                    self.resolve_cheer_and_advance(data, &picks);
+                }
+            }
+            (Phase::DiscardExcess, Action::DiscardCardType(kind)) => {
+                if let Some(pos) = self.hand.iter().position(|c| c.kind == kind) {
+                    self.hand.remove(pos);
+                    self.coins = (self.coins + data.hand_discard_coin_per_card).min(data.max_coins);
+                }
+                if self.hand.len() <= self.hand_limit as usize {
+                    self.after_draw_card_phase(data);
+                }
+            }
+            (Phase::FamRuleSuggest, Action::AcceptFamRule) => {
+                self.activate_pending_fam_rules(data);
+                self.pending_fam_base_cost = 0;
+                self.fam_change_count = 0;
+                self.setup_turn_board(data);
+            }
+            (Phase::FamRuleSuggest, Action::ChangeFamRule) => {
+                let cost = self.current_fam_change_cost();
+                self.coins = (self.coins - cost).max(0);
+                self.fam_change_count += 1;
+                self.roll_fam_suggestion(data);
+            }
+            (Phase::SoulShop, Action::BuySoulOffer(k)) => {
+                if let Some(soul_idx) = self.shop_offers[k].take() {
+                    let cost = data.souls[soul_idx].required_coin;
+                    self.coins = (self.coins - cost).max(0);
+                    self.apply_bought_soul(data, soul_idx);
+                    self.shop_searches_left = (self.shop_searches_left - 1).max(0);
+                    if self.shop_searches_left == 0 {
+                        self.finish_shop_phase(data);
+                    }
+                }
+            }
+            (Phase::SoulShop, Action::LeaveSoulShop) => {
+                self.finish_shop_phase(data);
+            }
+            other => panic!("Illegal action {:?} in phase {:?}", other.1, other.0),
+        }
+    }
+
+    fn consume_active_card(&mut self, trick_idx: usize) {
+        self.coins = (self.coins - self.trick_coin_cost).max(0);
+        if self.has_active_fam_rule(FAM_LIMIT) && self.locked_trick_type.is_none() {
+            self.locked_trick_type = Some(trick_idx as u8);
+        }
+        let target = CardKind::Active(trick_idx as u8);
+        if let Some(pos) = self.hand.iter().position(|c| c.kind == target && !c.sealed) {
+            self.hand.remove(pos);
+        }
+    }
+
+    fn apply_trick_action(&mut self, data: &GameData, action: Action) {
+        let trick_idx = match action {
+            Action::UseDoubleFist => TRICK_DOUBLE_FIST,
+            Action::UseCoolOff => TRICK_COOL_OFF,
+            Action::UseBellOfConfusion => TRICK_BELL_OF_CONFUSION,
+            Action::UseDoping => TRICK_DOPING,
+            Action::UsePukeyKiss => TRICK_PUKEY_KISS,
+            Action::UseResettingShot => TRICK_RESETTING_SHOT,
+            Action::UseCheck(_) => TRICK_CHECK,
+            Action::UseDemonsBlessing(_) => TRICK_DEMONS_BLESSING,
+            Action::UseBreakthrough(_) => TRICK_BREAKTHROUGH,
+            Action::UseHeavenOrHell { .. } => TRICK_HEAVEN_OR_HELL,
+            _ => unreachable!(),
+        };
+        let eff_rank = self.effective_rank(data, trick_idx) as usize;
+        let def = &data.active_tricks[trick_idx];
+        self.consume_active_card(trick_idx);
+
+        match action {
+            Action::UseCheck(slot) => {
+                let d_idx = self.glass_drinks[slot];
+                self.glass_opened[slot] = true;
+                self.belief.observe_original_slot(slot, d_idx);
+                let extra_pct = def.proc_percent[eff_rank];
+                if extra_pct > 0 && self.rng.chance_percent(extra_pct) {
+                    let mut unopened = [0usize; 2];
+                    let mut unopened_len = 0usize;
+                    for s in 0..3 {
+                        if s != slot && self.glass_intact[s] && !self.glass_opened[s] {
+                            unopened[unopened_len] = s;
+                            unopened_len += 1;
+                        }
+                    }
+                    if unopened_len > 0 {
+                        let pick = unopened[self.rng.gen_range(unopened_len)];
+                        let od = self.glass_drinks[pick];
+                        self.glass_opened[pick] = true;
+                        self.belief.observe_original_slot(pick, od);
+                    }
+                }
+            }
+            Action::UseDoubleFist => {
+                self.double_fist_remaining = 2;
+                self.double_fist_proc_pct = def.proc_percent[eff_rank].clamp(0, 100) as u8;
+                self.phase = Phase::SelectGlass;
+            }
+            Action::UseCoolOff => {
+                self.cool_off_uses = self.cool_off_uses.saturating_add(1);
+                if self.cool_off_uses >= data.self_destruct_use_count {
+                    // Self-destruct triggers an immediate defeat.
+                    self.handle_player_bust(data);
+                    return;
+                }
+                let alc_delta = def.primary_value[eff_rank];
+                let max_delta = def.secondary_value[eff_rank];
+                self.player_alcohol = (self.player_alcohol + alc_delta).max(0);
+                self.persistent_alcohol_max_bonus += max_delta;
+                self.recompute_player_alcohol_max(data);
+                if self.player_alcohol >= self.player_alcohol_max {
+                    self.handle_player_bust(data);
+                }
+            }
+            Action::UseDemonsBlessing(slot) => {
+                let mult = def.primary_value[eff_rank].max(2);
+                self.glass_mult[slot] = (self.glass_mult[slot] * mult).min(125);
+            }
+            Action::UseBellOfConfusion => {
+                self.bell_of_confusion_active = true;
+                self.bell_proc_pct = def.proc_percent[eff_rank].clamp(0, 100) as u8;
+                self.phase = Phase::SelectGlass;
+            }
+            Action::UseBreakthrough(slot) => {
+                self.glass_intact[slot] = false;
+                self.skip_player_pick = true;
+                let pct = def.proc_percent[eff_rank];
+                let count = def.secondary_value[eff_rank];
+                if count > 0 && self.rng.chance_percent(pct) {
+                    self.pending_draw_checks += count;
+                }
+                self.resolve_cheer_and_advance(data, &[]);
+            }
+            Action::UseDoping => {
+                let lvl_idx = eff_rank.min(3);
+                let count = self.player_drinks_drunk_round.clamp(0, u8::MAX as i32) as u8;
+                self.pending_doping_livers[lvl_idx] =
+                    self.pending_doping_livers[lvl_idx].saturating_add(count);
+            }
+            Action::UseHeavenOrHell { slot, want_hell } => {
+                let hit = self.rng.chance_f32(HEAVEN_OR_HELL_HIT_PROB[eff_rank]);
+                let new_drink = if hit == want_hell {
+                    data.hellspirytus_idx as u8
+                } else {
+                    data.water_idx as u8
+                };
+                self.glass_drinks[slot] = new_drink;
+                self.glass_opened[slot] = true;
+                self.glass_mult[slot] = 1;
+                self.belief.set_override(slot, new_drink);
+            }
+            Action::UsePukeyKiss => {
+                self.pukey_kiss_active = true;
+                self.pukey_kiss_keep_checks = def.secondary_value[eff_rank];
+                self.phase = Phase::SelectGlass;
+            }
+            Action::UseResettingShot => {
+                for i in 0..self.hand.len() {
+                    if matches!(self.hand[i].kind, CardKind::Active(_)) {
+                        let new_sk = self.draw_random_active_from_pool(data);
+                        self.hand[i] = HandCard {
+                            kind: CardKind::Active(new_sk as u8),
+                            remain_turns: -1,
+                            sealed: false,
+                        };
+                    }
+                }
+                let pct = def.proc_percent[eff_rank];
+                let count = def.secondary_value[eff_rank];
+                for _ in 0..count {
+                    if self.rng.chance_percent(pct) {
+                        self.hand.push(HandCard {
+                            kind: CardKind::Active(TRICK_CHECK as u8),
+                            remain_turns: -1,
+                            sealed: false,
+                        });
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn resolve_cheer_and_advance(&mut self, data: &GameData, player_picks: &[usize]) {
+        // Uniform random Fam glass selection over remaining intact slots.
+        let mut pool = [0usize; 3];
+        let mut pool_len = 0usize;
+        for (s, &intact) in self.glass_intact.iter().enumerate() {
+            if intact && !player_picks.contains(&s) {
+                pool[pool_len] = s;
+                pool_len += 1;
+            }
+        }
+        let bell_two = self.bell_of_confusion_active
+            && self.bell_proc_pct > 0
+            && self.rng.chance_percent(self.bell_proc_pct as i32);
+        let fam_count = if bell_two {
+            2.min(pool_len)
+        } else {
+            1.min(pool_len)
+        };
+        let mut fam_picks = [0usize; 2];
+        let mut fam_len = 0usize;
+        for _ in 0..fam_count {
+            if pool_len == 0 {
+                break;
+            }
+            let r = self.rng.gen_range(pool_len);
+            fam_picks[fam_len] = pool[r];
+            fam_len += 1;
+            pool[r] = pool[pool_len - 1];
+            pool_len -= 1;
+        }
+
+        let double_fist_halve = self.double_fist_proc_pct > 0
+            && self.rng.chance_percent(self.double_fist_proc_pct as i32);
+        self.apply_cheer_outcomes(data, &fam_picks[..fam_len], player_picks, double_fist_halve);
+    }
+
+    /// Deterministic outcome resolver used both by live `step` and exact Expectimax branches.
+    fn apply_cheer_outcomes(
+        &mut self,
+        data: &GameData,
+        fam_picks: &[usize],
+        player_picks: &[usize],
+        double_fist_halve: bool,
+    ) {
+        let rule_mult = self.glass_alcohol_rule_mult();
+
+        // 1. Bartender drinks first (`GA_MainGameState_Cheer` order).
+        let mut fam_turn_raw = 0i32;
+        for &slot in fam_picks {
+            let d = data.drink(self.glass_drinks[slot] as usize);
+            fam_turn_raw += self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[slot]);
+        }
+        let (fam_turn_alc_delta, mut fam_busted) = if !fam_picks.is_empty() {
+            let eff_delta =
+                self.preview_fam_drink_effective_delta(data, self.fam_alcohol, fam_turn_raw);
+            let next_fam = (self.fam_alcohol + eff_delta).max(0);
+            self.fam_alcohol = next_fam;
+            let gauge_mult = if self.has_active_fam_rule(FAM_DOUBLE) {
+                2
+            } else {
+                1
+            };
+            self.fam_rule_gauge += (fam_picks.len() as i32) * gauge_mult;
+            if self.has_active_fam_rule(FAM_TRIPLE) {
+                self.fam_rule_gauge = data.fam_rule_gauge_max;
+            }
+            (eff_delta, next_fam >= self.fam_alcohol_max)
+        } else {
+            (0, false)
+        };
+
+        // 2. Player always drinks second (unless Breakthrough skipped player pick), even if Fam busted first.
+        let mut player_drank = [0usize; 2];
+        let mut drank_len = 0usize;
+        let mut player_turn_raw = 0i32;
+        for &slot in player_picks {
+            let d = data.drink(self.glass_drinks[slot] as usize);
+            player_turn_raw += self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[slot]);
+            if drank_len < player_drank.len() {
+                player_drank[drank_len] = self.glass_drinks[slot] as usize;
+                drank_len += 1;
+            }
+        }
+        let player_drank_drinks = &player_drank[..drank_len];
+        let mut player_turn_alc_delta = 0i32;
+        let mut player_busted = false;
+        if !player_picks.is_empty() {
+            self.player_drinks_drunk_round += player_picks.len() as i32;
+            let buff_offset = self.hand_alcohol_offset();
+            let mut delta = player_turn_raw + buff_offset;
+            if double_fist_halve && delta > 0 {
+                delta /= 2;
+            }
+            if self.pukey_kiss_active {
+                player_turn_alc_delta = 0;
+                let shifted = delta.max(0);
+                let next_fam = self.preview_fam_after_drink_from(data, self.fam_alcohol, shifted);
+                self.fam_alcohol = next_fam;
+                fam_busted |= next_fam >= self.fam_alcohol_max;
+            } else {
+                player_turn_alc_delta = delta;
+                if delta > 0 {
+                    self.run_alcohol_consumed = self.run_alcohol_consumed.saturating_add(delta);
+                }
+                self.player_alcohol = (self.player_alcohol + delta).max(0);
+                player_busted = self.player_alcohol >= self.player_alcohol_max;
+            }
+        }
+
+        // 3. Femme's Blessing (-10 Player MaxAlcohol unless PlayerTurnAlc > FamTurnAlc, only when both drank).
+        if self.has_active_fam_rule(FAM_FEMMES_BLESSING)
+            && !fam_picks.is_empty()
+            && !player_picks.is_empty()
+            && player_turn_alc_delta <= fam_turn_alc_delta
+        {
+            self.round_femme_penalty += FEMME_BLESSING_MAX_PENALTY;
+            self.recompute_player_alcohol_max(data);
+            if self.player_alcohol >= self.player_alcohol_max {
+                player_busted = true;
+            }
+        }
+
+        // 4. Switch on bust outcomes (`BustBartender` / `BustPlayer` / `BustBoth` / `DrawCard`).
+        match (fam_busted, player_busted) {
+            (true, false) => {
+                self.handle_fam_bust(data);
+            }
+            (false, true) => {
+                self.handle_player_bust(data);
+            }
+            (true, true) => {
+                self.handle_both_bust(data);
+            }
+            (false, false) => {
+                self.resolve_draw_card(data, player_drank_drinks);
+            }
+        }
+    }
+
+    fn resolve_draw_card(&mut self, data: &GameData, player_drank_drinks: &[usize]) {
+        // Clear end-of-turn temporary seals & expire BuffDebuff timers.
+        self.hand.retain_mut(|c| {
+            c.sealed = false;
+            if c.remain_turns > 0 {
+                c.remain_turns -= 1;
+                c.remain_turns > 0
+            } else {
+                true
+            }
+        });
+
+        // Pukey Kiss clears hand leaving only 0/1/2/3 Checks after draw.
+        if self.pukey_kiss_active {
+            self.hand.clear();
+            for _ in 0..self.pukey_kiss_keep_checks.max(0) {
+                self.hand.push(HandCard {
+                    kind: CardKind::Active(TRICK_CHECK as u8),
+                    remain_turns: -1,
+                    sealed: false,
+                });
+            }
+        } else {
+            for &d_idx in player_drank_drinks {
+                let d = data.drink(d_idx);
+                if !d.additional_skills.is_empty() {
+                    let pick = self.rng.weighted_index(d.additional_skills.len(), |i| {
+                        let (sk, base_w) = d.additional_skills[i];
+                        let count = self
+                            .hand
+                            .iter()
+                            .filter(|c| c.kind == CardKind::Active(sk as u8))
+                            .count() as i32;
+                        let decay = data.active_tricks[sk].hand_count_draw_decay.clamp(0.0, 1.0);
+                        (base_w as f32) * decay.powi(count)
+                    });
+                    self.hand.push(HandCard {
+                        kind: CardKind::Active(d.additional_skills[pick].0 as u8),
+                        remain_turns: -1,
+                        sealed: false,
+                    });
+                }
+                if let Some(sp) = d.additional_special_skill {
+                    self.hand.push(HandCard {
+                        kind: CardKind::Active(sp as u8),
+                        remain_turns: -1,
+                        sealed: false,
+                    });
+                }
+            }
+            for _ in 0..self.pending_draw_checks {
+                self.hand.push(HandCard {
+                    kind: CardKind::Active(TRICK_CHECK as u8),
+                    remain_turns: -1,
+                    sealed: false,
+                });
+            }
+            for (lvl_idx, &count) in self.pending_doping_livers.iter().enumerate() {
+                let lvl = (lvl_idx as u8) + 1;
+                for _ in 0..count {
+                    self.hand.push(HandCard {
+                        kind: CardKind::DemonsLiver(lvl),
+                        remain_turns: 2,
+                        sealed: false,
+                    });
+                }
+            }
+        }
+
+        // Previous turn's Fam rules and turn-local modifiers end at DrawCard entry.
+        self.fam_triple_forced_next = self.has_active_fam_rule(FAM_TRIPLE);
+        self.clear_active_fam_rules();
+        self.clear_turn_local_state();
+
+        if self.hand.len() > self.hand_limit as usize {
+            self.phase = Phase::DiscardExcess;
+        } else {
+            self.after_draw_card_phase(data);
+        }
+    }
+
+    fn after_draw_card_phase(&mut self, data: &GameData) {
+        if self.turn_in_round >= MAX_TURNS_PER_ROUND {
+            self.handle_player_bust(data);
+            return;
+        }
+        if self.fam_triple_forced_next || self.fam_rule_gauge >= data.fam_rule_gauge_max {
+            self.fam_rule_gauge = (self.fam_rule_gauge - data.fam_rule_gauge_max).max(0);
+            self.fam_triple_forced_next = false;
+            self.fam_change_count = 0;
+            self.roll_fam_suggestion(data);
+            if self.pending_fam_rules_len > 0 {
+                self.phase = Phase::FamRuleSuggest;
+                return;
+            }
+        }
+        self.setup_turn_board(data);
+    }
+
+    fn fam_rule_eligible(&self, data: &GameData, skill_idx: usize) -> bool {
+        let def = &data.fam_skills[skill_idx];
+        if !def.is_enabled {
+            return false;
+        }
+        if self.fam_alcohol * 100 < def.req_fam_alcohol_pct * self.fam_alcohol_max {
+            return false;
+        }
+        if self.unlocked_special_drink_count(data) < def.req_unlocked_special_count {
+            return false;
+        }
+        for &d in &def.req_unlocked_drinks {
+            if !self.is_drink_unlocked(d) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn roll_fam_suggestion(&mut self, data: &GameData) {
+        let fam_alc = self.fam_alcohol;
+        let fam_max = self.fam_alcohol_max;
+        self.clear_pending_fam_rules();
+        let table = &data.fam_tables[self.effective_fam_table_level(data) - 1];
+        let p_combo = table.combo_base_chance.clamp(0.0, 1.0)
+            * (fam_alc as f32 / fam_max.max(1) as f32).clamp(0.0, 1.0);
+
+        let mut singles = [0usize; 32];
+        let mut n_singles = 0usize;
+        for (i, s) in table.skills.iter().enumerate() {
+            if self.fam_rule_eligible(data, s.skill_idx) && n_singles < singles.len() {
+                singles[n_singles] = i;
+                n_singles += 1;
+            }
+        }
+
+        if !table.combos.is_empty() && self.rng.chance_f32(p_combo) {
+            let mut valid_combos = [(0usize, 0.0f32); 32];
+            let mut n_combos = 0usize;
+            for (c_idx, c) in table.combos.iter().enumerate() {
+                if n_combos >= valid_combos.len() {
+                    break;
+                }
+                if c.random_pair {
+                    if n_singles >= 2 {
+                        let w = eval_fam_weight(fam_alc, fam_max, c.weight, c.scaling);
+                        if w > 0.0 {
+                            valid_combos[n_combos] = (c_idx, w);
+                            n_combos += 1;
+                        }
+                    }
+                } else if let (Some(a), Some(b)) = (c.skill_a, c.skill_b)
+                    && self.fam_rule_eligible(data, a)
+                    && self.fam_rule_eligible(data, b)
+                {
+                    let w = eval_fam_weight(fam_alc, fam_max, c.weight, c.scaling);
+                    if w > 0.0 {
+                        valid_combos[n_combos] = (c_idx, w);
+                        n_combos += 1;
+                    }
+                }
+            }
+            if n_combos > 0 {
+                let pick = self.rng.weighted_index(n_combos, |i| valid_combos[i].1);
+                let c = &table.combos[valid_combos[pick].0];
+                if !c.random_pair {
+                    self.set_pending_fam_rules(&[c.skill_a.unwrap(), c.skill_b.unwrap()]);
+                    self.pending_fam_base_cost = c.change_cost;
+                    return;
+                }
+                let i1 = self.rng.weighted_index(n_singles, |i| {
+                    let e = &table.skills[singles[i]];
+                    eval_fam_weight(fam_alc, fam_max, e.weight, e.scaling)
+                });
+                let s1 = &table.skills[singles[i1]];
+                let mut rem = [0usize; 32];
+                let mut n_rem = 0usize;
+                for &idx in &singles[..n_singles] {
+                    if table.skills[idx].skill_idx != s1.skill_idx {
+                        rem[n_rem] = idx;
+                        n_rem += 1;
+                    }
+                }
+                let i2 = self.rng.weighted_index(n_rem, |i| {
+                    let e = &table.skills[rem[i]];
+                    eval_fam_weight(fam_alc, fam_max, e.weight, e.scaling)
+                });
+                let s2 = &table.skills[rem[i2]];
+                self.set_pending_fam_rules(&[s1.skill_idx, s2.skill_idx]);
+                self.pending_fam_base_cost =
+                    ((s1.change_cost + s2.change_cost) * table.random_pair_cost_pct) / 100;
+                return;
+            }
+        }
+
+        if n_singles > 0 {
+            let pick = self.rng.weighted_index(n_singles, |i| {
+                let e = &table.skills[singles[i]];
+                eval_fam_weight(fam_alc, fam_max, e.weight, e.scaling)
+            });
+            let chosen = &table.skills[singles[pick]];
+            self.set_pending_fam_rules(&[chosen.skill_idx]);
+            self.pending_fam_base_cost = chosen.change_cost;
+        }
+    }
+
+    fn activate_pending_fam_rules(&mut self, data: &GameData) {
+        self.clear_active_fam_rules();
+        let len = self.pending_fam_rules_len as usize;
+        let rules = self.pending_fam_rules;
+        self.clear_pending_fam_rules();
+        for &r_u8 in &rules[..len] {
+            let r = r_u8 as usize;
+            self.add_active_fam_rule(r);
+            match r {
+                FAM_ASTAQUILA => {
+                    self.fam_alcohol /= 2;
+                }
+                FAM_CHAOS_TRICK => {
+                    // Replace active trick cards with random enabled base/unlocked tricks.
+                    for i in 0..self.hand.len() {
+                        if matches!(self.hand[i].kind, CardKind::Active(_)) {
+                            let new_idx = self.draw_random_active_from_pool(data);
+                            self.hand[i] = HandCard {
+                                kind: CardKind::Active(new_idx as u8),
+                                remain_turns: -1,
+                                sealed: false,
+                            };
+                        }
+                    }
+                }
+                FAM_HANGOVER => {
+                    if !self.hand.is_empty() {
+                        let slot = self.rng.gen_range(self.hand.len());
+                        self.hand[slot] = HandCard {
+                            kind: CardKind::BadBuzz,
+                            remain_turns: 2,
+                            sealed: false,
+                        };
+                    }
+                }
+                FAM_PROHIBITION => {
+                    for card in &mut self.hand {
+                        let p = match card.kind {
+                            CardKind::Active(idx) if idx as usize == TRICK_CHECK => 0.25,
+                            CardKind::Active(_) => 1.0 / 3.0,
+                            _ => 0.0,
+                        };
+                        if p > 0.0 && self.rng.chance_f32(p) {
+                            card.sealed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_victory_battle_xp(&mut self, data: &GameData) {
+        let xp_gain = self.run_alcohol_consumed.max(0);
+        self.run_alcohol_consumed = 0;
+        if xp_gain <= 0 {
+            return;
+        }
+        self.total_battle_xp = self.total_battle_xp.saturating_add(xp_gain);
+        let new_level = data.level_for_challenge_xp(self.total_battle_xp);
+        if new_level > self.player_level {
+            let old_max_lp = self.max_lp;
+            self.player_level = new_level;
+            let row = data.player_level(new_level);
+            self.recompute_player_alcohol_max(data);
+            self.hand_limit = (row.hand_limit + self.passive_hand_limit_bonus).clamp(1, 7);
+            let new_max_lp = row.lp.clamp(0, 5);
+            self.max_lp = new_max_lp;
+            let delta_lp = (new_max_lp - old_max_lp).max(0);
+            self.lp = (self.lp + delta_lp).clamp(0, new_max_lp);
+        }
+    }
+
+    fn handle_fam_bust(&mut self, data: &GameData) {
+        let mut reward_base = (self.player_alcohol + self.fam_alcohol)
+            * data.challenge.victory_coin_multiplier.max(0);
+        let overflow = self.fam_alcohol - self.fam_alcohol_max;
+        if overflow >= data.overkill_alcohol_margin.max(1) {
+            reward_base += overflow * data.overkill_coin_per_alcohol.max(0);
+        }
+        let mult = self.round_coin_multiplier * self.coin_cost_rule_mult();
+        let earned = ((reward_base.max(0) as f32) * mult).floor() as i32;
+        self.coins = (self.coins + earned).clamp(0, data.max_coins);
+        self.apply_victory_battle_xp(data);
+
+        if self.round >= data.challenge.rounds.len() {
+            self.phase = Phase::Terminal { cleared: true };
+            return;
+        }
+
+        // Clear finished-round combat/rule/hand debris before entering Win SoulShop.
+        self.clear_active_fam_rules();
+        self.fam_triple_forced_next = false;
+        self.clear_pending_fam_rules();
+        self.pending_fam_base_cost = 0;
+        self.fam_change_count = 0;
+        self.hand.clear();
+        self.clear_turn_local_state();
+        self.turn_in_round = 0;
+        self.fam_rule_gauge = 0;
+        self.free_changes_left = 0;
+        self.round_alc_bonus = 0;
+        self.round_femme_penalty = 0;
+        self.round_free_change_bonus = 0;
+        self.round_req_alcohol_offset = 0;
+        self.round_coin_multiplier = 1.0;
+        self.recompute_player_alcohol_max(data);
+        self.player_drinks_drunk_round = 0;
+        self.cool_off_uses = 0;
+
+        let searches = (1 + self.player_alcohol / data.search_count_denom.max(1))
+            .clamp(1, data.max_search_count);
+        self.shop_is_lose = false;
+        self.shop_searches_left = searches;
+        self.roll_shop_offers(data, false);
+        if self.shop_offers.iter().all(|o| o.is_none()) {
+            self.shop_searches_left = 0;
+            self.start_new_round(data, self.round + 1);
+        } else {
+            self.phase = Phase::SoulShop;
+        }
+    }
+
+    fn handle_player_bust(&mut self, data: &GameData) {
+        self.total_busts = self.total_busts.saturating_add(1);
+        if self.lp <= 0 {
+            self.phase = Phase::Terminal { cleared: false };
+            return;
+        }
+        self.lp -= 1;
+        // StartFromLose: retry current round with Fam alcohol reduced to 10% and 1 Lose search.
+        self.fam_alcohol = ((self.fam_alcohol as f32) * 0.1).trunc() as i32;
+        self.player_alcohol = 0;
+        self.recompute_player_alcohol_max(data);
+        for card in &mut self.hand {
+            card.sealed = false;
+        }
+        self.fam_rule_gauge = 0;
+        self.clear_active_fam_rules();
+        self.fam_triple_forced_next = false;
+        self.clear_pending_fam_rules();
+        self.pending_fam_base_cost = 0;
+        self.fam_change_count = 0;
+        self.clear_turn_local_state();
+        self.cool_off_uses = 0;
+        self.player_drinks_drunk_round = 0;
+        self.reroll_count = 0;
+        self.turn_in_round = 0;
+
+        self.shop_is_lose = true;
+        self.shop_searches_left = 1;
+        self.roll_shop_offers(data, true);
+        if self.shop_offers.iter().all(|o| o.is_none()) {
+            self.shop_is_lose = false;
+            self.shop_searches_left = 0;
+            self.setup_turn_board(data);
+        } else {
+            self.phase = Phase::SoulShop;
+        }
+    }
+
+    fn handle_both_bust(&mut self, data: &GameData) {
+        // Simultaneous double-bust: draw rematch in the same round preserving alcohol-max penalties.
+        self.fam_alcohol = 0;
+        self.player_alcohol = 0;
+        self.recompute_player_alcohol_max(data);
+        for card in &mut self.hand {
+            card.sealed = false;
+        }
+        self.fam_rule_gauge = 0;
+        self.clear_active_fam_rules();
+        self.fam_triple_forced_next = false;
+        self.clear_pending_fam_rules();
+        self.pending_fam_base_cost = 0;
+        self.fam_change_count = 0;
+        self.clear_turn_local_state();
+        self.cool_off_uses = 0;
+        self.player_drinks_drunk_round = 0;
+        self.reroll_count = 0;
+        if self.turn_in_round >= MAX_TURNS_PER_ROUND {
+            self.handle_player_bust(data);
+            return;
+        }
+        self.setup_turn_board(data);
+    }
+
+    fn soul_eligible(&self, data: &GameData, s_idx: usize, is_lose: bool) -> bool {
+        let s = &data.souls[s_idx];
+        if !s.is_enabled || s.has_grant_key_items {
+            return false;
+        }
+        if s.category == SoulCategory::Special {
+            return false;
+        }
+        match s.appear_on {
+            SoulAppearOn::Win if is_lose => return false,
+            SoulAppearOn::Lose if !is_lose => return false,
+            _ => {}
+        }
+        if s.category != SoulCategory::Common && self.owns_soul(s_idx) {
+            return false;
+        }
+        for &req in &s.required_souls {
+            if !self.owns_soul(req) {
+                return false;
+            }
+        }
+        self.unlocked_special_drink_count(data) >= s.required_unlocked_special_count
+    }
+
+    fn roll_shop_offers(&mut self, data: &GameData, is_lose: bool) {
+        self.shop_offers = [None; 3];
+        if is_lose {
+            // Lose offers next eligible Cursed Soul (`AppearOn == Lose`).
+            self.shop_offers[0] =
+                (0..data.souls.len()).find(|&i| self.soul_eligible(data, i, true));
+            return;
+        }
+
+        debug_assert!(data.souls.len() <= 64);
+        let drop_count = data.challenge.soul_drop_count.min(3);
+        let mut chosen_mask = 0u64;
+        for slot in 0..drop_count {
+            let pick_unique = self
+                .rng
+                .chance_percent(data.challenge.unique_soul_draw_rate);
+            let mut picked = self.pick_soul_offer(data, pick_unique, chosen_mask);
+            if picked.is_none() {
+                picked = self.pick_soul_offer(data, !pick_unique, chosen_mask);
+            }
+            if let Some(s_idx) = picked {
+                chosen_mask |= 1u64 << s_idx;
+                self.shop_offers[slot] = Some(s_idx);
+            }
+        }
+    }
+
+    fn pick_soul_offer(
+        &mut self,
+        data: &GameData,
+        unique: bool,
+        excluded_mask: u64,
+    ) -> Option<usize> {
+        let mut candidates = [0usize; 64];
+        let mut n_cand = 0usize;
+        for i in 0..data.souls.len().min(64) {
+            if (excluded_mask & (1u64 << i)) == 0
+                && self.soul_eligible(data, i, false)
+                && ((data.souls[i].category == SoulCategory::Unique) == unique)
+            {
+                candidates[n_cand] = i;
+                n_cand += 1;
+            }
+        }
+        if n_cand == 0 {
+            return None;
+        }
+        if !unique {
+            let idx = self.rng.weighted_index(n_cand, |k| {
+                data.souls[candidates[k]].draw_weight.max(1) as f32
+            });
+            return Some(candidates[idx]);
+        }
+
+        // Unique souls group by DrawSeriesID (group weight = max DrawWeight), then uniform in group.
+        let mut groups: [(Option<&str>, i32, u64); 64] = [(None, 0, 0); 64];
+        let mut n_groups = 0usize;
+        for &s_idx in &candidates[..n_cand] {
+            let ser = data.souls[s_idx].draw_series_id.as_deref();
+            let w = data.souls[s_idx].draw_weight.max(1);
+            if let Some(pos) = groups[..n_groups]
+                .iter()
+                .position(|g| g.0 == ser && ser.is_some())
+            {
+                groups[pos].1 = groups[pos].1.max(w);
+                groups[pos].2 |= 1u64 << s_idx;
+            } else {
+                groups[n_groups] = (ser, w, 1u64 << s_idx);
+                n_groups += 1;
+            }
+        }
+        let g_pick = self.rng.weighted_index(n_groups, |k| groups[k].1 as f32);
+        let member_mask = groups[g_pick].2;
+        let mut target = self.rng.gen_range(member_mask.count_ones() as usize);
+        for &s_idx in &candidates[..n_cand] {
+            if (member_mask & (1u64 << s_idx)) != 0 {
+                if target == 0 {
+                    return Some(s_idx);
+                }
+                target -= 1;
+            }
+        }
+        None
+    }
+
+    fn apply_bought_soul(&mut self, data: &GameData, s_idx: usize) {
+        let soul = &data.souls[s_idx];
+        if soul.category != SoulCategory::Common {
+            self.insert_owned_soul(s_idx);
+        }
+        for &d in &soul.unlock_drinks {
+            self.set_drink_unlocked(d);
+        }
+        for &sk in &soul.rank_up_skills {
+            self.skill_ranks[sk] = self.skill_ranks[sk].max(soul.rank_up_to);
+        }
+        if soul.passive_alcohol_max_bonus != 0 {
+            self.passive_alcohol_max_bonus += soul.passive_alcohol_max_bonus;
+            self.recompute_player_alcohol_max(data);
+        }
+        if soul.passive_hand_limit_bonus != 0 {
+            self.passive_hand_limit_bonus += soul.passive_hand_limit_bonus;
+            self.hand_limit = (data.player_level(self.player_level).hand_limit
+                + self.passive_hand_limit_bonus)
+                .clamp(1, 7);
+        }
+        if soul.passive_free_change_bonus != 0 {
+            self.passive_free_change_bonus += soul.passive_free_change_bonus;
+        }
+        if !soul.next_draw_candidates.is_empty() && soul.next_draw_count > 0 {
+            self.next_round_draw_soul = Some(s_idx as u8);
+            self.next_round_draw_count += soul.next_draw_count;
+        }
+        self.next_round_req_offset += soul.next_req_alcohol_offset;
+        self.next_round_alc_bonus += soul.next_alcohol_max_bonus;
+        if soul.next_coin_multiplier != 1.0 {
+            self.next_round_coin_mult *= soul.next_coin_multiplier;
+        }
+        self.next_round_free_change += soul.next_free_change_bonus;
+        for &(d_idx, mult) in &soul.next_drink_boosts {
+            if d_idx < NUM_DRINKS {
+                self.next_round_drink_boosts[d_idx] *= mult;
+            }
+        }
+    }
+
+    fn finish_shop_phase(&mut self, data: &GameData) {
+        let is_lose = self.shop_is_lose;
+        self.shop_searches_left = 0;
+        self.shop_is_lose = false;
+        self.shop_offers = [None; 3];
+        if is_lose {
+            self.setup_turn_board(data);
+        } else {
+            self.start_new_round(data, self.round + 1);
+        }
+    }
+
+    /// Coin-invariant Common Random Numbers seed scoped to the search root so spending coins
+    /// never shifts future chance outcomes across competing branches, while sequential board
+    /// rerolls explore distinct boards.
+    #[inline]
+    pub fn root_crn_seed(&self) -> u64 {
+        ((self.round as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ ((self.turn_in_round as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+            ^ ((self.fam_alcohol as u64).wrapping_mul(0x94d0_49bb_1331_11eb))
+            ^ ((self.player_alcohol as u64).wrapping_mul(0xd6e8_feb8_6659_fd93))
+            ^ ((self.total_busts as u64).wrapping_mul(0xa076_1d64_78bd_642f))
+            ^ ((self.hand.len() as u64).wrapping_mul(0xe703_7ed1_a0b4_28db))
+            ^ ((self.reroll_count as u64).wrapping_mul(0x2545_f491_4f6c_dd1d))
+            ^ ((self.free_changes_left as u64)
+                .wrapping_mul(0x94d0_49bb_1331_11eb)
+                .rotate_left(17))
+    }
+
+    /// Exact Bellman edge `(reward, gamma)` matching [`Self::step`]:
+    /// Zero-Death clear `+40.0`, 1+ bust clear `+25.0` (`gamma = 0.0`);
+    /// first bust or unforced fatal death `-25.0`, subsequent normal bust `-1.0`
+    /// (`gamma = 0.0` on terminal, `GAMMA_INTRA` on continuing Lose retry); Win `SoulShop` identical.
+    pub fn transition_reward_gamma(&self, data: &GameData, next: &ChallengeState) -> (f32, f32) {
+        if matches!(next.phase, Phase::Terminal { cleared: true }) {
+            let r = if next.total_busts == 0 { 40.0 } else { 25.0 };
+            return (r, 0.0);
+        }
+        if next.total_busts > self.total_busts
+            || matches!(next.phase, Phase::Terminal { cleared: false })
+        {
+            let unforced_death = matches!(next.phase, Phase::Terminal { cleared: false })
+                && (next.cool_off_uses >= data.self_destruct_use_count
+                    || next.turn_in_round >= MAX_TURNS_PER_ROUND);
+            let r = if self.total_busts == 0 || unforced_death {
+                -25.0
+            } else {
+                -1.0
+            };
+            let g = if next.is_terminal() { 0.0 } else { GAMMA_INTRA };
+            return (r, g);
+        }
+        let won_entering_shop =
+            !next.shop_is_lose && next.phase == Phase::SoulShop && self.phase != Phase::SoulShop;
+        let won_skipping_shop = next.round > self.round && self.phase != Phase::SoulShop;
+        if won_entering_shop || won_skipping_shop {
+            let bonus = if self.is_level4_milestone(data) {
+                2.5
+            } else {
+                1.0
+            };
+            return (bonus, GAMMA_ROUND);
+        }
+        (0.0, GAMMA_INTRA)
+    }
+
+    /// Enumerates exact belief-consistent chance outcomes `(probability, next_state)` for
+    /// `TrickPhase` actions using caller-provided Common Random Numbers (`root_crn`).
+    pub fn belief_trick_branches(
+        &self,
+        data: &GameData,
+        action_idx: usize,
+        root_crn: u64,
+        resetting_shot_k: usize,
+    ) -> Vec<(f32, ChallengeState)> {
+        let Some(action) = Action::from_index(action_idx) else {
+            return Vec::new();
+        };
+        if self.phase != Phase::TrickPhase {
+            return Vec::new();
+        }
+        match action {
+            Action::EndTrickPhase
+            | Action::UseDoubleFist
+            | Action::UseCoolOff
+            | Action::UseBellOfConfusion
+            | Action::UseDoping
+            | Action::UseDemonsBlessing(_)
+            | Action::UsePukeyKiss => {
+                let mut st = self.clone();
+                st.rng = Rng::new(root_crn);
+                st.apply_action(data, action);
+                vec![(1.0, st)]
+            }
+            Action::UseHeavenOrHell { slot, want_hell } => {
+                let eff_rank = self.effective_rank(data, TRICK_HEAVEN_OR_HELL) as usize;
+                let p_hit = HEAVEN_OR_HELL_HIT_PROB[eff_rank];
+                let mut out = Vec::with_capacity(2);
+                for (hit, prob) in [(true, p_hit), (false, 1.0 - p_hit)] {
+                    if prob > 0.0 {
+                        let mut st = self.clone();
+                        st.consume_active_card(TRICK_HEAVEN_OR_HELL);
+                        let new_drink = if hit == want_hell {
+                            data.hellspirytus_idx as u8
+                        } else {
+                            data.water_idx as u8
+                        };
+                        st.glass_drinks[slot] = new_drink;
+                        st.glass_opened[slot] = true;
+                        st.glass_mult[slot] = 1;
+                        st.belief.set_override(slot, new_drink);
+                        out.push((prob, st));
+                    }
+                }
+                out
+            }
+            Action::UseCheck(slot) => {
+                let worlds = self.belief.consistent_worlds();
+                if worlds.is_empty() {
+                    return Vec::new();
+                }
+                let eff_rank = self.effective_rank(data, TRICK_CHECK) as usize;
+                let extra_p = (data.active_tricks[TRICK_CHECK].proc_percent[eff_rank].clamp(0, 100)
+                    as f32)
+                    * 0.01;
+                let mut unopened_others = [0usize; 2];
+                let mut unopened_len = 0usize;
+                for s2 in 0..3 {
+                    if s2 != slot && self.glass_intact[s2] && !self.glass_opened[s2] {
+                        unopened_others[unopened_len] = s2;
+                        unopened_len += 1;
+                    }
+                }
+
+                let mut dedup: Vec<(f32, ChallengeState)> = Vec::with_capacity(12);
+                let mut push_dedup = |w: f32, st: ChallengeState| {
+                    if let Some(pos) = dedup.iter().position(|(_, x)| {
+                        x.glass_opened == st.glass_opened && x.belief == st.belief
+                    }) {
+                        dedup[pos].0 += w;
+                    } else {
+                        dedup.push((w, st));
+                    }
+                };
+
+                for &(drinks, world_p) in worlds.as_slice() {
+                    let mut base = self.clone();
+                    base.consume_active_card(TRICK_CHECK);
+                    base.glass_drinks = drinks;
+                    base.glass_opened[slot] = true;
+                    base.belief.observe_original_slot(slot, drinks[slot]);
+
+                    if extra_p <= 0.0 || unopened_len == 0 {
+                        push_dedup(world_p, base);
+                    } else {
+                        if 1.0 - extra_p > 0.0 {
+                            push_dedup(world_p * (1.0 - extra_p), base.clone());
+                        }
+                        let each_w = world_p * extra_p / (unopened_len as f32);
+                        for &s2 in &unopened_others[..unopened_len] {
+                            let mut st2 = base.clone();
+                            st2.glass_opened[s2] = true;
+                            st2.belief.observe_original_slot(s2, drinks[s2]);
+                            push_dedup(each_w, st2);
+                        }
+                    }
+                }
+                dedup
+            }
+            Action::UseBreakthrough(slot) => {
+                let worlds = self.belief.consistent_worlds();
+                if worlds.is_empty() {
+                    return Vec::new();
+                }
+                let eff_rank = self.effective_rank(data, TRICK_BREAKTHROUGH) as usize;
+                let pct =
+                    data.active_tricks[TRICK_BREAKTHROUGH].proc_percent[eff_rank].clamp(0, 100);
+                let count = data.active_tricks[TRICK_BREAKTHROUGH].secondary_value[eff_rank];
+                let mut rem = [0usize; 3];
+                let mut rem_len = 0usize;
+                for (s, &intact) in self.glass_intact.iter().enumerate() {
+                    if s != slot && intact {
+                        rem[rem_len] = s;
+                        rem_len += 1;
+                    }
+                }
+                let mut out = Vec::with_capacity(worlds.len * rem_len.max(1) * 2);
+                let expand_branch =
+                    |drinks: [u8; 3], fam_picks: &[usize], grant_draw: bool| -> ChallengeState {
+                        let mut st = self.clone();
+                        st.consume_active_card(TRICK_BREAKTHROUGH);
+                        st.glass_intact[slot] = false;
+                        st.skip_player_pick = true;
+                        st.glass_drinks = drinks;
+                        st.rng = Rng::new(root_crn);
+                        if grant_draw {
+                            st.pending_draw_checks += count;
+                        }
+                        st.apply_cheer_outcomes(data, fam_picks, &[], false);
+                        st
+                    };
+                let push_outcome = |out: &mut Vec<(f32, ChallengeState)>,
+                                    base_prob: f32,
+                                    drinks: [u8; 3],
+                                    fam_picks: &[usize]| {
+                    if count <= 0 || pct <= 0 {
+                        out.push((base_prob, expand_branch(drinks, fam_picks, false)));
+                    } else if pct >= 100 {
+                        out.push((base_prob, expand_branch(drinks, fam_picks, true)));
+                    } else {
+                        let st_no = expand_branch(drinks, fam_picks, false);
+                        let continuing = st_no.round == self.round
+                            && st_no.total_busts == self.total_busts
+                            && !matches!(st_no.phase, Phase::SoulShop | Phase::Terminal { .. });
+                        if !continuing {
+                            // Win/bust wipes `pending_draw_checks`, so proc & non-proc merge.
+                            out.push((base_prob, st_no));
+                        } else {
+                            let p_draw = (pct as f32) * 0.01;
+                            out.push((base_prob * p_draw, expand_branch(drinks, fam_picks, true)));
+                            out.push((base_prob * (1.0 - p_draw), st_no));
+                        }
+                    }
+                };
+
+                for &(drinks, world_p) in worlds.as_slice() {
+                    if rem_len == 0 {
+                        push_outcome(&mut out, world_p, drinks, &[]);
+                    } else if rem_len == 2
+                        && drinks[rem[0]] == drinks[rem[1]]
+                        && self.glass_mult[rem[0]] == self.glass_mult[rem[1]]
+                    {
+                        push_outcome(&mut out, world_p, drinks, &[rem[0]]);
+                    } else {
+                        let fam_p = world_p / (rem_len as f32);
+                        for &f_pick in &rem[..rem_len] {
+                            push_outcome(&mut out, fam_p, drinks, &[f_pick]);
+                        }
+                    }
+                }
+                out
+            }
+            Action::UseResettingShot => {
+                let k = resetting_shot_k.max(1);
+                let w = 1.0 / (k as f32);
+                (0..k)
+                    .map(|idx| {
+                        let mut st = self.clone();
+                        st.rng = Rng::new(
+                            root_crn ^ ((idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                        );
+                        st.apply_action(data, action);
+                        (w, st)
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Re-deals the board of a `Phase::BoardReroll` state across all active `data.deck_patterns`,
+    /// using uniform weights under `FAM_SUDDEN_DEATH` and analytical pattern weights otherwise.
+    pub fn deal_stratified_next_boards(
+        &self,
+        data: &GameData,
+        root_crn: u64,
+        salt: u64,
+    ) -> Vec<(f32, ChallengeState)> {
+        if self.phase != Phase::BoardReroll {
+            return vec![(1.0, self.clone())];
+        }
+        let total_w: f32 = data
+            .deck_patterns
+            .iter()
+            .map(|p| p.weight.max(0) as f32)
+            .sum();
+        let active_count = data.deck_patterns.iter().filter(|p| p.weight > 0).count();
+        if total_w <= 0.0 || active_count == 0 {
+            return vec![(1.0, self.clone())];
+        }
+        let sudden_death = self.has_active_fam_rule(FAM_SUDDEN_DEATH);
+        let uniform_w = 1.0 / (active_count as f32);
+
+        let mut out = Vec::with_capacity(active_count);
+        for (pat_idx, pat) in data.deck_patterns.iter().enumerate() {
+            if pat.weight <= 0 {
+                continue;
+            }
+            let mut st = self.clone();
+            st.rng = Rng::new(
+                root_crn ^ salt ^ ((pat_idx as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
+            );
+            st.deal_board_for_pattern(data, pat_idx);
+            let w = if sudden_death {
+                uniform_w
+            } else {
+                (pat.weight as f32) / total_w
+            };
+            out.push((w, st));
+        }
+        out
+    }
+
+    /// Enumerates exact pattern-stratified `(probability, next_state)` branches for `BoardReroll`
+    /// using caller-provided Common Random Numbers (`root_crn` + `salt`).
+    pub fn belief_board_reroll_branches(
+        &self,
+        data: &GameData,
+        action_idx: usize,
+        root_crn: u64,
+        salt: u64,
+    ) -> Vec<(f32, ChallengeState)> {
+        let Some(action) = Action::from_index(action_idx) else {
+            return Vec::new();
+        };
+        if self.phase != Phase::BoardReroll {
+            return Vec::new();
+        }
+        match action {
+            Action::AcceptBoard => {
+                let mut st = self.clone();
+                st.apply_action(data, action);
+                vec![(1.0, st)]
+            }
+            Action::RerollBoard => {
+                let mut st = self.clone();
+                let cost = st.current_board_reroll_cost(data);
+                st.coins = (st.coins - cost).max(0);
+                if st.free_changes_left > 0 {
+                    st.free_changes_left -= 1;
+                } else {
+                    st.reroll_count += 1;
+                }
+                st.deal_stratified_next_boards(data, root_crn, salt)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Accepts `pending_fam_rules` (analytically over unique slots for `FAM_HANGOVER` and via
+    /// deduplicated `K = 3` CRN samples for `FAM_PROHIBITION`/`FAM_CHAOS_TRICK`), then expands
+    /// into pattern-stratified next-turn boards via [`Self::deal_stratified_next_boards`].
+    pub fn belief_fam_accept_branches(
+        &self,
+        data: &GameData,
+        root_crn: u64,
+        salt: u64,
+    ) -> Vec<(f32, ChallengeState)> {
+        if self.phase != Phase::FamRuleSuggest {
+            return Vec::new();
+        }
+        let pending = self.pending_fam_rules_slice();
+        let has_hangover = pending.contains(&(FAM_HANGOVER as u8)) && !self.hand.is_empty();
+        let has_active = self
+            .hand
+            .iter()
+            .any(|c| matches!(c.kind, CardKind::Active(_)));
+        let has_rng_hand = has_active
+            && (pending.contains(&(FAM_PROHIBITION as u8))
+                || pending.contains(&(FAM_CHAOS_TRICK as u8)));
+
+        let rule_outcomes: Vec<(f32, ChallengeState)> = if has_hangover && !has_rng_hand {
+            let n = self.hand.len();
+            let mut groups: Vec<(usize, usize)> = Vec::new();
+            for (idx, c) in self.hand.iter().enumerate() {
+                if let Some(pos) = groups.iter().position(|&(s0, _)| self.hand[s0] == *c) {
+                    groups[pos].1 += 1;
+                } else {
+                    groups.push((idx, 1));
+                }
+            }
+            let non_hangover: Vec<usize> = pending
+                .iter()
+                .map(|&r| r as usize)
+                .filter(|&r| r != FAM_HANGOVER)
+                .collect();
+            groups
+                .into_iter()
+                .map(|(slot_idx, cnt)| {
+                    let mut st = self.clone();
+                    st.rng = Rng::new(root_crn ^ salt);
+                    st.set_pending_fam_rules(&non_hangover);
+                    st.activate_pending_fam_rules(data);
+                    st.add_active_fam_rule(FAM_HANGOVER);
+                    st.hand[slot_idx] = HandCard {
+                        kind: CardKind::BadBuzz,
+                        remain_turns: 2,
+                        sealed: false,
+                    };
+                    st.pending_fam_base_cost = 0;
+                    st.fam_change_count = 0;
+                    st.setup_turn_board(data);
+                    ((cnt as f32) / (n as f32), st)
+                })
+                .collect()
+        } else if has_rng_hand {
+            const K: usize = 3;
+            type HandSig = (i32, u32, Vec<(usize, i8, bool)>);
+            let canonical_sig = |st: &ChallengeState| -> HandSig {
+                let mut cards: Vec<(usize, i8, bool)> = st
+                    .hand
+                    .iter()
+                    .map(|c| (c.kind.type_index(), c.remain_turns, c.sealed))
+                    .collect();
+                cards.sort_unstable();
+                (st.fam_alcohol, st.active_fam_rules, cards)
+            };
+            let mut dedup: Vec<(f32, HandSig, ChallengeState)> = Vec::with_capacity(K);
+            for k in 0..K {
+                let mut st = self.clone();
+                st.rng = Rng::new(
+                    root_crn ^ salt ^ ((k as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                );
+                st.apply_action(data, Action::AcceptFamRule);
+                let sig = canonical_sig(&st);
+                let w = 1.0 / (K as f32);
+                if let Some(pos) = dedup.iter().position(|(_, s, _)| *s == sig) {
+                    dedup[pos].0 += w;
+                } else {
+                    dedup.push((w, sig, st));
+                }
+            }
+            dedup.into_iter().map(|(w, _, st)| (w, st)).collect()
+        } else {
+            let mut st = self.clone();
+            st.rng = Rng::new(root_crn ^ salt);
+            st.apply_action(data, Action::AcceptFamRule);
+            vec![(1.0, st)]
+        };
+
+        let mut out = Vec::new();
+        for (w_rule, st_after) in rule_outcomes {
+            if st_after.phase == Phase::BoardReroll {
+                for (w_board, b_st) in st_after.deal_stratified_next_boards(
+                    data,
+                    root_crn,
+                    salt ^ 0x517c_c1b7_2722_0a95,
+                ) {
+                    out.push((w_rule * w_board, b_st));
+                }
+            } else {
+                out.push((w_rule, st_after));
+            }
+        }
+        out
+    }
+
+    /// Analytically enumerates the top `max_proposals` eligible single/combo Fam Rule proposals
+    /// for `ChangeFamRule` from `data.fam_tables`, renormalizing their weights to `1.0`.
+    pub fn belief_fam_change_branches(
+        &self,
+        data: &GameData,
+        root_crn: u64,
+        max_proposals: usize,
+    ) -> Vec<(f32, ChallengeState)> {
+        if self.phase != Phase::FamRuleSuggest {
+            return Vec::new();
+        }
+        let cost = self.current_fam_change_cost();
+        let fam_alc = self.fam_alcohol;
+        let fam_max = self.fam_alcohol_max;
+        let table = &data.fam_tables[self.effective_fam_table_level(data) - 1];
+        let p_combo = if table.combos.is_empty() {
+            0.0
+        } else {
+            table.combo_base_chance.clamp(0.0, 1.0)
+                * (fam_alc as f32 / fam_max.max(1) as f32).clamp(0.0, 1.0)
+        };
+
+        let mut singles: Vec<(usize, i32, f32)> = Vec::with_capacity(16);
+        let mut sum_singles = 0.0f32;
+        for s in &table.skills {
+            if self.fam_rule_eligible(data, s.skill_idx) {
+                let w = eval_fam_weight(fam_alc, fam_max, s.weight, s.scaling).max(0.0);
+                if w > 0.0 {
+                    singles.push((s.skill_idx, s.change_cost, w));
+                    sum_singles += w;
+                }
+            }
+        }
+
+        let mut combos: Vec<([usize; 2], i32, f32)> = Vec::new();
+        let mut sum_combos = 0.0f32;
+        if p_combo > 0.0 {
+            for (c_idx, c) in table.combos.iter().enumerate() {
+                let w = eval_fam_weight(fam_alc, fam_max, c.weight, c.scaling).max(0.0);
+                if w <= 0.0 {
+                    continue;
+                }
+                if c.random_pair {
+                    if singles.len() >= 2 {
+                        let mut prng =
+                            Rng::new(root_crn ^ ((c_idx as u64 + 1).wrapping_mul(0x7777_1234)));
+                        let i1 = prng.weighted_index(singles.len(), |i| singles[i].2);
+                        let (s1_idx, s1_cost, _) = singles[i1];
+                        let rem: Vec<(usize, i32, f32)> = singles
+                            .iter()
+                            .copied()
+                            .filter(|&(idx, _, _)| idx != s1_idx)
+                            .collect();
+                        if !rem.is_empty() {
+                            let i2 = prng.weighted_index(rem.len(), |i| rem[i].2);
+                            let (s2_idx, s2_cost, _) = rem[i2];
+                            let cc = ((s1_cost + s2_cost) * table.random_pair_cost_pct) / 100;
+                            combos.push(([s1_idx, s2_idx], cc, w));
+                            sum_combos += w;
+                        }
+                    }
+                } else if let (Some(a), Some(b)) = (c.skill_a, c.skill_b)
+                    && self.fam_rule_eligible(data, a)
+                    && self.fam_rule_eligible(data, b)
+                {
+                    combos.push(([a, b], c.change_cost, w));
+                    sum_combos += w;
+                }
+            }
+        }
+
+        let eff_p_combo = if sum_combos > 0.0 { p_combo } else { 0.0 };
+        let mut proposals: Vec<(f32, [usize; 2], usize, i32)> =
+            Vec::with_capacity(singles.len() + combos.len());
+        if sum_singles > 0.0 && eff_p_combo < 1.0 {
+            let p_single_pool = 1.0 - eff_p_combo;
+            for (skill_idx, change_cost, w) in singles {
+                proposals.push((
+                    p_single_pool * (w / sum_singles),
+                    [skill_idx, 0],
+                    1,
+                    change_cost,
+                ));
+            }
+        }
+        if sum_combos > 0.0 && eff_p_combo > 0.0 {
+            for (pair, change_cost, w) in combos {
+                proposals.push((eff_p_combo * (w / sum_combos), pair, 2, change_cost));
+            }
+        }
+
+        if proposals.is_empty() {
+            let mut st = self.clone();
+            st.rng = Rng::new(root_crn);
+            st.apply_action(data, Action::ChangeFamRule);
+            return vec![(1.0, st)];
+        }
+
+        proposals.sort_by(|a, b| b.0.total_cmp(&a.0));
+        proposals.truncate(max_proposals.max(1));
+        let keep_sum: f32 = proposals.iter().map(|p| p.0).sum::<f32>().max(1.0e-8);
+
+        proposals
+            .into_iter()
+            .map(|(p, rules, r_len, base_cost)| {
+                let mut st = self.clone();
+                st.coins = (st.coins - cost).max(0);
+                st.fam_change_count += 1;
+                st.set_pending_fam_rules(&rules[..r_len]);
+                st.pending_fam_base_cost = base_cost;
+                (p / keep_sum, st)
+            })
+            .collect()
+    }
+
+    /// Enumerates exact belief-consistent chance outcomes `(probability, next_state)` for
+    /// `SelectGlass` Expectimax search using caller-provided Common Random Numbers (`root_crn`).
+    pub fn belief_select_glass_branches(
+        &self,
+        data: &GameData,
+        action_idx: usize,
+        root_crn: u64,
+    ) -> Vec<(f32, ChallengeState)> {
+        let Some(Action::SelectGlass(slot)) = Action::from_index(action_idx) else {
+            return Vec::new();
+        };
+        if self.phase != Phase::SelectGlass {
+            return Vec::new();
+        }
+        if self.double_fist_remaining == 2 {
+            let mut st = self.clone();
+            st.double_fist_remaining = 1;
+            st.first_player_pick = Some(slot);
+            return vec![(1.0, st)];
+        }
+        let worlds = self.belief.consistent_worlds();
+        if worlds.is_empty() {
+            return Vec::new();
+        }
+
+        let mut picks = [0usize; 2];
+        let mut picks_len = 0usize;
+        if let Some(first) = self.first_player_pick {
+            picks[picks_len] = first;
+            picks_len += 1;
+        }
+        picks[picks_len] = slot;
+        picks_len += 1;
+        let picks_slice = &picks[..picks_len];
+
+        let mut rem = [0usize; 3];
+        let mut rem_len = 0usize;
+        for (s, &intact) in self.glass_intact.iter().enumerate() {
+            if intact && !picks_slice.contains(&s) {
+                rem[rem_len] = s;
+                rem_len += 1;
+            }
+        }
+
+        let p_halve = (self.double_fist_proc_pct.min(100) as f32) * 0.01;
+        let p_bell_two = if self.bell_of_confusion_active && rem_len >= 2 {
+            (self.bell_proc_pct.min(100) as f32) * 0.01
+        } else {
+            0.0
+        };
+        let p_bell_one = 1.0 - p_bell_two;
+
+        let mut out = Vec::with_capacity(worlds.len * rem_len.max(1) * 2);
+        let expand_cheer = |drinks: [u8; 3], fam_picks: &[usize], halve: bool| -> ChallengeState {
+            let mut st = self.clone();
+            st.glass_drinks = drinks;
+            st.first_player_pick = None;
+            st.rng = Rng::new(root_crn);
+            st.apply_cheer_outcomes(data, fam_picks, picks_slice, halve);
+            st
+        };
+        let mut push_fam_branches = |drinks: [u8; 3], fam_picks: &[usize], base_prob: f32| {
+            for (halve, ph) in [(true, p_halve), (false, 1.0 - p_halve)] {
+                if ph > 0.0 {
+                    out.push((base_prob * ph, expand_cheer(drinks, fam_picks, halve)));
+                }
+            }
+        };
+
+        for &(drinks, world_p) in worlds.as_slice() {
+            if p_bell_two > 0.0 {
+                push_fam_branches(drinks, &rem[..rem_len], world_p * p_bell_two);
+            }
+            if p_bell_one > 0.0 {
+                let w_one = world_p * p_bell_one;
+                if rem_len == 0 {
+                    push_fam_branches(drinks, &[], w_one);
+                } else if rem_len == 2
+                    && drinks[rem[0]] == drinks[rem[1]]
+                    && self.glass_mult[rem[0]] == self.glass_mult[rem[1]]
+                {
+                    push_fam_branches(drinks, &[rem[0]], w_one);
+                } else {
+                    let fam_p = w_one / (rem_len as f32);
+                    for &f_pick in &rem[..rem_len] {
+                        push_fam_branches(drinks, &[f_pick], fam_p);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn eval_fam_weight(fam_alc: i32, fam_max: i32, base_w: f32, scaling: WeightScaling) -> f32 {
+    match scaling {
+        WeightScaling::None => base_w,
+        WeightScaling::FamAlcoholRatio => {
+            base_w * (fam_alc as f32 / fam_max.max(1) as f32).clamp(0.0, 1.0)
+        }
+        WeightScaling::FamAlcoholHalfDouble => {
+            if 2 * fam_alc >= fam_max {
+                base_w * 2.0
+            } else {
+                base_w
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::obs::OBS_DIM;
+
+    #[test]
+    fn data_loads_and_excludes_round_skip() {
+        let data = GameData::load_default().expect("load data");
+        assert_eq!(data.challenge.rounds.len(), 99);
+        assert_eq!(data.drinks.len(), 12);
+        assert_eq!(data.souls.len(), 54);
+        assert_eq!(NUM_ACTIONS, 48);
+        for i in 0..NUM_ACTIONS {
+            let a = Action::from_index(i).unwrap();
+            assert_eq!(a.to_index(), i);
+        }
+    }
+
+    #[test]
+    fn level4_milestone_rounds_match_exact_schedule() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 1);
+        let mut milestones = Vec::new();
+        for r in 1..=99 {
+            st.round = r;
+            if st.is_level4_milestone(&data) {
+                milestones.push(r);
+                assert_eq!(st.effective_fam_table_level(&data), 4);
+            }
+        }
+        assert_eq!(milestones, vec![9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99]);
+    }
+
+    #[test]
+    fn belief_tracks_check_and_heaven_or_hell_accurately() {
+        // Two Hellmouth(0) and one Hellquila(1) -> slot 0..2 unknown initially
+        let mut b = BoardBelief::from_dealt([0, 0, 1]);
+        assert!(!b.is_slot_certain(0));
+        let dist0 = b.slot_drink_distribution(0);
+        assert!((dist0[0] - (2.0 / 3.0)).abs() < 1e-5);
+        assert!((dist0[1] - (1.0 / 3.0)).abs() < 1e-5);
+
+        // Reveal slot 0 is Hellmouth(0): remaining worlds keep Hellquila at slot 1 or 2
+        b.observe_original_slot(0, 0);
+        assert!(b.is_slot_certain(0));
+        let dist1 = b.slot_drink_distribution(1);
+        assert!((dist1[1] - 0.5).abs() < 1e-5);
+
+        // Overwrite slot 1 with Water(2) via Heaven or Hell: slot 1 becomes certain Water,
+        // without artificially constraining slot 2's identity from the original multiset!
+        b.set_override(1, 2);
+        assert!(b.is_slot_certain(1));
+        assert!((b.slot_drink_distribution(1)[2] - 1.0).abs() < 1e-5);
+        assert!((b.slot_drink_distribution(2)[1] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn heaven_or_hell_hit_rates_match_spec() {
+        let data = GameData::load_default().unwrap();
+        let hell_idx = data.hellspirytus_idx as u8;
+        let expected = [0.50f32, 0.70, 1.00, 1.00];
+        for rank in 0..4u8 {
+            let mut hits = 0usize;
+            let trials = 2000usize;
+            for seed in 0..trials {
+                let mut st = ChallengeState::new(&data, 100 + seed as u64);
+                st.phase = Phase::TrickPhase;
+                st.skill_ranks[TRICK_HEAVEN_OR_HELL] = rank;
+                st.player_alcohol = 40;
+                st.hand = HandBuf::from_slice(&[HandCard {
+                    kind: CardKind::Active(TRICK_HEAVEN_OR_HELL as u8),
+                    remain_turns: -1,
+                    sealed: false,
+                }]);
+                st.apply_action(
+                    &data,
+                    Action::UseHeavenOrHell {
+                        slot: 0,
+                        want_hell: true,
+                    },
+                );
+                if st.glass_drinks[0] == hell_idx {
+                    hits += 1;
+                }
+            }
+            let rate = hits as f32 / trials as f32;
+            assert!(
+                (rate - expected[rank as usize]).abs() < 0.04,
+                "rank {rank}: expected {}, got {rate}",
+                expected[rank as usize]
+            );
+        }
+    }
+
+    #[test]
+    fn cool_off_third_use_triggers_self_destruct() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 42);
+        st.phase = Phase::TrickPhase;
+        st.lp = 0;
+        st.player_alcohol = 10;
+        st.hand = HandBuf::from_slice(
+            &[HandCard {
+                kind: CardKind::Active(TRICK_COOL_OFF as u8),
+                remain_turns: -1,
+                sealed: false,
+            }; 3],
+        );
+        st.apply_action(&data, Action::UseCoolOff);
+        assert!(!st.is_terminal());
+        st.player_alcohol = 10;
+        st.apply_action(&data, Action::UseCoolOff);
+        assert!(!st.is_terminal());
+        st.player_alcohol = 10;
+        st.apply_action(&data, Action::UseCoolOff);
+        assert_eq!(st.phase, Phase::Terminal { cleared: false });
+    }
+
+    #[test]
+    fn lose_retry_halves_fam_alcohol_to_ten_percent_and_offers_cursed_soul() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 7);
+        st.round = 10;
+        st.lp = 2;
+        st.fam_alcohol = 23;
+        st.handle_player_bust(&data);
+        assert_eq!(st.round, 10);
+        assert_eq!(st.lp, 1);
+        assert_eq!(st.fam_alcohol, 2); // trunc(23 * 0.1) == 2
+        assert_eq!(st.phase, Phase::SoulShop);
+        assert!(st.shop_is_lose);
+        let offer0 = st.shop_offers[0].expect("should offer Cursed Soul I");
+        assert!(data.souls[offer0].soul_id.contains("ICE01"));
+    }
+
+    #[test]
+    fn random_full_rollouts_never_panic_or_have_empty_masks() {
+        let data = GameData::load_default().unwrap();
+        let mut mask = [false; NUM_ACTIONS];
+        let mut obs = [0.0f32; OBS_DIM];
+        let mut rng = Rng::new(999);
+        for ep in 0..50u64 {
+            let mut st = ChallengeState::new(&data, ep + 1);
+            let mut steps = 0usize;
+            while !st.is_terminal() && steps < 10_000 {
+                st.write_obs(&data, &mut obs);
+                assert!(obs.iter().all(|v| v.is_finite()));
+                st.legal_action_mask(&data, &mut mask);
+                let legal: Vec<usize> = mask
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &ok)| ok.then_some(i))
+                    .collect();
+                assert!(!legal.is_empty(), "empty legal mask in {:?}", st.phase);
+                let pick = legal[rng.gen_range(legal.len())];
+                st.step(&data, pick);
+                steps += 1;
+            }
+            assert!(st.is_terminal());
+        }
+    }
+
+    #[test]
+    fn belief_chance_branches_probs_sum_to_one() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 123);
+        st.phase = Phase::SelectGlass;
+        let crn = st.root_crn_seed();
+        let br_glass =
+            st.belief_select_glass_branches(&data, Action::SelectGlass(1).to_index(), crn);
+        let sum_g: f32 = br_glass.iter().map(|b| b.0).sum();
+        assert!((sum_g - 1.0).abs() < 1e-4, "sum_g={sum_g}");
+
+        st.double_fist_remaining = 2;
+        let br_df = st.belief_select_glass_branches(&data, Action::SelectGlass(0).to_index(), crn);
+        assert_eq!(br_df.len(), 1);
+        assert_eq!(br_df[0].1.double_fist_remaining, 1);
+        let br_df2 =
+            br_df[0]
+                .1
+                .belief_select_glass_branches(&data, Action::SelectGlass(2).to_index(), crn);
+        let sum_df: f32 = br_df2.iter().map(|b| b.0).sum();
+        assert!((sum_df - 1.0).abs() < 1e-4, "sum_df={sum_df}");
+
+        // Verify belief_trick_branches, belief_board_reroll_branches, and analytical Fam rule branches.
+        let mut st_t = ChallengeState::new(&data, 456);
+        st_t.phase = Phase::TrickPhase;
+        st_t.player_alcohol = 40;
+        st_t.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_HEAVEN_OR_HELL as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BELL_OF_CONFUSION as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BREAKTHROUGH as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_RESETTING_SHOT as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+        st_t.skill_ranks = [2, 2, 2, 2, 2, 2, 2, 1, 2, 2]; // partial proc probs < 1.0
+        let crn_t = st_t.root_crn_seed();
+        for act in [
+            Action::UseCheck(0).to_index(),
+            Action::UseHeavenOrHell {
+                slot: 0,
+                want_hell: true,
+            }
+            .to_index(),
+            Action::UseDoubleFist.to_index(),
+            Action::UseBellOfConfusion.to_index(),
+            Action::UseBreakthrough(0).to_index(),
+            Action::UseResettingShot.to_index(),
+        ] {
+            let br = st_t.belief_trick_branches(&data, act, crn_t, 4);
+            assert!(!br.is_empty(), "empty trick branches for act={act}");
+            let sum: f32 = br.iter().map(|b| b.0).sum();
+            assert!((sum - 1.0).abs() < 1e-4, "act={act} sum={sum}");
+        }
+
+        let mut st_r = ChallengeState::new(&data, 789);
+        st_r.phase = Phase::BoardReroll;
+        let br_rr = st_r.belief_board_reroll_branches(
+            &data,
+            Action::RerollBoard.to_index(),
+            st_r.root_crn_seed(),
+            0x1111,
+        );
+        assert_eq!(br_rr.len(), data.deck_patterns.len());
+        assert!((br_rr.iter().map(|b| b.0).sum::<f32>() - 1.0).abs() < 1e-4);
+
+        let mut st_f = ChallengeState::new(&data, 321);
+        st_f.phase = Phase::FamRuleSuggest;
+        st_f.set_pending_fam_rules(&[FAM_DOUBLE]);
+        st_f.pending_fam_base_cost = 100;
+        let crn_f = st_f.root_crn_seed();
+        let br_fa = st_f.belief_fam_accept_branches(&data, crn_f, 0x3333);
+        let br_fc = st_f.belief_fam_change_branches(&data, crn_f, 6);
+        assert_eq!(br_fa.len(), data.deck_patterns.len());
+        assert!((br_fa.iter().map(|b| b.0).sum::<f32>() - 1.0).abs() < 1e-4);
+        assert!((br_fc.iter().map(|b| b.0).sum::<f32>() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn breakthrough_exact_draw_branch_and_sudden_death_uniform_weights() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 999);
+        st.round = 30;
+        st.phase = Phase::TrickPhase;
+        st.player_alcohol = 0;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 100;
+        let mouth = 0u8;
+        st.glass_drinks = [mouth, mouth, mouth];
+        st.glass_opened = [true; 3];
+        st.belief = BoardBelief::from_dealt([mouth, mouth, mouth]);
+        st.belief.observe_original_slot(0, mouth);
+        st.belief.observe_original_slot(1, mouth);
+        st.belief.observe_original_slot(2, mouth);
+        st.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(TRICK_BREAKTHROUGH as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+        st.skill_ranks[TRICK_BREAKTHROUGH] = 0; // partial draw chance (0 < pct < 100)
+        let eff = st.effective_rank(&data, TRICK_BREAKTHROUGH) as usize;
+        let pct = data.active_tricks[TRICK_BREAKTHROUGH].proc_percent[eff];
+        let count = data.active_tricks[TRICK_BREAKTHROUGH].secondary_value[eff];
+        if count > 0 && pct > 0 && pct < 100 {
+            let br = st.belief_trick_branches(&data, Action::UseBreakthrough(0).to_index(), 77, 1);
+            assert_eq!(br.len(), 2, "expected exact proc and non-proc branches");
+            let p_expected = (pct as f32) * 0.01;
+            assert!((br[0].0 - p_expected).abs() < 1e-5);
+            assert!((br[1].0 - (1.0 - p_expected)).abs() < 1e-5);
+            assert_ne!(br[0].1.hand.len(), br[1].1.hand.len());
+        }
+
+        // Sudden Death uses exact uniform weights across active deck patterns, while root_crn_seed
+        // is invariant to coins and varies across sequential rerolls.
+        st.phase = Phase::BoardReroll;
+        st.add_active_fam_rule(FAM_SUDDEN_DEATH);
+        let crn1 = st.root_crn_seed();
+        st.coins += 500;
+        assert_eq!(crn1, st.root_crn_seed());
+        st.reroll_count += 3;
+        assert_ne!(crn1, st.root_crn_seed());
+        let sd_br = st.deal_stratified_next_boards(&data, crn1, 0x1111);
+        assert_eq!(sd_br.len(), 4);
+        for (w, _) in &sd_br {
+            assert!((*w - 0.25).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn obs_detects_femmes_blessing_and_double_fist_bust() {
+        let data = GameData::load_default().unwrap();
+        let mouth = 0u8; // Alc +1
+        let quila = 1u8; // Alc +5
+        let mut obs = [0.0f32; OBS_DIM];
+
+        // Femme's Blessing (-10 max unless strictly stronger than other slot):
+        // pl=50/59; slot 0 is known +1, slot 1 is known +5 -> slot 0 busts (51 >= 49).
+        let mut st = ChallengeState::new(&data, 1);
+        st.phase = Phase::SelectGlass;
+        st.player_alcohol = 50;
+        st.player_alcohol_max = 59;
+        st.add_active_fam_rule(FAM_FEMMES_BLESSING);
+        st.glass_drinks = [mouth, quila, mouth];
+        st.glass_opened = [true, true, true];
+        st.belief = BoardBelief::from_dealt([mouth, quila, mouth]);
+        st.belief.observe_original_slot(0, mouth);
+        st.belief.observe_original_slot(1, quila);
+        st.write_obs(&data, &mut obs);
+        let p_bust_slot0 = obs[crate::obs::GLOBAL_DIM + crate::obs::SLOT_P_BUST_OFFSET];
+        assert!(
+            (p_bust_slot0 - 1.0).abs() < 1e-4,
+            "p_bust_slot0={p_bust_slot0}"
+        );
+
+        // Double-Fist 2nd pick: first pick was known +5, slot 1 is +5, pl=60/69 -> 70 >= 69 bust.
+        let mut st2 = ChallengeState::new(&data, 2);
+        st2.phase = Phase::SelectGlass;
+        st2.player_alcohol = 60;
+        st2.player_alcohol_max = 69;
+        st2.double_fist_remaining = 1;
+        st2.first_player_pick = Some(0);
+        st2.double_fist_proc_pct = 0;
+        st2.glass_drinks = [quila, quila, mouth];
+        st2.glass_opened = [true, true, true];
+        st2.belief = BoardBelief::from_dealt([quila, quila, mouth]);
+        st2.belief.observe_original_slot(0, quila);
+        st2.belief.observe_original_slot(1, quila);
+        st2.write_obs(&data, &mut obs);
+        let p_bust_slot1 =
+            obs[crate::obs::GLOBAL_DIM + crate::obs::SLOT_DIM + crate::obs::SLOT_P_BUST_OFFSET];
+        assert!(
+            (p_bust_slot1 - 1.0).abs() < 1e-4,
+            "p_bust_slot1={p_bust_slot1}"
+        );
+    }
+
+    #[test]
+    fn challenge_starts_at_level1_and_levels_up_from_battle_xp() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 1);
+
+        // 1. Challenge runs start at Player Level 1 (AlcMax=15, HandLimit=2, LP=0, no initial tricks).
+        assert_eq!(st.player_level, 1);
+        assert_eq!(st.base_player_alcohol_max, 15);
+        assert_eq!(st.player_alcohol_max, 15);
+        assert_eq!(st.hand_limit, 2);
+        assert_eq!(st.max_lp, 0);
+        assert_eq!(st.lp, 0);
+        assert_eq!(st.total_battle_xp, 0);
+        assert_eq!(st.run_alcohol_consumed, 0);
+        assert_eq!(st.total_busts, 0);
+        assert!(st.hand.is_empty());
+
+        // 2. Hard XP table check: Normal Lv.2 threshold is 30, Hard threshold is 33.
+        let quila = 1u8; // Alc +5
+        let mouth = 0u8; // Alc +1
+        let hell = data.hellspirytus_idx as u8; // Alc +9
+        let water = data.water_idx as u8; // Alc -3
+
+        // Positive player drink (+5, +9) increments run_alcohol_consumed; Water (-3) and Pukey Kiss do not.
+        st.glass_drinks = [quila, hell, mouth];
+        st.player_alcohol_max = 99;
+        st.fam_alcohol_max = 999;
+        st.apply_cheer_outcomes(&data, &[2], &[0], false);
+        assert_eq!(st.run_alcohol_consumed, 5);
+        st.glass_drinks = [quila, hell, mouth];
+        st.apply_cheer_outcomes(&data, &[2], &[1], false);
+        assert_eq!(st.run_alcohol_consumed, 14);
+        st.glass_drinks = [water, mouth, hell];
+        st.apply_cheer_outcomes(&data, &[1], &[0], false);
+        assert_eq!(st.run_alcohol_consumed, 14);
+        st.pukey_kiss_active = true;
+        st.glass_drinks = [hell, mouth, water];
+        st.apply_cheer_outcomes(&data, &[1], &[0], false);
+        st.pukey_kiss_active = false;
+        assert_eq!(st.run_alcohol_consumed, 14);
+
+        // 30 XP stays Lv.1 (Hard Lv.2 = 33); +3 -> 33 reaches Lv.2 (AlcMax=16, HandLimit=3, LP=0).
+        st.run_alcohol_consumed += 16;
+        st.fam_alcohol = 999;
+        st.handle_fam_bust(&data);
+        assert_eq!(st.total_battle_xp, 30);
+        assert_eq!(st.run_alcohol_consumed, 0);
+        assert_eq!(st.player_level, 1);
+
+        st.run_alcohol_consumed = 3;
+        st.fam_alcohol = 999;
+        st.handle_fam_bust(&data);
+        assert_eq!(st.total_battle_xp, 33);
+        assert_eq!(st.player_level, 2);
+        assert_eq!(st.base_player_alcohol_max, 16);
+        assert_eq!(st.hand_limit, 3);
+        assert_eq!(st.max_lp, 0);
+        assert_eq!(st.lp, 0);
+
+        // 3. Crossing CumHard=71 reaches Lv.3 (AlcMax=17, max_lp=1, lp=1).
+        st.run_alcohol_consumed = 38;
+        st.fam_alcohol = 999;
+        st.handle_fam_bust(&data);
+        assert_eq!(st.total_battle_xp, 71);
+        assert_eq!(st.player_level, 3);
+        assert_eq!(st.base_player_alcohol_max, 17);
+        assert_eq!(st.max_lp, 1);
+        assert_eq!(st.lp, 1);
+
+        // 4. Passive AlcoholMax Unique Soul (+5) persists across subsequent level-ups.
+        let virtue_idx = data
+            .souls
+            .iter()
+            .position(|s| s.passive_alcohol_max_bonus == 5 && s.category == SoulCategory::Unique)
+            .expect("virtue +5 soul");
+        st.apply_bought_soul(&data, virtue_idx);
+        assert_eq!(st.passive_alcohol_max_bonus, 5);
+        assert_eq!(st.base_player_alcohol_max, 22);
+
+        // 5. Busting once at Lv.3 drops LP 1 -> 0, increments total_busts, and retains run_alcohol_consumed;
+        // subsequent level-up to Lv.6 (max_lp 1 -> 2, AlcMax row 20 + 5 = 25, HandLimit=4) adds +1 LP -> lp == 1.
+        st.run_alcohol_consumed = 7;
+        st.handle_player_bust(&data);
+        assert_eq!(st.total_busts, 1);
+        assert_eq!(st.lp, 0);
+        assert_eq!(st.run_alcohol_consumed, 7);
+        st.run_alcohol_consumed = 222 - st.total_battle_xp;
+        st.fam_alcohol = 999;
+        st.handle_fam_bust(&data);
+        assert_eq!(st.player_level, 6);
+        assert_eq!(st.base_player_alcohol_max, 25);
+        assert_eq!(st.hand_limit, 4);
+        assert_eq!(st.max_lp, 2);
+        assert_eq!(st.lp, 1);
+        assert_eq!(st.total_busts, 1);
+
+        // 6. Reaching CumHard=1934 attains Lv.20 (AlcMax=34 + 5 = 39, HandLimit=7, max_lp=3).
+        st.run_alcohol_consumed = 1934 - st.total_battle_xp;
+        st.fam_alcohol = 999;
+        st.handle_fam_bust(&data);
+        assert_eq!(st.player_level, 20);
+        assert_eq!(st.base_player_alcohol_max, 39);
+        assert_eq!(st.hand_limit, 7);
+        assert_eq!(st.max_lp, 3);
+        assert_eq!(st.lp, 2);
+    }
+
+    #[test]
+    fn handbuf_overflow_remove_and_retain_preserve_order() {
+        let mut buf = HandBuf::new();
+        for i in 0..20u8 {
+            buf.push(HandCard {
+                kind: CardKind::Active(i % 10),
+                remain_turns: i as i8,
+                sealed: i % 2 == 0,
+            });
+        }
+        assert_eq!(buf.len(), 20);
+        assert_eq!(buf.inline_len as usize, HAND_INLINE_CAP);
+        assert_eq!(buf.overflow.len(), 4);
+
+        let removed = buf.remove(2);
+        assert_eq!(removed.remain_turns, 2);
+        assert_eq!(buf.len(), 19);
+        assert_eq!(buf.inline_len as usize, HAND_INLINE_CAP);
+        assert_eq!(buf[15].remain_turns, 16);
+        assert_eq!(buf[18].remain_turns, 19);
+
+        buf.retain_mut(|c| c.remain_turns >= 10);
+        assert_eq!(buf.len(), 10);
+        assert!(buf.overflow.is_empty());
+        assert_eq!(buf[0].remain_turns, 10);
+        assert_eq!(buf[9].remain_turns, 19);
+
+        buf.clear();
+        assert!(buf.is_empty());
+        assert_eq!(buf.overflow.capacity(), 0);
+    }
+
+    #[test]
+    fn consistent_worlds_deduplicates_duplicate_drinks_with_exact_weights() {
+        let b_two_same = BoardBelief::from_dealt([0, 0, 1]);
+        let w1 = b_two_same.consistent_worlds();
+        assert_eq!(w1.len, 3);
+        let sum1: f32 = w1.as_slice().iter().map(|w| w.1).sum();
+        assert!((sum1 - 1.0).abs() < 1e-5);
+        for &(_, p) in w1.as_slice() {
+            assert!((p - (1.0 / 3.0)).abs() < 1e-5);
+        }
+
+        let b_all_same = BoardBelief::from_dealt([0, 0, 0]);
+        let w2 = b_all_same.consistent_worlds();
+        assert_eq!(w2.len, 1);
+        assert_eq!(w2.as_slice()[0].0, [0, 0, 0]);
+        assert!((w2.as_slice()[0].1 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn heaven_or_hell_rank0_masks_duplicate_want_hell_and_rank1_enables_both() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 5);
+        st.phase = Phase::TrickPhase;
+        st.player_alcohol = 20;
+        st.player_alcohol_max = 50;
+        st.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(TRICK_HEAVEN_OR_HELL as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+        st.glass_intact = [true, true, true];
+        let mut mask = [false; NUM_ACTIONS];
+
+        st.skill_ranks[TRICK_HEAVEN_OR_HELL] = 0;
+        st.legal_action_mask(&data, &mut mask);
+        for s in 0..3 {
+            assert!(
+                mask[Action::UseHeavenOrHell {
+                    slot: s,
+                    want_hell: false
+                }
+                .to_index()]
+            );
+            assert!(
+                !mask[Action::UseHeavenOrHell {
+                    slot: s,
+                    want_hell: true
+                }
+                .to_index()]
+            );
+        }
+
+        st.skill_ranks[TRICK_HEAVEN_OR_HELL] = 1;
+        st.legal_action_mask(&data, &mut mask);
+        for s in 0..3 {
+            assert!(
+                mask[Action::UseHeavenOrHell {
+                    slot: s,
+                    want_hell: false
+                }
+                .to_index()]
+            );
+            assert!(
+                mask[Action::UseHeavenOrHell {
+                    slot: s,
+                    want_hell: true
+                }
+                .to_index()]
+            );
+        }
+    }
+
+    #[test]
+    fn obs_world_previews_match_double_fist_femme_pukey_and_cheer_order() {
+        use crate::obs::{GLOBAL_DIM, SLOT_DIM, SLOT_P_BUST_OFFSET};
+        let data = GameData::load_default().unwrap();
+        let mouth = 0u8; // +1
+        let quila = 1u8; // +5
+        let hell = data.hellspirytus_idx as u8; // +9
+        let water = data.water_idx as u8; // -3
+        assert_eq!(data.drink(mouth as usize).alcohol, 1);
+        assert_eq!(data.drink(quila as usize).alcohol, 5);
+        let mut obs = [0.0f32; OBS_DIM];
+
+        // 1a. Double-Fist 2nd pick on unopened [+1, +5, +5], pl=7/17, first_pick=Some(0):
+        // picking slot 1 or 2 gives 1/3 (+5,+5 -> bust) and 2/3 (+1,+5 -> safe).
+        let mut st = ChallengeState::new(&data, 10);
+        st.phase = Phase::SelectGlass;
+        st.player_alcohol = 7;
+        st.player_alcohol_max = 17;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 20;
+        st.double_fist_remaining = 1;
+        st.first_player_pick = Some(0);
+        st.double_fist_proc_pct = 0;
+        st.glass_drinks = [quila, quila, mouth];
+        st.glass_opened = [false, false, false];
+        st.belief = BoardBelief::from_dealt([mouth, quila, quila]);
+        st.write_obs(&data, &mut obs);
+        assert!((obs[GLOBAL_DIM + SLOT_P_BUST_OFFSET]).abs() < 1e-5);
+        assert!((obs[GLOBAL_DIM + SLOT_DIM + SLOT_P_BUST_OFFSET] - 1.0 / 3.0).abs() < 1e-4);
+        assert!((obs[GLOBAL_DIM + 2 * SLOT_DIM + SLOT_P_BUST_OFFSET] - 1.0 / 3.0).abs() < 1e-4);
+
+        // 1b. Double-Fist 2nd pick deterministic pair [Water(-3), +1(open), +9]:
+        // slot 0 opened (+1); picking slot 2 after first_pick=1 guarantees -3 + 9 = +6.
+        let mut st_det = ChallengeState::new(&data, 11);
+        st_det.phase = Phase::SelectGlass;
+        st_det.fam_alcohol = 0;
+        st_det.fam_alcohol_max = 20;
+        st_det.double_fist_remaining = 1;
+        st_det.first_player_pick = Some(1);
+        st_det.double_fist_proc_pct = 0;
+        st_det.glass_drinks = [mouth, water, hell];
+        st_det.glass_opened = [true, false, false];
+        st_det.belief = BoardBelief::from_dealt([water, mouth, hell]);
+        st_det.belief.observe_original_slot(0, mouth);
+
+        st_det.player_alcohol = 11;
+        st_det.player_alcohol_max = 17;
+        st_det.write_obs(&data, &mut obs);
+        assert!((obs[GLOBAL_DIM + 2 * SLOT_DIM + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-4);
+
+        st_det.player_alcohol = 10;
+        st_det.write_obs(&data, &mut obs);
+        assert!(obs[GLOBAL_DIM + 2 * SLOT_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5);
+
+        // 2. Femme's Blessing on unopened [+1, +1, +5], pl=10/22 (eff_max=12): true p_bust == 0.0.
+        let mut st_fem = ChallengeState::new(&data, 12);
+        st_fem.phase = Phase::SelectGlass;
+        st_fem.player_alcohol = 10;
+        st_fem.player_alcohol_max = 22;
+        st_fem.fam_alcohol = 0;
+        st_fem.fam_alcohol_max = 20;
+        st_fem.add_active_fam_rule(FAM_FEMMES_BLESSING);
+        st_fem.glass_drinks = [mouth, mouth, quila];
+        st_fem.glass_opened = [false, false, false];
+        st_fem.belief = BoardBelief::from_dealt([mouth, mouth, quila]);
+        st_fem.write_obs(&data, &mut obs);
+        for s in 0..3 {
+            assert!(
+                obs[GLOBAL_DIM + s * SLOT_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5,
+                "slot {s} false femme bust"
+            );
+        }
+
+        // 3. Pukey Kiss on opened [+9, +1, +1]: slot 0 redirects +9 to Fam -> 0 bust, 1.0 kill.
+        let mut st_pk = ChallengeState::new(&data, 13);
+        st_pk.phase = Phase::SelectGlass;
+        st_pk.player_alcohol = 14;
+        st_pk.player_alcohol_max = 15;
+        st_pk.fam_alcohol = 1;
+        st_pk.fam_alcohol_max = 6;
+        st_pk.pukey_kiss_active = true;
+        st_pk.glass_drinks = [hell, mouth, mouth];
+        st_pk.glass_opened = [true, true, true];
+        st_pk.belief = BoardBelief::from_dealt([mouth, mouth, hell]);
+        st_pk.belief.observe_original_slot(0, hell);
+        st_pk.write_obs(&data, &mut obs);
+        assert!(obs[GLOBAL_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5);
+        assert!((obs[GLOBAL_DIM + 21] - 1.0).abs() < 1e-4);
+
+        // 4a. Fam-drinks-first alone: pl=13/15, fam=5/6, known [+1, +5, +5] -> picking slot 0 kills Fam only!
+        let mut st_ff = ChallengeState::new(&data, 14);
+        st_ff.phase = Phase::SelectGlass;
+        st_ff.player_alcohol = 13;
+        st_ff.player_alcohol_max = 15;
+        st_ff.fam_alcohol = 5;
+        st_ff.fam_alcohol_max = 6;
+        st_ff.glass_drinks = [mouth, quila, quila];
+        st_ff.glass_opened = [true, true, true];
+        st_ff.belief = BoardBelief::from_dealt([mouth, quila, quila]);
+        st_ff.belief.observe_original_slot(0, mouth);
+        st_ff.write_obs(&data, &mut obs);
+        assert!(obs[GLOBAL_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5);
+        assert!((obs[GLOBAL_DIM + 21] - 1.0).abs() < 1e-4);
+
+        // 4b. Simultaneous double-bust: pl=14/15, fam=5/6 -> Draw rematch (neither kill nor bust).
+        st_ff.player_alcohol = 14;
+        st_ff.write_obs(&data, &mut obs);
+        assert!(obs[GLOBAL_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5);
+        assert!(obs[GLOBAL_DIM + 21].abs() < 1e-5);
+
+        // 5. Demon's Decree sign inversion: known [+9, +9, +1], fam=10/100 -> picking slot 2
+        // forces Fam to drink +9, which heals Fam by -9.
+        let mut st_dd = ChallengeState::new(&data, 15);
+        st_dd.phase = Phase::SelectGlass;
+        st_dd.fam_alcohol = 10;
+        st_dd.fam_alcohol_max = 100;
+        st_dd.add_active_fam_rule(FAM_DEMONS_DECREE);
+        st_dd.glass_drinks = [hell, hell, mouth];
+        st_dd.glass_opened = [true, true, true];
+        st_dd.belief = BoardBelief::from_dealt([mouth, hell, hell]);
+        st_dd.belief.observe_original_slot(2, mouth);
+        st_dd.write_obs(&data, &mut obs);
+        let slot2_exp_fam_net = obs[GLOBAL_DIM + 2 * SLOT_DIM + 19];
+        assert!(
+            (slot2_exp_fam_net - (-9.0 / 99.0)).abs() < 1e-4,
+            "slot2_exp_fam_net={slot2_exp_fam_net}"
+        );
+        let slot0_intrinsic = obs[GLOBAL_DIM + 17];
+        assert!((slot0_intrinsic - (9.0 / 99.0)).abs() < 1e-4);
+
+        // 6. Double-Fist 1st-pick (`double_fist_remaining == 2`) on [+5, +5, +5], pl=9/15:
+        // mandatory 2nd pick guarantees +10 (19 >= 15 -> 1.0 bust) and Fam drinks 1 glass (+5).
+        let mut st_df1 = ChallengeState::new(&data, 16);
+        st_df1.phase = Phase::SelectGlass;
+        st_df1.player_alcohol = 9;
+        st_df1.player_alcohol_max = 15;
+        st_df1.fam_alcohol = 0;
+        st_df1.fam_alcohol_max = 20;
+        st_df1.double_fist_remaining = 2;
+        st_df1.first_player_pick = None;
+        st_df1.double_fist_proc_pct = 0;
+        st_df1.glass_drinks = [quila, quila, quila];
+        st_df1.belief = BoardBelief::from_dealt([quila, quila, quila]);
+        st_df1.write_obs(&data, &mut obs);
+        assert!((obs[GLOBAL_DIM + 18] - (10.0 / 99.0)).abs() < 1e-4);
+        assert!((obs[GLOBAL_DIM + 19] - (5.0 / 99.0)).abs() < 1e-4);
+        assert!((obs[GLOBAL_DIM + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn obs_clears_stale_phase_state_and_separates_soul_channels() {
+        use crate::obs::{GLOBAL_DIM, OFFER_DIM, SLOT_DIM};
+        let data = GameData::load_default().unwrap();
+        let mut obs = [0.0f32; OBS_DIM];
+
+        // 1. Transitioning from Brain Fog + Trick Tax TrickPhase into DiscardExcess clears turn-local state.
+        let mut st = ChallengeState::new(&data, 20);
+        st.phase = Phase::TrickPhase;
+        st.player_alcohol = 15;
+        st.player_alcohol_max = 30;
+        st.coins = 0;
+        st.hand_limit = 2;
+        st.add_active_fam_rule(FAM_BRAIN_FOG);
+        st.add_active_fam_rule(FAM_TRICK_TAX);
+        st.req_alcohol_addition = 20;
+        st.trick_coin_cost = 100;
+        st.double_fist_remaining = 1;
+        st.glass_opened = [true, true, true];
+        st.hand = HandBuf::from_slice(
+            &[HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            }; 3],
+        );
+        st.resolve_draw_card(&data, &[]);
+        assert_eq!(st.phase, Phase::DiscardExcess);
+        assert_eq!(st.req_alcohol_addition, 0);
+        assert_eq!(st.trick_coin_cost, 0);
+        assert_eq!(st.double_fist_remaining, 0);
+        st.write_obs(&data, &mut obs);
+        // Slots strictly zeroed outside board phases.
+        assert!(
+            obs[GLOBAL_DIM..GLOBAL_DIM + 3 * SLOT_DIM]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+        // Check is reported usable for next turn (index: phase(6)+core(32)+meta(22)+usable_off(10)+TRICK_CHECK).
+        assert_eq!(obs[6 + 32 + 22 + 10 + TRICK_CHECK], 1.0);
+
+        // 2. SoulShop separates unlock_drinks [12..24] and next_drink_boosts [24..36].
+        let unlock_idx = data
+            .souls
+            .iter()
+            .position(|s| !s.unlock_drinks.is_empty())
+            .unwrap();
+        let boost_idx = data
+            .souls
+            .iter()
+            .position(|s| !s.next_drink_boosts.is_empty())
+            .unwrap();
+        let mut st_shop = ChallengeState::new(&data, 21);
+        st_shop.phase = Phase::SoulShop;
+        st_shop.shop_is_lose = false;
+        st_shop.shop_searches_left = 2;
+        st_shop.coins = 500;
+        st_shop.shop_offers = [Some(unlock_idx), Some(boost_idx), None];
+        st_shop.write_obs(&data, &mut obs);
+
+        let o0 = GLOBAL_DIM + 3 * SLOT_DIM;
+        let o1 = o0 + OFFER_DIM;
+        let o2 = o1 + OFFER_DIM;
+        assert!(obs[o0 + 12..o0 + 24].iter().any(|&v| v > 0.5));
+        assert!(obs[o0 + 24..o0 + 36].iter().all(|&v| v == 0.0));
+        assert!(obs[o1 + 12..o1 + 24].iter().all(|&v| v == 0.0));
+        assert!(obs[o1 + 24..o1 + 36].iter().any(|&v| v > 0.1));
+        assert_eq!(obs[o2..o2 + OFFER_DIM].iter().sum::<f32>(), 0.0);
+
+        // 3. Buying permanent +5 Virtue vs 1-round +6 Drunkard produces distinct base_player_alcohol_max at R2 T1.
+        let virtue_idx = data
+            .souls
+            .iter()
+            .position(|s| s.passive_alcohol_max_bonus == 5 && s.category == SoulCategory::Unique)
+            .unwrap();
+        let drunkard_idx = data
+            .souls
+            .iter()
+            .position(|s| s.soul_id == "SOULS_COMMON_DRUNKARD01")
+            .unwrap();
+        let mut st_win = ChallengeState::new(&data, 22);
+        st_win.hand.push(HandCard {
+            kind: CardKind::Active(TRICK_CHECK as u8),
+            remain_turns: -1,
+            sealed: false,
+        });
+        st_win.add_active_fam_rule(FAM_DOUBLE);
+        st_win.fam_alcohol = 999;
+        st_win.handle_fam_bust(&data);
+        assert!(st_win.hand.is_empty());
+        assert_eq!(st_win.active_fam_rules, 0);
+
+        let mut st_perm = st_win.clone();
+        st_perm.shop_offers = [Some(virtue_idx), None, None];
+        st_perm.shop_searches_left = 1;
+        st_perm.step(&data, Action::BuySoulOffer(0).to_index());
+
+        let mut st_temp = st_win;
+        st_temp.shop_offers = [Some(drunkard_idx), None, None];
+        st_temp.shop_searches_left = 1;
+        st_temp.step(&data, Action::BuySoulOffer(0).to_index());
+
+        let mut obs_perm = [0.0f32; OBS_DIM];
+        let mut obs_temp = [0.0f32; OBS_DIM];
+        st_perm.write_obs(&data, &mut obs_perm);
+        st_temp.write_obs(&data, &mut obs_temp);
+        // base_player_alcohol_max is scalar index 9 -> obs[6 + 9]
+        assert!((obs_perm[6 + 9] - 20.0 / 99.0).abs() < 1e-5);
+        assert!((obs_temp[6 + 9] - 15.0 / 99.0).abs() < 1e-5);
+
+        // 4. Lose SoulShop retains active round_drink_boosts in global [170..182].
+        let mut st_lose = ChallengeState::new(&data, 23);
+        st_lose.round = 10;
+        st_lose.lp = 1;
+        st_lose.round_drink_boosts[1] = 2.0;
+        st_lose.handle_player_bust(&data);
+        assert_eq!(st_lose.phase, Phase::SoulShop);
+        assert!(st_lose.shop_is_lose);
+        st_lose.write_obs(&data, &mut obs);
+        assert!((obs[170 + 1] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn handle_player_bust_preserves_persistent_and_femme_max_and_unseals_hand() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 30);
+        st.lp = 1;
+        st.player_level = 6; // row alcohol_max = 20
+        st.persistent_alcohol_max_bonus = -3;
+        st.round_femme_penalty = 10;
+        st.player_drinks_drunk_round = 4;
+        st.player_alcohol_max = 1;
+        st.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(TRICK_CHECK as u8),
+            remain_turns: -1,
+            sealed: true,
+        }]);
+        st.handle_player_bust(&data);
+        assert_eq!(st.lp, 0);
+        assert_eq!(st.base_player_alcohol_max, 17);
+        assert_eq!(st.player_alcohol_max, 7);
+        assert_eq!(st.player_drinks_drunk_round, 0);
+        assert!(!st.hand[0].sealed);
+    }
+
+    #[test]
+    fn chaos_trick_only_draws_unlocked_tricks() {
+        let data = GameData::load_default().unwrap();
+        for seed in 0..20u64 {
+            let mut st = ChallengeState::new(&data, 100 + seed);
+            st.hand = HandBuf::from_slice(
+                &[HandCard {
+                    kind: CardKind::Active(TRICK_CHECK as u8),
+                    remain_turns: -1,
+                    sealed: false,
+                }; 5],
+            );
+            st.set_pending_fam_rules(&[FAM_CHAOS_TRICK]);
+            st.activate_pending_fam_rules(&data);
+            for card in &st.hand {
+                match card.kind {
+                    CardKind::Active(idx) => {
+                        let u = idx as usize;
+                        assert!(
+                            matches!(u, TRICK_CHECK | TRICK_DOUBLE_FIST | TRICK_COOL_OFF),
+                            "unexpected locked special trick {u}"
+                        );
+                    }
+                    other => panic!("unexpected card {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn step_and_transition_reward_gamma_match_exactly_across_win_shop_and_rounds() {
+        let data = GameData::load_default().unwrap();
+        let hell = data.hellspirytus_idx as u8;
+        let mouth = 0u8;
+
+        // Helper asserting exact (reward, gamma) parity between step() and transition_reward_gamma().
+        let assert_step_matches_trg = |pre: &mut ChallengeState, act: Action| {
+            let snap = pre.clone();
+            let res = pre.step(&data, act.to_index());
+            let (trg_r, trg_g) = snap.transition_reward_gamma(&data, pre);
+            let step_g = if res.done {
+                0.0
+            } else if res.round_cleared {
+                GAMMA_ROUND
+            } else {
+                GAMMA_INTRA
+            };
+            assert!(
+                (res.reward - trg_r).abs() < 1e-6,
+                "reward mismatch: step={} trg={trg_r}",
+                res.reward
+            );
+            assert!(
+                (step_g - trg_g).abs() < 1e-6,
+                "gamma mismatch: step={step_g} trg={trg_g}"
+            );
+            res
+        };
+
+        // 1. Intra-round + normal round kill -> Win SoulShop -> LeaveSoulShop.
+        let mut st = ChallengeState::new(&data, 40);
+        assert_step_matches_trg(&mut st, Action::AcceptBoard);
+        st.glass_drinks = [mouth, hell, hell];
+        st.fam_alcohol = 5;
+        st.fam_alcohol_max = 6;
+        assert_step_matches_trg(&mut st, Action::EndTrickPhase);
+        let res_win = assert_step_matches_trg(&mut st, Action::SelectGlass(0));
+        assert!(res_win.round_cleared);
+        assert!(!res_win.round_advanced);
+        assert!((res_win.reward - 1.0).abs() < 1e-6);
+        assert_eq!(st.phase, Phase::SoulShop);
+        let res_exit = assert_step_matches_trg(&mut st, Action::LeaveSoulShop);
+        assert!(!res_exit.round_cleared);
+        assert!(res_exit.round_advanced);
+        assert!(res_exit.reward.abs() < 1e-6);
+
+        // 2. Milestone round 9 kill -> +2.5 on entering Win SoulShop, 0.0 on exiting.
+        let mut st_m = ChallengeState::new(&data, 41);
+        st_m.round = 9;
+        st_m.phase = Phase::SelectGlass;
+        st_m.fam_alcohol = 20;
+        st_m.fam_alcohol_max = 23;
+        st_m.glass_drinks = [mouth, hell, hell];
+        let res_m = assert_step_matches_trg(&mut st_m, Action::SelectGlass(0));
+        assert!(res_m.round_cleared);
+        assert!((res_m.reward - 2.5).abs() < 1e-6);
+        if st_m.phase == Phase::SoulShop {
+            let res_me = assert_step_matches_trg(&mut st_m, Action::LeaveSoulShop);
+            assert!(!res_me.round_cleared);
+            assert!(res_me.reward.abs() < 1e-6);
+        }
+
+        // 3. Round 99 Zero-Death clear -> +40.0, done=true, gamma=0.0.
+        let mut st_99 = ChallengeState::new(&data, 42);
+        st_99.round = 99;
+        st_99.phase = Phase::SelectGlass;
+        st_99.fam_alcohol = 250;
+        st_99.fam_alcohol_max = 258;
+        st_99.glass_drinks = [mouth, hell, hell];
+        let res_99 = assert_step_matches_trg(&mut st_99, Action::SelectGlass(0));
+        assert!(res_99.cleared);
+        assert!(res_99.done);
+        assert!((res_99.reward - 40.0).abs() < 1e-6);
+
+        // 4. Round 99 1-bust clear -> +25.0, done=true, gamma=0.0.
+        let mut st_99_b1 = ChallengeState::new(&data, 43);
+        st_99_b1.round = 99;
+        st_99_b1.phase = Phase::SelectGlass;
+        st_99_b1.total_busts = 1;
+        st_99_b1.fam_alcohol = 250;
+        st_99_b1.fam_alcohol_max = 258;
+        st_99_b1.glass_drinks = [mouth, hell, hell];
+        let res_99_b1 = assert_step_matches_trg(&mut st_99_b1, Action::SelectGlass(0));
+        assert!(res_99_b1.cleared);
+        assert!((res_99_b1.reward - 25.0).abs() < 1e-6);
+
+        // 5. 1st bust -> -25.0; 2nd normal bust (LP=1 -> LP=0 -> GameOver) -> -1.0 (no R9* trap).
+        let mut st_b = ChallengeState::new(&data, 44);
+        st_b.round = 10;
+        st_b.phase = Phase::SelectGlass;
+        st_b.lp = 1;
+        st_b.max_lp = 1;
+        st_b.fam_alcohol = 0;
+        st_b.fam_alcohol_max = 999;
+        st_b.player_alcohol = 14;
+        st_b.player_alcohol_max = 15;
+        st_b.glass_drinks = [hell, mouth, mouth];
+        let snap1 = st_b.clone();
+        let res_b1 = st_b.step(&data, Action::SelectGlass(0).to_index());
+        assert!(res_b1.player_busted);
+        assert!(!res_b1.done);
+        assert!((res_b1.reward - (-25.0)).abs() < 1e-6);
+        assert_eq!(
+            snap1.transition_reward_gamma(&data, &st_b),
+            (-25.0, GAMMA_INTRA)
+        );
+
+        st_b.phase = Phase::SelectGlass;
+        st_b.fam_alcohol = 0;
+        st_b.fam_alcohol_max = 999;
+        st_b.player_alcohol = 14;
+        st_b.player_alcohol_max = 15;
+        st_b.glass_drinks = [hell, mouth, mouth];
+        st_b.glass_intact = [true; 3];
+        let res_b2 = assert_step_matches_trg(&mut st_b, Action::SelectGlass(0));
+        assert!(res_b2.player_busted);
+        assert!(res_b2.done);
+        assert!((res_b2.reward - (-1.0)).abs() < 1e-6);
+
+        // 6. Fatal CoolOff self-destruct after prior bust (`prev_busts == 1`, `lp == 0`) -> -25.0.
+        let mut st_cool = ChallengeState::new(&data, 45);
+        st_cool.round = 10;
+        st_cool.phase = Phase::TrickPhase;
+        st_cool.total_busts = 1;
+        st_cool.lp = 0;
+        st_cool.max_lp = 1;
+        st_cool.cool_off_uses = data.self_destruct_use_count.saturating_sub(1);
+        st_cool.hand.clear();
+        st_cool.hand.push(HandCard {
+            kind: CardKind::Active(TRICK_COOL_OFF as u8),
+            remain_turns: -1,
+            sealed: false,
+        });
+        let res_cool = assert_step_matches_trg(&mut st_cool, Action::UseCoolOff);
+        assert!(res_cool.player_busted);
+        assert!(res_cool.done);
+        assert!((res_cool.reward - (-25.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn reroll_cost_escalates_and_free_changes_refresh_per_turn_and_lose_shop() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 101);
+        st.coins = 999;
+        st.passive_free_change_bonus = 1;
+        st.setup_turn_board(&data);
+        assert_eq!(st.free_changes_left, 1);
+        assert_eq!(st.reroll_count, 0);
+        assert_eq!(st.current_board_reroll_cost(&data), 0);
+
+        // Consume free reroll -> next paid reroll is 1 * 50 = 50, then 100, then 150.
+        st.step(&data, Action::RerollBoard.to_index());
+        assert_eq!(st.free_changes_left, 0);
+        assert_eq!(st.reroll_count, 0);
+        assert_eq!(st.current_board_reroll_cost(&data), 50);
+
+        st.step(&data, Action::RerollBoard.to_index());
+        assert_eq!(st.reroll_count, 1);
+        assert_eq!(st.coins, 949);
+        assert_eq!(st.current_board_reroll_cost(&data), 100);
+
+        st.step(&data, Action::RerollBoard.to_index());
+        assert_eq!(st.reroll_count, 2);
+        assert_eq!(st.coins, 849);
+        assert_eq!(st.current_board_reroll_cost(&data), 150);
+
+        // With FAM_DOUBLE active, reroll cost doubles.
+        st.add_active_fam_rule(FAM_DOUBLE);
+        assert_eq!(st.current_board_reroll_cost(&data), 300);
+
+        // New turn resets reroll_count and refreshes per-turn free_changes_left.
+        st.clear_active_fam_rules();
+        st.round_free_change_bonus = 1;
+        st.setup_turn_board(&data);
+        assert_eq!(st.reroll_count, 0);
+        assert_eq!(st.free_changes_left, 2);
+        assert_eq!(st.current_board_reroll_cost(&data), 0);
+
+        // Lose-shop Cursed Soul applies passive_free_change_bonus immediately on retry turn.
+        let cursed_idx = data
+            .souls
+            .iter()
+            .position(|s| s.soul_id.contains("ICE01"))
+            .unwrap();
+        let mut st_lose = ChallengeState::new(&data, 102);
+        st_lose.lp = 1;
+        st_lose.passive_free_change_bonus = 0;
+        st_lose.handle_player_bust(&data);
+        assert_eq!(st_lose.phase, Phase::SoulShop);
+        st_lose.shop_offers = [Some(cursed_idx), None, None];
+        st_lose.step(&data, Action::BuySoulOffer(0).to_index());
+        assert_eq!(st_lose.phase, Phase::BoardReroll);
+        assert_eq!(
+            st_lose.free_changes_left,
+            data.souls[cursed_idx].passive_free_change_bonus
+        );
+    }
+
+    #[test]
+    fn double_and_triple_multiply_trick_tax_and_victory_coins() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 103);
+        st.add_active_fam_rule(FAM_TRICK_TAX);
+        st.setup_turn_board(&data);
+        assert_eq!(st.trick_coin_cost, 100);
+
+        st.add_active_fam_rule(FAM_DOUBLE);
+        st.setup_turn_board(&data);
+        assert_eq!(st.trick_coin_cost, 200);
+
+        st.clear_active_fam_rules();
+        st.add_active_fam_rule(FAM_TRICK_TAX);
+        st.add_active_fam_rule(FAM_TRIPLE);
+        st.setup_turn_board(&data);
+        assert_eq!(st.trick_coin_cost, 300);
+
+        // Victory coins multiply by both round_coin_multiplier and Double/Triple rule multiplier.
+        let mut st_win = ChallengeState::new(&data, 104);
+        st_win.coins = 0;
+        st_win.round_coin_multiplier = 2.0;
+        st_win.player_alcohol = 5;
+        st_win.fam_alcohol = 6;
+        st_win.fam_alcohol_max = 6;
+        st_win.add_active_fam_rule(FAM_DOUBLE);
+        st_win.handle_fam_bust(&data);
+        // base = (5 + 6) * 2 = 22; total mult = 2.0 * 2.0 = 4.0 => 88 coins.
+        assert_eq!(st_win.coins, 88);
+
+        let mut st_tri = ChallengeState::new(&data, 105);
+        st_tri.coins = 0;
+        st_tri.round_coin_multiplier = 1.0;
+        st_tri.player_alcohol = 4;
+        st_tri.fam_alcohol = 6;
+        st_tri.fam_alcohol_max = 6;
+        st_tri.add_active_fam_rule(FAM_TRIPLE);
+        st_tri.handle_fam_bust(&data);
+        // base = (4 + 6) * 2 = 20; 3x => 60 coins.
+        assert_eq!(st_tri.coins, 60);
+    }
+
+    #[test]
+    fn femmes_blessing_compares_actual_turn_alcohol_deltas_and_skips_breakthrough() {
+        let data = GameData::load_default().unwrap();
+        let mouth = 0u8; // +1
+        let quila = 1u8; // +5
+
+        // A: Hellmouth (+1) with 3x Blessing -> turn delta +3 > Fam's +1 => NO penalty.
+        let mut st_a = ChallengeState::new(&data, 106);
+        st_a.fam_alcohol_max = 50;
+        st_a.add_active_fam_rule(FAM_FEMMES_BLESSING);
+        st_a.glass_drinks = [mouth, mouth, quila];
+        st_a.glass_mult = [3, 1, 1];
+        st_a.apply_cheer_outcomes(&data, &[1], &[0], false);
+        assert_eq!(st_a.round_femme_penalty, 0);
+        assert_eq!(st_a.player_alcohol_max, 15);
+
+        // B: Hellquila (+5) with -5 Demon's Liver -> turn delta 0 <= Fam's +1 => -10 penalty!
+        let mut st_b = ChallengeState::new(&data, 107);
+        st_b.fam_alcohol_max = 50;
+        st_b.add_active_fam_rule(FAM_FEMMES_BLESSING);
+        st_b.glass_drinks = [quila, mouth, quila];
+        st_b.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::DemonsLiver(3),
+                remain_turns: 2,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::DemonsLiver(2),
+                remain_turns: 2,
+                sealed: false,
+            },
+        ]);
+        st_b.apply_cheer_outcomes(&data, &[1], &[0], false);
+        assert_eq!(st_b.round_femme_penalty, 10);
+        assert_eq!(st_b.player_alcohol_max, 5);
+
+        // C: Pukey Kiss sets PlayerTurnAlc = 0 <= Fam's +1 => -10 penalty!
+        let mut st_c = ChallengeState::new(&data, 108);
+        st_c.fam_alcohol_max = 50;
+        st_c.add_active_fam_rule(FAM_FEMMES_BLESSING);
+        st_c.pukey_kiss_active = true;
+        st_c.glass_drinks = [quila, mouth, quila];
+        st_c.apply_cheer_outcomes(&data, &[1], &[0], false);
+        assert_eq!(st_c.round_femme_penalty, 10);
+        assert_eq!(st_c.player_alcohol_max, 5);
+
+        // D: Breakthrough skips player pick => NO Femme penalty even if Fam drank +5.
+        let mut st_d = ChallengeState::new(&data, 109);
+        st_d.fam_alcohol_max = 50;
+        st_d.add_active_fam_rule(FAM_FEMMES_BLESSING);
+        st_d.glass_drinks = [quila, quila, quila];
+        st_d.apply_cheer_outcomes(&data, &[1], &[], false);
+        assert_eq!(st_d.round_femme_penalty, 0);
+        assert_eq!(st_d.player_alcohol_max, 15);
+    }
+
+    #[test]
+    fn cheer_always_applies_player_drink_and_double_bust_triggers_draw_rematch_keeping_max_penalty()
+    {
+        let data = GameData::load_default().unwrap();
+        let mouth = 0u8; // +1
+        let quila = 1u8; // +5
+
+        // 1. Fam busts first (+5 -> 10 >= 6), but Player STILL drinks +1 (adds XP/coins/searches).
+        let mut st_win = ChallengeState::new(&data, 110);
+        st_win.coins = 0;
+        st_win.player_alcohol = 9;
+        st_win.run_alcohol_consumed = 9;
+        st_win.player_alcohol_max = 15;
+        st_win.fam_alcohol = 5;
+        st_win.fam_alcohol_max = 6;
+        st_win.glass_drinks = [mouth, quila, mouth];
+        st_win.apply_cheer_outcomes(&data, &[1], &[0], false);
+        assert_eq!(st_win.player_alcohol, 10);
+        // Victory coins = (10 + 10) * 2 = 40; search_count = 1 + 10 / 5 = 3; total_battle_xp = 10.
+        assert_eq!(st_win.coins, 40);
+        assert_eq!(st_win.shop_searches_left, 3);
+        assert_eq!(st_win.total_battle_xp, 10);
+
+        // 2. Both bust on same turn -> Draw rematch (no LP loss, keeps max-alcohol penalties).
+        let mut st_draw = ChallengeState::new(&data, 111);
+        st_draw.round = 10;
+        st_draw.turn_in_round = 3;
+        st_draw.lp = 1;
+        st_draw.max_lp = 1;
+        st_draw.persistent_alcohol_max_bonus = -3;
+        st_draw.round_femme_penalty = 10;
+        st_draw.recompute_player_alcohol_max(&data); // 15 - 3 - 10 = 2
+        st_draw.player_alcohol = 1;
+        st_draw.fam_alcohol = 5;
+        st_draw.fam_alcohol_max = 6;
+        st_draw.glass_drinks = [mouth, quila, mouth];
+        st_draw.apply_cheer_outcomes(&data, &[1], &[0], false);
+        assert_eq!(st_draw.phase, Phase::BoardReroll);
+        assert_eq!(st_draw.round, 10);
+        assert_eq!(st_draw.turn_in_round, 4);
+        assert_eq!(st_draw.lp, 1);
+        assert_eq!(st_draw.total_busts, 0);
+        assert_eq!(st_draw.player_alcohol, 0);
+        assert_eq!(st_draw.fam_alcohol, 0);
+        assert_eq!(st_draw.persistent_alcohol_max_bonus, -3);
+        assert_eq!(st_draw.round_femme_penalty, 10);
+        assert_eq!(st_draw.player_alcohol_max, 2);
+    }
+
+    #[test]
+    fn cool_off_max_alcohol_reduction_persists_across_rounds_and_retries() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 112);
+        st.phase = Phase::TrickPhase;
+        st.lp = 1;
+        st.max_lp = 1;
+        st.player_alcohol = 5;
+        st.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(TRICK_COOL_OFF as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+        st.apply_action(&data, Action::UseCoolOff);
+        assert_eq!(st.persistent_alcohol_max_bonus, -3);
+        assert_eq!(st.base_player_alcohol_max, 12);
+        assert_eq!(st.player_alcohol_max, 12);
+
+        // Survives Lose-retry.
+        st.handle_player_bust(&data);
+        assert_eq!(st.persistent_alcohol_max_bonus, -3);
+        assert_eq!(st.player_alcohol_max, 12);
+
+        // Survives level-up and start_new_round.
+        st.run_alcohol_consumed = 33; // Hard Lv.2 (row alcohol_max = 16)
+        st.apply_victory_battle_xp(&data);
+        st.start_new_round(&data, 2);
+        assert_eq!(st.player_level, 2);
+        assert_eq!(st.persistent_alcohol_max_bonus, -3);
+        assert_eq!(st.base_player_alcohol_max, 13);
+        assert_eq!(st.player_alcohol_max, 13);
+    }
+
+    #[test]
+    fn doping_queues_demons_liver_into_draw_card_post_cheer() {
+        let data = GameData::load_default().unwrap();
+        let mouth = 0u8; // +1
+        let mut st = ChallengeState::new(&data, 113);
+        st.phase = Phase::TrickPhase;
+        st.player_alcohol = 5;
+        st.player_alcohol_max = 15;
+        st.player_drinks_drunk_round = 2;
+        st.hand_limit = 5;
+        st.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(TRICK_DOPING as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+        st.glass_drinks = [mouth, mouth, mouth];
+
+        st.apply_action(&data, Action::UseDoping);
+        // Must NOT insert Demon's Liver immediately or change current-turn hand offset.
+        assert!(st.hand.is_empty());
+        assert_eq!(st.hand_alcohol_offset(), 0);
+        assert_eq!(st.pending_doping_livers[0], 2);
+
+        // Resolve Cheer (+1 -> 6) -> DrawCard spawns 2x Demon's Liver Lv.1 with remain_turns=2.
+        st.apply_action(&data, Action::EndTrickPhase);
+        st.apply_action(&data, Action::SelectGlass(0));
+        let livers: Vec<HandCard> = st
+            .hand
+            .iter()
+            .copied()
+            .filter(|c| matches!(c.kind, CardKind::DemonsLiver(1)))
+            .collect();
+        assert_eq!(livers.len(), 2);
+        assert!(livers.iter().all(|c| c.remain_turns == 2));
+        assert_eq!(st.pending_doping_livers, [0; 4]);
+    }
+
+    #[test]
+    fn no_phantom_tp_bonus_card_and_obs_exposes_persistent_max_bonus() {
+        let data = GameData::load_default().unwrap();
+        let hell = data.hellspirytus_idx as u8;
+        let mut st = ChallengeState::new(&data, 114);
+        st.hand.clear();
+        // Drink Hellspirytus (TP=2, special=None, additional_skills has 1 card/drink) twice -> 2 draws, no TP-3 bonus card.
+        st.resolve_draw_card(&data, &[hell as usize, hell as usize]);
+        assert_eq!(st.hand.len(), 2);
+
+        st.persistent_alcohol_max_bonus = -3;
+        let mut obs = [0.0f32; OBS_DIM];
+        st.write_obs(&data, &mut obs);
+        assert!((obs[6 + 20] - (-3.0 / 30.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn double_fist_and_bell_roll_at_cheer_with_zero_info_leak_in_obs_and_belief() {
+        let data = GameData::load_default().unwrap();
+        let beelz = 7u8; // +5
+        let mouth = 0u8; // +1
+        let mut base = ChallengeState::new(&data, 115);
+        base.phase = Phase::TrickPhase;
+        base.skill_ranks[TRICK_DOUBLE_FIST] = 3; // 50% halve proc at Req >= 38
+        base.skill_ranks[TRICK_BELL_OF_CONFUSION] = 0; // 50% two-glass proc at Req >= 10
+        base.player_alcohol = 40;
+        base.player_alcohol_max = 46; // +10 -> 50 bust, halved +5 -> 45 safe!
+        base.fam_alcohol = 0;
+        base.fam_alcohol_max = 50;
+        base.glass_drinks = [beelz, beelz, beelz];
+        base.glass_opened = [true; 3];
+        base.belief = BoardBelief::from_dealt([beelz, beelz, beelz]);
+        base.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BELL_OF_CONFUSION as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+
+        // Casting Double-Fist across 10 seeds gives identical obs (no early RNG leak!).
+        let mut first_obs = [0.0f32; OBS_DIM];
+        for seed in 0..10u64 {
+            let mut st = base.clone();
+            st.rng = Rng::new(seed + 1);
+            st.apply_action(&data, Action::UseDoubleFist);
+            assert_eq!(st.double_fist_proc_pct, 50);
+            let mut obs = [0.0f32; OBS_DIM];
+            st.write_obs(&data, &mut obs);
+            assert!((obs[6 + 32 + 1] - 0.5).abs() < 1e-6);
+            assert!(
+                (obs[crate::obs::GLOBAL_DIM + crate::obs::SLOT_P_BUST_OFFSET] - 0.5).abs() < 1e-4
+            );
+            if seed == 0 {
+                first_obs = obs;
+            } else {
+                assert_eq!(obs, first_obs);
+            }
+        }
+
+        // Second-pick belief_select_glass_branches splits 50% halve (survives) vs 50% full (busts).
+        let mut st_df = base.clone();
+        st_df.apply_action(&data, Action::UseDoubleFist);
+        st_df.apply_action(&data, Action::SelectGlass(0));
+        let br_df =
+            st_df.belief_select_glass_branches(&data, Action::SelectGlass(1).to_index(), 77);
+        assert_eq!(br_df.len(), 2);
+        assert!((br_df[0].0 - 0.5).abs() < 1e-5);
+        assert!((br_df[1].0 - 0.5).abs() < 1e-5);
+        assert_ne!(br_df[0].1.total_busts, br_df[1].1.total_busts);
+
+        // Bell of Confusion at Lv.1 (50% two glasses): identical obs + 50/50 branch probs.
+        let mut st_bell = base;
+        st_bell.glass_drinks = [mouth, mouth, mouth];
+        st_bell.belief = BoardBelief::from_dealt([mouth, mouth, mouth]);
+        st_bell.apply_action(&data, Action::UseBellOfConfusion);
+        assert_eq!(st_bell.bell_proc_pct, 50);
+        let mut obs_bell = [0.0f32; OBS_DIM];
+        st_bell.write_obs(&data, &mut obs_bell);
+        assert!((obs_bell[6 + 32 + 3] - 0.5).abs() < 1e-6);
+        let br_bell =
+            st_bell.belief_select_glass_branches(&data, Action::SelectGlass(0).to_index(), 88);
+        assert_eq!(br_bell.len(), 2);
+        let sum_b: f32 = br_bell.iter().map(|b| b.0).sum();
+        assert!((sum_b - 1.0).abs() < 1e-5);
+        let fam_alcs: Vec<i32> = br_bell.iter().map(|b| b.1.fam_alcohol).collect();
+        assert!(fam_alcs.contains(&1) && fam_alcs.contains(&2));
+    }
+
+    #[test]
+    fn win_soul_shop_obs_exposes_clean_next_round_fam_max() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 116);
+        st.fam_alcohol = 6;
+        st.fam_alcohol_max = 6;
+        st.player_alcohol = 12;
+        st.handle_fam_bust(&data);
+        assert_eq!(st.phase, Phase::SoulShop);
+        assert!(!st.shop_is_lose);
+        st.next_round_alc_bonus = 6;
+
+        let r2_fam_max = data.challenge.rounds[1].fam_alcohol_max;
+        assert_ne!(r2_fam_max, 6);
+        let mut obs = [0.0f32; OBS_DIM];
+        st.write_obs(&data, &mut obs);
+        // player_alc = 0, player_max = 15+6 = 21, fam_alc/fam_max = 0, fam_max = r2_fam_max, fam_needed = r2_fam_max.
+        assert_eq!(obs[6 + 6], 0.0);
+        assert!((obs[6 + 8] - 21.0 / 99.0).abs() < 1e-6);
+        assert_eq!(obs[6 + 11], 0.0);
+        assert!((obs[6 + 12] - (r2_fam_max as f32) / 258.0).abs() < 1e-6);
+        assert!((obs[6 + 13] - (r2_fam_max as f32) / 258.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn belief_fam_accept_branches_enumerates_hangover_and_samples_prohibition() {
+        let data = GameData::load_default().unwrap();
+
+        // FAM_HANGOVER on [Check, Check, CoolOff] => [2/3, 1/3] weights x 4 patterns = 8 branches summing to 1.0.
+        let mut st_h = ChallengeState::new(&data, 117);
+        st_h.phase = Phase::FamRuleSuggest;
+        st_h.set_pending_fam_rules(&[FAM_HANGOVER]);
+        st_h.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_COOL_OFF as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+        let br_h = st_h.belief_fam_accept_branches(&data, 1234, 0x3333);
+        assert_eq!(br_h.len(), 2 * data.deck_patterns.len());
+        let sum_h: f32 = br_h.iter().map(|b| b.0).sum();
+        assert!((sum_h - 1.0).abs() < 1e-4);
+        assert!(br_h.iter().all(|(_, s)| {
+            s.hand
+                .iter()
+                .filter(|c| c.kind == CardKind::BadBuzz)
+                .count()
+                == 1
+        }));
+
+        // FAM_PROHIBITION samples and sums to 1.0 across stratified deck patterns.
+        let mut st_p = ChallengeState::new(&data, 118);
+        st_p.phase = Phase::FamRuleSuggest;
+        st_p.set_pending_fam_rules(&[FAM_PROHIBITION]);
+        st_p.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+        let br_p = st_p.belief_fam_accept_branches(&data, 5678, 0x3333);
+        let sum_p: f32 = br_p.iter().map(|b| b.0).sum();
+        assert!((sum_p - 1.0).abs() < 1e-4);
+    }
+}

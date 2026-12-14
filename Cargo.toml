@@ -1,0 +1,24 @@
+[workspace]
+members = ["crates/pukey-extract", "crates/pukey-sim", "crates/pukey-ai"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+oozextract = "0.5"
+pukey-sim = { path = "crates/pukey-sim" }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tch = "0.26"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,12 @@
+/bin/
+/target/
+/.venv/
+/artifacts/
+/checkpoints/
+*.pt
+*.ot
+*.bin
+*.so
+*.dylib
+__pycache__/
+.DS_Store
