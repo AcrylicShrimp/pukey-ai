@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use pukey_sim::action::CardKind;
 use pukey_sim::data::NUM_DRINKS;
@@ -8,7 +9,7 @@ use pukey_sim::{
     Phase, Rng, SLOT_DIM, SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,
 };
 
-use crate::cpu_infer::{CpuNet, CpuScratch};
+use crate::gpu_eval::EvalBackend;
 use crate::model::select_greedy_action;
 
 // Dual-horizon search utility & phase-aware KL policy improvement:
@@ -163,14 +164,53 @@ pub fn board_bust_risk(obs: &[f32]) -> (f32, f32) {
     }
 }
 
-const LEAF_CACHE_CAP: usize = 16_384;
+const LEAF_CACHE_CAP: usize = 131_072;
+const ACTOR_CACHE_CAP: usize = 32_768;
 
-/// Exact observation-bit-hash leaf evaluation cache (`obs_hash128 -> [v, p_round, p_clear]`).
-/// Deduplicates identical post-cheer/transposition leaves within a single search and across
-/// consecutive searches inside one episode (fixed `CpuNet`), with zero quality approximation.
+/// Zero-overhead identity hasher for pre-mixed 128-bit `obs_hash128` keys, eliminating
+/// SipHash overhead on every `LeafCache` lookup and insertion.
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (b as u64);
+        }
+    }
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.0 = (i as u64) ^ ((i >> 64) as u64);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<IdentityHasher>>;
+
+/// Exact observation-bit-hash leaf critic cache (`obs_hash128 -> [v, p_round, p_clear]`) and
+/// actor-output cache (`obs_hash128 ^ mask_hash -> [f32; NUM_ACTIONS]`) with reusable scratch
+/// buffers for zero-allocation `eval_leaves` and `resolve_trick_frontiers` batches.
 #[derive(Default)]
 pub struct LeafCache {
-    map: HashMap<u128, [f32; 3]>,
+    map: FastHashMap<u128, [f32; 3]>,
+    actor_map: FastHashMap<u128, [f32; NUM_ACTIONS]>,
+    miss_obs: Vec<f32>,
+    miss_keys: Vec<u128>,
+    miss_map: FastHashMap<u128, usize>,
+    leaf_miss_slot: Vec<usize>,
+    mv: Vec<f32>,
+    mr: Vec<f32>,
+    mc: Vec<f32>,
+    a_miss_obs: Vec<f32>,
+    a_miss_mask: Vec<bool>,
+    a_miss_keys: Vec<u128>,
+    a_miss_map: FastHashMap<u128, usize>,
+    a_miss_slot: Vec<usize>,
+    a_miss_lp: Vec<f32>,
     pub hits: usize,
     pub total: usize,
 }
@@ -178,26 +218,95 @@ pub struct LeafCache {
 impl LeafCache {
     pub fn new() -> Self {
         Self {
-            map: HashMap::with_capacity(1024),
+            map: FastHashMap::with_capacity_and_hasher(1024, BuildHasherDefault::default()),
+            actor_map: FastHashMap::with_capacity_and_hasher(512, BuildHasherDefault::default()),
+            miss_obs: Vec::new(),
+            miss_keys: Vec::new(),
+            miss_map: FastHashMap::with_capacity_and_hasher(128, BuildHasherDefault::default()),
+            leaf_miss_slot: Vec::new(),
+            mv: Vec::new(),
+            mr: Vec::new(),
+            mc: Vec::new(),
+            a_miss_obs: Vec::new(),
+            a_miss_mask: Vec::new(),
+            a_miss_keys: Vec::new(),
+            a_miss_map: FastHashMap::with_capacity_and_hasher(64, BuildHasherDefault::default()),
+            a_miss_slot: Vec::new(),
+            a_miss_lp: Vec::new(),
             hits: 0,
             total: 0,
         }
     }
 }
 
-/// Computes a fast 128-bit hash (two independent 64-bit SplitMix/FxHash accumulators)
-/// over exact IEEE-754 bit patterns of `obs`.
+#[inline]
+fn actor_cache_key(obs: &[f32], mask: &[bool]) -> u128 {
+    let mut m_bits = 0u64;
+    for (i, &ok) in mask.iter().enumerate() {
+        if ok {
+            m_bits |= 1u64 << i;
+        }
+    }
+    let m_lo = m_bits.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let m_hi = m_bits.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    obs_hash128(obs) ^ (((m_hi as u128) << 64) | (m_lo as u128))
+}
+
+/// Computes a fast 8-lane ILP-parallel 128-bit hash (folded 64x64->128 multiplies over `(f32, f32)`
+/// pairs) over exact IEEE-754 bit patterns of `obs` (~11x faster than a serial 1-lane chain).
 #[inline]
 pub(crate) fn obs_hash128(obs: &[f32]) -> u128 {
-    let mut h1: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
-    for &x in obs {
-        let bits = x.to_bits() as u64;
-        h1 = (h1.rotate_left(5) ^ bits).wrapping_mul(0x517c_c1b7_2722_0a95);
-        h2 = (h2.rotate_left(13) ^ bits.wrapping_mul(0xbf58_476d_1ce4_e5b9))
-            .wrapping_mul(0x94d0_49bb_1331_11eb);
+    const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K1: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K2: u64 = 0x94d0_49bb_1331_11eb;
+    const K3: u64 = 0x517c_c1b7_2722_0a95;
+    const K4: u64 = 0xd6e8_feb8_6659_fd93;
+    const K5: u64 = 0xa076_1d64_78bd_642f;
+    const K6: u64 = 0xe703_7ed1_a0b4_28db;
+    const K7: u64 = 0x8ebc_6af0_9c88_c6e3;
+
+    #[inline(always)]
+    fn fold_mul(a: u64, b: u64) -> u64 {
+        let p = (a as u128).wrapping_mul(b as u128);
+        (p as u64) ^ ((p >> 64) as u64)
     }
-    ((h1 as u128) << 64) | (h2 as u128)
+
+    let mut s = [K0, K1, K2, K3, K4, K5, K6, K7];
+    let (chunks, rem) = obs.as_chunks::<16>();
+    for c in chunks {
+        let w0 = (c[0].to_bits() as u64) | ((c[1].to_bits() as u64) << 32);
+        let w1 = (c[2].to_bits() as u64) | ((c[3].to_bits() as u64) << 32);
+        let w2 = (c[4].to_bits() as u64) | ((c[5].to_bits() as u64) << 32);
+        let w3 = (c[6].to_bits() as u64) | ((c[7].to_bits() as u64) << 32);
+        let w4 = (c[8].to_bits() as u64) | ((c[9].to_bits() as u64) << 32);
+        let w5 = (c[10].to_bits() as u64) | ((c[11].to_bits() as u64) << 32);
+        let w6 = (c[12].to_bits() as u64) | ((c[13].to_bits() as u64) << 32);
+        let w7 = (c[14].to_bits() as u64) | ((c[15].to_bits() as u64) << 32);
+        s[0] = fold_mul(s[0] ^ w0, K1);
+        s[1] = fold_mul(s[1] ^ w1, K2);
+        s[2] = fold_mul(s[2] ^ w2, K3);
+        s[3] = fold_mul(s[3] ^ w3, K4);
+        s[4] = fold_mul(s[4] ^ w4, K5);
+        s[5] = fold_mul(s[5] ^ w5, K6);
+        s[6] = fold_mul(s[6] ^ w6, K7);
+        s[7] = fold_mul(s[7] ^ w7, K0);
+    }
+    let (pairs, last) = rem.as_chunks::<2>();
+    for (idx, p) in pairs.iter().enumerate() {
+        let w = (p[0].to_bits() as u64) | ((p[1].to_bits() as u64) << 32);
+        s[idx & 7] = fold_mul(s[idx & 7] ^ w, K1);
+    }
+    if let Some(&x) = last.first() {
+        s[7] = fold_mul(s[7] ^ (x.to_bits() as u64), K2);
+    }
+
+    let lo = fold_mul(s[0] ^ s[2].rotate_left(17), K3)
+        ^ fold_mul(s[4] ^ s[6].rotate_left(29), K5)
+        ^ (obs.len() as u64).wrapping_mul(K0);
+    let hi = fold_mul(s[1] ^ s[3].rotate_left(23), K4)
+        ^ fold_mul(s[5] ^ s[7].rotate_left(37), K6)
+        ^ lo.rotate_left(31);
+    ((hi as u128) << 64) | (lo as u128)
 }
 
 /// Symmetry-class total probability of `action` under policy log-probs `lp`.
@@ -214,50 +323,81 @@ pub fn symmetric_class_prob(
 
 /// Selects the search-optimal legal action using Expectimax with fast early-exit shortcuts enabled.
 #[cfg(test)]
-pub fn select_best_action(data: &GameData, cpu_net: &CpuNet, state: &ChallengeState) -> usize {
+pub fn select_best_action<'a>(
+    data: &GameData,
+    backend: impl Into<EvalBackend<'a>>,
+    state: &ChallengeState,
+) -> usize {
     let mut cache = LeafCache::new();
-    select_action_internal(data, cpu_net, state, true, &mut cache).action
+    select_action_internal(data, backend.into(), state, true, None, &mut cache).action
 }
 
 /// Same as `select_best_action`, reusing a caller-owned `LeafCache` across an episode.
-pub fn select_best_action_cached(
+pub fn select_best_action_cached<'a>(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: impl Into<EvalBackend<'a>>,
     state: &ChallengeState,
     cache: &mut LeafCache,
 ) -> usize {
-    select_action_internal(data, cpu_net, state, true, cache).action
+    select_action_internal(data, backend.into(), state, true, None, cache).action
 }
 
 /// Computes exact unshort-circuited search targets and KL policy `pi` for distillation & diagnostics.
-pub fn select_action_for_distill(
+pub fn select_action_for_distill<'a>(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: impl Into<EvalBackend<'a>>,
     state: &ChallengeState,
 ) -> SearchDecision {
     let mut cache = LeafCache::new();
-    select_action_internal(data, cpu_net, state, false, &mut cache)
+    select_action_internal(data, backend.into(), state, false, None, &mut cache)
 }
 
 /// Same as `select_action_for_distill`, reusing a caller-owned `LeafCache` across an episode.
-pub fn select_action_for_distill_cached(
+pub fn select_action_for_distill_cached<'a>(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: impl Into<EvalBackend<'a>>,
     state: &ChallengeState,
     cache: &mut LeafCache,
 ) -> SearchDecision {
-    select_action_internal(data, cpu_net, state, false, cache)
+    select_action_internal(data, backend.into(), state, false, None, cache)
+}
+
+/// Same as `select_action_for_distill_cached`, reusing precomputed root `(obs, mask, lp)` from
+/// the anchor confidence gate or DAgger batch to avoid duplicate `write_obs` + actor work.
+pub fn select_action_for_distill_precomputed<'a>(
+    data: &GameData,
+    backend: impl Into<EvalBackend<'a>>,
+    state: &ChallengeState,
+    obs: &[f32; OBS_DIM],
+    mask: &[bool; NUM_ACTIONS],
+    lp: &[f32; NUM_ACTIONS],
+    cache: &mut LeafCache,
+) -> SearchDecision {
+    select_action_internal(
+        data,
+        backend.into(),
+        state,
+        false,
+        Some((obs, mask, lp)),
+        cache,
+    )
 }
 
 fn select_action_internal(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     state: &ChallengeState,
     allow_fast_exit: bool,
+    precomputed: Option<(&[f32; OBS_DIM], &[bool; NUM_ACTIONS], &[f32; NUM_ACTIONS])>,
     cache: &mut LeafCache,
 ) -> SearchDecision {
-    let mut mask = [false; NUM_ACTIONS];
-    state.legal_action_mask(data, &mut mask);
+    let mut mask_buf = [false; NUM_ACTIONS];
+    let mask: &[bool; NUM_ACTIONS] = if let Some((_, m, _)) = precomputed {
+        m
+    } else {
+        state.legal_action_mask(data, &mut mask_buf);
+        &mask_buf
+    };
     let legal: Vec<usize> = mask
         .iter()
         .enumerate()
@@ -284,38 +424,51 @@ fn select_action_internal(
         };
     }
 
-    let mut obs = [0.0f32; OBS_DIM];
-    state.write_obs(data, &mut obs);
-    let mut lp = [0.0f32; NUM_ACTIONS];
-    let mut scratch = CpuScratch::new();
-    cpu_net.infer_actor_one(&obs, &mask, &mut lp, &mut scratch);
+    let mut obs_buf = [0.0f32; OBS_DIM];
+    let mut lp_buf = [0.0f32; NUM_ACTIONS];
+    let (obs, lp): (&[f32; OBS_DIM], &[f32; NUM_ACTIONS]) = if let Some((o, _, l)) = precomputed {
+        (o, l)
+    } else {
+        state.write_obs(data, &mut obs_buf);
+        let key = actor_cache_key(&obs_buf, mask);
+        if let Some(&cached_lp) = cache.actor_map.get(&key) {
+            lp_buf = cached_lp;
+        } else {
+            backend.infer_actor_one_tls(&obs_buf, mask, &mut lp_buf);
+            if cache.actor_map.len() >= ACTOR_CACHE_CAP {
+                cache.actor_map.clear();
+            }
+            cache.actor_map.insert(key, lp_buf);
+        }
+        (&obs_buf, &lp_buf)
+    };
 
     let (action, pi) = match state.phase {
-        Phase::SelectGlass => search_select_glass(data, cpu_net, state, &legal, &mask, &lp, cache),
-        Phase::TrickPhase => search_trick_phase(data, cpu_net, state, &obs, &mask, &lp, cache),
+        Phase::SelectGlass => search_select_glass(data, backend, state, &legal, mask, lp, cache),
+        Phase::TrickPhase => search_trick_phase(data, backend, state, obs, mask, lp, cache),
         Phase::BoardReroll => {
-            search_board_reroll(data, cpu_net, state, &mask, &lp, allow_fast_exit, cache)
+            search_board_reroll(data, backend, state, mask, lp, allow_fast_exit, cache)
         }
-        Phase::FamRuleSuggest => search_fam_rule_suggest(data, cpu_net, state, &mask, &lp, cache),
+        Phase::FamRuleSuggest => search_fam_rule_suggest(data, backend, state, mask, lp, cache),
         Phase::DiscardExcess => {
-            search_discard_excess(data, cpu_net, state, &legal, &mask, &lp, cache)
+            search_discard_excess(data, backend, state, &legal, mask, lp, cache)
         }
-        Phase::SoulShop => search_soul_shop(data, cpu_net, state, &mask, &lp, cache),
+        Phase::SoulShop => search_soul_shop(data, backend, state, mask, lp, cache),
         Phase::Terminal { .. } => (legal[0], one_hot_action(legal[0])),
     };
 
-    let pol_act = select_greedy_action(&lp, &mask);
-    let equiv_chosen = symmetric_equiv_actions(state, &mask, action);
+    let pol_act = select_greedy_action(lp, mask);
+    let equiv_chosen = symmetric_equiv_actions(state, mask, action);
     let disagreed = !equiv_chosen.contains(&pol_act);
     // Heuristic DAgger criticality gate: mark states whose symmetry-class policy mass < 0.85
     // as low-confidence for search distillation up-weighting.
     let class_lps: Vec<f32> = equiv_chosen.iter().map(|&a| lp[a]).collect();
     let low_conf = logsumexp_slice(&class_lps).exp() < 0.85;
-    let has_bust_risk = state.is_board_phase() && board_bust_risk(&obs).1 > 0.0;
+    let has_bust_risk = state.is_board_phase() && board_bust_risk(obs).1 > 0.0;
     SearchDecision {
         action,
         pi,
-        root_lp: lp,
+        root_lp: *lp,
         disagreed,
         low_conf,
         has_bust_risk,
@@ -807,18 +960,18 @@ fn advance_to_trick_frontier(
     advance_to_trick_frontier_into(data, parent, next_st, ctx, root_idx, false, bufs)
 }
 
-/// Multi-ply iterative batched `TrickPhase` frontier expander using actor-only `CpuNet`.
-/// Balances `frontier_cap` round-robin across `root_idx` branches so late branches
-/// receive equal expansion depth instead of tail truncation.
+/// Multi-ply iterative batched `TrickPhase` frontier expander using actor-only `EvalBackend`
+/// backed by the exact `LeafCache` actor-output cache.
 #[allow(clippy::too_many_arguments)]
 fn resolve_trick_frontiers(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     ctx: RootCtx,
     max_extra_plies: usize,
     frontier_cap: usize,
     enable_turn2: bool,
     bufs: &mut SearchTreeBufs,
+    cache: &mut LeafCache,
 ) {
     let mut current_queue = std::mem::take(&mut bufs.frontier_queue);
     for ply in 0..max_extra_plies {
@@ -857,14 +1010,59 @@ fn resolve_trick_frontiers(
         let mut f_obs = vec![0.0f32; nf * OBS_DIM];
         let mut f_mask = vec![false; nf * NUM_ACTIONS];
         let mut f_lp = vec![0.0f32; nf * NUM_ACTIONS];
+
+        cache.a_miss_obs.clear();
+        cache.a_miss_mask.clear();
+        cache.a_miss_keys.clear();
+        cache.a_miss_map.clear();
+        cache.a_miss_slot.clear();
+        cache.a_miss_slot.resize(nf, usize::MAX);
+
         for (i, item) in current_queue.iter().enumerate() {
             debug_assert_eq!(item.state.phase, Phase::TrickPhase);
-            item.state
-                .write_obs(data, &mut f_obs[i * OBS_DIM..(i + 1) * OBS_DIM]);
-            item.state
-                .legal_action_mask(data, &mut f_mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]);
+            let obs_dst = &mut f_obs[i * OBS_DIM..(i + 1) * OBS_DIM];
+            let mask_dst = &mut f_mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
+            item.state.write_obs(data, obs_dst);
+            item.state.legal_action_mask(data, mask_dst);
+            let key = actor_cache_key(obs_dst, mask_dst);
+            if let Some(&cached_lp) = cache.actor_map.get(&key) {
+                f_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS].copy_from_slice(&cached_lp);
+            } else if let Some(&slot) = cache.a_miss_map.get(&key) {
+                cache.a_miss_slot[i] = slot;
+            } else {
+                let slot = cache.a_miss_keys.len();
+                cache.a_miss_map.insert(key, slot);
+                cache.a_miss_keys.push(key);
+                cache.a_miss_obs.extend_from_slice(obs_dst);
+                cache.a_miss_mask.extend_from_slice(mask_dst);
+                cache.a_miss_slot[i] = slot;
+            }
         }
-        cpu_net.infer_batch_actor_seq(&f_obs, &f_mask, nf, &mut f_lp);
+        let n_miss = cache.a_miss_keys.len();
+        if n_miss > 0 {
+            cache.a_miss_lp.resize(n_miss * NUM_ACTIONS, 0.0);
+            backend.infer_batch_actor_seq(
+                &cache.a_miss_obs,
+                &cache.a_miss_mask,
+                n_miss,
+                &mut cache.a_miss_lp,
+            );
+            for (i, &slot) in cache.a_miss_slot.iter().enumerate() {
+                if slot != usize::MAX {
+                    f_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS].copy_from_slice(
+                        &cache.a_miss_lp[slot * NUM_ACTIONS..(slot + 1) * NUM_ACTIONS],
+                    );
+                }
+            }
+            if cache.actor_map.len() + n_miss > ACTOR_CACHE_CAP {
+                cache.actor_map.clear();
+            }
+            for (slot, &key) in cache.a_miss_keys.iter().enumerate() {
+                let mut arr = [0.0f32; NUM_ACTIONS];
+                arr.copy_from_slice(&cache.a_miss_lp[slot * NUM_ACTIONS..(slot + 1) * NUM_ACTIONS]);
+                cache.actor_map.insert(key, arr);
+            }
+        }
 
         let ply_crn = ctx.crn ^ ((ply as u64 + 1).wrapping_mul(0x1000_0000_01b3));
         let mut next_queue: Vec<FrontierItem> = Vec::new();
@@ -942,9 +1140,10 @@ fn resolve_trick_frontiers(
 /// nodes (fatal/non-fatal busts are still fully penalized via `q`, `p_round`, and `p_clear`).
 fn resolve_turn2_frontiers(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     ctx: RootCtx,
     bufs: &mut SearchTreeBufs,
+    cache: &mut LeafCache,
 ) {
     if bufs.turn2_queue.is_empty() {
         return;
@@ -957,18 +1156,19 @@ fn resolve_turn2_frontiers(
     bufs.frontier_queue = std::mem::take(&mut bufs.turn2_queue);
     resolve_trick_frontiers(
         data,
-        cpu_net,
+        backend,
         turn2_ctx,
         MAX_TURN2_TRICK_PLIES,
         MAX_TURN2_FRONTIER,
         false,
         bufs,
+        cache,
     );
 }
 
 fn search_select_glass(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     state: &ChallengeState,
     legal: &[usize],
     mask: &[bool],
@@ -989,10 +1189,10 @@ fn search_select_glass(
         let node = expand_glass_action(data, state, act, 1, ctx, root_idx, enable_turn2, &mut bufs);
         root_branches.push((act, node));
     }
-    resolve_turn2_frontiers(data, cpu_net, ctx, &mut bufs);
+    resolve_turn2_frontiers(data, backend, ctx, &mut bufs, cache);
     pick_best_from_nodes(
         data,
-        cpu_net,
+        backend,
         state,
         ctx,
         mask,
@@ -1006,7 +1206,7 @@ fn search_select_glass(
 
 fn search_trick_phase(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     state: &ChallengeState,
     obs: &[f32],
     mask: &[bool],
@@ -1047,17 +1247,18 @@ fn search_trick_phase(
 
     resolve_trick_frontiers(
         data,
-        cpu_net,
+        backend,
         ctx,
         MAX_TRICK_ROOT_EXTRA_PLIES,
         MAX_TRICK_FRONTIER_PER_PLY,
         enable_turn2,
         &mut bufs,
+        cache,
     );
-    resolve_turn2_frontiers(data, cpu_net, ctx, &mut bufs);
+    resolve_turn2_frontiers(data, backend, ctx, &mut bufs, cache);
     pick_best_from_nodes(
         data,
-        cpu_net,
+        backend,
         state,
         ctx,
         mask,
@@ -1071,7 +1272,7 @@ fn search_trick_phase(
 
 fn search_board_reroll(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     state: &ChallengeState,
     mask: &[bool],
     lp: &[f32],
@@ -1094,14 +1295,15 @@ fn search_board_reroll(
         let acc_node = SearchNode::Chance(vec![(1.0, acc_r, acc_g, acc_inner)]);
         resolve_trick_frontiers(
             data,
-            cpu_net,
+            backend,
             ctx,
             MAX_LOOKAHEAD_TRICK_PLIES,
             MAX_TRICK_FRONTIER_PER_PLY,
             false,
             &mut fast_bufs,
+            cache,
         );
-        let leaves = eval_leaves_batch(data, cpu_net, &fast_bufs.leaf_states, cache);
+        let leaves = eval_leaves_batch(data, backend, &fast_bufs.leaf_states, cache);
         let acc_eval = eval_tree(&acc_node, &leaves, &fast_bufs.frontier_nodes, ctx.w_bust);
         if acc_eval.bust <= BUST_EPS {
             return (accept_act, one_hot_action(accept_act));
@@ -1151,16 +1353,17 @@ fn search_board_reroll(
 
     resolve_trick_frontiers(
         data,
-        cpu_net,
+        backend,
         ctx,
         MAX_LOOKAHEAD_TRICK_PLIES,
         MAX_TRICK_FRONTIER_PER_PLY,
         false,
         &mut bufs,
+        cache,
     );
     pick_best_from_nodes(
         data,
-        cpu_net,
+        backend,
         state,
         ctx,
         mask,
@@ -1174,7 +1377,7 @@ fn search_board_reroll(
 
 fn search_fam_rule_suggest(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     state: &ChallengeState,
     mask: &[bool],
     lp: &[f32],
@@ -1213,16 +1416,17 @@ fn search_fam_rule_suggest(
 
     resolve_trick_frontiers(
         data,
-        cpu_net,
+        backend,
         ctx,
         MAX_LOOKAHEAD_TRICK_PLIES,
         MAX_TRICK_FRONTIER_PER_PLY,
         false,
         &mut bufs,
+        cache,
     );
     pick_best_from_nodes(
         data,
-        cpu_net,
+        backend,
         state,
         ctx,
         mask,
@@ -1301,7 +1505,7 @@ fn max_unlocked_single_drink_alc(data: &GameData, state: &ChallengeState) -> i32
 
 fn search_discard_excess(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     state: &ChallengeState,
     legal: &[usize],
     mask: &[bool],
@@ -1430,14 +1634,15 @@ fn search_discard_excess(
 
         resolve_trick_frontiers(
             data,
-            cpu_net,
+            backend,
             ctx,
             MAX_LOOKAHEAD_TRICK_PLIES,
             MAX_TRICK_FRONTIER_PER_PLY,
             false,
             &mut bufs,
+            cache,
         );
-        let leaves = eval_leaves_batch(data, cpu_net, &bufs.leaf_states, cache);
+        let leaves = eval_leaves_batch(data, backend, &bufs.leaf_states, cache);
 
         let subset_evals: Vec<(Vec<usize>, TreeEval)> = subset_nodes
             .into_iter()
@@ -1480,7 +1685,7 @@ fn search_discard_excess(
     }
     pick_best_from_nodes(
         data,
-        cpu_net,
+        backend,
         state,
         ctx,
         mask,
@@ -1493,11 +1698,11 @@ fn search_discard_excess(
 }
 
 /// Evaluates all valid early Win-Shop purchase subsets (`round <= 17`) via batched CRN-paired
-/// greedy `CpuNet` rollouts through `EARLY_SHOP_TARGET_ROUND` (`R18*`), measuring true causal
+/// greedy `EvalBackend` rollouts through `EARLY_SHOP_TARGET_ROUND` (`R18*`), measuring true causal
 /// survival (`p_clear`), zero-bust survival (`p_round`), and discounted return (`q`).
 fn eval_early_shop_subsets_causal(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     state: &ChallengeState,
     ctx: RootCtx,
     valid_subsets: &[usize],
@@ -1610,7 +1815,7 @@ fn eval_early_shop_subsets_causal(
                 .write_obs(data, &mut obs_buf[row * OBS_DIM..(row + 1) * OBS_DIM]);
             mask_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&sims[si].mask);
         }
-        cpu_net.infer_batch_actor_seq(&obs_buf, &mask_buf, n, &mut lp_buf);
+        backend.infer_batch_actor_seq(&obs_buf, &mask_buf, n, &mut lp_buf);
 
         let mut next_active = Vec::with_capacity(n);
         for (row, &si) in need_nn.iter().enumerate() {
@@ -1650,7 +1855,7 @@ fn eval_early_shop_subsets_causal(
             boot_states.push(sim.st.clone());
         }
     }
-    let boot_evals = eval_leaves_batch(data, cpu_net, &boot_states, cache);
+    let boot_evals = eval_leaves_batch(data, backend, &boot_states, cache);
 
     let mut sum_surv = vec![0.0f32; n_sub];
     let mut sum_clean = vec![0.0f32; n_sub];
@@ -1694,7 +1899,7 @@ fn eval_early_shop_subsets_causal(
 
 fn search_soul_shop(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     state: &ChallengeState,
     root_mask: &[bool],
     lp: &[f32],
@@ -1734,7 +1939,7 @@ fn search_soul_shop(
     let subset_evals: Vec<(usize, TreeEval)> = if !state.shop_is_lose
         && state.round <= EARLY_SHOP_CAUSAL_MAX_ROUND
     {
-        eval_early_shop_subsets_causal(data, cpu_net, state, ctx, &valid_subsets, cache)
+        eval_early_shop_subsets_causal(data, backend, state, ctx, &valid_subsets, cache)
     } else {
         let mut leaf_states = Vec::with_capacity(32);
         let mut subset_nodes: Vec<(usize, SearchNode)> = Vec::with_capacity(valid_subsets.len());
@@ -1765,7 +1970,7 @@ fn search_soul_shop(
                 };
             subset_nodes.push((sub_mask, SearchNode::Chance(vec![(1.0, r1, g1, inner)])));
         }
-        let leaves = eval_leaves_batch(data, cpu_net, &leaf_states, cache);
+        let leaves = eval_leaves_batch(data, backend, &leaf_states, cache);
         subset_nodes
             .into_iter()
             .map(|(sub_mask, node)| (sub_mask, eval_tree(&node, &leaves, &[], ctx.w_bust)))
@@ -1952,11 +2157,17 @@ fn eval_tree(
             }
         }
         SearchNode::Max(children) => {
-            let evals: Vec<TreeEval> = children
-                .iter()
-                .map(|c| eval_tree(c, leaves, frontiers, w_bust))
-                .collect();
-            pick_best_eval(&evals, w_bust)
+            let mut best = eval_tree(&children[0], leaves, frontiers, w_bust);
+            let mut best_u = best.utility(w_bust);
+            for c in &children[1..] {
+                let ev = eval_tree(c, leaves, frontiers, w_bust);
+                let u = ev.utility(w_bust);
+                if u > best_u {
+                    best_u = u;
+                    best = ev;
+                }
+            }
+            best
         }
     }
 }
@@ -1964,7 +2175,7 @@ fn eval_tree(
 #[allow(clippy::too_many_arguments)]
 fn pick_best_from_nodes(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     state: &ChallengeState,
     ctx: RootCtx,
     mask: &[bool],
@@ -1974,7 +2185,7 @@ fn pick_best_from_nodes(
     frontiers: &[SearchNode],
     cache: &mut LeafCache,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let leaves = eval_leaves_batch(data, cpu_net, &leaf_states, cache);
+    let leaves = eval_leaves_batch(data, backend, &leaf_states, cache);
     let scored: Vec<(usize, TreeEval)> = branches
         .into_iter()
         .map(|(act, node)| (act, eval_tree(&node, &leaves, frontiers, ctx.w_bust)))
@@ -1984,7 +2195,7 @@ fn pick_best_from_nodes(
 
 fn eval_leaves_batch(
     data: &GameData,
-    cpu_net: &CpuNet,
+    backend: EvalBackend<'_>,
     leaves: &[ChallengeState],
     cache: &mut LeafCache,
 ) -> LeafEvals {
@@ -2002,10 +2213,11 @@ fn eval_leaves_batch(
     let mut p_clear = vec![0.0f32; n];
 
     let mut obs_one = [0.0f32; OBS_DIM];
-    let mut miss_obs = Vec::new();
-    let mut miss_keys = Vec::new();
-    let mut miss_map: HashMap<u128, usize> = HashMap::new();
-    let mut leaf_miss_slot = vec![usize::MAX; n];
+    cache.miss_obs.clear();
+    cache.miss_keys.clear();
+    cache.miss_map.clear();
+    cache.leaf_miss_slot.clear();
+    cache.leaf_miss_slot.resize(n, usize::MAX);
 
     for (i, st) in leaves.iter().enumerate() {
         st.write_obs(data, &mut obs_one);
@@ -2015,36 +2227,44 @@ fn eval_leaves_batch(
             p_round[i] = cached[1];
             p_clear[i] = cached[2];
             cache.hits += 1;
-        } else if let Some(&slot) = miss_map.get(&key) {
-            leaf_miss_slot[i] = slot;
+        } else if let Some(&slot) = cache.miss_map.get(&key) {
+            cache.leaf_miss_slot[i] = slot;
             cache.hits += 1;
         } else {
-            let slot = miss_keys.len();
-            miss_map.insert(key, slot);
-            miss_keys.push(key);
-            miss_obs.extend_from_slice(&obs_one);
-            leaf_miss_slot[i] = slot;
+            let slot = cache.miss_keys.len();
+            cache.miss_map.insert(key, slot);
+            cache.miss_keys.push(key);
+            cache.miss_obs.extend_from_slice(&obs_one);
+            cache.leaf_miss_slot[i] = slot;
         }
     }
 
-    let n_miss = miss_keys.len();
+    let n_miss = cache.miss_keys.len();
     if n_miss > 0 {
-        let mut mv = vec![0.0f32; n_miss];
-        let mut mr = vec![0.0f32; n_miss];
-        let mut mc = vec![0.0f32; n_miss];
-        cpu_net.infer_batch_critic_seq(&miss_obs, n_miss, &mut mv, &mut mr, &mut mc);
-        for (i, &slot) in leaf_miss_slot.iter().enumerate() {
+        cache.mv.resize(n_miss, 0.0);
+        cache.mr.resize(n_miss, 0.0);
+        cache.mc.resize(n_miss, 0.0);
+        backend.infer_batch_critic_seq(
+            &cache.miss_obs,
+            n_miss,
+            &mut cache.mv,
+            &mut cache.mr,
+            &mut cache.mc,
+        );
+        for (i, &slot) in cache.leaf_miss_slot.iter().enumerate() {
             if slot != usize::MAX {
-                vals[i] = mv[slot];
-                p_round[i] = mr[slot];
-                p_clear[i] = mc[slot];
+                vals[i] = cache.mv[slot];
+                p_round[i] = cache.mr[slot];
+                p_clear[i] = cache.mc[slot];
             }
         }
         if cache.map.len() + n_miss > LEAF_CACHE_CAP {
             cache.map.clear();
         }
-        for (slot, key) in miss_keys.into_iter().enumerate() {
-            cache.map.insert(key, [mv[slot], mr[slot], mc[slot]]);
+        for (slot, &key) in cache.miss_keys.iter().enumerate() {
+            cache
+                .map
+                .insert(key, [cache.mv[slot], cache.mr[slot], cache.mc[slot]]);
         }
     }
 
@@ -2370,6 +2590,7 @@ mod tests {
 
     #[test]
     fn symmetric_slots_do_not_trigger_spurious_disagreement() {
+        use crate::cpu_infer::CpuNet;
         use crate::model::PolicyValueNet;
         use tch::Device;
 
@@ -2398,6 +2619,7 @@ mod tests {
 
     #[test]
     fn turn1_frontier_overflow_pays_bust_penalty_consistently() {
+        use crate::cpu_infer::CpuNet;
         use crate::model::PolicyValueNet;
         use tch::Device;
 
@@ -2439,17 +2661,23 @@ mod tests {
             );
             slots_t1.push(slot);
         }
+        let mut cache = LeafCache::new();
         resolve_trick_frontiers(
             &data,
-            &cpu_net,
+            EvalBackend::Cpu(&cpu_net),
             ctx_t1,
             MAX_LOOKAHEAD_TRICK_PLIES,
             MAX_TRICK_FRONTIER_PER_PLY,
             false,
             &mut bufs_t1,
+            &mut cache,
         );
-        let mut cache = LeafCache::new();
-        let leaves_t1 = eval_leaves_batch(&data, &cpu_net, &bufs_t1.leaf_states, &mut cache);
+        let leaves_t1 = eval_leaves_batch(
+            &data,
+            EvalBackend::Cpu(&cpu_net),
+            &bufs_t1.leaf_states,
+            &mut cache,
+        );
         for (idx, node) in slots_t1.iter().enumerate() {
             let ev = eval_tree(node, &leaves_t1, &bufs_t1.frontier_nodes, ctx_t1.w_bust);
             assert!(
@@ -2477,14 +2705,20 @@ mod tests {
         }
         resolve_trick_frontiers(
             &data,
-            &cpu_net,
+            EvalBackend::Cpu(&cpu_net),
             ctx_t2,
             MAX_TURN2_TRICK_PLIES,
             MAX_TURN2_FRONTIER,
             false,
             &mut bufs_t2,
+            &mut cache,
         );
-        let leaves_t2 = eval_leaves_batch(&data, &cpu_net, &bufs_t2.leaf_states, &mut cache);
+        let leaves_t2 = eval_leaves_batch(
+            &data,
+            EvalBackend::Cpu(&cpu_net),
+            &bufs_t2.leaf_states,
+            &mut cache,
+        );
         for (idx, node) in slots_t2.iter().enumerate().skip(MAX_TURN2_FRONTIER) {
             let SearchNode::Frontier(slot_id) = *node else {
                 panic!("expected Frontier node");

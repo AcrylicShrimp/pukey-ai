@@ -2368,19 +2368,66 @@ impl ChallengeState {
                     }
                 };
 
+                // Exact outcome aggregation before cloning: `apply_cheer_outcomes` with
+                // `player_picks = &[]` depends on `(drinks, fam_picks)` only via `fam_turn_raw`
+                // and `fam_picks.len()`.
+                let rule_mult = self.glass_alcohol_rule_mult();
+                struct GroupedBreakthrough {
+                    fam_turn_raw: i32,
+                    has_fam: bool,
+                    prob: f32,
+                    drinks: [u8; 3],
+                    fam_slot: usize,
+                }
+                let mut grouped: Vec<GroupedBreakthrough> =
+                    Vec::with_capacity(worlds.len * rem_len.max(1));
+                let mut push_fam = |drinks: [u8; 3], fam_slot: Option<usize>, prob: f32| {
+                    let (fam_turn_raw, has_fam, fs_val) = match fam_slot {
+                        Some(fs) => {
+                            let d = data.drink(drinks[fs] as usize);
+                            (
+                                self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[fs]),
+                                true,
+                                fs,
+                            )
+                        }
+                        None => (0, false, 0),
+                    };
+                    if let Some(entry) = grouped
+                        .iter_mut()
+                        .find(|e| e.fam_turn_raw == fam_turn_raw && e.has_fam == has_fam)
+                    {
+                        entry.prob += prob;
+                    } else {
+                        grouped.push(GroupedBreakthrough {
+                            fam_turn_raw,
+                            has_fam,
+                            prob,
+                            drinks,
+                            fam_slot: fs_val,
+                        });
+                    }
+                };
                 for &(drinks, world_p) in worlds.as_slice() {
                     if rem_len == 0 {
-                        push_outcome(&mut out, world_p, drinks, &[]);
+                        push_fam(drinks, None, world_p);
                     } else if rem_len == 2
                         && drinks[rem[0]] == drinks[rem[1]]
                         && self.glass_mult[rem[0]] == self.glass_mult[rem[1]]
                     {
-                        push_outcome(&mut out, world_p, drinks, &[rem[0]]);
+                        push_fam(drinks, Some(rem[0]), world_p);
                     } else {
                         let fam_p = world_p / (rem_len as f32);
                         for &f_pick in &rem[..rem_len] {
-                            push_outcome(&mut out, fam_p, drinks, &[f_pick]);
+                            push_fam(drinks, Some(f_pick), fam_p);
                         }
+                    }
+                }
+                for entry in grouped {
+                    if entry.has_fam {
+                        push_outcome(&mut out, entry.prob, entry.drinks, &[entry.fam_slot]);
+                    } else {
+                        push_outcome(&mut out, entry.prob, entry.drinks, &[]);
                     }
                 }
                 out
@@ -2757,19 +2804,63 @@ impl ChallengeState {
         };
         let p_bell_one = 1.0 - p_bell_two;
 
-        let mut out = Vec::with_capacity(worlds.len * rem_len.max(1) * 2);
-        let expand_cheer = |drinks: [u8; 3], fam_picks: &[usize], halve: bool| -> ChallengeState {
-            let mut st = self.clone();
-            st.glass_drinks = drinks;
-            st.first_player_pick = None;
-            st.rng = Rng::new(root_crn);
-            st.apply_cheer_outcomes(data, fam_picks, picks_slice, halve);
-            st
-        };
+        let rule_mult = self.glass_alcohol_rule_mult();
+        // Exact outcome aggregation before cloning: for fixed `picks_slice` (and thus fixed
+        // `self.glass_mult[ps]`), `apply_cheer_outcomes` depends on `(drinks, fam_picks, halve)`
+        // strictly via `(fam_turn_raw, fam_len, player_drank, halve)`. Collapsing duplicate
+        // world x fam permutations cuts redundant clones and Turn-2 search expansions 2x-6x
+        // while keeping post-cheer state distributions mathematically exact.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct CheerKey {
+            fam_turn_raw: i32,
+            fam_len: u8,
+            player_drank: [u8; 2],
+            halve: bool,
+        }
+        struct GroupedCheer {
+            key: CheerKey,
+            prob: f32,
+            drinks: [u8; 3],
+            fam_picks: [usize; 2],
+            fam_len: usize,
+        }
+        let mut grouped: Vec<GroupedCheer> = Vec::with_capacity(worlds.len * rem_len.max(1) * 2);
+
         let mut push_fam_branches = |drinks: [u8; 3], fam_picks: &[usize], base_prob: f32| {
+            let mut fam_turn_raw = 0i32;
+            for &fs in fam_picks {
+                let d = data.drink(drinks[fs] as usize);
+                fam_turn_raw += self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[fs]);
+            }
+            let mut player_drank = [0u8; 2];
+            for (idx, &ps) in picks_slice.iter().take(2).enumerate() {
+                player_drank[idx] = drinks[ps];
+            }
+            let mut fp_arr = [0usize; 2];
+            let fp_len = fam_picks.len().min(2);
+            fp_arr[..fp_len].copy_from_slice(&fam_picks[..fp_len]);
+
             for (halve, ph) in [(true, p_halve), (false, 1.0 - p_halve)] {
-                if ph > 0.0 {
-                    out.push((base_prob * ph, expand_cheer(drinks, fam_picks, halve)));
+                if ph <= 0.0 {
+                    continue;
+                }
+                let prob = base_prob * ph;
+                let key = CheerKey {
+                    fam_turn_raw,
+                    fam_len: fp_len as u8,
+                    player_drank,
+                    halve,
+                };
+                if let Some(entry) = grouped.iter_mut().find(|e| e.key == key) {
+                    entry.prob += prob;
+                } else {
+                    grouped.push(GroupedCheer {
+                        key,
+                        prob,
+                        drinks,
+                        fam_picks: fp_arr,
+                        fam_len: fp_len,
+                    });
                 }
             }
         };
@@ -2794,6 +2885,21 @@ impl ChallengeState {
                     }
                 }
             }
+        }
+
+        let mut out = Vec::with_capacity(grouped.len());
+        for entry in grouped {
+            let mut st = self.clone();
+            st.glass_drinks = entry.drinks;
+            st.first_player_pick = None;
+            st.rng = Rng::new(root_crn);
+            st.apply_cheer_outcomes(
+                data,
+                &entry.fam_picks[..entry.fam_len],
+                picks_slice,
+                entry.key.halve,
+            );
+            out.push((entry.prob, st));
         }
         out
     }

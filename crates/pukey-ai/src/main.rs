@@ -1,6 +1,7 @@
 mod cpu_infer;
 mod distill;
 mod eval;
+mod gpu_eval;
 mod mcts;
 mod model;
 mod optim;
@@ -1752,7 +1753,7 @@ mod tests {
             &mut empty_r,
             &mut empty_c,
         );
-        let (ev_zero, _) = crate::eval::eval_greedy_policy_cpu(&data, &cpu_net, 0, 1, None);
+        let (ev_zero, _) = crate::eval::eval_greedy_policy(&data, (&cpu_net).into(), 0, 1, None);
         assert_eq!(ev_zero.episodes, 0);
 
         let mut special_masks = [false; NUM_ACTIONS * 3];
@@ -1813,13 +1814,13 @@ mod tests {
             ) < NUM_ACTIONS
         );
 
-        // Verify batched (>= 8) eval_greedy_policy_cpu matches unbatched (< 8) single-episode results.
+        // Verify batched (>= 8) eval_greedy_policy matches unbatched (< 8) single-episode results.
         let (batch_sum, batch_diags) =
-            crate::eval::eval_greedy_policy_cpu(&data, &cpu_net, 10, 500, None);
+            crate::eval::eval_greedy_policy(&data, (&cpu_net).into(), 10, 500, None);
         assert_eq!(batch_sum.episodes, 10);
         for (e, bdiag) in batch_diags.iter().enumerate() {
             let (s_sum, s_diag) =
-                crate::eval::eval_greedy_policy_cpu(&data, &cpu_net, 1, 500 + e as u64, None);
+                crate::eval::eval_greedy_policy(&data, (&cpu_net).into(), 1, 500 + e as u64, None);
             assert_eq!(bdiag.coins, s_diag[0].coins);
             assert_eq!(bdiag.lp, s_diag[0].lp);
             assert_eq!(s_sum.episodes, 1);

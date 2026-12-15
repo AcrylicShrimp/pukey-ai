@@ -14,9 +14,12 @@ use pukey_sim::{
 use rayon::prelude::*;
 use serde::Serialize;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+use tch::Device;
 
 use crate::cpu_infer::{CpuNet, CpuScratch};
+use crate::gpu_eval::{CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
 use crate::mcts::select_action_mcts;
 use crate::model::{MOE_EXPERTS, PolicyValueNet, select_greedy_action};
 use crate::search::{LeafCache, select_action_for_distill, select_best_action_cached};
@@ -581,132 +584,436 @@ fn will_cheer(st: &ChallengeState, act: usize) -> bool {
     }
 }
 
-pub fn eval_greedy_policy_cpu(
+struct EvalEp {
+    ep_idx: usize,
+    st: ChallengeState,
+    tracker: EpTracker,
+    obs: [f32; OBS_DIM],
+    mask: [bool; NUM_ACTIONS],
+    turns: usize,
+    steps: usize,
+    done_res: Option<pukey_sim::StepResult>,
+}
+
+struct EvalEpOut {
+    ep_idx: usize,
+    round: usize,
+    cleared: bool,
+    coins: i32,
+    lp: i32,
+    level: usize,
+    total_busts: u16,
+    steps: usize,
+    turns: usize,
+    diag: EpisodeDiag,
+}
+
+#[inline]
+fn fast_forward_eval_ep(data: &GameData, ep: &mut EvalEp) {
+    if ep.done_res.is_some() {
+        return;
+    }
+    loop {
+        ep.st.legal_action_mask(data, &mut ep.mask);
+        let mut legal_cnt = 0usize;
+        let mut single_act = 0usize;
+        for (a, &ok) in ep.mask.iter().enumerate() {
+            if ok {
+                single_act = a;
+                legal_cnt += 1;
+                if legal_cnt > 1 {
+                    break;
+                }
+            }
+        }
+        if legal_cnt > 1 {
+            ep.st.write_obs(data, &mut ep.obs);
+            return;
+        }
+        if will_cheer(&ep.st, single_act) {
+            ep.turns += 1;
+        }
+        ep.tracker.observe_action(data, &ep.st, single_act);
+        let res = ep.st.step(data, single_act);
+        ep.tracker.observe_step(data, &ep.st, &res);
+        ep.steps += 1;
+        if res.done {
+            ep.done_res = Some(res);
+            return;
+        }
+    }
+}
+
+fn finalize_eval_outputs(
+    episodes: usize,
+    outs: Vec<EvalEpOut>,
+    wall_secs: f64,
+) -> (EvalSummary, Vec<EpisodeDiag>) {
+    let mut final_coins = vec![0i32; episodes];
+    let mut final_lp = vec![0i32; episodes];
+    let mut final_levels = vec![1usize; episodes];
+    let mut total_busts = vec![0u16; episodes];
+    let mut cleared = vec![false; episodes];
+    let mut rounds = vec![1usize; episodes];
+    let mut diags: Vec<Option<EpisodeDiag>> = vec![None; episodes];
+    let mut total_steps = 0usize;
+    let mut total_turns = 0usize;
+
+    for r in outs {
+        let idx = r.ep_idx;
+        total_steps += r.steps;
+        total_turns += r.turns;
+        rounds[idx] = r.round;
+        cleared[idx] = r.cleared;
+        final_coins[idx] = r.coins;
+        final_lp[idx] = r.lp;
+        final_levels[idx] = r.level;
+        total_busts[idx] = r.total_busts;
+        diags[idx] = Some(r.diag);
+    }
+
+    let summary = summarize(
+        "policy",
+        &rounds,
+        &cleared,
+        &final_coins,
+        &final_lp,
+        &final_levels,
+        &total_busts,
+        total_turns,
+        total_steps,
+        wall_secs,
+    );
+    (summary, diags.into_iter().flatten().collect())
+}
+
+/// Synchronous main-thread lockstep GPU greedy policy evaluator writing observations directly into
+/// `GpuEvalServer` pinned staging buffers with zero queues, mutexes, or worker thread wakeups.
+pub fn eval_greedy_policy_gpu(
     data: &GameData,
-    cpu_net: &CpuNet,
+    server: &mut GpuEvalServer,
+    episodes: usize,
+    base_seed: u64,
+    trace_from_round: Option<usize>,
+) -> (EvalSummary, Vec<EpisodeDiag>) {
+    let start = Instant::now();
+    if episodes == 0 {
+        return finalize_eval_outputs(0, Vec::new(), start.elapsed().as_secs_f64());
+    }
+    if trace_from_round.is_some() {
+        let mut outs = Vec::with_capacity(episodes);
+        for e in 0..episodes {
+            let seed = base_seed + e as u64;
+            let mut st = ChallengeState::new(data, seed);
+            let mut mask = [false; NUM_ACTIONS];
+            let mut tracker = EpTracker::default();
+            let mut steps = 0usize;
+            let mut turns = 0usize;
+            let mut res = StepResult {
+                reward: 0.0,
+                done: false,
+                cleared: false,
+                round_reached: 1,
+                round_advanced: false,
+                round_cleared: false,
+                player_busted: false,
+            };
+            while !st.is_terminal() {
+                st.legal_action_mask(data, &mut mask);
+                {
+                    let (o, m) = server.stage_inputs_mut(1);
+                    st.write_obs(data, o);
+                    m.copy_from_slice(&mask);
+                }
+                let lp = server.run_actor_staged(1);
+                let act = select_greedy_action(lp, &mask);
+                let do_trace = e == 0 && trace_from_round.is_some_and(|r| st.round >= r);
+                let (pre_round, pre_fam, pre_pl, pre_cheer) = if do_trace {
+                    print_trace_before(data, &st, act);
+                    (
+                        st.round,
+                        st.fam_alcohol,
+                        st.player_alcohol,
+                        will_cheer(&st, act),
+                    )
+                } else {
+                    (0, 0, 0, false)
+                };
+                if will_cheer(&st, act) {
+                    turns += 1;
+                }
+                tracker.observe_action(data, &st, act);
+                res = st.step(data, act);
+                tracker.observe_step(data, &st, &res);
+                if do_trace {
+                    print_trace_after(&st, &res, pre_round, pre_fam, pre_pl, pre_cheer);
+                }
+                steps += 1;
+            }
+            outs.push(EvalEpOut {
+                ep_idx: e,
+                round: res.round_reached,
+                cleared: res.cleared,
+                coins: st.coins,
+                lp: st.lp,
+                level: st.player_level,
+                total_busts: st.total_busts,
+                steps,
+                turns,
+                diag: tracker.into_diag(data, &st, seed, &res),
+            });
+        }
+        return finalize_eval_outputs(episodes, outs, start.elapsed().as_secs_f64());
+    }
+
+    let slot_cap = episodes.min(MAX_GPU_BATCH);
+    let mut active: Vec<EvalEp> = Vec::with_capacity(slot_cap);
+    let mut done_out: Vec<EvalEpOut> = Vec::with_capacity(episodes);
+    let mut next_ep = 0usize;
+
+    let refill_and_prep = |eps: &mut Vec<EvalEp>, done: &mut Vec<EvalEpOut>, next: &mut usize| {
+        while eps.len() < slot_cap && *next < episodes {
+            let idx = *next;
+            *next += 1;
+            let mut ep = EvalEp {
+                ep_idx: idx,
+                st: ChallengeState::new(data, base_seed + idx as u64),
+                tracker: EpTracker::default(),
+                obs: [0.0; OBS_DIM],
+                mask: [false; NUM_ACTIONS],
+                turns: 0,
+                steps: 0,
+                done_res: None,
+            };
+            fast_forward_eval_ep(data, &mut ep);
+            if let Some(res) = ep.done_res {
+                done.push(EvalEpOut {
+                    ep_idx: idx,
+                    round: res.round_reached,
+                    cleared: res.cleared,
+                    coins: ep.st.coins,
+                    lp: ep.st.lp,
+                    level: ep.st.player_level,
+                    total_busts: ep.st.total_busts,
+                    steps: ep.steps,
+                    turns: ep.turns,
+                    diag: ep
+                        .tracker
+                        .into_diag(data, &ep.st, base_seed + idx as u64, &res),
+                });
+            } else {
+                eps.push(ep);
+            }
+        }
+    };
+    let sweep_done = |eps: &mut Vec<EvalEp>, done: &mut Vec<EvalEpOut>| -> bool {
+        let mut any = false;
+        let mut i = 0usize;
+        while i < eps.len() {
+            if eps[i].done_res.is_some() {
+                any = true;
+                let ep = eps.swap_remove(i);
+                let res = ep.done_res.unwrap();
+                let idx = ep.ep_idx;
+                done.push(EvalEpOut {
+                    ep_idx: idx,
+                    round: res.round_reached,
+                    cleared: res.cleared,
+                    coins: ep.st.coins,
+                    lp: ep.st.lp,
+                    level: ep.st.player_level,
+                    total_busts: ep.st.total_busts,
+                    steps: ep.steps,
+                    turns: ep.turns,
+                    diag: ep
+                        .tracker
+                        .into_diag(data, &ep.st, base_seed + idx as u64, &res),
+                });
+            } else {
+                i += 1;
+            }
+        }
+        any
+    };
+
+    // Initial refill + fast-forward + obs preparation (parallelized for large initial batch).
+    while active.len() < slot_cap && next_ep < episodes {
+        let idx = next_ep;
+        next_ep += 1;
+        active.push(EvalEp {
+            ep_idx: idx,
+            st: ChallengeState::new(data, base_seed + idx as u64),
+            tracker: EpTracker::default(),
+            obs: [0.0; OBS_DIM],
+            mask: [false; NUM_ACTIONS],
+            turns: 0,
+            steps: 0,
+            done_res: None,
+        });
+    }
+    active
+        .par_iter_mut()
+        .with_min_len(64)
+        .for_each(|ep| fast_forward_eval_ep(data, ep));
+    if sweep_done(&mut active, &mut done_out) {
+        refill_and_prep(&mut active, &mut done_out, &mut next_ep);
+    }
+
+    // Main lockstep loop: 1 single-CCD Rayon pass per round (step + fast-forward + write_obs).
+    while !active.is_empty() {
+        let n = active.len();
+        {
+            let (obs_dst, mask_dst) = server.stage_inputs_mut(n);
+            if n >= 64 {
+                active
+                    .par_iter()
+                    .zip(obs_dst.par_chunks_mut(OBS_DIM))
+                    .zip(mask_dst.par_chunks_mut(NUM_ACTIONS))
+                    .with_min_len(32)
+                    .for_each(|((ep, o), m)| {
+                        o.copy_from_slice(&ep.obs);
+                        m.copy_from_slice(&ep.mask);
+                    });
+            } else {
+                for (row, ep) in active.iter().enumerate() {
+                    obs_dst[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&ep.obs);
+                    mask_dst[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&ep.mask);
+                }
+            }
+        }
+        let lp_src = server.run_actor_staged(n);
+        let step_and_prep = |ep: &mut EvalEp, lp: &[f32]| {
+            let act = select_greedy_action(lp, &ep.mask);
+            if will_cheer(&ep.st, act) {
+                ep.turns += 1;
+            }
+            ep.tracker.observe_action(data, &ep.st, act);
+            let res = ep.st.step(data, act);
+            ep.tracker.observe_step(data, &ep.st, &res);
+            ep.steps += 1;
+            if res.done {
+                ep.done_res = Some(res);
+            } else {
+                fast_forward_eval_ep(data, ep);
+            }
+        };
+        if n >= 64 {
+            active
+                .par_iter_mut()
+                .zip(lp_src.par_chunks(NUM_ACTIONS))
+                .with_min_len(32)
+                .for_each(|(ep, lp)| step_and_prep(ep, lp));
+        } else {
+            for (row, ep) in active.iter_mut().enumerate() {
+                step_and_prep(ep, &lp_src[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]);
+            }
+        }
+        if sweep_done(&mut active, &mut done_out) {
+            refill_and_prep(&mut active, &mut done_out, &mut next_ep);
+        }
+    }
+
+    finalize_eval_outputs(episodes, done_out, start.elapsed().as_secs_f64())
+}
+
+pub fn eval_greedy_policy(
+    data: &GameData,
+    backend: EvalBackend<'_>,
     episodes: usize,
     base_seed: u64,
     trace_from_round: Option<usize>,
 ) -> (EvalSummary, Vec<EpisodeDiag>) {
     let start = Instant::now();
     if episodes >= 8 && trace_from_round.is_none() {
-        struct EvalEp {
-            ep_idx: usize,
-            st: ChallengeState,
-            tracker: EpTracker,
-            mask: [bool; NUM_ACTIONS],
-            turns: usize,
-            steps: usize,
-            done_res: Option<pukey_sim::StepResult>,
-        }
+        // Dynamic-refill worker-local batching for CPU/MPS evaluation.
+        let n_workers = rayon::current_num_threads()
+            .min(episodes.div_ceil(8))
+            .max(1);
+        let slot_cap = episodes.div_ceil(n_workers).clamp(8, 32);
+        let next_ep = AtomicUsize::new(0);
+        let run_worker = || -> Vec<EvalEpOut> {
+            let mut active: Vec<EvalEp> = Vec::with_capacity(slot_cap);
+            let mut done_out: Vec<EvalEpOut> = Vec::new();
+            let mut obs_buf = vec![0.0f32; slot_cap * OBS_DIM];
+            let mut mask_buf = vec![false; slot_cap * NUM_ACTIONS];
+            let mut lp_buf = vec![0.0f32; slot_cap * NUM_ACTIONS];
 
-        let mut active: Vec<EvalEp> = (0..episodes)
-            .map(|e| EvalEp {
-                ep_idx: e,
-                st: ChallengeState::new(data, base_seed + e as u64),
-                tracker: EpTracker::default(),
-                mask: [false; NUM_ACTIONS],
-                turns: 0,
-                steps: 0,
-                done_res: None,
-            })
-            .collect();
-        let mut final_coins = vec![0i32; episodes];
-        let mut final_lp = vec![0i32; episodes];
-        let mut final_levels = vec![1usize; episodes];
-        let mut total_busts = vec![0u16; episodes];
-        let mut cleared = vec![false; episodes];
-        let mut rounds = vec![1usize; episodes];
-        let mut diags: Vec<Option<EpisodeDiag>> = vec![None; episodes];
-        let mut obs_buf = Vec::new();
-        let mut mask_buf = Vec::new();
-        let mut lp_buf = Vec::new();
-        let mut total_steps = 0usize;
-        let mut total_turns = 0usize;
-
-        let mut finish_done = |eps: &mut Vec<EvalEp>| {
-            let mut i = 0usize;
-            while i < eps.len() {
-                if eps[i].done_res.is_some() {
-                    let ep = eps.swap_remove(i);
-                    let res = ep.done_res.unwrap();
-                    let idx = ep.ep_idx;
-                    total_steps += ep.steps;
-                    total_turns += ep.turns;
-                    rounds[idx] = res.round_reached;
-                    cleared[idx] = res.cleared;
-                    final_coins[idx] = ep.st.coins;
-                    final_lp[idx] = ep.st.lp;
-                    final_levels[idx] = ep.st.player_level;
-                    total_busts[idx] = ep.st.total_busts;
-                    diags[idx] =
-                        Some(
-                            ep.tracker
+            let refill = |eps: &mut Vec<EvalEp>| {
+                while eps.len() < slot_cap {
+                    let idx = next_ep.fetch_add(1, Ordering::Relaxed);
+                    if idx >= episodes {
+                        break;
+                    }
+                    eps.push(EvalEp {
+                        ep_idx: idx,
+                        st: ChallengeState::new(data, base_seed + idx as u64),
+                        tracker: EpTracker::default(),
+                        obs: [0.0; OBS_DIM],
+                        mask: [false; NUM_ACTIONS],
+                        turns: 0,
+                        steps: 0,
+                        done_res: None,
+                    });
+                }
+            };
+            let mut finish_done = |eps: &mut Vec<EvalEp>| -> bool {
+                let mut any = false;
+                let mut i = 0usize;
+                while i < eps.len() {
+                    if eps[i].done_res.is_some() {
+                        any = true;
+                        let ep = eps.swap_remove(i);
+                        let res = ep.done_res.unwrap();
+                        let idx = ep.ep_idx;
+                        done_out.push(EvalEpOut {
+                            ep_idx: idx,
+                            round: res.round_reached,
+                            cleared: res.cleared,
+                            coins: ep.st.coins,
+                            lp: ep.st.lp,
+                            level: ep.st.player_level,
+                            total_busts: ep.st.total_busts,
+                            steps: ep.steps,
+                            turns: ep.turns,
+                            diag: ep
+                                .tracker
                                 .into_diag(data, &ep.st, base_seed + idx as u64, &res),
-                        );
-                } else {
-                    i += 1;
+                        });
+                    } else {
+                        i += 1;
+                    }
                 }
-            }
-        };
+                any
+            };
 
-        while !active.is_empty() {
-            // Fast-forward forced 1-action steps in parallel without NN calls.
-            active.par_iter_mut().for_each(|ep| {
+            refill(&mut active);
+            while !active.is_empty() {
                 loop {
-                    ep.st.legal_action_mask(data, &mut ep.mask);
-                    let mut legal_cnt = 0usize;
-                    let mut single_act = 0usize;
-                    for (a, &ok) in ep.mask.iter().enumerate() {
-                        if ok {
-                            single_act = a;
-                            legal_cnt += 1;
-                            if legal_cnt > 1 {
-                                break;
-                            }
+                    for ep in &mut active {
+                        fast_forward_eval_ep(data, ep);
+                    }
+                    if finish_done(&mut active) {
+                        refill(&mut active);
+                        if active.is_empty() {
+                            break;
                         }
-                    }
-                    if legal_cnt > 1 {
-                        break;
-                    }
-                    if will_cheer(&ep.st, single_act) {
-                        ep.turns += 1;
-                    }
-                    ep.tracker.observe_action(data, &ep.st, single_act);
-                    let res = ep.st.step(data, single_act);
-                    ep.tracker.observe_step(data, &ep.st, &res);
-                    ep.steps += 1;
-                    if res.done {
-                        ep.done_res = Some(res);
+                    } else {
                         break;
                     }
                 }
-            });
-            finish_done(&mut active);
-            if active.is_empty() {
-                break;
-            }
+                if active.is_empty() {
+                    break;
+                }
 
-            let n = active.len();
-            obs_buf.resize(n * OBS_DIM, 0.0);
-            mask_buf.resize(n * NUM_ACTIONS, false);
-            lp_buf.resize(n * NUM_ACTIONS, 0.0);
+                let n = active.len();
+                for (row, ep) in active.iter().enumerate() {
+                    obs_buf[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&ep.obs);
+                    mask_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&ep.mask);
+                }
+                backend.infer_batch_actor_seq(&obs_buf, &mask_buf, n, &mut lp_buf);
 
-            obs_buf
-                .par_chunks_mut(OBS_DIM)
-                .zip(mask_buf.par_chunks_mut(NUM_ACTIONS))
-                .zip(active.par_iter())
-                .for_each(|((o, m), ep)| {
-                    ep.st.write_obs(data, o);
-                    m.copy_from_slice(&ep.mask);
-                });
-
-            cpu_net.infer_batch_actor(&obs_buf, &mask_buf, n, &mut lp_buf);
-
-            active
-                .par_iter_mut()
-                .zip(lp_buf.par_chunks(NUM_ACTIONS))
-                .for_each(|(ep, lp)| {
+                for (row, ep) in active.iter_mut().enumerate() {
+                    let lp = &lp_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
                     let act = select_greedy_action(lp, &ep.mask);
                     if will_cheer(&ep.st, act) {
                         ep.turns += 1;
@@ -718,26 +1025,22 @@ pub fn eval_greedy_policy_cpu(
                     if res.done {
                         ep.done_res = Some(res);
                     }
-                });
-            finish_done(&mut active);
-        }
+                }
+                if finish_done(&mut active) {
+                    refill(&mut active);
+                }
+            }
+            done_out
+        };
 
-        let summary = summarize(
-            "policy",
-            &rounds,
-            &cleared,
-            &final_coins,
-            &final_lp,
-            &final_levels,
-            &total_busts,
-            total_turns,
-            total_steps,
-            start.elapsed().as_secs_f64(),
-        );
-        return (summary, diags.into_iter().flatten().collect());
+        let outs: Vec<EvalEpOut> = (0..n_workers)
+            .into_par_iter()
+            .flat_map(|_| run_worker())
+            .collect();
+        return finalize_eval_outputs(episodes, outs, start.elapsed().as_secs_f64());
     }
 
-    let run_one = |e: usize, scratch: &mut CpuScratch| {
+    let run_one = |e: usize| {
         let seed = base_seed + e as u64;
         let mut st = ChallengeState::new(data, seed);
         let mut obs = [0.0f32; OBS_DIM];
@@ -758,7 +1061,7 @@ pub fn eval_greedy_policy_cpu(
         while !st.is_terminal() {
             st.write_obs(data, &mut obs);
             st.legal_action_mask(data, &mut mask);
-            cpu_net.infer_actor_one(&obs, &mask, &mut lp, scratch);
+            backend.infer_actor_one_tls(&obs, &mask, &mut lp);
             let act = select_greedy_action(&lp, &mask);
             let do_trace = e == 0 && trace_from_round.is_some_and(|r| st.round >= r);
             let (pre_round, pre_fam, pre_pl, pre_cheer) = if do_trace {
@@ -798,13 +1101,9 @@ pub fn eval_greedy_policy_cpu(
     };
 
     let outcomes: Vec<_> = if episodes > 1 && trace_from_round.is_none() {
-        (0..episodes)
-            .into_par_iter()
-            .map_init(CpuScratch::new, |scratch, e| run_one(e, scratch))
-            .collect()
+        (0..episodes).into_par_iter().map(run_one).collect()
     } else {
-        let mut scratch = CpuScratch::new();
-        (0..episodes).map(|e| run_one(e, &mut scratch)).collect()
+        (0..episodes).map(run_one).collect()
     };
 
     let rounds: Vec<_> = outcomes.iter().map(|x| x.0).collect();
@@ -844,9 +1143,23 @@ pub fn eval_agent(
 ) -> EvalSummary {
     match mode {
         AgentMode::Policy => {
-            let cpu_net = CpuNet::from_net(net.expect("policy mode requires model"));
-            let (summary, diags) =
-                eval_greedy_policy_cpu(data, &cpu_net, episodes, base_seed, trace_from_round);
+            let model = net.expect("policy mode requires model");
+            let (summary, diags) = match model.device() {
+                Device::Cuda(dev_idx) if pukey_cuda::is_available() => {
+                    let mut srv = GpuEvalServer::capture(dev_idx, model, CaptureMode::ActorOnly);
+                    eval_greedy_policy_gpu(data, &mut srv, episodes, base_seed, trace_from_round)
+                }
+                _ => {
+                    let cpu_net = CpuNet::from_net(model);
+                    eval_greedy_policy(
+                        data,
+                        EvalBackend::Cpu(&cpu_net),
+                        episodes,
+                        base_seed,
+                        trace_from_round,
+                    )
+                }
+            };
             if autopsy {
                 print_autopsy(data, &summary.agent, &diags);
             }
@@ -919,14 +1232,146 @@ pub fn eval_agent(
                 start.elapsed().as_secs_f64(),
             )
         }
-        AgentMode::Search | AgentMode::Mcts(_) => {
+        AgentMode::Search => {
             let start = Instant::now();
-            let (agent_label, mcts_sims) = match mode {
-                AgentMode::Search => ("search".to_string(), None),
-                AgentMode::Mcts(sims) => (format!("mcts-{sims}"), Some(sims)),
-                _ => unreachable!(),
+            let model = net.expect("search mode requires model");
+
+            let run_search = |backend: EvalBackend<'_>| {
+                let next_ep = AtomicUsize::new(0);
+                let n_workers = if episodes <= 1 || trace_from_round.is_some() {
+                    1
+                } else if backend.is_gpu() {
+                    episodes.min(48)
+                } else {
+                    rayon::current_num_threads().min(episodes).max(1)
+                };
+                let run_worker = || {
+                    let _wg = backend.register_worker();
+                    let mut leaf_cache = LeafCache::new();
+                    let mut out = Vec::new();
+                    loop {
+                        let e = next_ep.fetch_add(1, Ordering::Relaxed);
+                        if e >= episodes {
+                            break;
+                        }
+                        let seed = base_seed + e as u64;
+                        let mut st = ChallengeState::new(data, seed);
+                        let mut res = pukey_sim::StepResult {
+                            reward: 0.0,
+                            done: false,
+                            cleared: false,
+                            round_reached: 1,
+                            round_advanced: false,
+                            round_cleared: false,
+                            player_busted: false,
+                        };
+                        let mut tracker = EpTracker::default();
+                        let mut steps = 0usize;
+                        let mut turns = 0usize;
+                        while !st.is_terminal() {
+                            let act =
+                                select_best_action_cached(data, backend, &st, &mut leaf_cache);
+                            if will_cheer(&st, act) {
+                                turns += 1;
+                            }
+                            let do_trace =
+                                e == 0 && trace_from_round.is_some_and(|r| st.round >= r);
+                            let (pre_round, pre_fam, pre_pl, pre_cheer) = if do_trace {
+                                print_trace_before(data, &st, act);
+                                (
+                                    st.round,
+                                    st.fam_alcohol,
+                                    st.player_alcohol,
+                                    will_cheer(&st, act),
+                                )
+                            } else {
+                                (0, 0, 0, false)
+                            };
+                            tracker.observe_action(data, &st, act);
+                            res = st.step(data, act);
+                            tracker.observe_step(data, &st, &res);
+                            if do_trace {
+                                print_trace_after(&st, &res, pre_round, pre_fam, pre_pl, pre_cheer);
+                            }
+                            steps += 1;
+                        }
+                        let diag = tracker.into_diag(data, &st, seed, &res);
+                        out.push((
+                            e,
+                            res.round_reached,
+                            res.cleared,
+                            st.coins,
+                            st.lp,
+                            st.player_level,
+                            st.total_busts,
+                            turns,
+                            steps,
+                            diag,
+                        ));
+                    }
+                    out
+                };
+                let mut flat: Vec<_> = if n_workers <= 1 {
+                    run_worker()
+                } else if backend.is_gpu() {
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = (0..n_workers).map(|_| s.spawn(run_worker)).collect();
+                        handles
+                            .into_iter()
+                            .flat_map(|h| h.join().unwrap())
+                            .collect()
+                    })
+                } else {
+                    (0..n_workers)
+                        .into_par_iter()
+                        .flat_map(|_| run_worker())
+                        .collect()
+                };
+                flat.sort_unstable_by_key(|x| x.0);
+                flat
             };
-            let cpu_net = CpuNet::from_net(net.expect("search/mcts mode requires model"));
+
+            let outcomes = match model.device() {
+                Device::Cuda(dev_idx) if pukey_cuda::is_available() => {
+                    let mut srv = GpuEvalServer::capture(dev_idx, model, CaptureMode::ActorCritic);
+                    srv.serve_while(|client| run_search(EvalBackend::Gpu(client)))
+                }
+                _ => {
+                    let cpu_net = CpuNet::from_net(model);
+                    run_search(EvalBackend::Cpu(&cpu_net))
+                }
+            };
+
+            let rounds: Vec<_> = outcomes.iter().map(|x| x.1).collect();
+            let cleared: Vec<_> = outcomes.iter().map(|x| x.2).collect();
+            let coins: Vec<_> = outcomes.iter().map(|x| x.3).collect();
+            let lps: Vec<_> = outcomes.iter().map(|x| x.4).collect();
+            let levels: Vec<_> = outcomes.iter().map(|x| x.5).collect();
+            let busts: Vec<_> = outcomes.iter().map(|x| x.6).collect();
+            let turns: usize = outcomes.iter().map(|x| x.7).sum();
+            let steps: usize = outcomes.iter().map(|x| x.8).sum();
+            let diags: Vec<EpisodeDiag> = outcomes.into_iter().map(|x| x.9).collect();
+            let summary = summarize(
+                "search",
+                &rounds,
+                &cleared,
+                &coins,
+                &lps,
+                &levels,
+                &busts,
+                turns,
+                steps,
+                start.elapsed().as_secs_f64(),
+            );
+            if autopsy {
+                print_autopsy(data, &summary.agent, &diags);
+            }
+            summary
+        }
+        AgentMode::Mcts(sims) => {
+            let start = Instant::now();
+            let agent_label = format!("mcts-{sims}");
+            let cpu_net = CpuNet::from_net(net.expect("mcts mode requires model"));
 
             let run_one = |e: usize| {
                 let seed = base_seed + e as u64;
@@ -941,14 +1386,10 @@ pub fn eval_agent(
                     player_busted: false,
                 };
                 let mut tracker = EpTracker::default();
-                let mut leaf_cache = LeafCache::new();
                 let mut steps = 0usize;
                 let mut turns = 0usize;
                 while !st.is_terminal() {
-                    let act = match mcts_sims {
-                        Some(sims) => select_action_mcts(data, &cpu_net, &st, sims),
-                        None => select_best_action_cached(data, &cpu_net, &st, &mut leaf_cache),
-                    };
+                    let act = select_action_mcts(data, &cpu_net, &st, sims);
                     if will_cheer(&st, act) {
                         turns += 1;
                     }

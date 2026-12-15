@@ -737,6 +737,7 @@ dependencies = [
  "anyhow",
  "clap",
  "pukey-blas",
+ "pukey-cuda",
  "pukey-sim",
  "rayon",
  "serde",
@@ -747,6 +748,14 @@ dependencies = [
 [[package]]
 name = "pukey-blas"
 version = "0.1.0"
+
+[[package]]
+name = "pukey-cuda"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "tch",
+]
 
 [[package]]
 name = "pukey-extract"

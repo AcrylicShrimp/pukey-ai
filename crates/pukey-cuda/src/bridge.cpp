@@ -1,0 +1,651 @@
+#include <ATen/Context.h>
+#include <ATen/autocast_mode.h>
+#include <ATen/cuda/CUDAGraph.h>
+#include <ATen/cuda/CUDAEvent.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
+
+namespace {
+
+struct PukeyStreamScope {
+  c10::cuda::CUDAGuard dev_guard;
+  c10::cuda::CUDAStream prev_stream;
+  c10::cuda::CUDAStream side_stream;
+  c10::cuda::CUDAStreamGuard guard;
+
+  explicit PukeyStreamScope(int dev_idx)
+      : dev_guard(static_cast<c10::DeviceIndex>(dev_idx)),
+        prev_stream(c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx))),
+        side_stream(c10::cuda::getStreamFromPool(false, static_cast<c10::DeviceIndex>(dev_idx))),
+        guard(side_stream) {
+    at::cuda::CUDAEvent ev;
+    ev.record(prev_stream);
+    ev.block(side_stream);
+  }
+
+  ~PukeyStreamScope() {
+    try {
+      at::cuda::CUDAEvent ev;
+      ev.record(side_stream);
+      ev.block(prev_stream);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "~PukeyStreamScope failed: %s\n", e.what());
+    } catch (...) {
+      std::fprintf(stderr, "~PukeyStreamScope failed: unknown C++ exception\n");
+    }
+  }
+};
+
+struct PukeyStream {
+  c10::cuda::CUDAStream stream;
+  explicit PukeyStream(int dev_idx)
+      : stream(c10::cuda::getStreamFromPool(false, static_cast<c10::DeviceIndex>(dev_idx))) {}
+};
+
+struct PukeyStreamGuardBox {
+  c10::cuda::CUDAStreamGuard guard;
+  explicit PukeyStreamGuardBox(c10::cuda::CUDAStream s) : guard(s) {}
+};
+
+struct PukeyEvent {
+  cudaEvent_t ev = nullptr;
+  PukeyEvent() {
+    cudaError_t err = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "cudaEventCreateWithFlags failed: %s\n", cudaGetErrorString(err));
+      ev = nullptr;
+    }
+  }
+  ~PukeyEvent() {
+    if (ev) {
+      cudaError_t err = cudaEventDestroy(ev);
+      if (err != cudaSuccess) {
+        std::fprintf(stderr, "cudaEventDestroy failed: %s\n", cudaGetErrorString(err));
+      }
+    }
+  }
+};
+
+struct PukeyAutocastBf16Guard {
+  bool prev_enabled;
+  at::ScalarType prev_dtype;
+  bool prev_cache;
+
+  PukeyAutocastBf16Guard()
+      : prev_enabled(at::autocast::is_autocast_enabled(at::kCUDA)),
+        prev_dtype(at::autocast::get_autocast_dtype(at::kCUDA)),
+        prev_cache(at::autocast::is_autocast_cache_enabled()) {
+    at::autocast::clear_cache();
+    at::autocast::set_autocast_cache_enabled(false);
+    at::autocast::set_autocast_dtype(at::kCUDA, at::kBFloat16);
+    at::autocast::set_autocast_enabled(at::kCUDA, true);
+  }
+
+  ~PukeyAutocastBf16Guard() {
+    try {
+      at::autocast::clear_cache();
+      at::autocast::set_autocast_enabled(at::kCUDA, prev_enabled);
+      at::autocast::set_autocast_dtype(at::kCUDA, prev_dtype);
+      at::autocast::set_autocast_cache_enabled(prev_cache);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "~PukeyAutocastBf16Guard failed: %s\n", e.what());
+    } catch (...) {
+      std::fprintf(stderr, "~PukeyAutocastBf16Guard failed: unknown C++ exception\n");
+    }
+  }
+};
+
+}  // namespace
+
+extern "C" {
+
+struct PukeyPoolId {
+  uint64_t a;
+  uint64_t b;
+};
+
+void pukey_cuda_enable_tf32() {
+  try {
+    at::globalContext().setAllowTF32CuBLAS(true);
+    at::globalContext().setAllowTF32CuDNN(true);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_enable_tf32 failed: %s\n", e.what());
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_enable_tf32 failed: unknown C++ exception\n");
+  }
+}
+
+PukeyPoolId pukey_cuda_graph_pool_handle() {
+  try {
+    at::globalContext().lazyInitDevice(c10::DeviceType::CUDA);
+    auto id = at::cuda::graph_pool_handle();
+    return PukeyPoolId{static_cast<uint64_t>(id.first), static_cast<uint64_t>(id.second)};
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_graph_pool_handle failed: %s\n", e.what());
+    return PukeyPoolId{0, 0};
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_graph_pool_handle failed: unknown C++ exception\n");
+    return PukeyPoolId{0, 0};
+  }
+}
+
+void* pukey_cuda_graph_new() {
+  try {
+    return new at::cuda::CUDAGraph();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_graph_new failed: %s\n", e.what());
+    return nullptr;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_graph_new failed: unknown C++ exception\n");
+    return nullptr;
+  }
+}
+
+void pukey_cuda_graph_drop(void* g) {
+  if (!g) return;
+  try {
+    delete static_cast<at::cuda::CUDAGraph*>(g);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_graph_drop failed: %s\n", e.what());
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_graph_drop failed: unknown C++ exception\n");
+  }
+}
+
+void* pukey_cuda_side_stream_enter(int dev_idx) {
+  try {
+    at::globalContext().lazyInitDevice(c10::DeviceType::CUDA);
+    return new PukeyStreamScope(dev_idx);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_side_stream_enter failed: %s\n", e.what());
+    return nullptr;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_side_stream_enter failed: unknown C++ exception\n");
+    return nullptr;
+  }
+}
+
+void pukey_cuda_side_stream_exit(void* s) {
+  if (!s) return;
+  try {
+    delete static_cast<PukeyStreamScope*>(s);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_side_stream_exit failed: %s\n", e.what());
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_side_stream_exit failed: unknown C++ exception\n");
+  }
+}
+
+int pukey_cuda_graph_capture_begin(void* g, PukeyPoolId pool) {
+  try {
+    at::cuda::MempoolId_t mp{
+        static_cast<at::cuda::CaptureId_t>(pool.a),
+        static_cast<at::cuda::CaptureId_t>(pool.b),
+    };
+    static_cast<at::cuda::CUDAGraph*>(g)->capture_begin(mp, cudaStreamCaptureModeThreadLocal);
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_graph_capture_begin failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_graph_capture_begin failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_graph_capture_end(void* g) {
+  try {
+    static_cast<at::cuda::CUDAGraph*>(g)->capture_end();
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_graph_capture_end failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_graph_capture_end failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_graph_replay(void* g) {
+  try {
+    static_cast<at::cuda::CUDAGraph*>(g)->replay();
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_graph_replay failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_graph_replay failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+void* pukey_cuda_stream_new(int dev_idx) {
+  try {
+    at::globalContext().lazyInitDevice(c10::DeviceType::CUDA);
+    return new PukeyStream(dev_idx);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_stream_new failed: %s\n", e.what());
+    return nullptr;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_stream_new failed: unknown C++ exception\n");
+    return nullptr;
+  }
+}
+
+void pukey_cuda_stream_drop(void* s) {
+  if (!s) return;
+  try {
+    delete static_cast<PukeyStream*>(s);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_stream_drop failed: %s\n", e.what());
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_stream_drop failed: unknown C++ exception\n");
+  }
+}
+
+void* pukey_cuda_stream_guard_enter(void* s) {
+  try {
+    auto* ps = static_cast<PukeyStream*>(s);
+    return new PukeyStreamGuardBox(ps->stream);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_stream_guard_enter failed: %s\n", e.what());
+    return nullptr;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_stream_guard_enter failed: unknown C++ exception\n");
+    return nullptr;
+  }
+}
+
+void pukey_cuda_stream_guard_exit(void* g) {
+  if (!g) return;
+  try {
+    delete static_cast<PukeyStreamGuardBox*>(g);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_stream_guard_exit failed: %s\n", e.what());
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_stream_guard_exit failed: unknown C++ exception\n");
+  }
+}
+
+void* pukey_cuda_event_new() {
+  try {
+    at::globalContext().lazyInitDevice(c10::DeviceType::CUDA);
+    auto* pe = new PukeyEvent();
+    if (!pe->ev) {
+      delete pe;
+      return nullptr;
+    }
+    return pe;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_event_new failed: %s\n", e.what());
+    return nullptr;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_event_new failed: unknown C++ exception\n");
+    return nullptr;
+  }
+}
+
+void pukey_cuda_event_drop(void* e) {
+  if (!e) return;
+  try {
+    delete static_cast<PukeyEvent*>(e);
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "pukey_cuda_event_drop failed: %s\n", ex.what());
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_event_drop failed: unknown C++ exception\n");
+  }
+}
+
+int pukey_cuda_event_record_current(void* e, int dev_idx) {
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = cudaEventRecord(static_cast<PukeyEvent*>(e)->ev, st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "cudaEventRecord failed: %s\n", cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "pukey_cuda_event_record_current failed: %s\n", ex.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_event_record_current failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_event_wait_current(void* e, int dev_idx) {
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = cudaStreamWaitEvent(st.stream(), static_cast<PukeyEvent*>(e)->ev, 0);
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "cudaStreamWaitEvent failed: %s\n", cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "pukey_cuda_event_wait_current failed: %s\n", ex.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_event_wait_current failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_event_sync(void* e) {
+  try {
+    cudaError_t err = cudaEventSynchronize(static_cast<PukeyEvent*>(e)->ev);
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "cudaEventSynchronize failed: %s\n", cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "pukey_cuda_event_sync failed: %s\n", ex.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_event_sync failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_event_query(void* e) {
+  try {
+    cudaError_t err = cudaEventQuery(static_cast<PukeyEvent*>(e)->ev);
+    if (err == cudaSuccess) {
+      return 1;
+    }
+    if (err == cudaErrorNotReady) {
+      return 0;
+    }
+    std::fprintf(stderr, "cudaEventQuery failed: %s\n", cudaGetErrorString(err));
+    return -1;
+  } catch (const std::exception& ex) {
+    std::fprintf(stderr, "pukey_cuda_event_query failed: %s\n", ex.what());
+    return -1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_event_query failed: unknown C++ exception\n");
+    return -1;
+  }
+}
+
+void* pukey_cuda_autocast_bf16_enter() {
+  try {
+    return new PukeyAutocastBf16Guard();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_autocast_bf16_enter failed: %s\n", e.what());
+    return nullptr;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_autocast_bf16_enter failed: unknown C++ exception\n");
+    return nullptr;
+  }
+}
+
+void pukey_cuda_autocast_bf16_exit(void* g) {
+  if (!g) return;
+  try {
+    delete static_cast<PukeyAutocastBf16Guard*>(g);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_autocast_bf16_exit failed: %s\n", e.what());
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_autocast_bf16_exit failed: unknown C++ exception\n");
+  }
+}
+
+void* pukey_cuda_host_alloc_pinned(size_t bytes) {
+  if (bytes == 0) return nullptr;
+  void* ptr = nullptr;
+  cudaError_t err = cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault);
+  if (err != cudaSuccess) {
+    std::fprintf(stderr, "cudaHostAlloc(%zu) failed: %s\n", bytes, cudaGetErrorString(err));
+    return nullptr;
+  }
+  return ptr;
+}
+
+void pukey_cuda_host_free_pinned(void* ptr) {
+  if (!ptr) return;
+  cudaError_t err = cudaFreeHost(ptr);
+  if (err != cudaSuccess) {
+    std::fprintf(stderr, "cudaFreeHost failed: %s\n", cudaGetErrorString(err));
+  }
+}
+
+int pukey_cuda_memcpy_h2d_async(void* dst_gpu, const void* src_host, size_t bytes, int dev_idx) {
+  if (bytes == 0) return 0;
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = cudaMemcpyAsync(dst_gpu, src_host, bytes, cudaMemcpyHostToDevice, st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "cudaMemcpyAsync(H2D, %zu) failed: %s\n", bytes, cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_memcpy_h2d_async failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_memcpy_h2d_async failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_memcpy_d2h_async(void* dst_host, const void* src_gpu, size_t bytes, int dev_idx) {
+  if (bytes == 0) return 0;
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = cudaMemcpyAsync(dst_host, src_gpu, bytes, cudaMemcpyDeviceToHost, st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "cudaMemcpyAsync(D2H, %zu) failed: %s\n", bytes, cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_memcpy_d2h_async failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_memcpy_d2h_async failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_memcpy_d2h_sync(void* dst_host, const void* src_gpu, size_t bytes, int dev_idx) {
+  if (bytes == 0) return 0;
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = cudaMemcpyAsync(dst_host, src_gpu, bytes, cudaMemcpyDeviceToHost, st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "cudaMemcpyAsync(D2H sync, %zu) failed: %s\n", bytes, cudaGetErrorString(err));
+      return 1;
+    }
+    err = cudaStreamSynchronize(st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "cudaStreamSynchronize(D2H) failed: %s\n", cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_memcpy_d2h_sync failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_memcpy_d2h_sync failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+#ifdef PUKEY_HAS_CUDA_KERNELS
+cudaError_t pukey_launch_build_tokens(
+    const float* obs, const float* tok_g, const float* tok_s, const float* tok_o,
+    float* out_tokens, uint8_t* out_valid, int batch, cudaStream_t stream);
+cudaError_t pukey_launch_attn7(
+    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int batch, cudaStream_t stream);
+cudaError_t pukey_launch_residual_mask(
+    const float* a, const float* b_in, const uint8_t* tok_valid, float* out, int batch, cudaStream_t stream);
+cudaError_t pukey_launch_entity_pool_cat(
+    const float* obs, const float* tokens, const uint8_t* tok_valid, float* out_cat, int batch, cudaStream_t stream);
+cudaError_t pukey_launch_moe_gate_silu(
+    const float* router_logits, const float* fc1_out, float* out_comb, int batch, cudaStream_t stream);
+cudaError_t pukey_launch_actor_heads_lsm(
+    const float* raw_b, const float* raw_tf, const float* raw_slot, const float* raw_disc,
+    const float* raw_fr, const float* raw_sd, const float* raw_off, const uint8_t* mask,
+    float* out_lp, int batch, cudaStream_t stream);
+cudaError_t pukey_launch_critic_pack(
+    const float* v_logits, const float* bin_centers, const float* surv_logits, float* out_crit,
+    int batch, cudaStream_t stream);
+
+int pukey_cuda_build_tokens(
+    const float* obs, const float* tok_g, const float* tok_s, const float* tok_o,
+    float* out_tokens, uint8_t* out_valid, int batch, int dev_idx) {
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = pukey_launch_build_tokens(obs, tok_g, tok_s, tok_o, out_tokens, out_valid, batch, st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "pukey_launch_build_tokens failed: %s\n", cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_build_tokens failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_build_tokens failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_attn7(
+    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int batch, int dev_idx) {
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = pukey_launch_attn7(qkv, tok_valid, out_ctx, batch, st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "pukey_launch_attn7 failed: %s\n", cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_attn7 failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_attn7 failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_residual_mask(
+    const float* a, const float* b_in, const uint8_t* tok_valid, float* out, int batch, int dev_idx) {
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = pukey_launch_residual_mask(a, b_in, tok_valid, out, batch, st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "pukey_launch_residual_mask failed: %s\n", cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_residual_mask failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_residual_mask failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_entity_pool_cat(
+    const float* obs, const float* tokens, const uint8_t* tok_valid, float* out_cat, int batch, int dev_idx) {
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = pukey_launch_entity_pool_cat(obs, tokens, tok_valid, out_cat, batch, st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "pukey_launch_entity_pool_cat failed: %s\n", cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_entity_pool_cat failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_entity_pool_cat failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_moe_gate_silu(
+    const float* router_logits, const float* fc1_out, float* out_comb, int batch, int dev_idx) {
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = pukey_launch_moe_gate_silu(router_logits, fc1_out, out_comb, batch, st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "pukey_launch_moe_gate_silu failed: %s\n", cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_moe_gate_silu failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_moe_gate_silu failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_actor_heads_lsm(
+    const float* raw_b, const float* raw_tf, const float* raw_slot, const float* raw_disc,
+    const float* raw_fr, const float* raw_sd, const float* raw_off, const uint8_t* mask,
+    float* out_lp, int batch, int dev_idx) {
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = pukey_launch_actor_heads_lsm(
+        raw_b, raw_tf, raw_slot, raw_disc, raw_fr, raw_sd, raw_off, mask, out_lp, batch, st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "pukey_launch_actor_heads_lsm failed: %s\n", cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_actor_heads_lsm failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_actor_heads_lsm failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_critic_pack(
+    const float* v_logits, const float* bin_centers, const float* surv_logits, float* out_crit,
+    int batch, int dev_idx) {
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = pukey_launch_critic_pack(v_logits, bin_centers, surv_logits, out_crit, batch, st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(stderr, "pukey_launch_critic_pack failed: %s\n", cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_critic_pack failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_critic_pack failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+#endif
+
+}  // extern "C"

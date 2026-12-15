@@ -4,7 +4,10 @@ use crate::model::GROUP_DECAY;
 
 /// Sync-free decoupled AdamW over a single contiguous flat parameter buffer per `VarStore`.
 /// Replaces libtorch's per-parameter `nn::AdamW` (~9 kernels x N params) and `tch`'s host-syncing
-/// `clip_grad_norm` (`f64::try_from`) with ~15 device kernels and zero CPU<->MPS syncs per step.
+/// `clip_grad_norm` (`f64::try_from`) with ~15 device kernels and zero CPU<->GPU syncs per step.
+/// Supports CUDA Graph capture via a 3-float device scalar buffer (`[step_scale, eps_scaled,
+/// wd_scale]`) fed by stream-ordered D2D copies from a pre-uploaded per-epoch schedule tensor,
+/// keeping `f64`-exact bias correction across graph replays with zero pinned host DMA races.
 ///
 /// Must be constructed AFTER any `PolicyValueNet::load(...)` call, since `load` may replace
 /// parameter tensor storage via `set_data` on dtype mismatch (same-dtype loads copy in-place).
@@ -16,6 +19,7 @@ pub struct FlatAdamW {
     m: Tensor,
     v: Tensor,
     wd_mask: Tensor,
+    step_params_gpu: Tensor,
     t: i32,
     beta1: f64,
     beta2: f64,
@@ -61,18 +65,106 @@ impl FlatAdamW {
 
         let m = flat.zeros_like();
         let v = flat.zeros_like();
+        // Initialize `[step_scale=0, eps_scaled=1, wd_scale=0]` so CUDA Graph warmup with zero
+        // gradients evaluates `0.0 / 1.0 = 0.0` (never `0.0 / 0.0 = NaN`).
+        let step_params_gpu = Tensor::from_slice(&[0.0f32, 1.0, 0.0]).to_device(dev);
         Self {
             params,
             flat,
             m,
             v,
             wd_mask,
+            step_params_gpu,
             t: 0,
             beta1: 0.9,
             beta2: 0.999,
             eps: 1.0e-5,
             wd,
         }
+    }
+
+    /// Snapshots `(flat, m, v)` on device before CUDA Graph warmup so capture leaves weights and
+    /// optimizer moments strictly untouched while preserving the captured GPU addresses.
+    pub fn snapshot_state(&self) -> (Tensor, Tensor, Tensor) {
+        tch::no_grad(|| (self.flat.copy(), self.m.copy(), self.v.copy()))
+    }
+
+    /// Restores `(flat, m, v)` strictly in-place (preserving captured CUDA Graph buffer pointers).
+    pub fn restore_state_inplace(&mut self, snap: &(Tensor, Tensor, Tensor)) {
+        tch::no_grad(|| {
+            self.flat.copy_(&snap.0);
+            self.m.copy_(&snap.1);
+            self.v.copy_(&snap.2);
+        });
+    }
+
+    /// Advances the host step counter across `lrs` in `f64` and uploads a contiguous `[N, 3]`
+    /// device schedule tensor (`[step_scale, eps_scaled, wd_scale]` per step).
+    /// Pair with [`Self::load_scheduled_step`] before each `CudaGraph::replay()` for 100%
+    /// stream-ordered, race-free scalar updates with zero host syncs inside the step loop.
+    pub fn build_step_schedule(&mut self, lrs: &[f64]) -> Tensor {
+        let mut host = Vec::with_capacity(lrs.len() * 3);
+        for &lr in lrs {
+            self.t += 1;
+            let bc1 = 1.0 - self.beta1.powi(self.t);
+            let bc2_sqrt = (1.0 - self.beta2.powi(self.t)).sqrt();
+            host.push((-lr * bc2_sqrt / bc1) as f32);
+            host.push((self.eps * bc2_sqrt) as f32);
+            host.push((-lr * self.wd) as f32);
+        }
+        Tensor::from_slice(&host)
+            .view([lrs.len() as i64, 3])
+            .to_device(self.flat.device())
+    }
+
+    /// Stream-ordered D2D copy of step `step_idx` from a schedule tensor into `step_params_gpu`.
+    #[inline]
+    pub fn load_scheduled_step(&self, sched: &Tensor, step_idx: usize) {
+        tch::no_grad(|| {
+            self.step_params_gpu
+                .shallow_clone()
+                .copy_(&sched.select(0, step_idx as i64));
+        });
+    }
+
+    /// CUDA-Graph-capturable backward + decoupled AdamW step reading `[step_scale, eps_scaled, wd_scale]`
+    /// exclusively from `self.step_params_gpu` (zero host scalars or host state mutations inside graph).
+    pub fn backward_step_graphed(&self, loss: &Tensor, max_norm: f64) {
+        let grads = Tensor::run_backward(&[loss], &self.params, false, false);
+        let dev = self.flat.device();
+        tch::no_grad(|| {
+            let flat_grads: Vec<Tensor> = grads
+                .iter()
+                .zip(self.params.iter())
+                .map(|(g, p)| {
+                    if g.defined() {
+                        g.flatten(0, -1)
+                    } else {
+                        Tensor::zeros([p.numel() as i64], (Kind::Float, dev))
+                    }
+                })
+                .collect();
+            let mut g = Tensor::cat(&flat_grads, 0);
+            if max_norm > 0.0 {
+                let coef = ((g.norm() + 1.0e-6).reciprocal() * max_norm).clamp_max(1.0);
+                let _ = g.g_mul_(&coef);
+            }
+            let step_scale = self.step_params_gpu.narrow(0, 0, 1);
+            let eps_scaled = self.step_params_gpu.narrow(0, 1, 1);
+            let wd_scale = self.step_params_gpu.narrow(0, 2, 1);
+            let mut flat = self.flat.shallow_clone();
+            let mut m = self.m.shallow_clone();
+            let mut v = self.v.shallow_clone();
+            if self.wd > 0.0 {
+                let decay_factor = &self.wd_mask * &wd_scale + 1.0;
+                let _ = flat.g_mul_(&decay_factor);
+            }
+            let _ = m.lerp_(&g, 1.0 - self.beta1);
+            let _ = v.lerp_(&g.square(), 1.0 - self.beta2);
+            let denom = v.sqrt() + &eps_scaled;
+            let step_num = &m * &step_scale;
+            let _ = flat.addcdiv_(&step_num, &denom);
+        });
     }
 
     /// Runs autograd backward directly into flat gradients, applies device-scalar L2 gradient
@@ -191,5 +283,113 @@ mod tests {
                 "FlatAdamW mismatch on {dev:?}: w_diff={w_diff}, b_diff={b_diff}"
             );
         }
+    }
+
+    #[test]
+    fn flat_adamw_cuda_graph_matches_eager() {
+        if !pukey_cuda::is_available() {
+            return;
+        }
+        let dev = Device::Cuda(0);
+        tch::manual_seed(77);
+        let w_init = Tensor::randn([32, 16], (Kind::Float, Device::Cpu));
+        let b_init = Tensor::randn([32], (Kind::Float, Device::Cpu));
+
+        let vs_eager = nn::VarStore::new(dev);
+        let w_eager =
+            (vs_eager.root().set_group(GROUP_DECAY)).var_copy("w", &w_init.to_device(dev));
+        let b_eager =
+            (vs_eager.root().set_group(GROUP_NO_DECAY)).var_copy("b", &b_init.to_device(dev));
+        let mut opt_eager = FlatAdamW::new(&vs_eager, 1.0e-4);
+
+        let vs_graph = nn::VarStore::new(dev);
+        let w_graph =
+            (vs_graph.root().set_group(GROUP_DECAY)).var_copy("w", &w_init.to_device(dev));
+        let b_graph =
+            (vs_graph.root().set_group(GROUP_NO_DECAY)).var_copy("b", &b_init.to_device(dev));
+        let mut opt_graph = FlatAdamW::new(&vs_graph, 1.0e-4);
+
+        let static_x = Tensor::zeros([64, 16], (Kind::Float, dev));
+        let static_y = Tensor::zeros([64, 32], (Kind::Float, dev));
+        let snap = opt_graph.snapshot_state();
+        let pool = pukey_cuda::GraphPool::new();
+        let graph = pukey_cuda::CudaGraph::capture(
+            0,
+            pool,
+            3,
+            || {
+                let loss = (static_x.matmul(&w_graph.tr()) + &b_graph - &static_y)
+                    .square()
+                    .mean(Kind::Float)
+                    * 10.0;
+                opt_graph.backward_step_graphed(&loss, 0.5);
+            },
+            || {
+                let loss = (static_x.matmul(&w_graph.tr()) + &b_graph - &static_y)
+                    .square()
+                    .mean(Kind::Float)
+                    * 10.0;
+                opt_graph.backward_step_graphed(&loss, 0.5);
+            },
+        );
+        // Verify warmup produced zero NaNs even before restore_state_inplace.
+        assert!(
+            !bool::try_from(opt_graph.flat.isnan().any()).unwrap(),
+            "warmup poisoned flat params with NaN"
+        );
+        opt_graph.restore_state_inplace(&snap);
+
+        // Pre-upload 40 steps onto GPU so the graph replay loop does ONLY D2D copies with zero
+        // implicit host syncs (regression test for the pinned step-scalar DMA race).
+        let n_steps = 40usize;
+        let xs_gpu =
+            Tensor::randn([n_steps as i64, 64, 16], (Kind::Float, Device::Cpu)).to_device(dev);
+        let ys_gpu =
+            Tensor::randn([n_steps as i64, 64, 32], (Kind::Float, Device::Cpu)).to_device(dev);
+        let lrs: Vec<f64> = (0..n_steps)
+            .map(|s| 3.0e-3 * (1.0 - 0.02 * (s as f64)))
+            .collect();
+
+        for (step, &lr) in lrs.iter().enumerate() {
+            let x = xs_gpu.select(0, step as i64);
+            let y = ys_gpu.select(0, step as i64);
+            let loss_eager = (x.matmul(&w_eager.tr()) + &b_eager - &y)
+                .square()
+                .mean(Kind::Float)
+                * 10.0;
+            opt_eager.backward_step(&loss_eager, lr, 0.5);
+        }
+
+        let sched = opt_graph.build_step_schedule(&lrs);
+        for step in 0..n_steps {
+            tch::no_grad(|| {
+                static_x
+                    .shallow_clone()
+                    .copy_(&xs_gpu.select(0, step as i64));
+                static_y
+                    .shallow_clone()
+                    .copy_(&ys_gpu.select(0, step as i64));
+            });
+            opt_graph.load_scheduled_step(&sched, step);
+            graph.replay();
+        }
+        let done_ev = pukey_cuda::CudaEvent::new();
+        done_ev.record_current(0);
+        done_ev.synchronize();
+
+        let w_diff = (&w_eager - &w_graph)
+            .abs()
+            .max()
+            .to_device(Device::Cpu)
+            .double_value(&[]);
+        let b_diff = (&b_eager - &b_graph)
+            .abs()
+            .max()
+            .to_device(Device::Cpu)
+            .double_value(&[]);
+        assert!(
+            w_diff < 1.0e-4 && b_diff < 1.0e-4,
+            "FlatAdamW CUDA graph mismatch vs eager: w_diff={w_diff}, b_diff={b_diff}"
+        );
     }
 }

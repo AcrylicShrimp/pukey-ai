@@ -13,7 +13,7 @@ use crate::model::{
 };
 
 const NEG_MASK_F32: f32 = -1.0e9;
-const MIN_PAR_CHUNK: usize = 8;
+const MIN_PAR_CHUNK: usize = 16;
 const SEQ_BLAS_TILE: usize = 256;
 const CAT_DIM: usize = GLOBAL_DIM + 5 * ENTITY_DIM as usize;
 const N_EXP: usize = MOE_EXPERTS as usize;
@@ -113,7 +113,7 @@ impl CpuMoeBlock {
         let mut probs = [0.0f32; N_EXP];
         let mut sum_e = 0.0f32;
         for (dst, &v) in probs.iter_mut().zip(logits.iter()) {
-            let e = (v - max_l).exp();
+            let e = fast_exp_f32(v - max_l);
             *dst = e;
             sum_e += e;
         }
@@ -654,8 +654,14 @@ struct BlasBatchScratch {
     critic_h: Vec<f32>,
     val_logits: Vec<f32>,
     surv_logits: Vec<f32>,
-    ent_in: [f32; (HIDDEN_DIM + ENTITY_DIM) as usize],
-    ent_hidden: [f32; ENTITY_HEAD_HIDDEN as usize],
+    act_slot_in: Vec<f32>,
+    act_slot_h: Vec<f32>,
+    act_slot_out: Vec<f32>,
+    act_slot_idx: Vec<[usize; 3]>,
+    act_offer_in: Vec<f32>,
+    act_offer_h: Vec<f32>,
+    act_offer_out: Vec<f32>,
+    act_offer_idx: Vec<[usize; 3]>,
 }
 
 impl BlasBatchScratch {
@@ -690,8 +696,14 @@ impl BlasBatchScratch {
             critic_h: Vec::new(),
             val_logits: Vec::new(),
             surv_logits: Vec::new(),
-            ent_in: [0.0; (HIDDEN_DIM + ENTITY_DIM) as usize],
-            ent_hidden: [0.0; ENTITY_HEAD_HIDDEN as usize],
+            act_slot_in: Vec::new(),
+            act_slot_h: Vec::new(),
+            act_slot_out: Vec::new(),
+            act_slot_idx: Vec::new(),
+            act_offer_in: Vec::new(),
+            act_offer_h: Vec::new(),
+            act_offer_out: Vec::new(),
+            act_offer_idx: Vec::new(),
         }
     }
 
@@ -702,6 +714,8 @@ impl BlasBatchScratch {
         let ed = ENTITY_DIM as usize;
         let hd = HIDDEN_DIM as usize;
         let ffn_d = TOKEN_FFN_DIM as usize;
+        let ent_in_d = hd + ed;
+        let ent_h_d = ENTITY_HEAD_HIDDEN as usize;
         let max_toks = batch * 7;
         let max_ent = batch * 3;
         self.cap = batch;
@@ -736,6 +750,14 @@ impl BlasBatchScratch {
             .resize(batch * CRITIC_HEAD_HIDDEN as usize, 0.0);
         self.val_logits.resize(batch * NUM_VALUE_BINS as usize, 0.0);
         self.surv_logits.resize(batch * 2, 0.0);
+        self.act_slot_in.reserve(max_ent * ent_in_d);
+        self.act_slot_h.resize(max_ent * ent_h_d, 0.0);
+        self.act_slot_out.resize(max_ent * 6, 0.0);
+        self.act_slot_idx.resize(batch, [usize::MAX; 3]);
+        self.act_offer_in.reserve(max_ent * ent_in_d);
+        self.act_offer_h.resize(max_ent * ent_h_d, 0.0);
+        self.act_offer_out.resize(max_ent, 0.0);
+        self.act_offer_idx.resize(batch, [usize::MAX; 3]);
     }
 }
 
@@ -967,21 +989,210 @@ impl CpuNet {
         self.infer_critic_one(obs, scratch)
     }
 
+    /// Single-sample actor inference using thread-local scratch (zero stack init overhead).
+    pub fn infer_actor_one_tls(&self, obs: &[f32], mask: &[bool], out_lp: &mut [f32]) {
+        ONE_SCRATCH.with_borrow_mut(|sc| {
+            self.infer_actor_one(obs, mask, out_lp, sc);
+        });
+    }
+
     fn infer_actor_chunk_blas(&self, obs_c: &[f32], mask_c: &[bool], lp_c: &mut [f32]) {
         let hd = HIDDEN_DIM as usize;
+        let ent_h_d = ENTITY_HEAD_HIDDEN as usize;
         let n = lp_c.len() / NUM_ACTIONS;
         BLAS_SCRATCH.with_borrow_mut(|bs| {
             self.actor_trunk.forward_batch_blas(obs_c, n, true, bs);
+
+            // Pack active entity-head rows across the chunk so `slot_fc1/2` and `offer_fc1/2`
+            // execute via batched BLAS GEMM instead of per-lane scalar matvec loops.
+            bs.act_slot_in.clear();
+            bs.act_offer_in.clear();
+            let mut n_slots = 0usize;
+            let mut n_offers = 0usize;
             for lane in 0..n {
-                self.infer_actor_heads(
-                    &bs.h_out[lane * hd..(lane + 1) * hd],
-                    &bs.slot_toks[lane],
-                    &bs.offer_toks[lane],
-                    &mask_c[lane * NUM_ACTIONS..(lane + 1) * NUM_ACTIONS],
-                    &mut lp_c[lane * NUM_ACTIONS..(lane + 1) * NUM_ACTIONS],
-                    &mut bs.ent_in,
-                    &mut bs.ent_hidden,
+                let mask = &mask_c[lane * NUM_ACTIONS..(lane + 1) * NUM_ACTIONS];
+                let h_a = &bs.h_out[lane * hd..(lane + 1) * hd];
+                let has_trick_slots = mask[9..24].iter().any(|&x| x);
+                let has_sg = mask[24] || mask[25] || mask[26];
+                if has_trick_slots || has_sg {
+                    for s in 0..3 {
+                        let slot_needed = (has_trick_slots
+                            && (mask[9 + s]
+                                || mask[12 + s]
+                                || mask[15 + s]
+                                || mask[18 + s]
+                                || mask[21 + s]))
+                            || mask[24 + s];
+                        if slot_needed {
+                            bs.act_slot_idx[lane][s] = n_slots;
+                            bs.act_slot_in.extend_from_slice(h_a);
+                            bs.act_slot_in.extend_from_slice(&bs.slot_toks[lane][s]);
+                            n_slots += 1;
+                        } else {
+                            bs.act_slot_idx[lane][s] = usize::MAX;
+                        }
+                    }
+                } else {
+                    bs.act_slot_idx[lane] = [usize::MAX; 3];
+                }
+
+                if mask[44] || mask[45] || mask[46] {
+                    for k in 0..3 {
+                        if mask[44 + k] {
+                            bs.act_offer_idx[lane][k] = n_offers;
+                            bs.act_offer_in.extend_from_slice(h_a);
+                            bs.act_offer_in.extend_from_slice(&bs.offer_toks[lane][k]);
+                            n_offers += 1;
+                        } else {
+                            bs.act_offer_idx[lane][k] = usize::MAX;
+                        }
+                    }
+                } else {
+                    bs.act_offer_idx[lane] = [usize::MAX; 3];
+                }
+            }
+
+            if n_slots > 0 {
+                linear_blas(
+                    &self.actor_slot_fc1,
+                    &bs.act_slot_in,
+                    n_slots,
+                    &mut bs.act_slot_h[..n_slots * ent_h_d],
                 );
+                silu_inplace(&mut bs.act_slot_h[..n_slots * ent_h_d]);
+                linear_blas(
+                    &self.actor_slot_fc2,
+                    &bs.act_slot_h[..n_slots * ent_h_d],
+                    n_slots,
+                    &mut bs.act_slot_out[..n_slots * 6],
+                );
+            }
+            if n_offers > 0 {
+                linear_blas(
+                    &self.actor_offer_fc1,
+                    &bs.act_offer_in,
+                    n_offers,
+                    &mut bs.act_offer_h[..n_offers * ent_h_d],
+                );
+                silu_inplace(&mut bs.act_offer_h[..n_offers * ent_h_d]);
+                linear_blas(
+                    &self.actor_offer_fc2,
+                    &bs.act_offer_h[..n_offers * ent_h_d],
+                    n_offers,
+                    &mut bs.act_offer_out[..n_offers],
+                );
+            }
+
+            for lane in 0..n {
+                let h_a = &bs.h_out[lane * hd..(lane + 1) * hd];
+                let mask = &mask_c[lane * NUM_ACTIONS..(lane + 1) * NUM_ACTIONS];
+                let out_lp = &mut lp_c[lane * NUM_ACTIONS..(lane + 1) * NUM_ACTIONS];
+                out_lp.fill(NEG_MASK_F32);
+
+                let has_board = mask[0] || mask[1];
+                let has_trick = mask[2..24].iter().any(|&x| x);
+                let has_sg = mask[24] || mask[25] || mask[26];
+                let has_disc = mask[27..42].iter().any(|&x| x);
+                let has_fam = mask[42] || mask[43];
+                let any_buy = mask[44] || mask[45] || mask[46];
+                let leave_ok = mask[47];
+                let has_shop = any_buy || leave_ok;
+
+                if has_board {
+                    let mut board_logits = [0.0f32; 2];
+                    matvec_bias(&self.actor_board, h_a, &mut board_logits);
+                    masked_log_softmax_slice(&board_logits, &mask[0..2], &mut out_lp[0..2]);
+                }
+
+                let mut slot_scores = [[0.0f32; 6]; 3];
+                for (dst, &idx) in slot_scores.iter_mut().zip(bs.act_slot_idx[lane].iter()) {
+                    if idx != usize::MAX {
+                        dst.copy_from_slice(&bs.act_slot_out[idx * 6..(idx + 1) * 6]);
+                    }
+                }
+
+                if has_trick {
+                    let mut fam_logits = [0.0f32; 12];
+                    matvec_bias(&self.actor_trick_family, h_a, &mut fam_logits);
+                    let mut fam_mask = [false; 12];
+                    fam_mask[..7].copy_from_slice(&mask[2..9]);
+                    for f in 0..5 {
+                        fam_mask[7 + f] = mask[9 + f * 3] || mask[10 + f * 3] || mask[11 + f * 3];
+                    }
+                    let mut fam_lp = [0.0f32; 12];
+                    masked_log_softmax_slice(&fam_logits, &fam_mask, &mut fam_lp);
+                    out_lp[2..9].copy_from_slice(&fam_lp[..7]);
+                    for f in 0..5 {
+                        if fam_mask[7 + f] {
+                            let l_s = [slot_scores[0][f], slot_scores[1][f], slot_scores[2][f]];
+                            let mut within = [0.0f32; 3];
+                            masked_log_softmax_slice(
+                                &l_s,
+                                &mask[9 + f * 3..12 + f * 3],
+                                &mut within,
+                            );
+                            for s in 0..3 {
+                                out_lp[9 + f * 3 + s] = fam_lp[7 + f] + within[s];
+                            }
+                        }
+                    }
+                }
+
+                if has_sg {
+                    let sg_logits = [slot_scores[0][5], slot_scores[1][5], slot_scores[2][5]];
+                    masked_log_softmax_slice(&sg_logits, &mask[24..27], &mut out_lp[24..27]);
+                }
+
+                if has_disc {
+                    let mut disc_logits = [0.0f32; 15];
+                    matvec_bias(&self.actor_discard, h_a, &mut disc_logits);
+                    masked_log_softmax_slice(&disc_logits, &mask[27..42], &mut out_lp[27..42]);
+                }
+
+                if has_fam {
+                    let mut fr_logits = [0.0f32; 2];
+                    matvec_bias(&self.actor_fam_rule, h_a, &mut fr_logits);
+                    masked_log_softmax_slice(&fr_logits, &mask[42..44], &mut out_lp[42..44]);
+                }
+
+                if has_shop {
+                    let mut offer_logits = [0.0f32; 3];
+                    if any_buy {
+                        for (dst, &idx) in
+                            offer_logits.iter_mut().zip(bs.act_offer_idx[lane].iter())
+                        {
+                            if idx != usize::MAX {
+                                *dst = bs.act_offer_out[idx];
+                            }
+                        }
+                    }
+                    let mut shop_dec_logits = [0.0f32; 2];
+                    matvec_bias(&self.actor_shop_decision, h_a, &mut shop_dec_logits);
+                    let mut shop_dec_lp = [0.0f32; 2];
+                    masked_log_softmax_slice(
+                        &shop_dec_logits,
+                        &[any_buy, leave_ok],
+                        &mut shop_dec_lp,
+                    );
+                    if any_buy {
+                        let mut within_offer_lp = [0.0f32; 3];
+                        masked_log_softmax_slice(
+                            &offer_logits,
+                            &mask[44..47],
+                            &mut within_offer_lp,
+                        );
+                        for k in 0..3 {
+                            out_lp[44 + k] = shop_dec_lp[0] + within_offer_lp[k];
+                        }
+                    }
+                    out_lp[47] = shop_dec_lp[1];
+                }
+
+                for (lp, &ok) in out_lp.iter_mut().zip(mask.iter()) {
+                    if !ok {
+                        *lp = NEG_MASK_F32;
+                    }
+                }
             }
         });
     }
@@ -1196,6 +1407,25 @@ impl CpuNet {
         }
     }
 
+    /// Single-thread batched actor+critic inference (never enters Rayon; used inside outer-parallel workers).
+    #[allow(clippy::too_many_arguments)]
+    pub fn infer_batch_full_seq(
+        &self,
+        obs_flat: &[f32],
+        mask_flat: &[bool],
+        batch: usize,
+        out_lp: &mut [f32],
+        out_v: &mut [f32],
+        out_pr: &mut [f32],
+        out_pc: &mut [f32],
+    ) {
+        if batch == 0 {
+            return;
+        }
+        self.infer_batch_actor_seq(obs_flat, mask_flat, batch, out_lp);
+        self.infer_batch_critic_seq(obs_flat, batch, out_v, out_pr, out_pc);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn infer_batch_full(
         &self,
@@ -1217,14 +1447,14 @@ impl CpuNet {
     }
 }
 
-/// Safe 4-row-tiled auto-vectorized matrix-vector multiply + bias.
+/// Safe 4-row-tiled 8-wide auto-vectorized (AVX2 FMA / NEON) matrix-vector multiply + bias.
 fn matvec_bias(lw: &LinearW, x: &[f32], out: &mut [f32]) {
     let in_dim = lw.in_dim;
     let out_dim = lw.out_dim;
     assert_eq!(x.len(), in_dim);
     assert_eq!(out.len(), out_dim);
 
-    let (x_chunks, x_rem) = x.as_chunks::<4>();
+    let (x_chunks, x_rem) = x.as_chunks::<8>();
 
     let mut r = 0usize;
     while r + 4 <= out_dim {
@@ -1234,19 +1464,19 @@ fn matvec_bias(lw: &LinearW, x: &[f32], out: &mut [f32]) {
         let r2 = &lw.w[base + 2 * in_dim..base + 3 * in_dim];
         let r3 = &lw.w[base + 3 * in_dim..base + 4 * in_dim];
 
-        let mut a0 = [0.0f32; 4];
-        let mut a1 = [0.0f32; 4];
-        let mut a2 = [0.0f32; 4];
-        let mut a3 = [0.0f32; 4];
+        let mut a0 = [0.0f32; 8];
+        let mut a1 = [0.0f32; 8];
+        let mut a2 = [0.0f32; 8];
+        let mut a3 = [0.0f32; 8];
 
         for ((((xc, c0), c1), c2), c3) in x_chunks
             .iter()
-            .zip(r0.as_chunks::<4>().0.iter())
-            .zip(r1.as_chunks::<4>().0.iter())
-            .zip(r2.as_chunks::<4>().0.iter())
-            .zip(r3.as_chunks::<4>().0.iter())
+            .zip(r0.as_chunks::<8>().0.iter())
+            .zip(r1.as_chunks::<8>().0.iter())
+            .zip(r2.as_chunks::<8>().0.iter())
+            .zip(r3.as_chunks::<8>().0.iter())
         {
-            for j in 0..4 {
+            for j in 0..8 {
                 let xj = xc[j];
                 a0[j] = c0[j].mul_add(xj, a0[j]);
                 a1[j] = c1[j].mul_add(xj, a1[j]);
@@ -1255,17 +1485,21 @@ fn matvec_bias(lw: &LinearW, x: &[f32], out: &mut [f32]) {
             }
         }
 
-        let mut s0 = (a0[0] + a0[1]) + (a0[2] + a0[3]) + lw.b[r];
-        let mut s1 = (a1[0] + a1[1]) + (a1[2] + a1[3]) + lw.b[r + 1];
-        let mut s2 = (a2[0] + a2[1]) + (a2[2] + a2[3]) + lw.b[r + 2];
-        let mut s3 = (a3[0] + a3[1]) + (a3[2] + a3[3]) + lw.b[r + 3];
+        let mut s0 =
+            ((a0[0] + a0[1]) + (a0[2] + a0[3])) + ((a0[4] + a0[5]) + (a0[6] + a0[7])) + lw.b[r];
+        let mut s1 =
+            ((a1[0] + a1[1]) + (a1[2] + a1[3])) + ((a1[4] + a1[5]) + (a1[6] + a1[7])) + lw.b[r + 1];
+        let mut s2 =
+            ((a2[0] + a2[1]) + (a2[2] + a2[3])) + ((a2[4] + a2[5]) + (a2[6] + a2[7])) + lw.b[r + 2];
+        let mut s3 =
+            ((a3[0] + a3[1]) + (a3[2] + a3[3])) + ((a3[4] + a3[5]) + (a3[6] + a3[7])) + lw.b[r + 3];
 
         let rem_off = in_dim - x_rem.len();
         for (j, &xj) in x_rem.iter().enumerate() {
-            s0 += r0[rem_off + j] * xj;
-            s1 += r1[rem_off + j] * xj;
-            s2 += r2[rem_off + j] * xj;
-            s3 += r3[rem_off + j] * xj;
+            s0 = r0[rem_off + j].mul_add(xj, s0);
+            s1 = r1[rem_off + j].mul_add(xj, s1);
+            s2 = r2[rem_off + j].mul_add(xj, s2);
+            s3 = r3[rem_off + j].mul_add(xj, s3);
         }
 
         out[r] = s0;
@@ -1277,16 +1511,16 @@ fn matvec_bias(lw: &LinearW, x: &[f32], out: &mut [f32]) {
 
     while r < out_dim {
         let row = &lw.w[r * in_dim..(r + 1) * in_dim];
-        let mut a = [0.0f32; 4];
-        for (xc, rc) in x_chunks.iter().zip(row.as_chunks::<4>().0.iter()) {
-            for j in 0..4 {
-                a[j] += rc[j] * xc[j];
+        let mut a = [0.0f32; 8];
+        for (xc, rc) in x_chunks.iter().zip(row.as_chunks::<8>().0.iter()) {
+            for j in 0..8 {
+                a[j] = rc[j].mul_add(xc[j], a[j]);
             }
         }
-        let mut s = (a[0] + a[1]) + (a[2] + a[3]) + lw.b[r];
+        let mut s = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7])) + lw.b[r];
         let rem_off = in_dim - x_rem.len();
         for (j, &xj) in x_rem.iter().enumerate() {
-            s += row[rem_off + j] * xj;
+            s = row[rem_off + j].mul_add(xj, s);
         }
         out[r] = s;
         r += 1;
@@ -1424,7 +1658,7 @@ fn attention_active_tokens(
             }
             let mut sum_w = 0.0f32;
             for sc in &mut scores[..active_len] {
-                let w = (*sc - max_s).exp();
+                let w = fast_exp_f32(*sc - max_s);
                 *sc = w;
                 sum_w += w;
             }
@@ -1454,7 +1688,7 @@ fn hl_expectation(
     let mut sum_e = 0.0f32;
     let mut weighted = 0.0f32;
     for (&logit, &center) in val_logits.iter().zip(bin_centers.iter()) {
-        let e = (logit - max_v).exp();
+        let e = fast_exp_f32(logit - max_v);
         sum_e += e;
         weighted += e * center;
     }
@@ -1509,7 +1743,7 @@ fn masked_log_softmax_slice(logits: &[f32], mask: &[bool], out: &mut [f32]) {
         let m = if ok { l } else { NEG_MASK_F32 };
         let d = m - max_v;
         *dst = d;
-        sum_exp += d.exp();
+        sum_exp += fast_exp_f32(d);
     }
     let lse = sum_exp.ln();
     for dst in out.iter_mut() {

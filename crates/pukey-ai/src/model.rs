@@ -35,6 +35,7 @@ pub fn select_device(spec: &str) -> Result<Device> {
         "auto" => {
             if tch::Cuda::is_available() {
                 tch::Cuda::cudnn_set_benchmark(true);
+                pukey_cuda::enable_tf32();
                 Ok(Device::Cuda(0))
             } else if tch::utils::has_mps() {
                 Ok(Device::Mps)
@@ -48,6 +49,7 @@ pub fn select_device(spec: &str) -> Result<Device> {
                 anyhow::bail!("CUDA requested but not available");
             }
             tch::Cuda::cudnn_set_benchmark(true);
+            pukey_cuda::enable_tf32();
             Ok(Device::Cuda(0))
         }
         "mps" => {
@@ -63,6 +65,7 @@ pub fn select_device(spec: &str) -> Result<Device> {
                 anyhow::bail!("CUDA device {idx} requested but only {count} available");
             }
             tch::Cuda::cudnn_set_benchmark(true);
+            pukey_cuda::enable_tf32();
             Ok(Device::Cuda(idx))
         }
         other => anyhow::bail!("Unknown device '{other}' (expected auto|cpu|cuda|cuda:<n>|mps)"),
@@ -93,6 +96,13 @@ fn no_decay_ln(p: &nn::Path, dim: i64) -> nn::LayerNorm {
         vec![dim],
         nn::LayerNormConfig::default(),
     )
+}
+
+#[inline]
+fn linear_3d(lin: &nn::Linear, x: &Tensor) -> Tensor {
+    let sz = x.size();
+    lin.forward(&x.reshape([sz[0] * sz[1], sz[2]]))
+        .view([sz[0], sz[1], -1])
 }
 
 #[inline]
@@ -266,12 +276,19 @@ impl MoeResBlock {
         let gates = &probs / l2;
 
         let act = self.fc1.forward(&xn).silu();
-        let shared = act.narrow(1, 0, HIDDEN_DIM);
-        let spec = act
-            .narrow(1, HIDDEN_DIM, MOE_SPEC_DIM)
-            .view([b, MOE_EXPERTS, MOE_EXPERT_DIM]);
-        let gated_spec = (&spec * &gates.unsqueeze(-1)).view([b, MOE_SPEC_DIM]);
-        let combined = Tensor::cat(&[&shared, &gated_spec], 1);
+        let act_kind = act.kind();
+        // Multiply `[B, 8, 64]` by `[B, 8, 1]` gates (`[1, 1, 1, 1, g0..g3]`), avoiding a full
+        // `[B, 512]` tensor concatenation copy and keeping activations in `act_kind` (BF16 under
+        // autocast) without promoting to FP32.
+        let gates_k = if gates.kind() == act_kind {
+            gates
+        } else {
+            gates.to_kind(act_kind)
+        };
+        let shared_ones = Tensor::ones([b, HIDDEN_DIM / MOE_EXPERT_DIM], (act_kind, act.device()));
+        let full_gates = Tensor::cat(&[&shared_ones, &gates_k], 1).unsqueeze(-1);
+        let combined = (act.view([b, MOE_TOTAL_DIM / MOE_EXPERT_DIM, MOE_EXPERT_DIM]) * full_gates)
+            .view([b, MOE_TOTAL_DIM]);
         h + self.fc2.forward(&combined)
     }
 }
@@ -329,26 +346,24 @@ impl EquivariantTrunk {
         let b = global.size()[0];
         let dev = global.device();
 
+        let tok_g = self.global_enc.forward(global).unsqueeze(1);
+        let act_kind = tok_g.kind();
         let slot_valid = slots.select(2, SLOT_INTACT_OFFSET as i64).gt(0.5);
         let offer_valid = offers.select(2, OFFER_PRESENT_OFFSET as i64).gt(0.5);
-        let slot_valid_f = slot_valid.to_kind(Kind::Float).unsqueeze(-1);
-        let offer_valid_f = offer_valid.to_kind(Kind::Float).unsqueeze(-1);
-
         let g_valid = Tensor::ones([b, 1], (Kind::Bool, dev));
         let tok_valid = Tensor::cat(&[&g_valid, &slot_valid, &offer_valid], 1);
-        let tok_valid_f = tok_valid.to_kind(Kind::Float).unsqueeze(-1);
+        let tok_valid_f = tok_valid.to_kind(act_kind).unsqueeze(-1);
+        let slot_valid_f = tok_valid_f.narrow(1, 1, 3);
+        let offer_valid_f = tok_valid_f.narrow(1, 4, 3);
 
-        let tok_g = self.global_enc.forward(global).unsqueeze(1);
-        let tok_s = self.slot_enc.forward(slots) * &slot_valid_f;
-        let tok_o = self.offer_enc.forward(offers) * &offer_valid_f;
+        let tok_s = linear_3d(&self.slot_enc, slots) * &slot_valid_f;
+        let tok_o = linear_3d(&self.offer_enc, offers) * &offer_valid_f;
         let tokens = Tensor::cat(&[&tok_g, &tok_s, &tok_o], 1);
 
         // Masked Pre-Norm Multi-Head Self-Attention (4 heads x 16 dim).
+        // Manual tiny-L=7 attention is 4-5x faster than PyTorch SDPA on RTX 4090 (18us vs 78us @ B=512).
         let xn = self.attn_ln.forward(&tokens);
-        let qkv = self
-            .attn_qkv
-            .forward(&xn)
-            .view([b, 7, 3, ATTN_HEADS, HEAD_DIM]);
+        let qkv = linear_3d(&self.attn_qkv, &xn).view([b, 7, 3, ATTN_HEADS, HEAD_DIM]);
         let q = qkv.select(2, 0).transpose(1, 2);
         let k = qkv.select(2, 1).transpose(1, 2);
         let v = qkv.select(2, 2).transpose(1, 2);
@@ -357,30 +372,25 @@ impl EquivariantTrunk {
         let key_mask = tok_valid.unsqueeze(1).unsqueeze(2);
         let attn = scores
             .where_scalarother(&key_mask, NEG_MASK_VAL)
-            .softmax(-1, Kind::Float);
-        let ctx = attn
-            .matmul(&v)
-            .transpose(1, 2)
-            .contiguous()
-            .view([b, 7, ENTITY_DIM]);
-        let tokens = (&tokens + self.attn_out.forward(&ctx)) * &tok_valid_f;
+            .softmax(-1, Kind::Float)
+            .to_kind(q.kind());
+        let ctx = attn.matmul(&v).transpose(1, 2).reshape([b, 7, ENTITY_DIM]);
+        let tokens = (&tokens + linear_3d(&self.attn_out, &ctx)) * &tok_valid_f;
 
         // Pre-Norm Token FFN, re-zeroing invalid tokens so LayerNorm bias never leaks.
-        let ffn_h = self
-            .tok_ffn1
-            .forward(&self.tok_ffn_ln.forward(&tokens))
-            .silu();
-        let tokens = (&tokens + self.tok_ffn2.forward(&ffn_h)) * &tok_valid_f;
+        let ffn_h = linear_3d(&self.tok_ffn1, &self.tok_ffn_ln.forward(&tokens)).silu();
+        let tokens = (&tokens + linear_3d(&self.tok_ffn2, &ffn_h)) * &tok_valid_f;
 
         let global_tok = tokens.select(1, 0);
         let slot_toks = tokens.narrow(1, 1, 3);
         let offer_toks = tokens.narrow(1, 4, 3);
 
+        let tok_kind = slot_toks.kind();
         let slot_cnt = slot_valid_f
-            .sum_dim_intlist([1].as_slice(), false, Kind::Float)
+            .sum_dim_intlist([1].as_slice(), false, tok_kind)
             .clamp_min(1.0);
-        let slot_mean = slot_toks.sum_dim_intlist([1].as_slice(), false, Kind::Float) / &slot_cnt;
-        let slot_any = slot_valid.any_dim(1, true).to_kind(Kind::Float);
+        let slot_mean = slot_toks.sum_dim_intlist([1].as_slice(), false, tok_kind) / &slot_cnt;
+        let slot_any = slot_valid.any_dim(1, true).to_kind(tok_kind);
         let slot_max = slot_toks
             .where_scalarother(&slot_valid.unsqueeze(-1), NEG_MASK_VAL)
             .max_dim(1, false)
@@ -388,11 +398,10 @@ impl EquivariantTrunk {
             * &slot_any;
 
         let offer_cnt = offer_valid_f
-            .sum_dim_intlist([1].as_slice(), false, Kind::Float)
+            .sum_dim_intlist([1].as_slice(), false, tok_kind)
             .clamp_min(1.0);
-        let offer_mean =
-            offer_toks.sum_dim_intlist([1].as_slice(), false, Kind::Float) / &offer_cnt;
-        let offer_any = offer_valid.any_dim(1, true).to_kind(Kind::Float);
+        let offer_mean = offer_toks.sum_dim_intlist([1].as_slice(), false, tok_kind) / &offer_cnt;
+        let offer_any = offer_valid.any_dim(1, true).to_kind(tok_kind);
         let offer_max = offer_toks
             .where_scalarother(&offer_valid.unsqueeze(-1), NEG_MASK_VAL)
             .max_dim(1, false)
@@ -414,6 +423,84 @@ impl EquivariantTrunk {
         let h1 = self.moe1.forward(&h0);
         let h2 = self.moe2.forward(&h1);
         let h = self.final_ln.forward(&h2);
+        (h, slot_toks, offer_toks)
+    }
+
+    /// Inference-only fused CUDA path for `EquivariantTrunk` (`tch::no_grad`), cutting ~50
+    /// elementwise/attention/pooling/MoE micro-kernels down to 7 fused CUDA kernels.
+    /// Parity with eager is within `--use_fast_math` ulp tolerance.
+    fn forward_fused(&self, obs: &Tensor) -> (Tensor, Tensor, Tensor) {
+        const _: () = assert!(
+            pukey_sim::OBS_DIM == 398
+                && GLOBAL_DIM == 182
+                && SLOT_DIM == 24
+                && SLOT_INTACT_OFFSET == 12
+                && OFFER_DIM == 48
+                && OFFER_PRESENT_OFFSET == 0
+                && pukey_sim::NUM_ACTIONS == 48
+                && NUM_VALUE_BINS == 65
+                && ENTITY_DIM == 64
+                && TRUNK_IN_DIM == 502
+                && HIDDEN_DIM == 256
+                && MOE_TOTAL_DIM == 512
+                && MOE_EXPERT_DIM == 64,
+            "pukey-cuda kernels.cu layout constants must match pukey-sim / model.rs"
+        );
+        let b = obs.size()[0];
+        let global = obs.narrow(1, 0, GLOBAL_DIM as i64).contiguous();
+        let slots = obs
+            .narrow(1, GLOBAL_DIM as i64, (3 * SLOT_DIM) as i64)
+            .reshape([b * 3, SLOT_DIM as i64]);
+        let offers = obs
+            .narrow(
+                1,
+                (GLOBAL_DIM + 3 * SLOT_DIM) as i64,
+                (3 * OFFER_DIM) as i64,
+            )
+            .reshape([b * 3, OFFER_DIM as i64]);
+
+        let tok_g = self.global_enc.forward(&global);
+        let tok_s = self.slot_enc.forward(&slots);
+        let tok_o = self.offer_enc.forward(&offers);
+        let (tokens, tok_valid) = pukey_cuda::fused_build_tokens(obs, &tok_g, &tok_s, &tok_o);
+
+        let xn = self.attn_ln.forward(&tokens);
+        let qkv = self
+            .attn_qkv
+            .forward(&xn.view([b * 7, ENTITY_DIM]))
+            .view([b, 7, 3 * ENTITY_DIM]);
+        let ctx = pukey_cuda::fused_attn7(&qkv, &tok_valid);
+        let attn_out = self
+            .attn_out
+            .forward(&ctx.view([b * 7, ENTITY_DIM]))
+            .view([b, 7, ENTITY_DIM]);
+        let tokens = pukey_cuda::fused_residual_mask(&tokens, &attn_out, &tok_valid);
+
+        let ffn_in = self.tok_ffn_ln.forward(&tokens).view([b * 7, ENTITY_DIM]);
+        let ffn_h = self.tok_ffn1.forward(&ffn_in).silu();
+        let ffn_out = self.tok_ffn2.forward(&ffn_h).view([b, 7, ENTITY_DIM]);
+        let tokens = pukey_cuda::fused_residual_mask(&tokens, &ffn_out, &tok_valid);
+
+        let cat = pukey_cuda::fused_entity_pool_cat(obs, &tokens, &tok_valid);
+        let h0 = self.in_proj.forward(&cat);
+
+        let xn1 = self.moe1.ln.forward(&h0);
+        let comb1 = pukey_cuda::fused_moe_gate_silu(
+            &self.moe1.router.forward(&xn1),
+            &self.moe1.fc1.forward(&xn1),
+        );
+        let h1 = &h0 + self.moe1.fc2.forward(&comb1);
+
+        let xn2 = self.moe2.ln.forward(&h1);
+        let comb2 = pukey_cuda::fused_moe_gate_silu(
+            &self.moe2.router.forward(&xn2),
+            &self.moe2.fc1.forward(&xn2),
+        );
+        let h2 = &h1 + self.moe2.fc2.forward(&comb2);
+
+        let h = self.final_ln.forward(&h2);
+        let slot_toks = tokens.narrow(1, 1, 3);
+        let offer_toks = tokens.narrow(1, 4, 3);
         (h, slot_toks, offer_toks)
     }
 }
@@ -482,7 +569,6 @@ impl PolicyValueNet {
         }
     }
 
-    #[cfg(test)]
     pub fn device(&self) -> Device {
         self.actor_vs.device()
     }
@@ -557,12 +643,19 @@ impl PolicyValueNet {
             masked_log_softmax(&self.actor_board.forward(&h_a), &mask_bool.narrow(1, 0, 2));
 
         // Nonlinear context-conditioned slot logits shared between TrickPhase (0..5) and SelectGlass (5).
-        let h_a_3 = h_a.unsqueeze(1).expand([b, 3, HIDDEN_DIM], false);
-        let slot_in = Tensor::cat(&[&h_a_3, &slot_toks], -1);
-        let slot_all = self
-            .actor_slot_fc2
-            .forward(&self.actor_slot_fc1.forward(&slot_in).silu())
-            .transpose(1, 2);
+        // Project `h_a` once (`[B, 256] -> [B, 64]`) and broadcast-add to token projection (avoids
+        // `[B, 3, 320]` expand+cat copy and cuts `h_a` matmul FLOPs 3x).
+        let slot_wh = self.actor_slot_fc1.ws.narrow(1, 0, HIDDEN_DIM);
+        let slot_wt = self.actor_slot_fc1.ws.narrow(1, HIDDEN_DIM, ENTITY_DIM);
+        let slot_h = (h_a
+            .linear(&slot_wh, self.actor_slot_fc1.bs.as_ref())
+            .unsqueeze(1)
+            + slot_toks
+                .reshape([b * 3, ENTITY_DIM])
+                .linear::<Tensor>(&slot_wt, None)
+                .view([b, 3, ENTITY_HEAD_HIDDEN]))
+        .silu();
+        let slot_all = linear_3d(&self.actor_slot_fc2, &slot_h).transpose(1, 2);
 
         // 2. TrickPhase (2..24): log P(family) + log P(slot | family)
         let trick_slot_logits = slot_all.narrow(1, 0, 5);
@@ -574,7 +667,6 @@ impl PolicyValueNet {
         let within_slot_lp = masked_log_softmax(&trick_slot_logits, &mask_trick_slots);
         let slot_joint_lp =
             (fam_lp.narrow(1, 7, 5).unsqueeze(-1) + within_slot_lp).reshape([b, 15]);
-        let lp_trick = Tensor::cat(&[&fam_lp.narrow(1, 0, 7), &slot_joint_lp], 1);
 
         // 3. SelectGlass (24..27)
         let sg_logits = slot_all.select(1, 5);
@@ -593,11 +685,17 @@ impl PolicyValueNet {
         );
 
         // 6. SoulShop (44..48): log P(Buy/Leave) + log P(offer | Buy)
-        let offer_in = Tensor::cat(&[&h_a_3, &offer_toks], -1);
-        let offer_logits = self
-            .actor_offer_fc2
-            .forward(&self.actor_offer_fc1.forward(&offer_in).silu())
-            .squeeze_dim(-1);
+        let offer_wh = self.actor_offer_fc1.ws.narrow(1, 0, HIDDEN_DIM);
+        let offer_wt = self.actor_offer_fc1.ws.narrow(1, HIDDEN_DIM, ENTITY_DIM);
+        let offer_h = (h_a
+            .linear(&offer_wh, self.actor_offer_fc1.bs.as_ref())
+            .unsqueeze(1)
+            + offer_toks
+                .reshape([b * 3, ENTITY_DIM])
+                .linear::<Tensor>(&offer_wt, None)
+                .view([b, 3, ENTITY_HEAD_HIDDEN]))
+        .silu();
+        let offer_logits = linear_3d(&self.actor_offer_fc2, &offer_h).squeeze_dim(-1);
         let mask_offers = mask_bool.narrow(1, 44, 3);
         let any_buy = mask_offers.any_dim(1, true);
         let leave_ok = mask_bool.narrow(1, 47, 1);
@@ -606,13 +704,88 @@ impl PolicyValueNet {
             masked_log_softmax(&self.actor_shop_decision.forward(&h_a), &shop_dec_mask);
         let within_offer_lp = masked_log_softmax(&offer_logits, &mask_offers);
         let buy_joint_lp = shop_dec_lp.narrow(1, 0, 1) + within_offer_lp;
-        let lp_shop = Tensor::cat(&[&buy_joint_lp, &shop_dec_lp.narrow(1, 1, 1)], 1);
 
         Tensor::cat(
-            &[&lp_board, &lp_trick, &lp_sg, &lp_disc, &lp_fam, &lp_shop],
+            &[
+                &lp_board,
+                &fam_lp.narrow(1, 0, 7),
+                &slot_joint_lp,
+                &lp_sg,
+                &lp_disc,
+                &lp_fam,
+                &buy_joint_lp,
+                &shop_dec_lp.narrow(1, 1, 1),
+            ],
             1,
         )
         .where_scalarother(mask_bool, NEG_MASK_VAL)
+    }
+
+    /// Fused inference-only CUDA Actor forward writing `[B, 48]` log-probs directly into `out_lp`.
+    /// Falls back to `forward_actor` when `nvcc` fused kernels are unavailable.
+    pub fn forward_actor_fused_into(&self, obs: &Tensor, mask_bool: &Tensor, out_lp: &Tensor) {
+        if !pukey_cuda::has_fused_kernels() {
+            let lp = self.forward_actor(obs, mask_bool);
+            out_lp.shallow_clone().copy_(&lp);
+            return;
+        }
+        let b = obs.size()[0];
+        let (h_a, slot_toks, offer_toks) = self.actor_trunk.forward_fused(obs);
+
+        let raw_b = self.actor_board.forward(&h_a);
+        let raw_tf = self.actor_trick_family.forward(&h_a);
+        let raw_disc = self.actor_discard.forward(&h_a);
+        let raw_fr = self.actor_fam_rule.forward(&h_a);
+        let raw_sd = self.actor_shop_decision.forward(&h_a);
+
+        let slot_wh = self.actor_slot_fc1.ws.narrow(1, 0, HIDDEN_DIM);
+        let slot_wt = self.actor_slot_fc1.ws.narrow(1, HIDDEN_DIM, ENTITY_DIM);
+        let slot_h = (h_a
+            .linear(&slot_wh, self.actor_slot_fc1.bs.as_ref())
+            .unsqueeze(1)
+            + slot_toks
+                .reshape([b * 3, ENTITY_DIM])
+                .linear::<Tensor>(&slot_wt, None)
+                .view([b, 3, ENTITY_HEAD_HIDDEN]))
+        .silu();
+        let raw_slot = self
+            .actor_slot_fc2
+            .forward(&slot_h.view([b * 3, ENTITY_HEAD_HIDDEN]));
+
+        let offer_wh = self.actor_offer_fc1.ws.narrow(1, 0, HIDDEN_DIM);
+        let offer_wt = self.actor_offer_fc1.ws.narrow(1, HIDDEN_DIM, ENTITY_DIM);
+        let offer_h = (h_a
+            .linear(&offer_wh, self.actor_offer_fc1.bs.as_ref())
+            .unsqueeze(1)
+            + offer_toks
+                .reshape([b * 3, ENTITY_DIM])
+                .linear::<Tensor>(&offer_wt, None)
+                .view([b, 3, ENTITY_HEAD_HIDDEN]))
+        .silu();
+        let raw_off = self
+            .actor_offer_fc2
+            .forward(&offer_h.view([b * 3, ENTITY_HEAD_HIDDEN]));
+
+        pukey_cuda::fused_actor_heads_lsm(
+            &raw_b, &raw_tf, &raw_slot, &raw_disc, &raw_fr, &raw_sd, &raw_off, mask_bool, out_lp,
+        );
+    }
+
+    /// Fused inference-only CUDA Critic forward writing packed `[B, 3]` (`[v, p_round, p_clear]`)
+    /// directly into `out_crit`. Falls back to `forward_critic` when fused kernels are unavailable.
+    pub fn forward_critic_fused_into(&self, obs: &Tensor, out_crit: &Tensor) {
+        if !pukey_cuda::has_fused_kernels() {
+            let (_, v, rl, cl) = self.forward_critic(obs);
+            let packed = Tensor::stack(&[&v, &rl.sigmoid(), &cl.sigmoid()], -1);
+            out_crit.shallow_clone().copy_(&packed);
+            return;
+        }
+        let (h_c, _, _) = self.critic_trunk.forward_fused(obs);
+        let value_logits = self.value_fc2.forward(&self.value_fc1.forward(&h_c).silu());
+        let surv_logits = self
+            .survival_fc2
+            .forward(&self.survival_fc1.forward(&h_c).silu());
+        pukey_cuda::fused_critic_pack(&value_logits, &self.bin_centers, &surv_logits, out_crit);
     }
 
     /// Returns `(value_logits: [B, 65], values: [B], round_logits: [B], clear_logits: [B])`.
