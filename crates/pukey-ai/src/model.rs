@@ -33,20 +33,39 @@ const NEG_MASK_VAL: f64 = -1.0e9;
 pub fn select_device(spec: &str) -> Result<Device> {
     match spec {
         "auto" => {
-            if tch::utils::has_mps() {
+            if tch::Cuda::is_available() {
+                tch::Cuda::cudnn_set_benchmark(true);
+                Ok(Device::Cuda(0))
+            } else if tch::utils::has_mps() {
                 Ok(Device::Mps)
             } else {
                 Ok(Device::Cpu)
             }
         }
         "cpu" => Ok(Device::Cpu),
+        "cuda" => {
+            if !tch::Cuda::is_available() {
+                anyhow::bail!("CUDA requested but not available");
+            }
+            tch::Cuda::cudnn_set_benchmark(true);
+            Ok(Device::Cuda(0))
+        }
         "mps" => {
             if !tch::utils::has_mps() {
                 anyhow::bail!("MPS requested but not available");
             }
             Ok(Device::Mps)
         }
-        other => anyhow::bail!("Unknown device '{other}' (expected auto|cpu|mps)"),
+        s if s.starts_with("cuda:") => {
+            let idx: usize = s[5..].parse()?;
+            let count = tch::Cuda::device_count().max(0) as usize;
+            if idx >= count {
+                anyhow::bail!("CUDA device {idx} requested but only {count} available");
+            }
+            tch::Cuda::cudnn_set_benchmark(true);
+            Ok(Device::Cuda(idx))
+        }
+        other => anyhow::bail!("Unknown device '{other}' (expected auto|cpu|cuda|cuda:<n>|mps)"),
     }
 }
 

@@ -1,15 +1,15 @@
-mod accelerate;
+mod cblas;
 
 /// Computes row-major `C[m, n] = A[m, k] @ B[n, k]^T`.
 #[inline]
 pub fn sgemm_nt(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
-    accelerate::sgemm_nt_beta(m, n, k, a, b, 0.0, c);
+    cblas::sgemm_nt_beta(m, n, k, a, b, 0.0, c);
 }
 
 /// Computes row-major `C[m, n] += A[m, k] @ B[n, k]^T`.
 #[inline]
 pub fn sgemm_nt_add(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], c: &mut [f32]) {
-    accelerate::sgemm_nt_beta(m, n, k, a, b, 1.0, c);
+    cblas::sgemm_nt_beta(m, n, k, a, b, 1.0, c);
 }
 
 #[cfg(test)]

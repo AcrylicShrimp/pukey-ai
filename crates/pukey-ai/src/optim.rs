@@ -121,7 +121,10 @@ mod tests {
 
     #[test]
     fn flat_adamw_matches_tch_adamw_and_clip_grad_norm() {
-        for dev in [Device::Cpu, Device::Mps] {
+        for dev in [Device::Cpu, Device::Cuda(0), Device::Mps] {
+            if matches!(dev, Device::Cuda(_)) && !tch::Cuda::is_available() {
+                continue;
+            }
             if dev == Device::Mps && !tch::utils::has_mps() {
                 continue;
             }

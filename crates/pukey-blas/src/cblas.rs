@@ -1,8 +1,8 @@
-//! Isolated Apple Accelerate CBLAS bridge for row-major FP32 `A @ B^T` GEMM.
-//! On Apple M4+, `Accelerate.framework`'s `cblas_sgemm` dispatches directly to the hardware
-//! SME/AMX matrix engine while keeping `pukey-ai` and `pukey-sim` under `unsafe_code = "forbid"`.
+//! Isolated CBLAS FFI bridge for row-major FP32 `A @ B^T` GEMM.
+//! Dispatches to `Accelerate.framework` (SME/AMX) on macOS and `libopenblas` (AVX2/AVX-512)
+//! on Linux while keeping `pukey-ai` and `pukey-sim` under `unsafe_code = "forbid"`.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod ffi {
     pub const CBLAS_ROW_MAJOR: i32 = 101;
     pub const CBLAS_NO_TRANS: i32 = 111;
@@ -64,7 +64,7 @@ pub fn sgemm_nt_beta(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], beta: f
         return;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let mi = i32::try_from(m).expect("m fits i32");
         let ni = i32::try_from(n).expect("n fits i32");
@@ -92,7 +92,7 @@ pub fn sgemm_nt_beta(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], beta: f
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         for i in 0..m {
             let a_row = &a[i * k..(i + 1) * k];

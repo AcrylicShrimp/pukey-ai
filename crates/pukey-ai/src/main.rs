@@ -284,7 +284,10 @@ fn main() -> Result<()> {
                 }
             }
 
-            for dev in [Device::Cpu, Device::Mps] {
+            for dev in [Device::Cpu, Device::Cuda(0), Device::Mps] {
+                if matches!(dev, Device::Cuda(_)) && !tch::Cuda::is_available() {
+                    continue;
+                }
                 if dev == Device::Mps && !tch::utils::has_mps() {
                     continue;
                 }
@@ -309,6 +312,56 @@ fn main() -> Result<()> {
                     "NN bench ({dev:?}, 200x256=51.2k latency-bound sync fwd): {dt:.3}s ({:.0} samples/s)",
                     total_samples / dt
                 );
+
+                // Realistic GPU training-step throughput (Critic fwd+bwd+FlatAdamW at B=2048 & 4096).
+                if dev != Device::Cpu {
+                    let mut opt = crate::optim::FlatAdamW::new(&net.critic_vs, 1.0e-4);
+                    let edges = crate::model::make_value_bin_edges(dev);
+                    for &tb in &[2048usize, 4096] {
+                        let t_obs =
+                            Tensor::randn([tb as i64, OBS_DIM as i64], (tch::Kind::Float, dev));
+                        let t_ret = Tensor::zeros([tb as i64], (tch::Kind::Float, dev));
+                        let t_y = Tensor::full([tb as i64], 0.5, (tch::Kind::Float, dev));
+                        // Warmup
+                        for _ in 0..3 {
+                            let (vl, _, rl, cl) = net.forward_critic(&t_obs);
+                            let tp = crate::model::hl_gauss_targets(&t_ret, &edges);
+                            let loss = -(tp * vl.log_softmax(-1, tch::Kind::Float))
+                                .sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float)
+                                .mean(tch::Kind::Float)
+                                + (rl - &t_y).square().mean(tch::Kind::Float)
+                                + (cl - &t_y).square().mean(tch::Kind::Float);
+                            opt.backward_step(&loss, 1e-4, 0.5);
+                        }
+                        if matches!(dev, Device::Cuda(_)) {
+                            tch::Cuda::synchronize(0);
+                        } else {
+                            let _ = f64::try_from(t_ret.sum(tch::Kind::Float));
+                        }
+                        let steps = 20usize;
+                        let ts = Instant::now();
+                        for _ in 0..steps {
+                            let (vl, _, rl, cl) = net.forward_critic(&t_obs);
+                            let tp = crate::model::hl_gauss_targets(&t_ret, &edges);
+                            let loss = -(tp * vl.log_softmax(-1, tch::Kind::Float))
+                                .sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float)
+                                .mean(tch::Kind::Float)
+                                + (rl - &t_y).square().mean(tch::Kind::Float)
+                                + (cl - &t_y).square().mean(tch::Kind::Float);
+                            opt.backward_step(&loss, 1e-4, 0.5);
+                        }
+                        if matches!(dev, Device::Cuda(_)) {
+                            tch::Cuda::synchronize(0);
+                        } else {
+                            let _ = f64::try_from(t_ret.sum(tch::Kind::Float));
+                        }
+                        let ms = ts.elapsed().as_secs_f64() * 1000.0 / (steps as f64);
+                        println!(
+                            "  Train bench ({dev:?} critic B={tb:4}, fwd+bwd+FlatAdamW): {ms:.2} ms/step ({:.0} samples/s)",
+                            (tb as f64) * 1000.0 / ms
+                        );
+                    }
+                }
             }
         }
         Command::Train {
@@ -1778,6 +1831,9 @@ mod tests {
         use crate::model::{hl_gauss_targets, make_value_bin_centers, make_value_bin_edges};
 
         let mut devices = vec![Device::Cpu];
+        if tch::Cuda::is_available() {
+            devices.push(Device::Cuda(0));
+        }
         if tch::utils::has_mps() {
             devices.push(Device::Mps);
         }
