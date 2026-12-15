@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use pukey_sim::action::CardKind;
-use pukey_sim::data::NUM_DRINKS;
+use pukey_sim::data::{NUM_DRINKS, SoulCategory};
 use pukey_sim::state::TRICK_DOPING;
 use pukey_sim::{
     Action, ChallengeState, GAMMA_INTRA, GAMMA_ROUND, GLOBAL_DIM, GameData, NUM_ACTIONS, OBS_DIM,
@@ -62,9 +62,11 @@ const FAM_CHANGE_TOP_K: usize = 6;
 /// Causal CRN-paired rollout oracle for early Win-Shop states (`round <= 17`): rolls each valid
 /// purchase subset forward through both early killer milestones (`R9*` and `R18*`) under the
 /// current greedy `CpuNet`, eliminating observational `P_clear` survivorship bias (Simpson's paradox).
-const EARLY_SHOP_CAUSAL_MAX_ROUND: usize = 17;
-const EARLY_SHOP_TARGET_ROUND: usize = 18;
-const EARLY_SHOP_ROLLOUT_K: usize = 12;
+pub(crate) const EARLY_SHOP_CAUSAL_MAX_ROUND: usize = 17;
+pub(crate) const EARLY_SHOP_TARGET_ROUND: usize = 18;
+/// 32 CRN-resynced rollouts per valid subset (`<= 8 * 32 = 256` sims fit cleanly inside the
+/// `B=256` CUDA Graph bucket with 2.67x lower binomial variance vs `K=12`).
+const EARLY_SHOP_ROLLOUT_K: usize = 32;
 const EARLY_SHOP_MAX_CHOICE_STEPS: usize = 500;
 
 pub struct SearchDecision {
@@ -77,11 +79,11 @@ pub struct SearchDecision {
 }
 
 #[derive(Clone, Copy)]
-struct TreeEval {
-    bust: f32,
-    p_round: f32,
-    p_clear: f32,
-    q: f32,
+pub(crate) struct TreeEval {
+    pub(crate) bust: f32,
+    pub(crate) p_round: f32,
+    pub(crate) p_clear: f32,
+    pub(crate) q: f32,
 }
 
 impl TreeEval {
@@ -343,6 +345,7 @@ pub fn select_best_action_cached<'a>(
 }
 
 /// Computes exact unshort-circuited search targets and KL policy `pi` for distillation & diagnostics.
+#[cfg(test)]
 pub fn select_action_for_distill<'a>(
     data: &GameData,
     backend: impl Into<EvalBackend<'a>>,
@@ -1710,12 +1713,18 @@ fn eval_early_shop_subsets_causal(
 ) -> Vec<(usize, TreeEval)> {
     struct ShopSim {
         sub_idx: usize,
+        seed_k: u64,
         st: ChallengeState,
         mask: [bool; NUM_ACTIONS],
         disc_ret: f32,
         disc_g: f32,
         survived: bool,
         done: bool,
+    }
+
+    #[inline]
+    fn round_crn_seed(seed_k: u64, round: usize) -> u64 {
+        seed_k ^ (round as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
     }
 
     let leave_act = Action::LeaveSoulShop.to_index();
@@ -1743,6 +1752,7 @@ fn eval_early_shop_subsets_causal(
             let reached = cleared || st.round > EARLY_SHOP_TARGET_ROUND;
             sims.push(ShopSim {
                 sub_idx,
+                seed_k,
                 st,
                 mask: [false; NUM_ACTIONS],
                 disc_ret: r1,
@@ -1782,6 +1792,11 @@ fn eval_early_shop_subsets_causal(
                     break;
                 }
                 let res = sim.st.step(data, single_act);
+                if res.round_advanced && !res.done {
+                    // Resync CRN RNG at every round boundary so differing turn-1 draw counts
+                    // never decorrelate downstream rounds across competing purchase subsets.
+                    sim.st.rng = Rng::new(round_crn_seed(sim.seed_k, sim.st.round));
+                }
                 sim.disc_ret += sim.disc_g * res.reward;
                 sim.disc_g *= if res.done {
                     0.0
@@ -1825,6 +1840,9 @@ fn eval_early_shop_subsets_causal(
                 &sim.mask,
             );
             let res = sim.st.step(data, act);
+            if res.round_advanced && !res.done {
+                sim.st.rng = Rng::new(round_crn_seed(sim.seed_k, sim.st.round));
+            }
             sim.disc_ret += sim.disc_g * res.reward;
             sim.disc_g *= if res.done {
                 0.0
@@ -1897,19 +1915,11 @@ fn eval_early_shop_subsets_causal(
         .collect()
 }
 
-fn search_soul_shop(
-    data: &GameData,
-    backend: EvalBackend<'_>,
-    state: &ChallengeState,
-    root_mask: &[bool],
-    lp: &[f32],
-    cache: &mut LeafCache,
-) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(state);
+/// Enumerates all affordable `SoulShop` purchase subset bitmasks `0..8` respecting
+/// `shop_searches_left` and current `coins`.
+pub(crate) fn valid_shop_subsets(data: &GameData, state: &ChallengeState) -> Vec<usize> {
     let max_buys = state.shop_searches_left.max(0) as usize;
-    let leave_act = Action::LeaveSoulShop.to_index();
-
-    let mut valid_subsets: Vec<usize> = Vec::with_capacity(8);
+    let mut valid_subsets = Vec::with_capacity(8);
     for sub_mask in 0..8usize {
         if sub_mask.count_ones() as usize > max_buys {
             continue;
@@ -1930,10 +1940,68 @@ fn search_soul_shop(
             valid_subsets.push(sub_mask);
         }
     }
+    valid_subsets
+}
+
+/// Returns `true` when the current `SoulShop` contains at least one affordable permanent
+/// non-Common (`Unique`/`Special`) offer. Under `GAMMA_INTRA = 0.994` (~3-round Critic horizon),
+/// permanent upgrades accruing over 20-80 rounds cannot be scored by a 1-round Critic leaf and
+/// are instead supervised by the full-horizon R99 counterfactual shop oracle in `distill.rs`.
+#[inline]
+pub(crate) fn shop_has_affordable_unique(data: &GameData, state: &ChallengeState) -> bool {
+    if state.shop_searches_left <= 0 {
+        return false;
+    }
+    state.shop_offers.iter().any(|opt| {
+        opt.is_some_and(|s_idx| {
+            let soul = &data.souls[s_idx];
+            soul.category != SoulCategory::Common && soul.required_coin <= state.coins
+        })
+    })
+}
+
+fn search_soul_shop(
+    data: &GameData,
+    backend: EvalBackend<'_>,
+    state: &ChallengeState,
+    root_mask: &[bool],
+    lp: &[f32],
+    cache: &mut LeafCache,
+) -> (usize, [f32; NUM_ACTIONS]) {
+    let ctx = RootCtx::from_state(state);
+    let leave_act = Action::LeaveSoulShop.to_index();
+    let valid_subsets = valid_shop_subsets(data, state);
 
     if valid_subsets.is_empty() {
         let act = select_greedy_action(lp, root_mask);
         return (act, one_hot_action(act));
+    }
+
+    // For mid/late Win-Shop (`round > 17`) with any affordable permanent Unique offer, do NOT let
+    // the ~3-round myopic Critic veto permanent R81-R99 upgrades; follow the counterfactual-trained
+    // policy prior directly (1-round Common-only shops and Lose-Shop stay exact under the Critic).
+    if !state.shop_is_lose
+        && state.round > EARLY_SHOP_CAUSAL_MAX_ROUND
+        && shop_has_affordable_unique(data, state)
+    {
+        let act = select_greedy_action(lp, root_mask);
+        let mut pi = [0.0f32; NUM_ACTIONS];
+        let mut sum = 0.0f32;
+        for (a, &ok) in root_mask.iter().enumerate() {
+            if ok {
+                let p = lp[a].exp();
+                pi[a] = p;
+                sum += p;
+            }
+        }
+        if sum > 0.0 && sum.is_finite() {
+            for p in &mut pi {
+                *p /= sum;
+            }
+        } else {
+            pi = one_hot_action(act);
+        }
+        return (act, pi);
     }
 
     let subset_evals: Vec<(usize, TreeEval)> = if !state.shop_is_lose
@@ -1977,18 +2045,7 @@ fn search_soul_shop(
             .collect()
     };
 
-    let mut best_for_action: [Option<TreeEval>; 4] = [None; 4]; // [Buy0, Buy1, Buy2, Leave]
-    for (sub_mask, ev) in subset_evals {
-        if sub_mask == 0 {
-            update_max_eval(&mut best_for_action[3], ev, ctx.w_bust);
-        } else {
-            for (slot, dst) in best_for_action.iter_mut().take(3).enumerate() {
-                if (sub_mask & (1 << slot)) != 0 {
-                    update_max_eval(dst, ev, ctx.w_bust);
-                }
-            }
-        }
-    }
+    let best_for_action = assign_undominated_shop_credits(&subset_evals, ctx.w_bust);
 
     let mut scored = Vec::with_capacity(4);
     for (k, ev_opt) in best_for_action.iter().enumerate() {
@@ -2004,6 +2061,46 @@ fn search_soul_shop(
         return (act, one_hot_action(act));
     }
     build_search_policy(state, root_mask, lp, &scored, ctx.w_bust)
+}
+
+/// Assigns per-action SoulShop credit (`[Buy0, Buy1, Buy2, Leave]`) from all valid evaluated
+/// purchase subsets without parasitic credit-stealing:
+/// - `Leave` (`0`) and singletons (`|S| == 1`) always score on their exact standalone utility.
+/// - Multi-buy subsets (`|S| >= 2`) only credit member slots when `S` strictly beats EVERY proper
+///   subset `T ⊂ S`, preventing negative-marginal trash offers from piggybacking on a strong
+///   Unique offer in the same shop and poisoning soft KL distillation targets.
+pub(crate) fn assign_undominated_shop_credits(
+    subset_evals: &[(usize, TreeEval)],
+    w_bust: f32,
+) -> [Option<TreeEval>; 4] {
+    let mut best_for_action: [Option<TreeEval>; 4] = [None; 4];
+    let mut mask_u = [f32::NEG_INFINITY; 8];
+    for &(sub_mask, ev) in subset_evals {
+        mask_u[sub_mask] = ev.utility(w_bust);
+    }
+    for &(sub_mask, ev) in subset_evals {
+        if sub_mask == 0 {
+            update_max_eval(&mut best_for_action[3], ev, w_bust);
+        } else if sub_mask.count_ones() == 1 {
+            let slot = sub_mask.trailing_zeros() as usize;
+            update_max_eval(&mut best_for_action[slot], ev, w_bust);
+        } else {
+            let u_s = ev.utility(w_bust);
+            let dominated = mask_u
+                .iter()
+                .enumerate()
+                .take(sub_mask)
+                .any(|(t, &ut)| (t & sub_mask) == t && ut >= u_s);
+            if !dominated {
+                for (slot, dst) in best_for_action.iter_mut().take(3).enumerate() {
+                    if (sub_mask & (1 << slot)) != 0 {
+                        update_max_eval(dst, ev, w_bust);
+                    }
+                }
+            }
+        }
+    }
+    best_for_action
 }
 
 #[inline]
@@ -2043,7 +2140,7 @@ fn logsumexp_slice(vals: &[f32]) -> f32 {
 
 /// True KL policy improvement: `pi*(a) prop_to pi_0(a) * exp(U(a) / KL_TAU)`,
 /// using `logsumexp` class priors across symmetry equivalence classes and equal within-class splits.
-fn build_search_policy(
+pub(crate) fn build_search_policy(
     state: &ChallengeState,
     mask: &[bool],
     root_lp: &[f32],
@@ -2733,5 +2830,67 @@ mod tests {
                 "Turn-2 overflow slot {idx} should stay Leaf(bust=0.0)"
             );
         }
+    }
+
+    #[test]
+    fn undominated_shop_credits_block_parasitic_piggybacking_and_preserve_synergy() {
+        let mk = |q: f32| TreeEval {
+            bust: 0.0,
+            p_round: 0.0,
+            p_clear: 0.0,
+            q,
+        };
+        let wb = W_BUST_NONFATAL;
+
+        // Case 1: Strong slot 0 (+3.0) + two negative-marginal trash commons (-0.2 each).
+        // Dominated supersets {0,1} (+2.8), {0,2} (+2.8), {0,1,2} (+2.6) must NOT leak credit to 1 or 2.
+        let c1 = assign_undominated_shop_credits(
+            &[
+                (0b000, mk(0.0)),
+                (0b001, mk(3.0)),
+                (0b010, mk(-0.2)),
+                (0b100, mk(-0.2)),
+                (0b011, mk(2.8)),
+                (0b101, mk(2.8)),
+                (0b110, mk(-0.4)),
+                (0b111, mk(2.6)),
+            ],
+            wb,
+        );
+        assert!((c1[0].unwrap().q - 3.0).abs() < 1e-6);
+        assert!((c1[1].unwrap().q - (-0.2)).abs() < 1e-6);
+        assert!((c1[2].unwrap().q - (-0.2)).abs() < 1e-6);
+        assert!((c1[3].unwrap().q - 0.0).abs() < 1e-6);
+
+        // Case 2: Both slots 0 and 1 are genuinely good ({0,1} = +5.0), slot 2 is trash (-0.2).
+        let c2 = assign_undominated_shop_credits(
+            &[
+                (0b000, mk(0.0)),
+                (0b001, mk(3.0)),
+                (0b010, mk(2.0)),
+                (0b100, mk(-0.2)),
+                (0b011, mk(5.0)),
+                (0b101, mk(2.8)),
+                (0b110, mk(1.8)),
+                (0b111, mk(4.8)),
+            ],
+            wb,
+        );
+        assert!((c2[0].unwrap().q - 5.0).abs() < 1e-6);
+        assert!((c2[1].unwrap().q - 5.0).abs() < 1e-6);
+        assert!((c2[2].unwrap().q - (-0.2)).abs() < 1e-6);
+
+        // Case 3: Pure synergy ({0}=-0.1, {1}=-0.1, {0,1}=+4.0 > all proper subsets).
+        let c3 = assign_undominated_shop_credits(
+            &[
+                (0b000, mk(0.0)),
+                (0b001, mk(-0.1)),
+                (0b010, mk(-0.1)),
+                (0b011, mk(4.0)),
+            ],
+            wb,
+        );
+        assert!((c3[0].unwrap().q - 4.0).abs() < 1e-6);
+        assert!((c3[1].unwrap().q - 4.0).abs() < 1e-6);
     }
 }

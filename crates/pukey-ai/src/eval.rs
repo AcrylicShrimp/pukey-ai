@@ -22,7 +22,7 @@ use crate::cpu_infer::{CpuNet, CpuScratch};
 use crate::gpu_eval::{CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
 use crate::mcts::select_action_mcts;
 use crate::model::{MOE_EXPERTS, PolicyValueNet, select_greedy_action};
-use crate::search::{LeafCache, select_action_for_distill, select_best_action_cached};
+use crate::search::{LeafCache, select_action_for_distill_cached, select_best_action_cached};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EvalSummary {
@@ -1637,10 +1637,48 @@ impl PhaseOracleCell {
 }
 
 #[derive(Default)]
+struct ShopAudit {
+    /// [Win R1-17, Win R18-50, Win R51-99, Lose]
+    regimes: [PhaseOracleCell; 4],
+    pol_buy_common_srch_leave: usize,
+    pol_buy_unique_srch_leave: usize,
+    pol_leave_srch_buy_common: usize,
+    pol_leave_srch_buy_unique: usize,
+    pol_buy_srch_buy_diff: usize,
+    /// Per-soul disagreement counts: [pol_bought_srch_skipped, srch_bought_pol_skipped]
+    per_soul: Vec<[usize; 2]>,
+}
+
+impl ShopAudit {
+    fn ensure_len(&mut self, n: usize) {
+        if self.per_soul.len() < n {
+            self.per_soul.resize(n, [0, 0]);
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for i in 0..4 {
+            self.regimes[i].merge(&other.regimes[i]);
+        }
+        self.pol_buy_common_srch_leave += other.pol_buy_common_srch_leave;
+        self.pol_buy_unique_srch_leave += other.pol_buy_unique_srch_leave;
+        self.pol_leave_srch_buy_common += other.pol_leave_srch_buy_common;
+        self.pol_leave_srch_buy_unique += other.pol_leave_srch_buy_unique;
+        self.pol_buy_srch_buy_diff += other.pol_buy_srch_buy_diff;
+        self.ensure_len(other.per_soul.len());
+        for (dst, src) in self.per_soul.iter_mut().zip(other.per_soul.iter()) {
+            dst[0] += src[0];
+            dst[1] += src[1];
+        }
+    }
+}
+
+#[derive(Default)]
 struct OracleMatrix {
     cells: [[PhaseOracleCell; 2]; 6],
     early: PhaseOracleCell,
     late: PhaseOracleCell,
+    shop: ShopAudit,
 }
 
 impl OracleMatrix {
@@ -1652,6 +1690,7 @@ impl OracleMatrix {
         }
         self.early.merge(&other.early);
         self.late.merge(&other.late);
+        self.shop.merge(&other.shop);
     }
 }
 
@@ -1875,10 +1914,12 @@ pub fn diagnose_model(
     }
 
     if search_episodes > 0 {
-        let run_one = |e: usize| -> OracleMatrix {
+        let run_one = |backend: EvalBackend<'_>, e: usize| -> OracleMatrix {
             let mut st = ChallengeState::new(data, base_seed + e as u64);
             let mut mask = [false; NUM_ACTIONS];
             let mut mat = OracleMatrix::default();
+            mat.shop.ensure_len(data.souls.len());
+            let mut cache = LeafCache::new();
             while !st.is_terminal() {
                 st.legal_action_mask(data, &mut mask);
                 let mut legal_count = 0usize;
@@ -1895,7 +1936,7 @@ pub fn diagnose_model(
                 let pol_act = if legal_count <= 1 {
                     first_act
                 } else {
-                    let dec = select_action_for_distill(data, &cpu_net, &st);
+                    let dec = select_action_for_distill_cached(data, backend, &st, &mut cache);
                     let lp_pol = &dec.root_lp;
                     let pol_act = select_greedy_action(lp_pol, &mask);
                     let kl = dec
@@ -1936,6 +1977,63 @@ pub fn diagnose_model(
                     }
                     regime.kl_sum += kl;
                     regime.p_star_sum += p_star;
+
+                    if st.phase == Phase::SoulShop {
+                        let sr_idx = if st.shop_is_lose {
+                            3
+                        } else if st.round <= 17 {
+                            0
+                        } else if st.round <= 50 {
+                            1
+                        } else {
+                            2
+                        };
+                        let sc = &mut mat.shop.regimes[sr_idx];
+                        sc.n += 1;
+                        if dec.disagreed {
+                            sc.dis += 1;
+                        }
+                        sc.kl_sum += kl;
+                        sc.p_star_sum += p_star;
+                        if dec.disagreed {
+                            let leave = Action::LeaveSoulShop.to_index();
+                            let pol_slot = (44..47).contains(&pol_act).then_some(pol_act - 44);
+                            let srch_slot =
+                                (44..47).contains(&dec.action).then_some(dec.action - 44);
+                            match (pol_slot, srch_slot) {
+                                (Some(ps), None) if dec.action == leave => {
+                                    if let Some(s_idx) = st.shop_offers[ps] {
+                                        if data.souls[s_idx].category == SoulCategory::Common {
+                                            mat.shop.pol_buy_common_srch_leave += 1;
+                                        } else {
+                                            mat.shop.pol_buy_unique_srch_leave += 1;
+                                        }
+                                        mat.shop.per_soul[s_idx][0] += 1;
+                                    }
+                                }
+                                (None, Some(ss)) if pol_act == leave => {
+                                    if let Some(s_idx) = st.shop_offers[ss] {
+                                        if data.souls[s_idx].category == SoulCategory::Common {
+                                            mat.shop.pol_leave_srch_buy_common += 1;
+                                        } else {
+                                            mat.shop.pol_leave_srch_buy_unique += 1;
+                                        }
+                                        mat.shop.per_soul[s_idx][1] += 1;
+                                    }
+                                }
+                                (Some(ps), Some(ss)) => {
+                                    mat.shop.pol_buy_srch_buy_diff += 1;
+                                    if let Some(s_idx) = st.shop_offers[ps] {
+                                        mat.shop.per_soul[s_idx][0] += 1;
+                                    }
+                                    if let Some(s_idx) = st.shop_offers[ss] {
+                                        mat.shop.per_soul[s_idx][1] += 1;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     pol_act
                 };
                 st.step(data, pol_act);
@@ -1943,10 +2041,49 @@ pub fn diagnose_model(
             mat
         };
 
-        let per_ep: Vec<OracleMatrix> = if search_episodes > 1 {
-            (0..search_episodes).into_par_iter().map(run_one).collect()
-        } else {
-            (0..search_episodes).map(run_one).collect()
+        let per_ep: Vec<OracleMatrix> = match net.device() {
+            Device::Cuda(dev_idx) if pukey_cuda::is_available() && search_episodes > 1 => {
+                let mut srv = GpuEvalServer::capture(dev_idx, net, CaptureMode::ActorCritic);
+                srv.serve_while(|client| {
+                    let next = AtomicUsize::new(0);
+                    let n_workers = search_episodes.clamp(1, 48);
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = (0..n_workers)
+                            .map(|_| {
+                                s.spawn(|| {
+                                    let backend = EvalBackend::Gpu(client);
+                                    let _wg = backend.register_worker();
+                                    let mut out = Vec::new();
+                                    loop {
+                                        let e = next.fetch_add(1, Ordering::Relaxed);
+                                        if e >= search_episodes {
+                                            break;
+                                        }
+                                        out.push(run_one(backend, e));
+                                    }
+                                    out
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .flat_map(|h| h.join().unwrap())
+                            .collect()
+                    })
+                })
+            }
+            _ => {
+                if search_episodes > 1 {
+                    (0..search_episodes)
+                        .into_par_iter()
+                        .map(|e| run_one(EvalBackend::Cpu(&cpu_net), e))
+                        .collect()
+                } else {
+                    (0..search_episodes)
+                        .map(|e| run_one(EvalBackend::Cpu(&cpu_net), e))
+                        .collect()
+                }
+            }
         };
 
         let mut total = OracleMatrix::default();
@@ -1993,6 +2130,35 @@ pub fn diagnose_model(
             total.early.fmt_short(),
             total.late.fmt_short(),
         );
+        let sh = &total.shop;
+        println!("=== SOULSHOP DISAGREEMENT BREAKDOWN ===");
+        let sh_names = ["Win R1-17", "Win R18-50", "Win R51-99", "Lose Shop"];
+        for (i, nm) in sh_names.iter().enumerate() {
+            println!("  {nm:11} | {}", sh.regimes[i].fmt_short());
+        }
+        println!(
+            "  Error types | Pol=BuyCom/Srch=Leave={} | Pol=BuyUnq/Srch=Leave={} | Pol=Leave/Srch=BuyCom={} | Pol=Leave/Srch=BuyUnq={} | BuyA!=BuyB={}",
+            sh.pol_buy_common_srch_leave,
+            sh.pol_buy_unique_srch_leave,
+            sh.pol_leave_srch_buy_common,
+            sh.pol_leave_srch_buy_unique,
+            sh.pol_buy_srch_buy_diff,
+        );
+        let mut soul_rows: Vec<(usize, usize, usize)> = sh
+            .per_soul
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &[pb, sb])| (pb + sb > 0).then_some((pb + sb, i, pb)))
+            .collect();
+        soul_rows.sort_by_key(|x| std::cmp::Reverse(x.0));
+        println!("  Top disagreed souls (pol_bought vs srch_bought):");
+        for &(tot, s_idx, pb) in soul_rows.iter().take(12) {
+            let sb = tot - pb;
+            println!(
+                "    {:26} | tot={:4} (pol_buy={:4}, srch_buy={:4})",
+                data.souls[s_idx].soul_id, tot, pb, sb
+            );
+        }
     }
 }
 
