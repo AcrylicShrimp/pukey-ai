@@ -522,8 +522,8 @@ impl ChallengeState {
 
     pub fn set_pending_fam_rules(&mut self, rules: &[usize]) {
         let n = rules.len().min(2);
-        for i in 0..n {
-            self.pending_fam_rules[i] = rules[i] as u8;
+        for (dst, &rule) in self.pending_fam_rules.iter_mut().zip(rules.iter().take(n)) {
+            *dst = rule as u8;
         }
         self.pending_fam_rules_len = n as u8;
     }
@@ -1840,15 +1840,13 @@ impl ChallengeState {
                         }
                     }
                 }
-                FAM_HANGOVER => {
-                    if !self.hand.is_empty() {
-                        let slot = self.rng.gen_range(self.hand.len());
-                        self.hand[slot] = HandCard {
-                            kind: CardKind::BadBuzz,
-                            remain_turns: 2,
-                            sealed: false,
-                        };
-                    }
+                FAM_HANGOVER if !self.hand.is_empty() => {
+                    let slot = self.rng.gen_range(self.hand.len());
+                    self.hand[slot] = HandCard {
+                        kind: CardKind::BadBuzz,
+                        remain_turns: 2,
+                        sealed: false,
+                    };
                 }
                 FAM_PROHIBITION => {
                     for card in &mut self.hand {

@@ -411,14 +411,12 @@ impl CpuTrunk {
         let mut local_ctx = [[0.0f32; ENTITY_DIM as usize]; 7];
         for i in 0..batch {
             let len = bs.tok_lens[i];
-            for a in 0..len {
-                let tid = bs.tok_ids[i][a];
-                local_qkv[a].copy_from_slice(&bs.all_qkv[tid * 3 * ed..(tid + 1) * 3 * ed]);
+            for (dst, &tid) in local_qkv.iter_mut().zip(bs.tok_ids[i].iter()).take(len) {
+                dst.copy_from_slice(&bs.all_qkv[tid * 3 * ed..(tid + 1) * 3 * ed]);
             }
             attention_active_tokens(len, &local_qkv, &mut local_ctx);
-            for a in 0..len {
-                let tid = bs.tok_ids[i][a];
-                bs.all_ctx[tid * ed..(tid + 1) * ed].copy_from_slice(&local_ctx[a]);
+            for (src, &tid) in local_ctx.iter().zip(bs.tok_ids[i].iter()).take(len) {
+                bs.all_ctx[tid * ed..(tid + 1) * ed].copy_from_slice(src);
             }
         }
         linear_blas_add(
@@ -459,20 +457,18 @@ impl CpuTrunk {
             dst[GLOBAL_DIM..GLOBAL_DIM + ed]
                 .copy_from_slice(&bs.all_toks[g_tid * ed..(g_tid + 1) * ed]);
 
-            for s in 0..3 {
-                let tid = bs.slot_tok_idx[i][s];
+            for (dst_s, &tid) in slot_tmp.iter_mut().zip(bs.slot_tok_idx[i].iter()) {
                 if tid != usize::MAX {
-                    slot_tmp[s].copy_from_slice(&bs.all_toks[tid * ed..(tid + 1) * ed]);
+                    dst_s.copy_from_slice(&bs.all_toks[tid * ed..(tid + 1) * ed]);
                 } else {
-                    slot_tmp[s].fill(0.0);
+                    dst_s.fill(0.0);
                 }
             }
-            for k in 0..3 {
-                let tid = bs.offer_tok_idx[i][k];
+            for (dst_o, &tid) in offer_tmp.iter_mut().zip(bs.offer_tok_idx[i].iter()) {
                 if tid != usize::MAX {
-                    offer_tmp[k].copy_from_slice(&bs.all_toks[tid * ed..(tid + 1) * ed]);
+                    dst_o.copy_from_slice(&bs.all_toks[tid * ed..(tid + 1) * ed]);
                 } else {
-                    offer_tmp[k].fill(0.0);
+                    dst_o.fill(0.0);
                 }
             }
 

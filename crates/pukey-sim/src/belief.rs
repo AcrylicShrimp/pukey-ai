@@ -87,9 +87,9 @@ impl BoardBelief {
                     self.multiset_drinks[perm[1]],
                     self.multiset_drinks[perm[2]],
                 ];
-                for s in 0..3 {
-                    if let Some(ov) = self.overridden[s] {
-                        drinks[s] = ov;
+                for (drink, &ov) in drinks.iter_mut().zip(self.overridden.iter()) {
+                    if let Some(ov) = ov {
+                        *drink = ov;
                     }
                 }
                 if let Some(entry) = out.entries[..out.len].iter_mut().find(|e| e.0 == drinks) {
