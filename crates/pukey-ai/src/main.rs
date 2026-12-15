@@ -11,7 +11,7 @@ mod train;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use cpu_infer::CpuNet;
-use pukey_sim::{ChallengeState, GAMMA_INTRA, GAMMA_ROUND, GameData, NUM_ACTIONS, OBS_DIM, Rng};
+use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Rng};
 use rayon::prelude::*;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -201,6 +201,7 @@ fn main() -> Result<()> {
                 let mut v_out = vec![0.0f32; batch];
                 let mut pr_out = vec![0.0f32; batch];
                 let mut pc_out = vec![0.0f32; batch];
+                let mut pnd_out = vec![0.0f32; batch];
                 cpu_net.infer_batch_full(
                     &bench_obs,
                     &bench_mask,
@@ -209,6 +210,7 @@ fn main() -> Result<()> {
                     &mut v_out,
                     &mut pr_out,
                     &mut pc_out,
+                    &mut pnd_out,
                 );
                 let t0 = Instant::now();
                 for _ in 0..iters {
@@ -220,6 +222,7 @@ fn main() -> Result<()> {
                         &mut v_out,
                         &mut pr_out,
                         &mut pc_out,
+                        &mut pnd_out,
                     );
                 }
                 let dt = t0.elapsed().as_secs_f64().max(1e-6);
@@ -246,6 +249,7 @@ fn main() -> Result<()> {
                         &mut v_out,
                         &mut pr_out,
                         &mut pc_out,
+                        &mut pnd_out,
                     );
                 }
                 let dt_c = t2.elapsed().as_secs_f64().max(1e-6);
@@ -271,6 +275,7 @@ fn main() -> Result<()> {
                             &mut v_out,
                             &mut pr_out,
                             &mut pc_out,
+                            &mut pnd_out,
                         );
                     }
                     let seq_c = n_tot / ts_c.elapsed().as_secs_f64().max(1e-6);
@@ -303,8 +308,8 @@ fn main() -> Result<()> {
                 let t0 = Instant::now();
                 tch::no_grad(|| {
                     for _ in 0..iters {
-                        let (lp, _, v, rnd_l, clr_l) = net.forward_all(&obs, &mask);
-                        let _ = f64::try_from((v + rnd_l + clr_l).sum(tch::Kind::Float));
+                        let (lp, _, v, rnd_l, clr_l, nd_l) = net.forward_all(&obs, &mask);
+                        let _ = f64::try_from((v + rnd_l + clr_l + nd_l).sum(tch::Kind::Float));
                         let _ = lp;
                     }
                 });
@@ -325,13 +330,14 @@ fn main() -> Result<()> {
                         let t_y = Tensor::full([tb as i64], 0.5, (tch::Kind::Float, dev));
                         // Warmup
                         for _ in 0..3 {
-                            let (vl, _, rl, cl) = net.forward_critic(&t_obs);
+                            let (vl, rl, cl, nl) = net.forward_critic_logits(&t_obs);
                             let tp = crate::model::hl_gauss_targets(&t_ret, &edges);
                             let loss = -(tp * vl.log_softmax(-1, tch::Kind::Float))
                                 .sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float)
                                 .mean(tch::Kind::Float)
                                 + (rl - &t_y).square().mean(tch::Kind::Float)
-                                + (cl - &t_y).square().mean(tch::Kind::Float);
+                                + (cl - &t_y).square().mean(tch::Kind::Float)
+                                + (nl - &t_y).square().mean(tch::Kind::Float);
                             opt.backward_step(&loss, 1e-4, 0.5);
                         }
                         if matches!(dev, Device::Cuda(_)) {
@@ -342,13 +348,14 @@ fn main() -> Result<()> {
                         let steps = 20usize;
                         let ts = Instant::now();
                         for _ in 0..steps {
-                            let (vl, _, rl, cl) = net.forward_critic(&t_obs);
+                            let (vl, rl, cl, nl) = net.forward_critic_logits(&t_obs);
                             let tp = crate::model::hl_gauss_targets(&t_ret, &edges);
                             let loss = -(tp * vl.log_softmax(-1, tch::Kind::Float))
                                 .sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float)
                                 .mean(tch::Kind::Float)
                                 + (rl - &t_y).square().mean(tch::Kind::Float)
-                                + (cl - &t_y).square().mean(tch::Kind::Float);
+                                + (cl - &t_y).square().mean(tch::Kind::Float)
+                                + (nl - &t_y).square().mean(tch::Kind::Float);
                             opt.backward_step(&loss, 1e-4, 0.5);
                         }
                         if matches!(dev, Device::Cuda(_)) {
@@ -389,14 +396,12 @@ fn main() -> Result<()> {
                 rollout_steps,
                 device: dev,
                 lr,
-                gamma_intra: GAMMA_INTRA,
-                gamma_round: GAMMA_ROUND,
                 gae_lambda: 0.95,
                 epochs: 3,
                 minibatch_size: 2048,
                 clip_eps: 0.2,
                 value_coef: 1.0,
-                clear_coef: 2.0,
+                clear_coef: 1.0,
                 ent_start,
                 ent_end,
                 eval_every_updates: eval_every,
@@ -526,12 +531,14 @@ mod tests {
         mask_raw[2 * NUM_ACTIONS + Action::LeaveSoulShop.to_index()] = true;
         mask_raw[3 * NUM_ACTIONS + 24] = true;
         let mask_t = Tensor::from_slice(&mask_raw).view([4, NUM_ACTIONS as i64]);
-        let (lp, v_logits, vals, rnd_l, clr_l) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
+        let (lp, v_logits, vals, rnd_l, clr_l, nd_l) =
+            tch::no_grad(|| net.forward_all(&obs, &mask_t));
         assert_eq!(lp.size(), [4, NUM_ACTIONS as i64]);
         assert_eq!(v_logits.size(), [4, NUM_VALUE_BINS]);
         assert_eq!(vals.size(), [4]);
         assert_eq!(rnd_l.size(), [4]);
         assert_eq!(clr_l.size(), [4]);
+        assert_eq!(nd_l.size(), [4]);
         let probs = lp.exp();
         let row_sums =
             Vec::<f32>::try_from(&probs.sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float))
@@ -585,12 +592,13 @@ mod tests {
         tri_obs.extend_from_slice(&obs_vec);
         tri_obs.extend_from_slice(&swapped_slot);
         tri_obs.extend_from_slice(&swapped_offer);
-        let (tri_lp, tri_v, tri_r, tri_c) = net.infer_batch_full(&tri_obs, &all_legal, 3);
+        let (tri_lp, tri_v, tri_r, tri_c, tri_nd) = net.infer_batch_full(&tri_obs, &all_legal, 3);
         let cpu_net = CpuNet::from_net(&net);
         let mut cpu_lp = vec![0.0f32; NUM_ACTIONS * 3];
         let mut cpu_v = [0.0f32; 3];
         let mut cpu_r = [0.0f32; 3];
         let mut cpu_c = [0.0f32; 3];
+        let mut cpu_nd = [0.0f32; 3];
         cpu_net.infer_batch_full(
             &tri_obs,
             &all_legal,
@@ -599,15 +607,17 @@ mod tests {
             &mut cpu_v,
             &mut cpu_r,
             &mut cpu_c,
+            &mut cpu_nd,
         );
 
-        for (lp, v, r, c) in [
-            (&tri_lp[..], &tri_v[..], &tri_r[..], &tri_c[..]),
-            (&cpu_lp[..], &cpu_v[..], &cpu_r[..], &cpu_c[..]),
+        for (lp, v, r, c, nd) in [
+            (&tri_lp[..], &tri_v[..], &tri_r[..], &tri_c[..], &tri_nd[..]),
+            (&cpu_lp[..], &cpu_v[..], &cpu_r[..], &cpu_c[..], &cpu_nd[..]),
         ] {
             assert!((v[0] - v[1]).abs() < 1e-4 && (v[0] - v[2]).abs() < 1e-4);
             assert!((r[0] - r[1]).abs() < 1e-4 && (r[0] - r[2]).abs() < 1e-4);
             assert!((c[0] - c[1]).abs() < 1e-4 && (c[0] - c[2]).abs() < 1e-4);
+            assert!((nd[0] - nd[1]).abs() < 1e-4 && (nd[0] - nd[2]).abs() < 1e-4);
             for action_type in 0..6 {
                 let a0 = 9 + action_type * 3;
                 let a2 = 9 + action_type * 3 + 2;
@@ -631,14 +641,12 @@ mod tests {
             rollout_steps: 32,
             device: Device::Cpu,
             lr: 3e-4,
-            gamma_intra: GAMMA_INTRA,
-            gamma_round: GAMMA_ROUND,
             gae_lambda: 0.95,
             epochs: 2,
             minibatch_size: 128,
             clip_eps: 0.2,
             value_coef: 1.0,
-            clear_coef: 2.0,
+            clear_coef: 1.0,
             ent_start: 0.01,
             ent_end: 0.01,
             eval_every_updates: 1,
@@ -734,7 +742,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
 
-        // Even with lp=3 (full lives), Zero-Death search marks any bust branch P_nodeath=0.0,
+        // Even with lp=3 (full lives), Zero-Death search marks any bust branch p_nd=0.0,
         // never picking the lethal Hellspirytus glass when a safe Water/Hellmouth glass exists.
         let mut st = ChallengeState::new(&data, 1);
         st.round = 50;
@@ -883,16 +891,16 @@ mod tests {
         assert!(tmp.join("latest.ot").exists());
         assert!(tmp.join("best.ot").exists());
         assert!(tmp.join("best_metrics.json").exists());
-        assert!(!tmp.join("_iter_actor.ot").exists());
 
         let mut after_net = PolicyValueNet::new(Device::Cpu);
         after_net.load(&tmp.join("latest.ot")).unwrap();
-        let (lp, vl, v, r, c) = tch::no_grad(|| after_net.forward_all(&probe, &mask_probe));
+        let (lp, vl, v, r, c, nd) = tch::no_grad(|| after_net.forward_all(&probe, &mask_probe));
         assert!(bool::try_from(&lp.isfinite().all()).unwrap());
         assert!(bool::try_from(&vl.isfinite().all()).unwrap());
         assert!(bool::try_from(&v.isfinite().all()).unwrap());
         assert!(bool::try_from(&r.isfinite().all()).unwrap());
         assert!(bool::try_from(&c.isfinite().all()).unwrap());
+        assert!(bool::try_from(&nd.isfinite().all()).unwrap());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1318,7 +1326,7 @@ mod tests {
             opt.step();
         }
 
-        let (lp_sg, _, _, _) = net.infer_batch_full(&sg_pair, &sg_mask, 2);
+        let (lp_sg, _, _, _, _) = net.infer_batch_full(&sg_pair, &sg_mask, 2);
         let diff_a = lp_sg[24] - lp_sg[25];
         let diff_b = lp_sg[NUM_ACTIONS + 24] - lp_sg[NUM_ACTIONS + 25];
         assert!(
@@ -1326,7 +1334,7 @@ mod tests {
             "SelectGlass pairwise preference must be context-expressive (diff_a={diff_a}, diff_b={diff_b})"
         );
 
-        let (lp_ss, _, _, _) = net.infer_batch_full(&ss_pair, &ss_mask, 2);
+        let (lp_ss, _, _, _, _) = net.infer_batch_full(&ss_pair, &ss_mask, 2);
         let sdiff_a = lp_ss[44] - lp_ss[45];
         let sdiff_b = lp_ss[NUM_ACTIONS + 44] - lp_ss[NUM_ACTIONS + 45];
         assert!(
@@ -1398,7 +1406,7 @@ mod tests {
         let mut pair = Vec::with_capacity(OBS_DIM * 2);
         pair.extend_from_slice(&clean);
         pair.extend_from_slice(&dirty);
-        let (lp, v, r, c) = net.infer_batch_full(&pair, &mask, 2);
+        let (lp, v, r, c, nd) = net.infer_batch_full(&pair, &mask, 2);
         assert!(
             (v[0] - v[1]).abs() < 1e-5,
             "value leaked: {} vs {}",
@@ -1417,6 +1425,12 @@ mod tests {
             c[0],
             c[1]
         );
+        assert!(
+            (nd[0] - nd[1]).abs() < 1e-5,
+            "nd leaked: {} vs {}",
+            nd[0],
+            nd[1]
+        );
         for a in [44, 45, 47] {
             assert!(
                 (lp[a] - lp[NUM_ACTIONS + a]).abs() < 1e-5,
@@ -1431,6 +1445,7 @@ mod tests {
         let mut cpu_v = [0.0f32; 2];
         let mut cpu_r = [0.0f32; 2];
         let mut cpu_c = [0.0f32; 2];
+        let mut cpu_nd = [0.0f32; 2];
         cpu_net.infer_batch_full(
             &pair,
             &mask,
@@ -1439,10 +1454,12 @@ mod tests {
             &mut cpu_v,
             &mut cpu_r,
             &mut cpu_c,
+            &mut cpu_nd,
         );
         assert!((cpu_v[0] - cpu_v[1]).abs() < 1e-5);
         assert!((cpu_r[0] - cpu_r[1]).abs() < 1e-5);
         assert!((cpu_c[0] - cpu_c[1]).abs() < 1e-5);
+        assert!((cpu_nd[0] - cpu_nd[1]).abs() < 1e-5);
         for a in [44, 45, 47] {
             assert!((cpu_lp[a] - cpu_lp[NUM_ACTIONS + a]).abs() < 1e-5);
         }
@@ -1472,10 +1489,11 @@ mod tests {
         let mut bpair = Vec::with_capacity(OBS_DIM * 2);
         bpair.extend_from_slice(&board_clean);
         bpair.extend_from_slice(&board_dirty);
-        let (blp, bv, br, bc) = net.infer_batch_full(&bpair, &bmask, 2);
+        let (blp, bv, br, bc, bnd) = net.infer_batch_full(&bpair, &bmask, 2);
         assert!((bv[0] - bv[1]).abs() < 1e-5);
         assert!((br[0] - br[1]).abs() < 1e-5);
         assert!((bc[0] - bc[1]).abs() < 1e-5);
+        assert!((bnd[0] - bnd[1]).abs() < 1e-5);
         for s in 24..27 {
             assert!((blp[s] - blp[NUM_ACTIONS + s]).abs() < 1e-5);
         }
@@ -1487,10 +1505,12 @@ mod tests {
             &mut cpu_v,
             &mut cpu_r,
             &mut cpu_c,
+            &mut cpu_nd,
         );
         assert!((cpu_v[0] - cpu_v[1]).abs() < 1e-5);
         assert!((cpu_r[0] - cpu_r[1]).abs() < 1e-5);
         assert!((cpu_c[0] - cpu_c[1]).abs() < 1e-5);
+        assert!((cpu_nd[0] - cpu_nd[1]).abs() < 1e-5);
         for s in 24..27 {
             assert!((cpu_lp[s] - cpu_lp[NUM_ACTIONS + s]).abs() < 1e-5);
         }
@@ -1511,7 +1531,7 @@ mod tests {
         mask_tr[9] = true;
         mask_tr[10] = true;
         mask_tr[11] = true;
-        let (lp_tr, _, _, _) = net.infer_batch_full(&obs, &mask_tr, 1);
+        let (lp_tr, _, _, _, _) = net.infer_batch_full(&obs, &mask_tr, 1);
         let p_end = lp_tr[2].exp();
         let p_check_fam = lp_tr[9].exp() + lp_tr[10].exp() + lp_tr[11].exp();
         assert!((p_end + p_check_fam - 1.0).abs() < 1e-4);
@@ -1623,11 +1643,12 @@ mod tests {
             );
         }
 
-        let (tch_lp, tch_v, tch_r, tch_c) = net.infer_batch_full(&obs_flat, &mask_flat, n);
+        let (tch_lp, tch_v, tch_r, tch_c, tch_nd) = net.infer_batch_full(&obs_flat, &mask_flat, n);
         let mut cpu_lp = vec![0.0f32; n * NUM_ACTIONS];
         let mut cpu_v = vec![0.0f32; n];
         let mut cpu_r = vec![0.0f32; n];
         let mut cpu_c = vec![0.0f32; n];
+        let mut cpu_nd = vec![0.0f32; n];
         cpu_net.infer_batch_full(
             &obs_flat,
             &mask_flat,
@@ -1636,6 +1657,7 @@ mod tests {
             &mut cpu_v,
             &mut cpu_r,
             &mut cpu_c,
+            &mut cpu_nd,
         );
 
         let mut actor_lp = vec![0.0f32; n * NUM_ACTIONS];
@@ -1643,7 +1665,15 @@ mod tests {
         let mut critic_v = vec![0.0f32; n];
         let mut critic_r = vec![0.0f32; n];
         let mut critic_c = vec![0.0f32; n];
-        cpu_net.infer_batch_critic(&obs_flat, n, &mut critic_v, &mut critic_r, &mut critic_c);
+        let mut critic_nd = vec![0.0f32; n];
+        cpu_net.infer_batch_critic(
+            &obs_flat,
+            n,
+            &mut critic_v,
+            &mut critic_r,
+            &mut critic_c,
+            &mut critic_nd,
+        );
 
         let mut single_scratch = crate::cpu_infer::CpuScratch::new();
         let mut single_lp = vec![0.0f32; NUM_ACTIONS];
@@ -1670,7 +1700,14 @@ mod tests {
                 cpu_c[i],
                 critic_c[i]
             );
-            let (sv, sr, sc) = cpu_net.infer_full_one(
+            assert!(
+                (tch_nd[i] - cpu_nd[i]).abs() < 1e-4 && (tch_nd[i] - critic_nd[i]).abs() < 1e-4,
+                "phase {i} nd mismatch: tch={} cpu={} critic={}",
+                tch_nd[i],
+                cpu_nd[i],
+                critic_nd[i]
+            );
+            let (sv, sr, sc, snd) = cpu_net.infer_full_one(
                 &obs_flat[i * OBS_DIM..(i + 1) * OBS_DIM],
                 &mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                 &mut single_lp,
@@ -1679,6 +1716,7 @@ mod tests {
             assert!((tch_v[i] - sv).abs() < 1e-4);
             assert!((tch_r[i] - sr).abs() < 1e-4);
             assert!((tch_c[i] - sc).abs() < 1e-4);
+            assert!((tch_nd[i] - snd).abs() < 1e-4);
 
             for (a, &slp) in single_lp.iter().enumerate() {
                 let idx = i * NUM_ACTIONS + a;
@@ -1714,6 +1752,7 @@ mod tests {
         let mut blas_v = vec![0.0f32; blas_n];
         let mut blas_r = vec![0.0f32; blas_n];
         let mut blas_c = vec![0.0f32; blas_n];
+        let mut blas_nd = vec![0.0f32; blas_n];
         cpu_net.infer_batch_full(
             &blas_obs,
             &blas_mask,
@@ -1722,12 +1761,14 @@ mod tests {
             &mut blas_v,
             &mut blas_r,
             &mut blas_c,
+            &mut blas_nd,
         );
         for i in 0..blas_n {
             let src = i % n;
             assert!((tch_v[src] - blas_v[i]).abs() < 1e-4);
             assert!((tch_r[src] - blas_r[i]).abs() < 1e-4);
             assert!((tch_c[src] - blas_c[i]).abs() < 1e-4);
+            assert!((tch_nd[src] - blas_nd[i]).abs() < 1e-4);
             for a in 0..NUM_ACTIONS {
                 let b_idx = i * NUM_ACTIONS + a;
                 let s_idx = src * NUM_ACTIONS + a;
@@ -1744,6 +1785,7 @@ mod tests {
         let mut empty_v = Vec::new();
         let mut empty_r = Vec::new();
         let mut empty_c = Vec::new();
+        let mut empty_nd = Vec::new();
         cpu_net.infer_batch_full(
             &[],
             &[],
@@ -1752,6 +1794,7 @@ mod tests {
             &mut empty_v,
             &mut empty_r,
             &mut empty_c,
+            &mut empty_nd,
         );
         let (ev_zero, _) = crate::eval::eval_greedy_policy(&data, (&cpu_net).into(), 0, 1, None);
         assert_eq!(ev_zero.episodes, 0);
@@ -1763,12 +1806,13 @@ mod tests {
         special_masks[2 * NUM_ACTIONS + 42] = true; // Single-phase FamRuleSuggest: Accept
         special_masks[2 * NUM_ACTIONS + 43] = true; // Single-phase FamRuleSuggest: Change
         let special_obs = &obs_flat[..3 * OBS_DIM];
-        let (stch_lp, stch_v, stch_r, stch_c) =
+        let (stch_lp, stch_v, stch_r, stch_c, stch_nd) =
             net.infer_batch_full(special_obs, &special_masks, 3);
         let mut scpu_lp = vec![0.0f32; 3 * NUM_ACTIONS];
         let mut scpu_v = [0.0f32; 3];
         let mut scpu_r = [0.0f32; 3];
         let mut scpu_c = [0.0f32; 3];
+        let mut scpu_nd = [0.0f32; 3];
         cpu_net.infer_batch_full(
             special_obs,
             &special_masks,
@@ -1777,11 +1821,13 @@ mod tests {
             &mut scpu_v,
             &mut scpu_r,
             &mut scpu_c,
+            &mut scpu_nd,
         );
         let mut one_lp = vec![0.0f32; NUM_ACTIONS];
         let mut one_v = [0.0f32; 1];
         let mut one_r = [0.0f32; 1];
         let mut one_c = [0.0f32; 1];
+        let mut one_nd = [0.0f32; 1];
         cpu_net.infer_batch_full(
             &special_obs[..OBS_DIM],
             &special_masks[..NUM_ACTIONS],
@@ -1790,14 +1836,17 @@ mod tests {
             &mut one_v,
             &mut one_r,
             &mut one_c,
+            &mut one_nd,
         );
         assert!((stch_v[0] - one_v[0]).abs() < 1e-4);
         assert!((stch_r[0] - one_r[0]).abs() < 1e-4);
         assert!((stch_c[0] - one_c[0]).abs() < 1e-4);
+        assert!((stch_nd[0] - one_nd[0]).abs() < 1e-4);
         for i in 0..3 {
             assert!((stch_v[i] - scpu_v[i]).abs() < 1e-4);
             assert!((stch_r[i] - scpu_r[i]).abs() < 1e-4);
             assert!((stch_c[i] - scpu_c[i]).abs() < 1e-4);
+            assert!((stch_nd[i] - scpu_nd[i]).abs() < 1e-4);
             for a in 0..NUM_ACTIONS {
                 let idx = i * NUM_ACTIONS + a;
                 if special_masks[idx] {
@@ -1842,7 +1891,7 @@ mod tests {
         for dev in devices {
             let centers = make_value_bin_centers(dev);
             let edges = make_value_bin_edges(dev);
-            let ys = Tensor::from_slice(&[-35.0f32, -20.0, -10.0, 0.0, 37.5, 70.0]).to_device(dev);
+            let ys = Tensor::from_slice(&[5.0f32, 12.0, 25.0, 50.0, 75.5, 92.0]).to_device(dev);
             let probs = hl_gauss_targets(&ys, &edges);
             let row_sums = Vec::<f32>::try_from(
                 &probs
@@ -1857,7 +1906,7 @@ mod tests {
                 Vec::<f32>::try_from(&probs.matmul(&centers).to_device(Device::Cpu)).unwrap();
             for (pred, &target) in exp_vals
                 .iter()
-                .zip([-35.0f32, -20.0, -10.0, 0.0, 37.5, 70.0].iter())
+                .zip([5.0f32, 12.0, 25.0, 50.0, 75.5, 92.0].iter())
             {
                 assert!(
                     (pred - target).abs() < 0.02,
@@ -1865,17 +1914,15 @@ mod tests {
                 );
             }
 
-            // Bimodal 80%/20% mixture should expect 0.8*70 + 0.2*(-25) = 51.0 (not median 70.0).
-            let bimodal = hl_gauss_targets(
-                &Tensor::from_slice(&[70.0f32, -25.0]).to_device(dev),
-                &edges,
-            );
+            // Bimodal 80%/20% mixture should expect 0.8*85 + 0.2*10 = 70.0 (not median 85.0).
+            let bimodal =
+                hl_gauss_targets(&Tensor::from_slice(&[85.0f32, 10.0]).to_device(dev), &edges);
             let w = Tensor::from_slice(&[0.8f32, 0.2])
                 .view([2, 1])
                 .to_device(dev);
             let mix = (&bimodal * &w).sum_dim_intlist([0].as_slice(), false, tch::Kind::Float);
             let mix_exp = f32::try_from(&mix.matmul(&centers).to_device(Device::Cpu)).unwrap();
-            assert!((mix_exp - 51.0).abs() < 0.05, "mix_exp={mix_exp}");
+            assert!((mix_exp - 70.0).abs() < 0.05, "mix_exp={mix_exp}");
 
             // Check backward gradients across all 6 phases + all-false empty mask row.
             let net = PolicyValueNet::new(dev);
@@ -1898,9 +1945,9 @@ mod tests {
                 .to_device(dev);
 
             let lp = net.forward_actor(&obs, &mask_t);
-            let (v_logits, _, rnd_l, clr_l) = net.forward_critic(&obs);
+            let (v_logits, rnd_l, clr_l, nd_l) = net.forward_critic_logits(&obs);
             let tgt = hl_gauss_targets(
-                &Tensor::from_slice(&[-25.0f32, 10.0, 20.0, 40.0, 60.0, 75.0, 0.0]).to_device(dev),
+                &Tensor::from_slice(&[5.0f32, 15.0, 30.0, 50.0, 70.0, 90.0, 0.0]).to_device(dev),
                 &edges,
             );
             let zero_t = Tensor::zeros([1], (tch::Kind::Float, dev));
@@ -1913,6 +1960,8 @@ mod tests {
                 + (rnd_l.clamp_min(0.0) - &rnd_l * 0.5 + (-rnd_l.abs()).exp().log1p())
                     .mean(tch::Kind::Float)
                 + (clr_l.clamp_min(0.0) - &clr_l * 0.5 + (-clr_l.abs()).exp().log1p())
+                    .mean(tch::Kind::Float)
+                + (nd_l.clamp_min(0.0) - &nd_l * 0.5 + (-nd_l.abs()).exp().log1p())
                     .mean(tch::Kind::Float);
 
             actor_loss.backward();
@@ -1944,18 +1993,19 @@ mod tests {
         m[NUM_ACTIONS + 25] = true;
         m[2 * NUM_ACTIONS + 47] = true;
         let mask_t = Tensor::from_slice(&m).view([3, NUM_ACTIONS as i64]);
-        let (lp1, vl1, v1, r1, c1) = tch::no_grad(|| net1.forward_all(&obs, &mask_t));
+        let (lp1, vl1, v1, r1, c1, nd1) = tch::no_grad(|| net1.forward_all(&obs, &mask_t));
 
         net1.save(&tmp).expect("save joint actor+critic checkpoint");
         let mut net2 = PolicyValueNet::new(Device::Cpu);
         net2.load(&tmp).expect("load joint actor+critic checkpoint");
-        let (lp2, vl2, v2, r2, c2) = tch::no_grad(|| net2.forward_all(&obs, &mask_t));
+        let (lp2, vl2, v2, r2, c2, nd2) = tch::no_grad(|| net2.forward_all(&obs, &mask_t));
 
         assert!(f32::try_from(&(lp1 - lp2).abs().max()).unwrap() < 1e-6);
         assert!(f32::try_from(&(vl1 - vl2).abs().max()).unwrap() < 1e-6);
         assert!(f32::try_from(&(v1 - v2).abs().max()).unwrap() < 1e-6);
         assert!(f32::try_from(&(r1 - r2).abs().max()).unwrap() < 1e-6);
         assert!(f32::try_from(&(c1 - c2).abs().max()).unwrap() < 1e-6);
+        assert!(f32::try_from(&(nd1 - nd2).abs().max()).unwrap() < 1e-6);
 
         let _ = std::fs::remove_file(&tmp);
     }

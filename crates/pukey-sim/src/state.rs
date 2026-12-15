@@ -7,8 +7,7 @@ use crate::data::{
 use crate::rng::Rng;
 use std::ops::{Index, IndexMut};
 
-pub const GAMMA_INTRA: f32 = 0.994;
-pub const GAMMA_ROUND: f32 = 0.995;
+pub const ROUND_TURN_GAMMA: f32 = 0.995;
 pub const FEMME_BLESSING_MAX_PENALTY: i32 = 10;
 
 const HAND_INLINE_CAP: usize = 16;
@@ -1219,7 +1218,6 @@ impl ChallengeState {
         let prev_round = self.round;
         let prev_phase = self.phase;
         let prev_busts = self.total_busts;
-        let was_milestone = self.is_level4_milestone(data);
 
         let action = Action::from_index(action_idx).expect("invalid action index");
         self.apply_action(data, action);
@@ -1232,19 +1230,7 @@ impl ChallengeState {
         let round_cleared = cleared || won_entering_shop || won_skipping_shop;
         let round_advanced = self.round > prev_round || cleared;
 
-        let reward = match self.phase {
-            Phase::Terminal { cleared: true } => 40.0,
-            Phase::Terminal { cleared: false } => -35.0,
-            _ if player_busted => -4.0,
-            _ if won_entering_shop || won_skipping_shop => {
-                if was_milestone {
-                    4.0
-                } else {
-                    2.0
-                }
-            }
-            _ => 0.0,
-        };
+        let reward = if round_cleared { 1.0 } else { 0.0 };
 
         StepResult {
             reward,
@@ -2178,35 +2164,40 @@ impl ChallengeState {
                 .rotate_left(17))
     }
 
-    /// Exact Bellman edge `(reward, gamma)` matching [`Self::step`]:
-    /// Round-99 clear `+40.0` (`gamma = 0.0`), Game Over `-35.0` (`gamma = 0.0`),
-    /// non-fatal bust `-4.0` (`gamma = GAMMA_INTRA`), round clear `+4.0` (milestone) / `+2.0`
-    /// (`gamma = GAMMA_ROUND`), intra-round step `0.0` (`gamma = GAMMA_INTRA`).
-    pub fn transition_reward_gamma(&self, data: &GameData, next: &ChallengeState) -> (f32, f32) {
+    /// Exact number of rounds already cleared in this state (`0..=99`).
+    /// During a Win-Shop for round `r`, round `r` is already cleared so this returns `r`;
+    /// once `LeaveSoulShop` enters round `r + 1` combat, it still returns `(r + 1) - 1 = r`.
+    #[inline]
+    pub fn rounds_cleared(&self) -> usize {
+        if matches!(self.phase, Phase::Terminal { cleared: true }) {
+            99
+        } else if self.phase == Phase::SoulShop && !self.shop_is_lose {
+            self.round
+        } else {
+            self.round.saturating_sub(1)
+        }
+    }
+
+    /// Turn index within the upcoming/active combat round (`0` during a Win-Shop between rounds,
+    /// `self.turn_in_round` otherwise).
+    #[inline]
+    pub fn effective_turn_in_round(&self) -> u16 {
+        if self.phase == Phase::SoulShop && !self.shop_is_lose {
+            0
+        } else {
+            self.turn_in_round
+        }
+    }
+
+    /// Exact undiscounted (`gamma = 1.0`) remaining-rounds edge reward matching [`Self::step`]:
+    /// `1.0` when clearing a round (entering Win-Shop, skipping directly to `round + 1`, or
+    /// clearing Round 99), and `0.0` on all other transitions.
+    #[inline]
+    pub fn transition_round_reward(&self, next: &ChallengeState) -> f32 {
         if self.is_terminal() {
-            return (0.0, 0.0);
+            return 0.0;
         }
-        if matches!(next.phase, Phase::Terminal { cleared: true }) {
-            return (40.0, 0.0);
-        }
-        if matches!(next.phase, Phase::Terminal { cleared: false }) {
-            return (-35.0, 0.0);
-        }
-        if next.total_busts > self.total_busts {
-            return (-4.0, GAMMA_INTRA);
-        }
-        let won_entering_shop =
-            !next.shop_is_lose && next.phase == Phase::SoulShop && self.phase != Phase::SoulShop;
-        let won_skipping_shop = next.round > self.round && self.phase != Phase::SoulShop;
-        if won_entering_shop || won_skipping_shop {
-            let bonus = if self.is_level4_milestone(data) {
-                4.0
-            } else {
-                2.0
-            };
-            return (bonus, GAMMA_ROUND);
-        }
-        (0.0, GAMMA_INTRA)
+        next.rounds_cleared().saturating_sub(self.rounds_cleared()) as f32
     }
 
     /// Enumerates exact belief-consistent chance outcomes `(probability, next_state)` for
@@ -3817,93 +3808,76 @@ mod tests {
     }
 
     #[test]
-    fn step_and_transition_reward_gamma_match_exactly_across_win_shop_and_rounds() {
+    fn step_and_transition_round_reward_match_exactly_across_win_shop_and_rounds() {
         let data = GameData::load_default().unwrap();
         let hell = data.hellspirytus_idx as u8;
         let mouth = 0u8;
 
-        // Helper asserting exact (reward, gamma) parity between step() and transition_reward_gamma().
-        let assert_step_matches_trg = |pre: &mut ChallengeState, act: Action| {
+        // Helper asserting exact parity between step().reward and transition_round_reward().
+        let assert_step_matches = |pre: &mut ChallengeState, act: Action| {
             let snap = pre.clone();
             let res = pre.step(&data, act.to_index());
-            let (trg_r, trg_g) = snap.transition_reward_gamma(&data, pre);
-            let step_g = if res.done {
-                0.0
-            } else if res.round_cleared {
-                GAMMA_ROUND
-            } else {
-                GAMMA_INTRA
-            };
+            let trg_r = snap.transition_round_reward(pre);
             assert!(
                 (res.reward - trg_r).abs() < 1e-6,
                 "reward mismatch: step={} trg={trg_r}",
                 res.reward
             );
-            assert!(
-                (step_g - trg_g).abs() < 1e-6,
-                "gamma mismatch: step={step_g} trg={trg_g}"
-            );
             res
         };
 
-        // 1. Intra-round + normal round kill -> Win SoulShop -> LeaveSoulShop.
+        // 1. Intra-round + normal round kill -> Win SoulShop (+1.0) -> LeaveSoulShop (0.0).
         let mut st = ChallengeState::new(&data, 40);
-        assert_step_matches_trg(&mut st, Action::AcceptBoard);
+        assert_eq!(st.rounds_cleared(), 0);
+        assert_step_matches(&mut st, Action::AcceptBoard);
         st.glass_drinks = [mouth, hell, hell];
         st.fam_alcohol = 5;
         st.fam_alcohol_max = 6;
-        assert_step_matches_trg(&mut st, Action::EndTrickPhase);
-        let res_win = assert_step_matches_trg(&mut st, Action::SelectGlass(0));
+        assert_step_matches(&mut st, Action::EndTrickPhase);
+        let res_win = assert_step_matches(&mut st, Action::SelectGlass(0));
         assert!(res_win.round_cleared);
         assert!(!res_win.round_advanced);
-        assert!((res_win.reward - 2.0).abs() < 1e-6);
+        assert!((res_win.reward - 1.0).abs() < 1e-6);
         assert_eq!(st.phase, Phase::SoulShop);
-        let res_exit = assert_step_matches_trg(&mut st, Action::LeaveSoulShop);
+        assert_eq!(st.rounds_cleared(), 1);
+        assert_eq!(st.effective_turn_in_round(), 0);
+        let res_exit = assert_step_matches(&mut st, Action::LeaveSoulShop);
         assert!(!res_exit.round_cleared);
         assert!(res_exit.round_advanced);
         assert!(res_exit.reward.abs() < 1e-6);
+        assert_eq!(st.rounds_cleared(), 1);
 
-        // 2. Milestone round 9 kill -> +4.0 on entering Win SoulShop, 0.0 on exiting.
+        // 2. Milestone round 9 kill -> +1.0 on entering Win SoulShop, 0.0 on exiting.
         let mut st_m = ChallengeState::new(&data, 41);
         st_m.round = 9;
         st_m.phase = Phase::SelectGlass;
         st_m.fam_alcohol = 20;
         st_m.fam_alcohol_max = 23;
         st_m.glass_drinks = [mouth, hell, hell];
-        let res_m = assert_step_matches_trg(&mut st_m, Action::SelectGlass(0));
+        let res_m = assert_step_matches(&mut st_m, Action::SelectGlass(0));
         assert!(res_m.round_cleared);
-        assert!((res_m.reward - 4.0).abs() < 1e-6);
+        assert!((res_m.reward - 1.0).abs() < 1e-6);
         if st_m.phase == Phase::SoulShop {
-            let res_me = assert_step_matches_trg(&mut st_m, Action::LeaveSoulShop);
+            let res_me = assert_step_matches(&mut st_m, Action::LeaveSoulShop);
             assert!(!res_me.round_cleared);
             assert!(res_me.reward.abs() < 1e-6);
         }
 
-        // 3. Round 99 Zero-Death clear -> +40.0, done=true, gamma=0.0.
+        // 3. Round 99 clear -> +1.0, done=true, rounds_cleared=99.
         let mut st_99 = ChallengeState::new(&data, 42);
         st_99.round = 99;
         st_99.phase = Phase::SelectGlass;
         st_99.fam_alcohol = 250;
         st_99.fam_alcohol_max = 258;
         st_99.glass_drinks = [mouth, hell, hell];
-        let res_99 = assert_step_matches_trg(&mut st_99, Action::SelectGlass(0));
+        assert_eq!(st_99.rounds_cleared(), 98);
+        let res_99 = assert_step_matches(&mut st_99, Action::SelectGlass(0));
         assert!(res_99.cleared);
         assert!(res_99.done);
-        assert!((res_99.reward - 40.0).abs() < 1e-6);
+        assert!((res_99.reward - 1.0).abs() < 1e-6);
+        assert_eq!(st_99.rounds_cleared(), 99);
 
-        // 4. Round 99 1-bust clear -> +40.0 flat, done=true, gamma=0.0.
-        let mut st_99_b1 = ChallengeState::new(&data, 43);
-        st_99_b1.round = 99;
-        st_99_b1.phase = Phase::SelectGlass;
-        st_99_b1.total_busts = 1;
-        st_99_b1.fam_alcohol = 250;
-        st_99_b1.fam_alcohol_max = 258;
-        st_99_b1.glass_drinks = [mouth, hell, hell];
-        let res_99_b1 = assert_step_matches_trg(&mut st_99_b1, Action::SelectGlass(0));
-        assert!(res_99_b1.cleared);
-        assert!((res_99_b1.reward - 40.0).abs() < 1e-6);
-
-        // 5. Non-fatal bust (LP=1 -> LP=0) -> -4.0; fatal GameOver bust -> -35.0.
+        // 4. Non-fatal bust (LP=1 -> LP=0) and fatal GameOver bust -> 0.0 round reward.
         let mut st_b = ChallengeState::new(&data, 44);
         st_b.round = 10;
         st_b.phase = Phase::SelectGlass;
@@ -3914,15 +3888,11 @@ mod tests {
         st_b.player_alcohol = 14;
         st_b.player_alcohol_max = 15;
         st_b.glass_drinks = [hell, mouth, mouth];
-        let snap1 = st_b.clone();
-        let res_b1 = st_b.step(&data, Action::SelectGlass(0).to_index());
+        let res_b1 = assert_step_matches(&mut st_b, Action::SelectGlass(0));
         assert!(res_b1.player_busted);
         assert!(!res_b1.done);
-        assert!((res_b1.reward - (-4.0)).abs() < 1e-6);
-        assert_eq!(
-            snap1.transition_reward_gamma(&data, &st_b),
-            (-4.0, GAMMA_INTRA)
-        );
+        assert!(res_b1.reward.abs() < 1e-6);
+        assert_eq!(st_b.rounds_cleared(), 9);
 
         st_b.phase = Phase::SelectGlass;
         st_b.fam_alcohol = 0;
@@ -3931,12 +3901,13 @@ mod tests {
         st_b.player_alcohol_max = 15;
         st_b.glass_drinks = [hell, mouth, mouth];
         st_b.glass_intact = [true; 3];
-        let res_b2 = assert_step_matches_trg(&mut st_b, Action::SelectGlass(0));
+        let res_b2 = assert_step_matches(&mut st_b, Action::SelectGlass(0));
         assert!(res_b2.player_busted);
         assert!(res_b2.done);
-        assert!((res_b2.reward - (-35.0)).abs() < 1e-6);
+        assert!(res_b2.reward.abs() < 1e-6);
+        assert_eq!(st_b.rounds_cleared(), 9);
 
-        // 6. Fatal CoolOff self-destruct -> -35.0.
+        // 5. Fatal CoolOff self-destruct -> 0.0 round reward, done=true.
         let mut st_cool = ChallengeState::new(&data, 45);
         st_cool.round = 10;
         st_cool.phase = Phase::TrickPhase;
@@ -3950,10 +3921,10 @@ mod tests {
             remain_turns: -1,
             sealed: false,
         });
-        let res_cool = assert_step_matches_trg(&mut st_cool, Action::UseCoolOff);
+        let res_cool = assert_step_matches(&mut st_cool, Action::UseCoolOff);
         assert!(res_cool.player_busted);
         assert!(res_cool.done);
-        assert!((res_cool.reward - (-35.0)).abs() < 1e-6);
+        assert!(res_cool.reward.abs() < 1e-6);
     }
 
     #[test]

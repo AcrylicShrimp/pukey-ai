@@ -749,7 +749,7 @@ impl BlasBatchScratch {
         self.critic_h
             .resize(batch * CRITIC_HEAD_HIDDEN as usize, 0.0);
         self.val_logits.resize(batch * NUM_VALUE_BINS as usize, 0.0);
-        self.surv_logits.resize(batch * 2, 0.0);
+        self.surv_logits.resize(batch * 3, 0.0);
         self.act_slot_in.reserve(max_ent * ent_in_d);
         self.act_slot_h.resize(max_ent * ent_h_d, 0.0);
         self.act_slot_out.resize(max_ent * 6, 0.0);
@@ -954,8 +954,8 @@ impl CpuNet {
         );
     }
 
-    /// Returns `(value_expectation, p_round, p_clear)`.
-    pub fn infer_critic_one(&self, obs: &[f32], scratch: &mut CpuScratch) -> (f32, f32, f32) {
+    /// Returns `(v_rounds, v_round, p_clear, p_nd)`.
+    pub fn infer_critic_one(&self, obs: &[f32], scratch: &mut CpuScratch) -> (f32, f32, f32, f32) {
         debug_assert_eq!(obs.len(), OBS_DIM);
         let mut h_c = [0.0f32; HIDDEN_DIM as usize];
         self.critic_trunk.forward_one(obs, scratch, &mut h_c);
@@ -971,11 +971,12 @@ impl CpuNet {
 
         matvec_bias(&self.survival_fc1, &h_c, &mut scratch.critic_hidden);
         silu_inplace(&mut scratch.critic_hidden);
-        let mut surv_logits = [0.0f32; 2];
+        let mut surv_logits = [0.0f32; 3];
         matvec_bias(&self.survival_fc2, &scratch.critic_hidden, &mut surv_logits);
-        let p_round = 1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[0]));
+        let v_round = 1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[0]));
         let p_clear = 1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[1]));
-        (val, p_round, p_clear)
+        let p_nd = 1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[2]));
+        (val, v_round, p_clear, p_nd)
     }
 
     pub fn infer_full_one(
@@ -984,7 +985,7 @@ impl CpuNet {
         mask: &[bool],
         out_lp: &mut [f32],
         scratch: &mut CpuScratch,
-    ) -> (f32, f32, f32) {
+    ) -> (f32, f32, f32, f32) {
         self.infer_actor_one(obs, mask, out_lp, scratch);
         self.infer_critic_one(obs, scratch)
     }
@@ -1280,6 +1281,7 @@ impl CpuNet {
         v_c: &mut [f32],
         pr_c: &mut [f32],
         pc_c: &mut [f32],
+        pnd_c: &mut [f32],
     ) {
         let hd = HIDDEN_DIM as usize;
         let ch = CRITIC_HEAD_HIDDEN as usize;
@@ -1313,7 +1315,7 @@ impl CpuNet {
                 &self.survival_fc2,
                 &bs.critic_h[..n * ch],
                 n,
-                &mut bs.surv_logits[..n * 2],
+                &mut bs.surv_logits[..n * 3],
             );
 
             for lane in 0..n {
@@ -1321,8 +1323,9 @@ impl CpuNet {
                 let mut logits = [0.0f32; NUM_VALUE_BINS as usize];
                 logits.copy_from_slice(v_slice);
                 v_c[lane] = hl_expectation(&logits, &self.bin_centers);
-                pr_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 2]));
-                pc_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 2 + 1]));
+                pr_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3]));
+                pc_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3 + 1]));
+                pnd_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3 + 2]));
             }
         });
     }
@@ -1335,19 +1338,26 @@ impl CpuNet {
         out_v: &mut [f32],
         out_pr: &mut [f32],
         out_pc: &mut [f32],
+        out_pnd: &mut [f32],
     ) {
         if batch == 0 {
             return;
         }
         assert!(obs_flat.len() >= batch * OBS_DIM);
-        assert!(out_v.len() >= batch && out_pr.len() >= batch && out_pc.len() >= batch);
+        assert!(
+            out_v.len() >= batch
+                && out_pr.len() >= batch
+                && out_pc.len() >= batch
+                && out_pnd.len() >= batch
+        );
 
         if batch == 1 {
             ONE_SCRATCH.with_borrow_mut(|sc| {
-                let (v, pr, pc) = self.infer_critic_one(&obs_flat[..OBS_DIM], sc);
+                let (v, pr, pc, pnd) = self.infer_critic_one(&obs_flat[..OBS_DIM], sc);
                 out_v[0] = v;
                 out_pr[0] = pr;
                 out_pc[0] = pc;
+                out_pnd[0] = pnd;
             });
             return;
         }
@@ -1360,6 +1370,7 @@ impl CpuNet {
                 &mut out_v[off..off + n],
                 &mut out_pr[off..off + n],
                 &mut out_pc[off..off + n],
+                &mut out_pnd[off..off + n],
             );
             off += n;
         }
@@ -1372,13 +1383,19 @@ impl CpuNet {
         out_v: &mut [f32],
         out_pr: &mut [f32],
         out_pc: &mut [f32],
+        out_pnd: &mut [f32],
     ) {
         if batch <= MIN_PAR_CHUNK {
-            self.infer_batch_critic_seq(obs_flat, batch, out_v, out_pr, out_pc);
+            self.infer_batch_critic_seq(obs_flat, batch, out_v, out_pr, out_pc, out_pnd);
             return;
         }
         assert!(obs_flat.len() >= batch * OBS_DIM);
-        assert!(out_v.len() >= batch && out_pr.len() >= batch && out_pc.len() >= batch);
+        assert!(
+            out_v.len() >= batch
+                && out_pr.len() >= batch
+                && out_pc.len() >= batch
+                && out_pnd.len() >= batch
+        );
 
         let chunk = adaptive_blas_chunk(batch);
         if chunk >= batch {
@@ -1387,14 +1404,16 @@ impl CpuNet {
                 &mut out_v[..batch],
                 &mut out_pr[..batch],
                 &mut out_pc[..batch],
+                &mut out_pnd[..batch],
             );
         } else {
             out_v[..batch]
                 .par_chunks_mut(chunk)
                 .zip(out_pr[..batch].par_chunks_mut(chunk))
                 .zip(out_pc[..batch].par_chunks_mut(chunk))
+                .zip(out_pnd[..batch].par_chunks_mut(chunk))
                 .enumerate()
-                .for_each(|(c_idx, ((v_c, pr_c), pc_c))| {
+                .for_each(|(c_idx, (((v_c, pr_c), pc_c), pnd_c))| {
                     let start = c_idx * chunk;
                     let n = v_c.len();
                     self.infer_critic_chunk_blas(
@@ -1402,6 +1421,7 @@ impl CpuNet {
                         v_c,
                         pr_c,
                         pc_c,
+                        pnd_c,
                     );
                 });
         }
@@ -1418,12 +1438,13 @@ impl CpuNet {
         out_v: &mut [f32],
         out_pr: &mut [f32],
         out_pc: &mut [f32],
+        out_pnd: &mut [f32],
     ) {
         if batch == 0 {
             return;
         }
         self.infer_batch_actor_seq(obs_flat, mask_flat, batch, out_lp);
-        self.infer_batch_critic_seq(obs_flat, batch, out_v, out_pr, out_pc);
+        self.infer_batch_critic_seq(obs_flat, batch, out_v, out_pr, out_pc, out_pnd);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1436,13 +1457,14 @@ impl CpuNet {
         out_v: &mut [f32],
         out_pr: &mut [f32],
         out_pc: &mut [f32],
+        out_pnd: &mut [f32],
     ) {
         if batch == 0 {
             return;
         }
         rayon::join(
             || self.infer_batch_actor(obs_flat, mask_flat, batch, out_lp),
-            || self.infer_batch_critic(obs_flat, batch, out_v, out_pr, out_pc),
+            || self.infer_batch_critic(obs_flat, batch, out_v, out_pr, out_pc, out_pnd),
         );
     }
 }

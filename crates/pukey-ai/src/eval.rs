@@ -8,8 +8,8 @@ use pukey_sim::state::{
     TRICK_RESETTING_SHOT,
 };
 use pukey_sim::{
-    Action, ChallengeState, GAMMA_INTRA, GAMMA_ROUND, GameData, NUM_ACTIONS, NUM_CARD_TYPES,
-    OBS_DIM, Phase, Rng, StepResult,
+    Action, ChallengeState, GameData, NUM_ACTIONS, NUM_CARD_TYPES, OBS_DIM, Phase,
+    ROUND_TURN_GAMMA, Rng, StepResult,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -1536,6 +1536,9 @@ struct CalibAgg {
     sum_pc: f64,
     sum_yc: f64,
     sum_brier_c: f64,
+    sum_pnd: f64,
+    sum_ynd: f64,
+    sum_brier_nd: f64,
     sum_v: f64,
     sum_g: f64,
     sum_g2: f64,
@@ -1544,7 +1547,8 @@ struct CalibAgg {
 }
 
 impl CalibAgg {
-    fn push(&mut self, pr: f64, yr: f64, pc: f64, yc: f64, v: f64, g: f64) {
+    #[allow(clippy::too_many_arguments)]
+    fn push(&mut self, pr: f64, yr: f64, pc: f64, yc: f64, pnd: f64, ynd: f64, v: f64, g: f64) {
         self.n += 1;
         self.sum_pr += pr;
         self.sum_yr += yr;
@@ -1554,6 +1558,10 @@ impl CalibAgg {
         self.sum_yc += yc;
         let dc = pc - yc;
         self.sum_brier_c += dc * dc;
+        self.sum_pnd += pnd;
+        self.sum_ynd += ynd;
+        let dnd = pnd - ynd;
+        self.sum_brier_nd += dnd * dnd;
         self.sum_v += v;
         self.sum_g += g;
         self.sum_g2 += g * g;
@@ -1573,6 +1581,9 @@ impl CalibAgg {
         let mean_pc = self.sum_pc / nf;
         let emp_c = self.sum_yc / nf;
         let brier_c = self.sum_brier_c / nf;
+        let mean_pnd = self.sum_pnd / nf;
+        let emp_nd = self.sum_ynd / nf;
+        let brier_nd = self.sum_brier_nd / nf;
         let mean_v = self.sum_v / nf;
         let mean_g = self.sum_g / nf;
         let mae_v = self.sum_vg_abs / nf;
@@ -1585,7 +1596,7 @@ impl CalibAgg {
             0.0
         };
         format!(
-            "  {label:7} | n={:7} | R:{mean_pr:.3}/{emp_r:.3} br={brier_r:.4} | C:{mean_pc:.3}/{emp_c:.3} br={brier_c:.4} | V={mean_v:6.2} G={mean_g:6.2} mae={mae_v:.2} ev={ev:+.3}",
+            "  {label:7} | n={:7} | R:{mean_pr:.3}/{emp_r:.3} br={brier_r:.4} | C:{mean_pc:.3}/{emp_c:.3} br={brier_c:.4} | ND:{mean_pnd:.3}/{emp_nd:.3} br={brier_nd:.4} | RemR={mean_v:5.2}/{mean_g:5.2} mae={mae_v:.2} ev={ev:+.3}",
             self.n,
         )
     }
@@ -1595,10 +1606,14 @@ impl CalibAgg {
 struct CalibStep {
     round: usize,
     pre_lp: i32,
+    eff_turn: u16,
+    win_turn: u16,
+    rounds_cleared: usize,
+    busts_so_far: u16,
     v_pred: f32,
     pr_pred: f32,
     pc_pred: f32,
-    reward: f32,
+    pnd_pred: f32,
     round_cleared: bool,
     player_busted: bool,
     done: bool,
@@ -1694,8 +1709,8 @@ impl OracleMatrix {
     }
 }
 
-/// Runs Dual-Horizon Critic calibration (`V_run`, `P_round`, `P_clear` vs empirical returns/outcomes)
-/// plus MoE Block-1/Block-2 expert routing breakdown and Policy-vs-Search disagreement matrix.
+/// Runs Inner/Outer Critic calibration (`v_rounds`, `v_round`, `p_clear`, `p_nd` vs empirical
+/// returns/outcomes) plus MoE Block-1/Block-2 expert routing breakdown and Policy-vs-Search disagreement matrix.
 pub fn diagnose_model(
     data: &GameData,
     net: &PolicyValueNet,
@@ -1717,6 +1732,7 @@ pub fn diagnose_model(
         let mut v_vec = Vec::new();
         let mut pr_vec = Vec::new();
         let mut pc_vec = Vec::new();
+        let mut pnd_vec = Vec::new();
         let mut bins: Vec<CalibAgg> = vec![CalibAgg::default(); 9];
         const N_EXP: usize = MOE_EXPERTS as usize;
         let mut actor_moe1_bins = [[0.0f64; N_EXP]; 10];
@@ -1736,6 +1752,7 @@ pub fn diagnose_model(
             v_vec.resize(n, 0.0);
             pr_vec.resize(n, 0.0);
             pc_vec.resize(n, 0.0);
+            pnd_vec.resize(n, 0.0);
 
             obs_buf
                 .par_chunks_mut(OBS_DIM)
@@ -1753,12 +1770,17 @@ pub fn diagnose_model(
                 &mut v_vec,
                 &mut pr_vec,
                 &mut pc_vec,
+                &mut pnd_vec,
             );
             let mut next_active = Vec::with_capacity(n);
             for (row, &ep_idx) in active.iter().enumerate() {
                 let st = &states[ep_idx];
                 let round = st.round;
                 let pre_lp = st.lp;
+                let eff_turn = st.effective_turn_in_round();
+                let win_turn = st.turn_in_round;
+                let rounds_cleared = st.rounds_cleared();
+                let busts_so_far = st.total_busts;
                 if ep_idx < 32 && traces[ep_idx].len().is_multiple_of(4) {
                     let (a1, a2, c1, c2) = cpu_net.routing_probs_one(
                         &obs_buf[row * OBS_DIM..(row + 1) * OBS_DIM],
@@ -1804,10 +1826,14 @@ pub fn diagnose_model(
                 traces[ep_idx].push(CalibStep {
                     round,
                     pre_lp,
+                    eff_turn,
+                    win_turn,
+                    rounds_cleared,
+                    busts_so_far,
                     v_pred: v_vec[row],
                     pr_pred: pr_vec[row],
                     pc_pred: pc_vec[row],
-                    reward: res.reward,
+                    pnd_pred: pnd_vec[row],
                     round_cleared: res.round_cleared,
                     player_busted: res.player_busted,
                     done: res.done,
@@ -1820,32 +1846,32 @@ pub fn diagnose_model(
                             nd_cnt += 1;
                         }
                     }
+                    let final_rounds_cleared = states[ep_idx].rounds_cleared();
+                    let final_busts = states[ep_idx].total_busts;
                     let y_clear = if res.cleared { 1.0f64 } else { 0.0f64 };
-                    let mut g_ret = 0.0f32;
-                    let mut future_round_ok = res.cleared;
+                    let mut round_win_turn: Option<u16> = None;
                     for s in traces[ep_idx].iter().rev() {
-                        let non_term = if s.done { 0.0 } else { 1.0 };
-                        let gamma = if s.round_cleared {
-                            GAMMA_ROUND
-                        } else {
-                            GAMMA_INTRA
-                        };
-                        g_ret = s.reward + gamma * non_term * g_ret;
-
-                        let cur_round_ok = if s.cleared || s.round_cleared {
-                            true
+                        if s.cleared || s.round_cleared {
+                            round_win_turn = Some(s.win_turn);
                         } else if s.player_busted || s.done {
-                            false
-                        } else {
-                            future_round_ok
+                            round_win_turn = None;
+                        }
+                        let yr = match round_win_turn {
+                            Some(wt) => {
+                                (ROUND_TURN_GAMMA.powi(wt.saturating_sub(s.eff_turn) as i32)) as f64
+                            }
+                            None => 0.0,
                         };
-                        future_round_ok = cur_round_ok;
-
-                        let yr = if cur_round_ok { 1.0 } else { 0.0 };
+                        let ynd = if res.cleared && final_busts == s.busts_so_far {
+                            1.0f64
+                        } else {
+                            0.0f64
+                        };
+                        let g = final_rounds_cleared.saturating_sub(s.rounds_cleared) as f64;
                         let pr = s.pr_pred as f64;
                         let pc = s.pc_pred as f64;
+                        let pnd = s.pnd_pred as f64;
                         let v = s.v_pred as f64;
-                        let g = g_ret as f64;
                         let r_bin = match s.round {
                             1..=8 => 0,
                             9 => 1,
@@ -1854,9 +1880,10 @@ pub fn diagnose_model(
                             51..=80 => 4,
                             _ => 5,
                         };
-                        bins[r_bin].push(pr, yr, pc, y_clear, v, g);
-                        bins[if s.pre_lp == 0 { 6 } else { 7 }].push(pr, yr, pc, y_clear, v, g);
-                        bins[8].push(pr, yr, pc, y_clear, v, g);
+                        bins[r_bin].push(pr, yr, pc, y_clear, pnd, ynd, v, g);
+                        bins[if s.pre_lp == 0 { 6 } else { 7 }]
+                            .push(pr, yr, pc, y_clear, pnd, ynd, v, g);
+                        bins[8].push(pr, yr, pc, y_clear, pnd, ynd, v, g);
                     }
                     traces[ep_idx].clear();
                 } else {
@@ -1867,7 +1894,7 @@ pub fn diagnose_model(
         }
 
         println!(
-            "=== DUAL-HORIZON CRITIC CALIBRATION (eps={episodes}, seed={base_seed}, clr={:.1}%, nd={:.1}%) ===",
+            "=== INNER/OUTER CRITIC CALIBRATION (eps={episodes}, seed={base_seed}, clr={:.1}%, nd={:.1}%) ===",
             (cleared_cnt as f64) * 100.0 / (episodes as f64),
             (nd_cnt as f64) * 100.0 / (episodes as f64),
         );

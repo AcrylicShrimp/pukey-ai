@@ -12,7 +12,8 @@ use crate::model::PolicyValueNet;
 
 const BUCKETS: [usize; 7] = [16, 64, 128, 256, 512, 1024, 2048];
 pub const MAX_GPU_BATCH: usize = 2048;
-pub const FULL_OUT_STRIDE: usize = NUM_ACTIONS + 3;
+pub const CRITIC_OUT_STRIDE: usize = 4;
+pub const FULL_OUT_STRIDE: usize = NUM_ACTIONS + CRITIC_OUT_STRIDE;
 const REPLY_SPIN_ITERS: usize = 128;
 const DISPATCH_TARGET_ROWS: usize = 256;
 const GPU_POLL_WAIT: Duration = Duration::from_micros(25);
@@ -102,6 +103,7 @@ impl<'a> EvalBackend<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn infer_batch_critic_seq(
         self,
@@ -110,12 +112,15 @@ impl<'a> EvalBackend<'a> {
         out_v: &mut [f32],
         out_pr: &mut [f32],
         out_pc: &mut [f32],
+        out_pnd: &mut [f32],
     ) {
         match self {
             EvalBackend::Cpu(net) => {
-                net.infer_batch_critic_seq(obs_flat, batch, out_v, out_pr, out_pc)
+                net.infer_batch_critic_seq(obs_flat, batch, out_v, out_pr, out_pc, out_pnd)
             }
-            EvalBackend::Gpu(c) => c.infer_batch_critic(obs_flat, batch, out_v, out_pr, out_pc),
+            EvalBackend::Gpu(c) => {
+                c.infer_batch_critic(obs_flat, batch, out_v, out_pr, out_pc, out_pnd)
+            }
         }
     }
 
@@ -130,14 +135,15 @@ impl<'a> EvalBackend<'a> {
         out_v: &mut [f32],
         out_pr: &mut [f32],
         out_pc: &mut [f32],
+        out_pnd: &mut [f32],
     ) {
         match self {
-            EvalBackend::Cpu(net) => {
-                net.infer_batch_full_seq(obs_flat, mask_flat, batch, out_lp, out_v, out_pr, out_pc)
-            }
+            EvalBackend::Cpu(net) => net.infer_batch_full_seq(
+                obs_flat, mask_flat, batch, out_lp, out_v, out_pr, out_pc, out_pnd,
+            ),
             EvalBackend::Gpu(c) => {
                 c.infer_batch_actor(obs_flat, mask_flat, batch, out_lp);
-                c.infer_batch_critic(obs_flat, batch, out_v, out_pr, out_pc);
+                c.infer_batch_critic(obs_flat, batch, out_v, out_pr, out_pc, out_pnd);
             }
         }
     }
@@ -376,12 +382,18 @@ impl GpuEvalClient {
         out_v: &mut [f32],
         out_pr: &mut [f32],
         out_pc: &mut [f32],
+        out_pnd: &mut [f32],
     ) {
         if batch == 0 {
             return;
         }
         assert!(obs_flat.len() >= batch * OBS_DIM);
-        assert!(out_v.len() >= batch && out_pr.len() >= batch && out_pc.len() >= batch);
+        assert!(
+            out_v.len() >= batch
+                && out_pr.len() >= batch
+                && out_pc.len() >= batch
+                && out_pnd.len() >= batch
+        );
 
         let slot = thread_slot();
         let mut off = 0usize;
@@ -420,9 +432,11 @@ impl GpuEvalClient {
             {
                 let sb = slot.buf.lock().unwrap();
                 for i in 0..n {
-                    out_v[off + i] = sb.out[i * 3];
-                    out_pr[off + i] = sb.out[i * 3 + 1];
-                    out_pc[off + i] = sb.out[i * 3 + 2];
+                    let base = i * CRITIC_OUT_STRIDE;
+                    out_v[off + i] = sb.out[base];
+                    out_pr[off + i] = sb.out[base + 1];
+                    out_pc[off + i] = sb.out[base + 2];
+                    out_pnd[off + i] = sb.out[base + 3];
                 }
             }
             off += n;
@@ -489,7 +503,10 @@ impl GpuEvalServer {
             [MAX_GPU_BATCH as i64, NUM_ACTIONS as i64],
             (Kind::Float, dev),
         );
-        let crit_gpu = Tensor::zeros([MAX_GPU_BATCH as i64, 3], (Kind::Float, dev));
+        let crit_gpu = Tensor::zeros(
+            [MAX_GPU_BATCH as i64, CRITIC_OUT_STRIDE as i64],
+            (Kind::Float, dev),
+        );
 
         let mut actor_graphs = Vec::with_capacity(BUCKETS.len());
         for &b in &BUCKETS {
@@ -610,8 +627,8 @@ impl GpuEvalServer {
                 PinnedF32Buf::new(MAX_GPU_BATCH * NUM_ACTIONS),
             ],
             crit_pin: [
-                PinnedF32Buf::new(MAX_GPU_BATCH * 3),
-                PinnedF32Buf::new(MAX_GPU_BATCH * 3),
+                PinnedF32Buf::new(MAX_GPU_BATCH * CRITIC_OUT_STRIDE),
+                PinnedF32Buf::new(MAX_GPU_BATCH * CRITIC_OUT_STRIDE),
             ],
             full_out_pin,
             done_ev: [CudaEvent::new(), CudaEvent::new()],
@@ -665,7 +682,7 @@ impl GpuEvalServer {
     }
 
     /// Synchronous main-thread zero-copy Critic replay over staged `obs`, returning packed
-    /// `[v, p_round, p_clear]` triples (`rows * 3` floats) in pinned host memory.
+    /// `[v_rounds, v_round, p_clear, p_nd]` quads (`rows * CRITIC_OUT_STRIDE` floats) in pinned host memory.
     pub fn run_critic_staged(&mut self, rows: usize) -> &[f32] {
         if rows == 0 {
             return &[];
@@ -678,12 +695,12 @@ impl GpuEvalServer {
         self.obs_pin[0].copy_to_tensor_async(&self.obs_gpu, rows * OBS_DIM);
         let b_idx = Self::bucket_index(rows);
         self.critic_graphs[b_idx].1.replay();
-        self.crit_pin[0].copy_from_tensor_sync(&self.crit_gpu, rows * 3);
-        &self.crit_pin[0].as_slice()[..rows * 3]
+        self.crit_pin[0].copy_from_tensor_sync(&self.crit_gpu, rows * CRITIC_OUT_STRIDE);
+        &self.crit_pin[0].as_slice()[..rows * CRITIC_OUT_STRIDE]
     }
 
     /// Synchronous main-thread zero-copy fused Actor||Critic replay over staged `obs`/`mask`
-    /// (1 H2D, 1 graph replay, 1 D2H), returning packed `[lp(48), v, p_round, p_clear]`
+    /// (1 H2D, 1 graph replay, 1 D2H), returning packed `[lp(48), v_rounds, v_round, p_clear, p_nd]`
     /// (`rows * FULL_OUT_STRIDE` floats) in pinned host memory.
     pub fn run_full_staged(&mut self, rows: usize) -> &[f32] {
         if rows == 0 {
@@ -849,7 +866,7 @@ impl GpuEvalServer {
             }
             BatchKind::Critic => {
                 self.critic_graphs[b_idx].1.replay();
-                self.crit_pin[b].copy_from_tensor_async(&self.crit_gpu, rows * 3);
+                self.crit_pin[b].copy_from_tensor_async(&self.crit_gpu, rows * CRITIC_OUT_STRIDE);
             }
         }
         self.done_ev[b].record_current(self.dev_idx);
@@ -881,8 +898,10 @@ impl GpuEvalServer {
                     {
                         let mut sb = req.slot.buf.lock().unwrap();
                         sb.out.clear();
-                        sb.out
-                            .extend_from_slice(&src[row_off * 3..(row_off + req.n) * 3]);
+                        sb.out.extend_from_slice(
+                            &src[row_off * CRITIC_OUT_STRIDE
+                                ..(row_off + req.n) * CRITIC_OUT_STRIDE],
+                        );
                     }
                     row_off += req.n;
                     req.done = true;
@@ -1013,6 +1032,7 @@ mod tests {
             let mut ref_v = vec![0.0f32; n_all];
             let mut ref_pr = vec![0.0f32; n_all];
             let mut ref_pc = vec![0.0f32; n_all];
+            let mut ref_pnd = vec![0.0f32; n_all];
             cpu.infer_batch_full_seq(
                 &obs,
                 &mask,
@@ -1021,6 +1041,7 @@ mod tests {
                 &mut ref_v,
                 &mut ref_pr,
                 &mut ref_pc,
+                &mut ref_pnd,
             );
 
             // 1. Test direct fused Actor||Critic graph on first 128 rows.
@@ -1028,6 +1049,7 @@ mod tests {
             let mut full_v = vec![0.0f32; 128];
             let mut full_pr = vec![0.0f32; 128];
             let mut full_pc = vec![0.0f32; 128];
+            let mut full_pnd = vec![0.0f32; 128];
             {
                 let (o, m) = server.stage_inputs_mut(128);
                 o.copy_from_slice(&obs[..128 * OBS_DIM]);
@@ -1041,6 +1063,7 @@ mod tests {
                 full_v[i] = out[base + NUM_ACTIONS];
                 full_pr[i] = out[base + NUM_ACTIONS + 1];
                 full_pc[i] = out[base + NUM_ACTIONS + 2];
+                full_pnd[i] = out[base + NUM_ACTIONS + 3];
             }
             let full_max_lp = full_lp
                 .iter()
@@ -1054,13 +1077,32 @@ mod tests {
                 .zip(ref_v.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
+            let full_max_pr = full_pr
+                .iter()
+                .zip(ref_pr.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let full_max_pc = full_pc
+                .iter()
+                .zip(ref_pc.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let full_max_pnd = full_pnd
+                .iter()
+                .zip(ref_pnd.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
             assert!(
-                full_max_lp < 5.0e-3 && full_max_v < 1.0e-2,
-                "round {round} fused full_graph mismatch: lp={full_max_lp}, v={full_max_v}"
+                full_max_lp < 5.0e-3
+                    && full_max_v < 1.0e-2
+                    && full_max_pr < 5.0e-3
+                    && full_max_pc < 5.0e-3
+                    && full_max_pnd < 5.0e-3,
+                "round {round} fused full_graph mismatch: lp={full_max_lp}, v={full_max_v}, pr={full_max_pr}, pc={full_max_pc}, pnd={full_max_pnd}"
             );
 
             // 2. Test multi-threaded idle-dispatch coalescer across variable chunk sizes.
-            let (got_lp, got_v, got_pr, got_pc) = server.serve_while(|client| {
+            let (got_lp, got_v, got_pr, got_pc, got_pnd) = server.serve_while(|client| {
                 let backend = EvalBackend::Gpu(client);
                 let chunks = [1usize, 7, 19, 37, 64, 80, 92];
                 let mut offsets = Vec::new();
@@ -1080,6 +1122,7 @@ mod tests {
                                 let mut v = vec![0.0f32; len];
                                 let mut pr = vec![0.0f32; len];
                                 let mut pc = vec![0.0f32; len];
+                                let mut pnd = vec![0.0f32; len];
                                 backend.infer_batch_full_seq(
                                     &obs_ref[off * OBS_DIM..(off + len) * OBS_DIM],
                                     &mask_ref[off * NUM_ACTIONS..(off + len) * NUM_ACTIONS],
@@ -1088,8 +1131,9 @@ mod tests {
                                     &mut v,
                                     &mut pr,
                                     &mut pc,
+                                    &mut pnd,
                                 );
-                                (off, len, lp, v, pr, pc)
+                                (off, len, lp, v, pr, pc, pnd)
                             })
                         })
                         .collect();
@@ -1099,13 +1143,15 @@ mod tests {
                 let mut gv = vec![0.0f32; n_all];
                 let mut gpr = vec![0.0f32; n_all];
                 let mut gpc = vec![0.0f32; n_all];
-                for (off, len, lp, v, pr, pc) in results {
+                let mut gpnd = vec![0.0f32; n_all];
+                for (off, len, lp, v, pr, pc, pnd) in results {
                     glp[off * NUM_ACTIONS..(off + len) * NUM_ACTIONS].copy_from_slice(&lp);
                     gv[off..off + len].copy_from_slice(&v);
                     gpr[off..off + len].copy_from_slice(&pr);
                     gpc[off..off + len].copy_from_slice(&pc);
+                    gpnd[off..off + len].copy_from_slice(&pnd);
                 }
-                (glp, gv, gpr, gpc)
+                (glp, gv, gpr, gpc, gpnd)
             });
 
             let max_lp = got_lp
@@ -1130,9 +1176,18 @@ mod tests {
                 .zip(ref_pc.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
+            let max_pnd = got_pnd
+                .iter()
+                .zip(ref_pnd.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
             assert!(
-                max_lp < 5.0e-3 && max_v < 1.0e-2 && max_pr < 5.0e-3 && max_pc < 5.0e-3,
-                "round {round} GpuEvalServer mismatch vs CpuNet: lp={max_lp}, v={max_v}, pr={max_pr}, pc={max_pc}"
+                max_lp < 5.0e-3
+                    && max_v < 1.0e-2
+                    && max_pr < 5.0e-3
+                    && max_pc < 5.0e-3
+                    && max_pnd < 5.0e-3,
+                "round {round} GpuEvalServer mismatch vs CpuNet: lp={max_lp}, v={max_v}, pr={max_pr}, pc={max_pc}, pnd={max_pnd}"
             );
 
             if round == 0 {
@@ -1149,10 +1204,11 @@ mod tests {
                     .square()
                     .mean(Kind::Float);
                 actor_opt.backward_step(&a_loss, 5.0e-2, 1.0);
-                let (_, v_t, rl_t, cl_t) = net.forward_critic(&o_t);
+                let (_, v_t, rl_t, cl_t, nl_t) = net.forward_critic(&o_t);
                 let c_loss = v_t.square().mean(Kind::Float)
                     + rl_t.mean(Kind::Float)
-                    + cl_t.mean(Kind::Float);
+                    + cl_t.mean(Kind::Float)
+                    + nl_t.mean(Kind::Float);
                 critic_opt.backward_step(&c_loss, 5.0e-2, 1.0);
             }
         }

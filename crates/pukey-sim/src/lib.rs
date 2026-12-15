@@ -13,4 +13,4 @@ pub use obs::{
     SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,
 };
 pub use rng::Rng;
-pub use state::{ChallengeState, GAMMA_INTRA, GAMMA_ROUND, HandBuf, Phase, StepResult};
+pub use state::{ChallengeState, HandBuf, Phase, ROUND_TURN_GAMMA, StepResult};

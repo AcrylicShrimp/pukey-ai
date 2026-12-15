@@ -19,8 +19,8 @@ pub const MOE_SPEC_DIM: i64 = MOE_EXPERTS * MOE_EXPERT_DIM;
 pub const MOE_TOTAL_DIM: i64 = HIDDEN_DIM + MOE_SPEC_DIM;
 
 pub const NUM_VALUE_BINS: i64 = 65;
-pub const VALUE_MIN: f32 = -45.0;
-pub const VALUE_MAX: f32 = 83.0;
+pub const VALUE_MIN: f32 = 0.0;
+pub const VALUE_MAX: f32 = 99.0;
 pub const BIN_WIDTH: f32 = (VALUE_MAX - VALUE_MIN) / ((NUM_VALUE_BINS - 1) as f32);
 pub const HL_GAUSS_SIGMA: f32 = 0.75 * BIN_WIDTH;
 
@@ -119,7 +119,8 @@ pub fn make_value_bin_centers(device: Device) -> Tensor {
     Tensor::from_slice(&centers).to_device(device)
 }
 
-/// Precomputes HL-Gauss bin edges `[-46.0, -44.0, ..., 84.0]` of shape `[1, NUM_VALUE_BINS + 1]`.
+/// Precomputes HL-Gauss bin edges over `[VALUE_MIN - 0.5 * BIN_WIDTH, VALUE_MAX + 0.5 * BIN_WIDTH]`
+/// (`[0.0, 99.0]`, `NUM_VALUE_BINS = 65`) of shape `[1, NUM_VALUE_BINS + 1]`.
 pub fn make_value_bin_edges(device: Device) -> Tensor {
     let half = 0.5 * BIN_WIDTH;
     let edges: Vec<f32> = (0..=NUM_VALUE_BINS)
@@ -506,7 +507,7 @@ impl EquivariantTrunk {
 }
 
 /// Split Actor/Critic Network with 7-Token Masked Entity Attention, Hierarchical Factorized
-/// Policy Heads, and a Dual-Horizon Critic (HL-Gauss `V_run` + `P_round` + `P_clear`).
+/// Policy Heads, and an Inner/Outer Critic (HL-Gauss `v_rounds` + `v_round` + `p_clear` + `p_nd`).
 #[derive(Debug)]
 pub struct PolicyValueNet {
     pub actor_vs: nn::VarStore,
@@ -562,7 +563,7 @@ impl PolicyValueNet {
                 CRITIC_HEAD_HIDDEN,
                 SQRT_2,
             ),
-            survival_fc2: ortho_linear(&(&cr / "survival_fc2"), CRITIC_HEAD_HIDDEN, 2, 0.01),
+            survival_fc2: ortho_linear(&(&cr / "survival_fc2"), CRITIC_HEAD_HIDDEN, 3, 0.01),
             bin_centers: make_value_bin_centers(device),
             actor_vs,
             critic_vs,
@@ -771,12 +772,13 @@ impl PolicyValueNet {
         );
     }
 
-    /// Fused inference-only CUDA Critic forward writing packed `[B, 3]` (`[v, p_round, p_clear]`)
-    /// directly into `out_crit`. Falls back to `forward_critic` when fused kernels are unavailable.
+    /// Fused inference-only CUDA Critic forward writing packed `[B, 4]`
+    /// (`[v_rounds, v_round, p_clear, p_nd]`) directly into `out_crit`.
+    /// Falls back to `forward_critic` when fused kernels are unavailable.
     pub fn forward_critic_fused_into(&self, obs: &Tensor, out_crit: &Tensor) {
         if !pukey_cuda::has_fused_kernels() {
-            let (_, v, rl, cl) = self.forward_critic(obs);
-            let packed = Tensor::stack(&[&v, &rl.sigmoid(), &cl.sigmoid()], -1);
+            let (_, v, rl, cl, nl) = self.forward_critic(obs);
+            let packed = Tensor::stack(&[&v, &rl.sigmoid(), &cl.sigmoid(), &nl.sigmoid()], -1);
             out_crit.shallow_clone().copy_(&packed);
             return;
         }
@@ -788,47 +790,66 @@ impl PolicyValueNet {
         pukey_cuda::fused_critic_pack(&value_logits, &self.bin_centers, &surv_logits, out_crit);
     }
 
-    /// Returns `(value_logits: [B, 65], values: [B], round_logits: [B], clear_logits: [B])`.
-    /// - `round_logits`: logit of `P(clear CURRENT round cleanly with zero further busts)`
-    /// - `clear_logits`: logit of `P(eventually clear Round 99)`
-    pub fn forward_critic(&self, obs: &Tensor) -> (Tensor, Tensor, Tensor, Tensor) {
+    /// Training-oriented Critic forward returning `(value_logits: [B, 65], round_logits: [B], clear_logits: [B], nd_logits: [B])`
+    /// without computing the unused `softmax + matmul` expectation `v_rounds`.
+    pub fn forward_critic_logits(&self, obs: &Tensor) -> (Tensor, Tensor, Tensor, Tensor) {
         let (global, slots, offers) = Self::split_obs(obs);
         let (h_c, _, _) = self.critic_trunk.forward(&global, &slots, &offers);
         let value_logits = self.value_fc2.forward(&self.value_fc1.forward(&h_c).silu());
-        let values = value_logits
-            .softmax(-1, Kind::Float)
-            .matmul(&self.bin_centers);
         let surv_logits = self
             .survival_fc2
             .forward(&self.survival_fc1.forward(&h_c).silu());
         let round_logits = surv_logits.select(1, 0);
         let clear_logits = surv_logits.select(1, 1);
-        (value_logits, values, round_logits, clear_logits)
+        let nd_logits = surv_logits.select(1, 2);
+        (value_logits, round_logits, clear_logits, nd_logits)
     }
 
-    /// Returns `(log_probs: [B, 48], value_logits: [B, 65], values: [B], round_logits: [B], clear_logits: [B])`.
+    /// Returns `(value_logits: [B, 65], v_rounds: [B], round_logits: [B], clear_logits: [B], nd_logits: [B])`.
+    /// - `v_rounds`: expected remaining rounds cleared (`[0, 99]`, undiscounted `gamma = 1.0`)
+    /// - `round_logits`: logit of 1-round win * turn-speed (`0.995^rem_turns`, resets each round)
+    /// - `clear_logits`: logit of `P(eventually clear Round 99)`
+    /// - `nd_logits`: logit of `P(clear Round 99 with zero further busts from this state)`
+    pub fn forward_critic(&self, obs: &Tensor) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
+        let (value_logits, round_logits, clear_logits, nd_logits) = self.forward_critic_logits(obs);
+        let values = value_logits
+            .softmax(-1, Kind::Float)
+            .matmul(&self.bin_centers);
+        (value_logits, values, round_logits, clear_logits, nd_logits)
+    }
+
+    /// Returns `(log_probs: [B, 48], value_logits: [B, 65], v_rounds: [B], round_logits: [B], clear_logits: [B], nd_logits: [B])`.
     pub fn forward_all(
         &self,
         obs: &Tensor,
         mask_bool: &Tensor,
-    ) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
+    ) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor) {
         let log_probs = self.forward_actor(obs, mask_bool);
-        let (value_logits, values, round_logits, clear_logits) = self.forward_critic(obs);
-        (log_probs, value_logits, values, round_logits, clear_logits)
+        let (value_logits, values, round_logits, clear_logits, nd_logits) =
+            self.forward_critic(obs);
+        (
+            log_probs,
+            value_logits,
+            values,
+            round_logits,
+            clear_logits,
+            nd_logits,
+        )
     }
 
     /// Batched `tch` inference helper under `tch::no_grad`.
-    /// Returns `(log_probs_flat, values, round_probs, clear_probs)`.
+    /// Returns `(log_probs_flat, v_rounds, round_probs, clear_probs, nd_probs)`.
     #[cfg(test)]
+    #[allow(clippy::type_complexity)]
     pub fn infer_batch_full(
         &self,
         obs_flat: &[f32],
         mask_flat: &[bool],
         batch: usize,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
         use pukey_sim::{NUM_ACTIONS, OBS_DIM};
         if batch == 0 {
-            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
         let dev = self.device();
         tch::no_grad(|| {
@@ -838,18 +859,21 @@ impl PolicyValueNet {
             let mask_t = Tensor::from_slice(mask_flat)
                 .view([batch as i64, NUM_ACTIONS as i64])
                 .to_device(dev);
-            let (lp, _, v, rnd_l, clr_l) = self.forward_all(&obs_t, &mask_t);
+            let (lp, _, v, rnd_l, clr_l, nd_l) = self.forward_all(&obs_t, &mask_t);
             let rnd_p = rnd_l.sigmoid();
             let clr_p = clr_l.sigmoid();
+            let nd_p = nd_l.sigmoid();
             let lp_cpu = lp.to_device(Device::Cpu).flatten(0, -1).contiguous();
             let v_cpu = v.to_device(Device::Cpu).flatten(0, -1).contiguous();
             let rp_cpu = rnd_p.to_device(Device::Cpu).flatten(0, -1).contiguous();
             let cp_cpu = clr_p.to_device(Device::Cpu).flatten(0, -1).contiguous();
+            let np_cpu = nd_p.to_device(Device::Cpu).flatten(0, -1).contiguous();
             (
                 Vec::<f32>::try_from(&lp_cpu).expect("log_probs to Vec<f32>"),
                 Vec::<f32>::try_from(&v_cpu).expect("values to Vec<f32>"),
                 Vec::<f32>::try_from(&rp_cpu).expect("round_probs to Vec<f32>"),
                 Vec::<f32>::try_from(&cp_cpu).expect("clear_probs to Vec<f32>"),
+                Vec::<f32>::try_from(&np_cpu).expect("nd_probs to Vec<f32>"),
             )
         })
     }

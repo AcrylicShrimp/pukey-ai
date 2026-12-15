@@ -2,25 +2,29 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use pukey_sim::action::CardKind;
-use pukey_sim::data::{NUM_DRINKS, SoulCategory};
+use pukey_sim::data::NUM_DRINKS;
 use pukey_sim::state::TRICK_DOPING;
 use pukey_sim::{
-    Action, ChallengeState, GAMMA_INTRA, GAMMA_ROUND, GLOBAL_DIM, GameData, NUM_ACTIONS, OBS_DIM,
-    Phase, Rng, SLOT_DIM, SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,
+    Action, ChallengeState, GLOBAL_DIM, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA,
+    Rng, SLOT_DIM, SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,
 };
 
 use crate::gpu_eval::EvalBackend;
 use crate::model::select_greedy_action;
 
-// Dual-horizon search utility & phase-aware KL policy improvement:
-// - `W_ROUND = 8.0` drives decisive 1-2 turn round kills (`RoundWinLeaf` locks `p_round = 1.0`).
-// - `W_CLEAR = 25.0` anchors full 99-round survival across macro shop/reroll choices.
-// - LP-aware bust weight: mild caution (`6.0`) when spare LP exists so bold 75-90% lethal lines
-//   are taken; strict clutch protection (`100.0`) on last life (`lp == 0`).
-pub(crate) const W_ROUND: f32 = 8.0;
+// Separated Inner (1-round tactical) + Outer (99-round strategic, gamma = 1.0) utility:
+// - `v_round` (`W_ROUND = 5.0`): 1-round win prob * turn-speed (`0.995^rem_turns`), resets at round end
+// - `v_rounds` (`W_ROUNDS = 0.5`): undiscounted expected remaining rounds cleared (`0..=99`)
+// - `p_clear` (`W_CLEAR = 25.0`): P(clear Round 99)
+// - `p_nd` (`W_ND = 6.0`): P(clear Round 99 with 0 further busts) — non-saturated across R19..R99
+// - LP-aware immediate bust penalty: mild (`2.0`) when spare LP exists (since `p_nd` already drops
+//   to `0.0` on any BustLeaf); strict clutch protection (`100.0`) on last life (`lp == 0`).
+pub(crate) const W_ROUND: f32 = 5.0;
+pub(crate) const W_ROUNDS: f32 = 0.5;
 pub(crate) const W_CLEAR: f32 = 25.0;
+pub(crate) const W_ND: f32 = 6.0;
 pub(crate) const W_BUST_FATAL: f32 = 100.0;
-pub(crate) const W_BUST_NONFATAL: f32 = 6.0;
+pub(crate) const W_BUST_NONFATAL: f32 = 2.0;
 const KL_TAU_COMBAT: f32 = 2.0;
 const KL_TAU_MACRO: f32 = 3.0;
 const BUST_EPS: f32 = 1e-4;
@@ -59,15 +63,6 @@ const MAX_KEPT_MULTISETS: usize = 64;
 const RESETTING_SHOT_ROOT_K: usize = 6;
 const RESETTING_SHOT_INNER_K: usize = 3;
 const FAM_CHANGE_TOP_K: usize = 6;
-/// Causal CRN-paired rollout oracle for early Win-Shop states (`round <= 17`): rolls each valid
-/// purchase subset forward through both early killer milestones (`R9*` and `R18*`) under the
-/// current greedy `CpuNet`, eliminating observational `P_clear` survivorship bias (Simpson's paradox).
-pub(crate) const EARLY_SHOP_CAUSAL_MAX_ROUND: usize = 17;
-pub(crate) const EARLY_SHOP_TARGET_ROUND: usize = 18;
-/// 32 CRN-resynced rollouts per valid subset (`<= 8 * 32 = 256` sims fit cleanly inside the
-/// `B=256` CUDA Graph bucket with 2.67x lower binomial variance vs `K=12`).
-const EARLY_SHOP_ROLLOUT_K: usize = 32;
-const EARLY_SHOP_MAX_CHOICE_STEPS: usize = 500;
 
 pub struct SearchDecision {
     pub action: usize,
@@ -81,21 +76,28 @@ pub struct SearchDecision {
 #[derive(Clone, Copy)]
 pub(crate) struct TreeEval {
     pub(crate) bust: f32,
-    pub(crate) p_round: f32,
+    pub(crate) v_round: f32,
+    pub(crate) v_rounds: f32,
     pub(crate) p_clear: f32,
-    pub(crate) q: f32,
+    pub(crate) p_nd: f32,
 }
 
 impl TreeEval {
     #[inline]
-    fn utility(self, w_bust: f32) -> f32 {
-        W_ROUND * self.p_round + W_CLEAR * self.p_clear + self.q - w_bust * self.bust
+    pub(crate) fn utility(self, w_bust: f32) -> f32 {
+        W_ROUND * self.v_round
+            + W_ROUNDS * self.v_rounds
+            + W_CLEAR * self.p_clear
+            + W_ND * self.p_nd
+            - w_bust * self.bust
     }
 }
 
 #[derive(Clone, Copy)]
 struct RootCtx {
     round: usize,
+    root_turn: u16,
+    turns_elapsed: u16,
     busts: u16,
     is_win_shop: bool,
     w_bust: f32,
@@ -108,6 +110,8 @@ impl RootCtx {
     fn from_state(state: &ChallengeState) -> Self {
         Self {
             round: state.round,
+            root_turn: state.effective_turn_in_round(),
+            turns_elapsed: 0,
             busts: state.total_busts,
             is_win_shop: state.phase == Phase::SoulShop && !state.shop_is_lose,
             w_bust: w_bust_for_lp(state.lp),
@@ -115,22 +119,52 @@ impl RootCtx {
             crn: state.root_crn_seed(),
         }
     }
+
+    #[inline]
+    fn win_turn_disc(self, st: &ChallengeState) -> f32 {
+        if self.is_win_shop {
+            1.0
+        } else {
+            let dt = if st.round == self.round {
+                st.turn_in_round
+                    .saturating_sub(self.root_turn)
+                    .max(self.turns_elapsed)
+            } else {
+                self.turns_elapsed
+            };
+            ROUND_TURN_GAMMA.powi(dt as i32)
+        }
+    }
+
+    #[inline]
+    fn leaf_turn_disc(self, st: &ChallengeState) -> f32 {
+        if self.is_win_shop {
+            1.0
+        } else {
+            let dt = st
+                .turn_in_round
+                .saturating_sub(self.root_turn)
+                .max(self.turns_elapsed);
+            ROUND_TURN_GAMMA.powi(dt as i32)
+        }
+    }
 }
 
 struct LeafEvals {
-    vals: Vec<f32>,
-    p_round: Vec<f32>,
+    v_rounds: Vec<f32>,
+    v_round: Vec<f32>,
     p_clear: Vec<f32>,
+    p_nd: Vec<f32>,
 }
 
 enum SearchNode {
     Placeholder,
     Terminal(TreeEval),
     BustLeaf(usize, f32),
-    RoundWinLeaf(usize),
-    Leaf(usize),
+    RoundWinLeaf(usize, f32),
+    Leaf(usize, f32),
     Frontier(usize),
-    Chance(Vec<(f32, f32, f32, SearchNode)>),
+    Chance(Vec<(f32, f32, SearchNode)>),
     Max(Vec<SearchNode>),
 }
 
@@ -193,12 +227,12 @@ impl Hasher for IdentityHasher {
 
 type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<IdentityHasher>>;
 
-/// Exact observation-bit-hash leaf critic cache (`obs_hash128 -> [v, p_round, p_clear]`) and
-/// actor-output cache (`obs_hash128 ^ mask_hash -> [f32; NUM_ACTIONS]`) with reusable scratch
+/// Exact observation-bit-hash leaf critic cache (`obs_hash128 -> [v_rounds, v_round, p_clear, p_nd]`)
+/// and actor-output cache (`obs_hash128 ^ mask_hash -> [f32; NUM_ACTIONS]`) with reusable scratch
 /// buffers for zero-allocation `eval_leaves` and `resolve_trick_frontiers` batches.
 #[derive(Default)]
 pub struct LeafCache {
-    map: FastHashMap<u128, [f32; 3]>,
+    map: FastHashMap<u128, [f32; 4]>,
     actor_map: FastHashMap<u128, [f32; NUM_ACTIONS]>,
     miss_obs: Vec<f32>,
     miss_keys: Vec<u128>,
@@ -207,6 +241,7 @@ pub struct LeafCache {
     mv: Vec<f32>,
     mr: Vec<f32>,
     mc: Vec<f32>,
+    mnd: Vec<f32>,
     a_miss_obs: Vec<f32>,
     a_miss_mask: Vec<bool>,
     a_miss_keys: Vec<u128>,
@@ -229,6 +264,7 @@ impl LeafCache {
             mv: Vec::new(),
             mr: Vec::new(),
             mc: Vec::new(),
+            mnd: Vec::new(),
             a_miss_obs: Vec::new(),
             a_miss_mask: Vec::new(),
             a_miss_keys: Vec::new(),
@@ -488,16 +524,23 @@ fn terminal_or_outcome_node(
     if matches!(st.phase, Phase::Terminal { cleared: false }) {
         Some(SearchNode::Terminal(TreeEval {
             bust: bust_flag,
-            p_round: 0.0,
+            v_round: 0.0,
+            v_rounds: 0.0,
             p_clear: 0.0,
-            q: 0.0,
+            p_nd: 0.0,
         }))
     } else if matches!(st.phase, Phase::Terminal { cleared: true }) {
+        let p_nd = if st.total_busts == ctx.busts {
+            1.0
+        } else {
+            0.0
+        };
         Some(SearchNode::Terminal(TreeEval {
             bust: 0.0,
-            p_round: 1.0,
+            v_round: ctx.win_turn_disc(st),
+            v_rounds: 0.0,
             p_clear: 1.0,
-            q: 0.0,
+            p_nd,
         }))
     } else if st.total_busts > ctx.busts {
         let idx = leaf_states.len();
@@ -506,20 +549,19 @@ fn terminal_or_outcome_node(
     } else if is_round_won(ctx.round, ctx.is_win_shop, st) {
         let idx = leaf_states.len();
         leaf_states.push(st.clone());
-        Some(SearchNode::RoundWinLeaf(idx))
+        Some(SearchNode::RoundWinLeaf(idx, ctx.win_turn_disc(st)))
     } else {
         None
     }
 }
 
-/// Gate for adaptive Turn `t+1` lookahead on critical, early-cliff, immediate-danger, or Doping states.
+/// Gate for adaptive Turn `t+1` lookahead on last-life, immediate-danger, lethal-range, or Doping states.
 #[inline]
 fn should_expand_second_turn(state: &ChallengeState) -> bool {
     state.lp == 0
-        || state.round <= 18
         || state.pending_doping_livers != [0; 4]
         || state.player_alcohol + 6 >= state.player_alcohol_max
-        || (state.round <= 30 && state.fam_alcohol + 15 >= state.fam_alcohol_max)
+        || state.fam_alcohol + 15 >= state.fam_alcohol_max
         || (state.player_alcohol * 2 >= state.player_alcohol_max
             && state
                 .hand
@@ -528,10 +570,15 @@ fn should_expand_second_turn(state: &ChallengeState) -> bool {
 }
 
 #[inline]
-fn push_leaf(leaf_states: &mut Vec<ChallengeState>, st: ChallengeState) -> SearchNode {
+fn push_leaf(
+    ctx: RootCtx,
+    leaf_states: &mut Vec<ChallengeState>,
+    st: ChallengeState,
+) -> SearchNode {
+    let disc = ctx.leaf_turn_disc(&st);
     let idx = leaf_states.len();
     leaf_states.push(st);
-    SearchNode::Leaf(idx)
+    SearchNode::Leaf(idx, disc)
 }
 
 struct FrontierItem {
@@ -794,13 +841,14 @@ fn post_cheer_node(
     if enable_turn2 && next_st.phase == Phase::BoardReroll {
         let boards = next_st.deal_stratified_next_boards(data, ctx.crn ^ 0x7777, 0x7777);
         let turn2_ctx = RootCtx {
+            turns_elapsed: ctx.turns_elapsed + 1,
             charge_bust: false,
             ..ctx
         };
         let mut ch = Vec::with_capacity(boards.len());
         for (p2, mut b_st) in boards {
             b_st.step(data, Action::AcceptBoard.to_index());
-            let (r2, g2) = next_st.transition_reward_gamma(data, &b_st);
+            let r2 = next_st.transition_round_reward(&b_st);
             let n2 = if let Some(term) =
                 terminal_or_outcome_node(turn2_ctx, &b_st, &mut bufs.leaf_states)
             {
@@ -813,27 +861,28 @@ fn post_cheer_node(
                     b_st,
                 )
             } else {
-                push_leaf(&mut bufs.leaf_states, b_st)
+                push_leaf(turn2_ctx, &mut bufs.leaf_states, b_st)
             };
-            ch.push((p2, r2, g2, n2));
+            ch.push((p2, r2, n2));
         }
         SearchNode::Chance(ch)
     } else if enable_turn2 && next_st.phase == Phase::FamRuleSuggest {
         let fa_br = next_st.belief_fam_accept_branches(data, ctx.crn ^ 0x7777, 0x7777);
         let turn2_ctx = RootCtx {
+            turns_elapsed: ctx.turns_elapsed + 1,
             charge_bust: false,
             ..ctx
         };
         let mut ch = Vec::with_capacity(fa_br.len());
         for (p2, b_st) in fa_br {
-            let (r2, g2, n2) = advance_to_trick_frontier_into(
+            let (r2, n2) = advance_to_trick_frontier_into(
                 data, &next_st, b_st, turn2_ctx, root_idx, true, bufs,
             );
-            ch.push((p2, r2, g2, n2));
+            ch.push((p2, r2, n2));
         }
         SearchNode::Chance(ch)
     } else {
-        push_leaf(&mut bufs.leaf_states, next_st)
+        push_leaf(ctx, &mut bufs.leaf_states, next_st)
     }
 }
 
@@ -851,7 +900,7 @@ fn expand_glass_action(
     let branches = st.belief_select_glass_branches(data, action, ctx.crn);
     let mut children = Vec::with_capacity(branches.len());
     for (prob, next_st) in branches {
-        let (r, g) = st.transition_reward_gamma(data, &next_st);
+        let r = st.transition_round_reward(&next_st);
         let node =
             if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states) {
                 term
@@ -868,7 +917,7 @@ fn expand_glass_action(
             } else {
                 post_cheer_node(data, next_st, ctx, root_idx, enable_turn2, bufs)
             };
-        children.push((prob, r, g, node));
+        children.push((prob, r, node));
     }
     SearchNode::Chance(children)
 }
@@ -883,16 +932,16 @@ fn close_trick_by_end(
 ) -> SearchNode {
     let end_br = st.belief_trick_branches(data, Action::EndTrickPhase.to_index(), ctx.crn, 1);
     let (_, st_glass) = end_br.into_iter().next().expect("EndTrickPhase branch");
-    let (r, g) = st.transition_reward_gamma(data, &st_glass);
+    let r = st.transition_round_reward(&st_glass);
     let inner = if let Some(term) = terminal_or_outcome_node(ctx, &st_glass, &mut bufs.leaf_states)
     {
         term
     } else if st_glass.phase == Phase::SelectGlass {
         expand_glass_decision(data, &st_glass, 1, ctx, root_idx, enable_turn2, bufs)
     } else {
-        push_leaf(&mut bufs.leaf_states, st_glass)
+        push_leaf(ctx, &mut bufs.leaf_states, st_glass)
     };
-    SearchNode::Chance(vec![(1.0, r, g, inner)])
+    SearchNode::Chance(vec![(1.0, r, inner)])
 }
 
 #[derive(Default)]
@@ -913,15 +962,15 @@ fn advance_to_trick_frontier_into(
     root_idx: usize,
     to_turn2: bool,
     bufs: &mut SearchTreeBufs,
-) -> (f32, f32, SearchNode) {
-    let (r1, g1) = parent.transition_reward_gamma(data, &next_st);
+) -> (f32, SearchNode) {
+    let r1 = parent.transition_round_reward(&next_st);
     if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states) {
-        return (r1, g1, term);
+        return (r1, term);
     }
     if next_st.phase == Phase::BoardReroll {
         let prev = next_st.clone();
         next_st.step(data, Action::AcceptBoard.to_index());
-        let (r2, g2) = prev.transition_reward_gamma(data, &next_st);
+        let r2 = prev.transition_round_reward(&next_st);
         let node =
             if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states) {
                 term
@@ -933,9 +982,9 @@ fn advance_to_trick_frontier_into(
                 };
                 reserve_frontier(q, &mut bufs.frontier_nodes, root_idx, next_st)
             } else {
-                push_leaf(&mut bufs.leaf_states, next_st)
+                push_leaf(ctx, &mut bufs.leaf_states, next_st)
             };
-        (r1 + g1 * r2, g1 * g2, node)
+        (r1 + r2, node)
     } else if next_st.phase == Phase::TrickPhase {
         let q = if to_turn2 {
             &mut bufs.turn2_queue
@@ -944,11 +993,10 @@ fn advance_to_trick_frontier_into(
         };
         (
             r1,
-            g1,
             reserve_frontier(q, &mut bufs.frontier_nodes, root_idx, next_st),
         )
     } else {
-        (r1, g1, push_leaf(&mut bufs.leaf_states, next_st))
+        (r1, push_leaf(ctx, &mut bufs.leaf_states, next_st))
     }
 }
 
@@ -959,7 +1007,7 @@ fn advance_to_trick_frontier(
     ctx: RootCtx,
     root_idx: usize,
     bufs: &mut SearchTreeBufs,
-) -> (f32, f32, SearchNode) {
+) -> (f32, SearchNode) {
     advance_to_trick_frontier_into(data, parent, next_st, ctx, root_idx, false, bufs)
 }
 
@@ -1004,7 +1052,7 @@ fn resolve_trick_frontiers(
                 bufs.frontier_nodes[item.slot_id] = if ctx.charge_bust {
                     close_trick_by_end(data, &item.state, ctx, item.root_idx, false, bufs)
                 } else {
-                    push_leaf(&mut bufs.leaf_states, item.state)
+                    push_leaf(ctx, &mut bufs.leaf_states, item.state)
                 };
             }
         }
@@ -1090,7 +1138,7 @@ fn resolve_trick_frontiers(
                         .belief_trick_branches(data, act, ply_crn, RESETTING_SHOT_INNER_K);
                 let mut chance_children = Vec::with_capacity(branches.len());
                 for (prob, next_st) in branches {
-                    let (r, g) = item.state.transition_reward_gamma(data, &next_st);
+                    let r = item.state.transition_round_reward(&next_st);
                     let node = if let Some(term) =
                         terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states)
                     {
@@ -1119,7 +1167,7 @@ fn resolve_trick_frontiers(
                     } else {
                         post_cheer_node(data, next_st, ctx, item.root_idx, ply_turn2, bufs)
                     };
-                    chance_children.push((prob, r, g, node));
+                    chance_children.push((prob, r, node));
                 }
                 max_children.push(SearchNode::Chance(chance_children));
             }
@@ -1133,14 +1181,14 @@ fn resolve_trick_frontiers(
         bufs.frontier_nodes[item.slot_id] = if ctx.charge_bust {
             close_trick_by_end(data, &item.state, ctx, item.root_idx, false, bufs)
         } else {
-            push_leaf(&mut bufs.leaf_states, item.state)
+            push_leaf(ctx, &mut bufs.leaf_states, item.state)
         };
     }
 }
 
 /// Resolves queued Turn `t+1` frontiers with 1 fast trick ply terminating cleanly at leaves.
-/// Sets `charge_bust = false` so Turn `t+1` remains strictly martingale-consistent with `Leaf`
-/// nodes (fatal/non-fatal busts are still fully penalized via `q`, `p_round`, and `p_clear`).
+/// Sets `charge_bust = false` and `turns_elapsed = ctx.turns_elapsed + 1` so Turn `t+1` remains
+/// strictly martingale-consistent with `Leaf` nodes.
 fn resolve_turn2_frontiers(
     data: &GameData,
     backend: EvalBackend<'_>,
@@ -1152,6 +1200,7 @@ fn resolve_turn2_frontiers(
         return;
     }
     let turn2_ctx = RootCtx {
+        turns_elapsed: ctx.turns_elapsed + 1,
         charge_bust: false,
         crn: ctx.crn ^ 0x9e37_79b9_0000_0002,
         ..ctx
@@ -1226,7 +1275,7 @@ fn search_trick_phase(
         let branches = state.belief_trick_branches(data, act, ctx.crn, RESETTING_SHOT_ROOT_K);
         let mut children = Vec::with_capacity(branches.len());
         for (prob, next_st) in branches {
-            let (r, g) = state.transition_reward_gamma(data, &next_st);
+            let r = state.transition_round_reward(&next_st);
             let node = if let Some(term) =
                 terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states)
             {
@@ -1243,7 +1292,7 @@ fn search_trick_phase(
             } else {
                 post_cheer_node(data, next_st, ctx, root_idx, enable_turn2, &mut bufs)
             };
-            children.push((prob, r, g, node));
+            children.push((prob, r, node));
         }
         root_branches.push((act, SearchNode::Chance(children)));
     }
@@ -1293,9 +1342,9 @@ fn search_board_reroll(
         let mut fast_bufs = SearchTreeBufs::default();
         let acc_branches = state.belief_board_reroll_branches(data, accept_act, ctx.crn, 0);
         let (_, acc_st) = acc_branches.into_iter().next().expect("AcceptBoard branch");
-        let (acc_r, acc_g, acc_inner) =
+        let (acc_r, acc_inner) =
             advance_to_trick_frontier(data, state, acc_st, ctx, 0, &mut fast_bufs);
-        let acc_node = SearchNode::Chance(vec![(1.0, acc_r, acc_g, acc_inner)]);
+        let acc_node = SearchNode::Chance(vec![(1.0, acc_r, acc_inner)]);
         resolve_trick_frontiers(
             data,
             backend,
@@ -1318,22 +1367,21 @@ fn search_board_reroll(
     // Accept branch (`root_idx = 0`)
     let acc_branches = state.belief_board_reroll_branches(data, accept_act, ctx.crn, 0);
     let (_, acc_st) = acc_branches.into_iter().next().expect("AcceptBoard branch");
-    let (acc_r, acc_g, acc_inner) =
-        advance_to_trick_frontier(data, state, acc_st, ctx, 0, &mut bufs);
-    let acc_node = SearchNode::Chance(vec![(1.0, acc_r, acc_g, acc_inner)]);
+    let (acc_r, acc_inner) = advance_to_trick_frontier(data, state, acc_st, ctx, 0, &mut bufs);
+    let acc_node = SearchNode::Chance(vec![(1.0, acc_r, acc_inner)]);
 
     // Multi-reroll DP (`reroll_depth = 2`, `root_idx = 1 + r_idx`)
     let rer_branches = state.belief_board_reroll_branches(data, reroll_act, ctx.crn, 0x1111);
     let mut rer_children = Vec::with_capacity(rer_branches.len());
     for (r_idx, (prob, next_st)) in rer_branches.into_iter().enumerate() {
         let root_idx = 1 + r_idx;
-        let (r1, g1) = state.transition_reward_gamma(data, &next_st);
+        let r1 = state.transition_round_reward(&next_st);
         let mut choices = Vec::with_capacity(2);
         let acc1_br = next_st.belief_board_reroll_branches(data, accept_act, ctx.crn, 0);
         let (_, acc1_st) = acc1_br.into_iter().next().expect("AcceptBoard branch");
-        let (r_a1, g_a1, node_a1) =
+        let (r_a1, node_a1) =
             advance_to_trick_frontier(data, &next_st, acc1_st, ctx, root_idx, &mut bufs);
-        choices.push(SearchNode::Chance(vec![(1.0, r_a1, g_a1, node_a1)]));
+        choices.push(SearchNode::Chance(vec![(1.0, r_a1, node_a1)]));
 
         if next_st.phase == Phase::BoardReroll
             && (next_st.free_changes_left > 0
@@ -1343,14 +1391,14 @@ fn search_board_reroll(
                 next_st.belief_board_reroll_branches(data, reroll_act, ctx.crn, 0x2222);
             let mut rr2_children = Vec::with_capacity(rr2_branches.len());
             for (p2, rr2_st) in rr2_branches {
-                let (r2, g2, node2) =
+                let (r2, node2) =
                     advance_to_trick_frontier(data, &next_st, rr2_st, ctx, root_idx, &mut bufs);
-                rr2_children.push((p2, r2, g2, node2));
+                rr2_children.push((p2, r2, node2));
             }
             choices.push(SearchNode::Chance(rr2_children));
         }
 
-        rer_children.push((prob, r1, g1, SearchNode::Max(choices)));
+        rer_children.push((prob, r1, SearchNode::Max(choices)));
     }
     let rer_node = SearchNode::Chance(rer_children);
 
@@ -1396,8 +1444,8 @@ fn search_fam_rule_suggest(
     let acc_branches = state.belief_fam_accept_branches(data, ctx.crn, 0x3333);
     let mut acc_children = Vec::with_capacity(acc_branches.len());
     for (prob, next_st) in acc_branches {
-        let (r, g, node) = advance_to_trick_frontier(data, state, next_st, ctx, 0, &mut bufs);
-        acc_children.push((prob, r, g, node));
+        let (r, node) = advance_to_trick_frontier(data, state, next_st, ctx, 0, &mut bufs);
+        acc_children.push((prob, r, node));
     }
     let acc_node = SearchNode::Chance(acc_children);
 
@@ -1405,15 +1453,14 @@ fn search_fam_rule_suggest(
     let proposals = state.belief_fam_change_branches(data, ctx.crn, FAM_CHANGE_TOP_K);
     let mut chg_children = Vec::with_capacity(proposals.len());
     for (p_idx, (prob, pst)) in proposals.into_iter().enumerate() {
-        let (r1, g1) = state.transition_reward_gamma(data, &pst);
+        let r1 = state.transition_round_reward(&pst);
         let sub_accept = pst.belief_fam_accept_branches(data, ctx.crn, 0x3333);
         let mut sub_ch = Vec::with_capacity(sub_accept.len());
         for (p2, b_st) in sub_accept {
-            let (r2, g2, node) =
-                advance_to_trick_frontier(data, &pst, b_st, ctx, 1 + p_idx, &mut bufs);
-            sub_ch.push((p2, r2, g2, node));
+            let (r2, node) = advance_to_trick_frontier(data, &pst, b_st, ctx, 1 + p_idx, &mut bufs);
+            sub_ch.push((p2, r2, node));
         }
-        chg_children.push((prob, r1, g1, SearchNode::Chance(sub_ch)));
+        chg_children.push((prob, r1, SearchNode::Chance(sub_ch)));
     }
     let chg_node = SearchNode::Chance(chg_children);
 
@@ -1583,7 +1630,7 @@ fn search_discard_excess(
                     next_st.step(data, d_act);
                 }
             }
-            let (r1, g1) = state.transition_reward_gamma(data, &next_st);
+            let r1 = state.transition_round_reward(&next_st);
 
             let inner = if let Some(term) =
                 terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states)
@@ -1593,9 +1640,9 @@ fn search_discard_excess(
                 let fa_br = next_st.belief_fam_accept_branches(data, ctx.crn, 0x4444);
                 let mut ch = Vec::with_capacity(fa_br.len());
                 for (p2, b_st) in fa_br {
-                    let (r2, g2, node) =
+                    let (r2, node) =
                         advance_to_trick_frontier(data, &next_st, b_st, ctx, m_idx, &mut bufs);
-                    ch.push((p2, r2, g2, node));
+                    ch.push((p2, r2, node));
                 }
                 SearchNode::Chance(ch)
             } else if frontier_lookahead && next_st.phase == Phase::BoardReroll {
@@ -1603,7 +1650,7 @@ fn search_discard_excess(
                 let mut ch = Vec::with_capacity(boards.len());
                 for (p2, mut b_st) in boards {
                     b_st.step(data, Action::AcceptBoard.to_index());
-                    let (r2, g2) = next_st.transition_reward_gamma(data, &b_st);
+                    let r2 = next_st.transition_round_reward(&b_st);
                     let node = if let Some(term) =
                         terminal_or_outcome_node(ctx, &b_st, &mut bufs.leaf_states)
                     {
@@ -1616,23 +1663,23 @@ fn search_discard_excess(
                             b_st,
                         )
                     } else {
-                        push_leaf(&mut bufs.leaf_states, b_st)
+                        push_leaf(ctx, &mut bufs.leaf_states, b_st)
                     };
-                    ch.push((p2, r2, g2, node));
+                    ch.push((p2, r2, node));
                 }
                 SearchNode::Chance(ch)
             } else if next_st.phase == Phase::BoardReroll {
                 let boards = next_st.deal_stratified_next_boards(data, ctx.crn, 0x4444);
                 let mut ch = Vec::with_capacity(boards.len());
                 for (p2, b_st) in boards {
-                    ch.push((p2, 0.0, 1.0, push_leaf(&mut bufs.leaf_states, b_st)));
+                    ch.push((p2, 0.0, push_leaf(ctx, &mut bufs.leaf_states, b_st)));
                 }
                 SearchNode::Chance(ch)
             } else {
-                push_leaf(&mut bufs.leaf_states, next_st)
+                push_leaf(ctx, &mut bufs.leaf_states, next_st)
             };
 
-            subset_nodes.push((root_acts, SearchNode::Chance(vec![(1.0, r1, g1, inner)])));
+            subset_nodes.push((root_acts, SearchNode::Chance(vec![(1.0, r1, inner)])));
         }
 
         resolve_trick_frontiers(
@@ -1678,13 +1725,13 @@ fn search_discard_excess(
         let mut next_st = state.clone();
         next_st.rng = Rng::new(ctx.crn);
         next_st.step(data, act);
-        let (r, g) = state.transition_reward_gamma(data, &next_st);
+        let r = state.transition_round_reward(&next_st);
         let node = if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut leaf_states) {
             term
         } else {
-            push_leaf(&mut leaf_states, next_st)
+            push_leaf(ctx, &mut leaf_states, next_st)
         };
-        root_branches.push((act, SearchNode::Chance(vec![(1.0, r, g, node)])));
+        root_branches.push((act, SearchNode::Chance(vec![(1.0, r, node)])));
     }
     pick_best_from_nodes(
         data,
@@ -1700,224 +1747,9 @@ fn search_discard_excess(
     )
 }
 
-/// Evaluates all valid early Win-Shop purchase subsets (`round <= 17`) via batched CRN-paired
-/// greedy `EvalBackend` rollouts through `EARLY_SHOP_TARGET_ROUND` (`R18*`), measuring true causal
-/// survival (`p_clear`), zero-bust survival (`p_round`), and discounted return (`q`).
-fn eval_early_shop_subsets_causal(
-    data: &GameData,
-    backend: EvalBackend<'_>,
-    state: &ChallengeState,
-    ctx: RootCtx,
-    valid_subsets: &[usize],
-    cache: &mut LeafCache,
-) -> Vec<(usize, TreeEval)> {
-    struct ShopSim {
-        sub_idx: usize,
-        seed_k: u64,
-        st: ChallengeState,
-        mask: [bool; NUM_ACTIONS],
-        disc_ret: f32,
-        disc_g: f32,
-        survived: bool,
-        done: bool,
-    }
-
-    #[inline]
-    fn round_crn_seed(seed_k: u64, round: usize) -> u64 {
-        seed_k ^ (round as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
-    }
-
-    let leave_act = Action::LeaveSoulShop.to_index();
-    let n_sub = valid_subsets.len();
-    let mut sims = Vec::with_capacity(n_sub * EARLY_SHOP_ROLLOUT_K);
-    for (sub_idx, &sub_mask) in valid_subsets.iter().enumerate() {
-        for k in 0..EARLY_SHOP_ROLLOUT_K {
-            let seed_k = ctx.crn
-                ^ ((k as u64)
-                    .wrapping_add(1)
-                    .wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            let mut st = state.clone();
-            st.rng = Rng::new(seed_k);
-            for slot in 0..3 {
-                if (sub_mask & (1 << slot)) != 0 {
-                    st.step(data, Action::BuySoulOffer(slot).to_index());
-                }
-            }
-            if st.phase == Phase::SoulShop {
-                st.step(data, leave_act);
-            }
-            let (r1, g1) = state.transition_reward_gamma(data, &st);
-            let cleared = matches!(st.phase, Phase::Terminal { cleared: true });
-            let failed = matches!(st.phase, Phase::Terminal { cleared: false });
-            let reached = cleared || st.round > EARLY_SHOP_TARGET_ROUND;
-            sims.push(ShopSim {
-                sub_idx,
-                seed_k,
-                st,
-                mask: [false; NUM_ACTIONS],
-                disc_ret: r1,
-                disc_g: g1,
-                survived: reached,
-                done: reached || failed,
-            });
-        }
-    }
-
-    let mut active: Vec<usize> = (0..sims.len()).filter(|&i| !sims[i].done).collect();
-    let mut obs_buf = Vec::new();
-    let mut mask_buf = Vec::new();
-    let mut lp_buf = Vec::new();
-    let mut choice_ticks = 0usize;
-
-    while !active.is_empty() && choice_ticks < EARLY_SHOP_MAX_CHOICE_STEPS {
-        // Fast-forward forced 1-action steps before batched actor eval.
-        let mut need_nn = Vec::with_capacity(active.len());
-        for &si in &active {
-            let sim = &mut sims[si];
-            loop {
-                sim.st.legal_action_mask(data, &mut sim.mask);
-                let mut legal_cnt = 0usize;
-                let mut single_act = 0usize;
-                for (a, &ok) in sim.mask.iter().enumerate() {
-                    if ok {
-                        single_act = a;
-                        legal_cnt += 1;
-                        if legal_cnt > 1 {
-                            break;
-                        }
-                    }
-                }
-                if legal_cnt > 1 {
-                    need_nn.push(si);
-                    break;
-                }
-                let res = sim.st.step(data, single_act);
-                if res.round_advanced && !res.done {
-                    // Resync CRN RNG at every round boundary so differing turn-1 draw counts
-                    // never decorrelate downstream rounds across competing purchase subsets.
-                    sim.st.rng = Rng::new(round_crn_seed(sim.seed_k, sim.st.round));
-                }
-                sim.disc_ret += sim.disc_g * res.reward;
-                sim.disc_g *= if res.done {
-                    0.0
-                } else if res.round_cleared {
-                    GAMMA_ROUND
-                } else {
-                    GAMMA_INTRA
-                };
-                if res.cleared || sim.st.round > EARLY_SHOP_TARGET_ROUND {
-                    sim.survived = true;
-                    sim.done = true;
-                    break;
-                }
-                if res.done {
-                    sim.done = true;
-                    break;
-                }
-            }
-        }
-
-        if need_nn.is_empty() {
-            break;
-        }
-        let n = need_nn.len();
-        obs_buf.resize(n * OBS_DIM, 0.0);
-        mask_buf.resize(n * NUM_ACTIONS, false);
-        lp_buf.resize(n * NUM_ACTIONS, 0.0);
-        for (row, &si) in need_nn.iter().enumerate() {
-            sims[si]
-                .st
-                .write_obs(data, &mut obs_buf[row * OBS_DIM..(row + 1) * OBS_DIM]);
-            mask_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&sims[si].mask);
-        }
-        backend.infer_batch_actor_seq(&obs_buf, &mask_buf, n, &mut lp_buf);
-
-        let mut next_active = Vec::with_capacity(n);
-        for (row, &si) in need_nn.iter().enumerate() {
-            let sim = &mut sims[si];
-            let act = select_greedy_action(
-                &lp_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS],
-                &sim.mask,
-            );
-            let res = sim.st.step(data, act);
-            if res.round_advanced && !res.done {
-                sim.st.rng = Rng::new(round_crn_seed(sim.seed_k, sim.st.round));
-            }
-            sim.disc_ret += sim.disc_g * res.reward;
-            sim.disc_g *= if res.done {
-                0.0
-            } else if res.round_cleared {
-                GAMMA_ROUND
-            } else {
-                GAMMA_INTRA
-            };
-            if res.cleared || sim.st.round > EARLY_SHOP_TARGET_ROUND {
-                sim.survived = true;
-                sim.done = true;
-            } else if res.done {
-                sim.done = true;
-            } else {
-                next_active.push(si);
-            }
-        }
-        active = next_active;
-        choice_ticks += 1;
-    }
-
-    // Bootstrap discounted continuation `V_run` (never observational `P_clear`) for non-terminal endpoints.
-    let mut boot_states = Vec::new();
-    let mut boot_map = vec![usize::MAX; sims.len()];
-    for (i, sim) in sims.iter().enumerate() {
-        if !sim.st.is_terminal() {
-            boot_map[i] = boot_states.len();
-            boot_states.push(sim.st.clone());
-        }
-    }
-    let boot_evals = eval_leaves_batch(data, backend, &boot_states, cache);
-
-    let mut sum_surv = vec![0.0f32; n_sub];
-    let mut sum_clean = vec![0.0f32; n_sub];
-    let mut sum_q = vec![0.0f32; n_sub];
-    let root_busts = state.total_busts;
-    for (i, sim) in sims.iter().enumerate() {
-        let s = sim.sub_idx;
-        let surv = if sim.survived { 1.0f32 } else { 0.0f32 };
-        let clean = if sim.survived && sim.st.total_busts == root_busts {
-            1.0f32
-        } else {
-            0.0f32
-        };
-        let end_v = if boot_map[i] != usize::MAX {
-            boot_evals.vals[boot_map[i]]
-        } else {
-            0.0
-        };
-        sum_surv[s] += surv;
-        sum_clean[s] += clean;
-        sum_q[s] += sim.disc_ret + sim.disc_g * end_v;
-    }
-
-    let inv_k = 1.0f32 / (EARLY_SHOP_ROLLOUT_K as f32);
-    valid_subsets
-        .iter()
-        .enumerate()
-        .map(|(s, &sub_mask)| {
-            (
-                sub_mask,
-                TreeEval {
-                    bust: 0.0,
-                    p_round: sum_clean[s] * inv_k,
-                    p_clear: sum_surv[s] * inv_k,
-                    q: sum_q[s] * inv_k,
-                },
-            )
-        })
-        .collect()
-}
-
 /// Enumerates all affordable `SoulShop` purchase subset bitmasks `0..8` respecting
 /// `shop_searches_left` and current `coins`.
-pub(crate) fn valid_shop_subsets(data: &GameData, state: &ChallengeState) -> Vec<usize> {
+fn valid_shop_subsets(data: &GameData, state: &ChallengeState) -> Vec<usize> {
     let max_buys = state.shop_searches_left.max(0) as usize;
     let mut valid_subsets = Vec::with_capacity(8);
     for sub_mask in 0..8usize {
@@ -1943,23 +1775,9 @@ pub(crate) fn valid_shop_subsets(data: &GameData, state: &ChallengeState) -> Vec
     valid_subsets
 }
 
-/// Returns `true` when the current `SoulShop` contains at least one affordable permanent
-/// non-Common (`Unique`/`Special`) offer. Under `GAMMA_INTRA = 0.994` (~3-round Critic horizon),
-/// permanent upgrades accruing over 20-80 rounds cannot be scored by a 1-round Critic leaf and
-/// are instead supervised by the full-horizon R99 counterfactual shop oracle in `distill.rs`.
-#[inline]
-pub(crate) fn shop_has_affordable_unique(data: &GameData, state: &ChallengeState) -> bool {
-    if state.shop_searches_left <= 0 {
-        return false;
-    }
-    state.shop_offers.iter().any(|opt| {
-        opt.is_some_and(|s_idx| {
-            let soul = &data.souls[s_idx];
-            soul.category != SoulCategory::Common && soul.required_coin <= state.coins
-        })
-    })
-}
-
+/// Uniform SoulShop search across all rounds `1..=99` and all offer categories: enumerates all
+/// valid purchase subsets (`<= 8`), evaluates post-shop states via the full-horizon Outer/Inner
+/// Critic (`v_rounds`, `v_round`, `p_clear`, `p_nd`), and assigns Pareto-undominated action credit.
 fn search_soul_shop(
     data: &GameData,
     backend: EvalBackend<'_>,
@@ -1977,73 +1795,39 @@ fn search_soul_shop(
         return (act, one_hot_action(act));
     }
 
-    // For mid/late Win-Shop (`round > 17`) with any affordable permanent Unique offer, do NOT let
-    // the ~3-round myopic Critic veto permanent R81-R99 upgrades; follow the counterfactual-trained
-    // policy prior directly (1-round Common-only shops and Lose-Shop stay exact under the Critic).
-    if !state.shop_is_lose
-        && state.round > EARLY_SHOP_CAUSAL_MAX_ROUND
-        && shop_has_affordable_unique(data, state)
-    {
-        let act = select_greedy_action(lp, root_mask);
-        let mut pi = [0.0f32; NUM_ACTIONS];
-        let mut sum = 0.0f32;
-        for (a, &ok) in root_mask.iter().enumerate() {
-            if ok {
-                let p = lp[a].exp();
-                pi[a] = p;
-                sum += p;
+    let mut leaf_states = Vec::with_capacity(32);
+    let mut subset_nodes: Vec<(usize, SearchNode)> = Vec::with_capacity(valid_subsets.len());
+    for &sub_mask in &valid_subsets {
+        let mut next_st = state.clone();
+        next_st.rng = Rng::new(ctx.crn);
+        for slot in 0..3 {
+            if (sub_mask & (1 << slot)) != 0 {
+                next_st.step(data, Action::BuySoulOffer(slot).to_index());
             }
         }
-        if sum > 0.0 && sum.is_finite() {
-            for p in &mut pi {
-                *p /= sum;
+        if next_st.phase == Phase::SoulShop {
+            next_st.step(data, leave_act);
+        }
+        let r1 = state.transition_round_reward(&next_st);
+        let inner = if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut leaf_states) {
+            term
+        } else if next_st.phase == Phase::BoardReroll {
+            let boards = next_st.deal_stratified_next_boards(data, ctx.crn, 0x5555);
+            let mut ch = Vec::with_capacity(boards.len());
+            for (p2, b_st) in boards {
+                ch.push((p2, 0.0, push_leaf(ctx, &mut leaf_states, b_st)));
             }
+            SearchNode::Chance(ch)
         } else {
-            pi = one_hot_action(act);
-        }
-        return (act, pi);
+            push_leaf(ctx, &mut leaf_states, next_st)
+        };
+        subset_nodes.push((sub_mask, SearchNode::Chance(vec![(1.0, r1, inner)])));
     }
-
-    let subset_evals: Vec<(usize, TreeEval)> = if !state.shop_is_lose
-        && state.round <= EARLY_SHOP_CAUSAL_MAX_ROUND
-    {
-        eval_early_shop_subsets_causal(data, backend, state, ctx, &valid_subsets, cache)
-    } else {
-        let mut leaf_states = Vec::with_capacity(32);
-        let mut subset_nodes: Vec<(usize, SearchNode)> = Vec::with_capacity(valid_subsets.len());
-        for &sub_mask in &valid_subsets {
-            let mut next_st = state.clone();
-            next_st.rng = Rng::new(ctx.crn);
-            for slot in 0..3 {
-                if (sub_mask & (1 << slot)) != 0 {
-                    next_st.step(data, Action::BuySoulOffer(slot).to_index());
-                }
-            }
-            if next_st.phase == Phase::SoulShop {
-                next_st.step(data, leave_act);
-            }
-            let (r1, g1) = state.transition_reward_gamma(data, &next_st);
-            let inner =
-                if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut leaf_states) {
-                    term
-                } else if next_st.phase == Phase::BoardReroll {
-                    let boards = next_st.deal_stratified_next_boards(data, ctx.crn, 0x5555);
-                    let mut ch = Vec::with_capacity(boards.len());
-                    for (p2, b_st) in boards {
-                        ch.push((p2, 0.0, 1.0, push_leaf(&mut leaf_states, b_st)));
-                    }
-                    SearchNode::Chance(ch)
-                } else {
-                    push_leaf(&mut leaf_states, next_st)
-                };
-            subset_nodes.push((sub_mask, SearchNode::Chance(vec![(1.0, r1, g1, inner)])));
-        }
-        let leaves = eval_leaves_batch(data, backend, &leaf_states, cache);
-        subset_nodes
-            .into_iter()
-            .map(|(sub_mask, node)| (sub_mask, eval_tree(&node, &leaves, &[], ctx.w_bust)))
-            .collect()
-    };
+    let leaves = eval_leaves_batch(data, backend, &leaf_states, cache);
+    let subset_evals: Vec<(usize, TreeEval)> = subset_nodes
+        .into_iter()
+        .map(|(sub_mask, node)| (sub_mask, eval_tree(&node, &leaves, &[], ctx.w_bust)))
+        .collect();
 
     let best_for_action = assign_undominated_shop_credits(&subset_evals, ctx.w_bust);
 
@@ -2217,40 +2001,46 @@ fn eval_tree(
         SearchNode::Terminal(ev) => *ev,
         SearchNode::BustLeaf(idx, bust_flag) => TreeEval {
             bust: *bust_flag,
-            p_round: 0.0,
+            v_round: 0.0,
+            v_rounds: leaves.v_rounds[*idx],
             p_clear: leaves.p_clear[*idx],
-            q: leaves.vals[*idx],
+            p_nd: 0.0,
         },
-        SearchNode::RoundWinLeaf(idx) => TreeEval {
+        SearchNode::RoundWinLeaf(idx, turn_disc) => TreeEval {
             bust: 0.0,
-            p_round: 1.0,
+            v_round: *turn_disc,
+            v_rounds: leaves.v_rounds[*idx],
             p_clear: leaves.p_clear[*idx],
-            q: leaves.vals[*idx],
+            p_nd: leaves.p_nd[*idx],
         },
-        SearchNode::Leaf(idx) => TreeEval {
+        SearchNode::Leaf(idx, turn_disc) => TreeEval {
             bust: 0.0,
-            p_round: leaves.p_round[*idx],
+            v_round: *turn_disc * leaves.v_round[*idx],
+            v_rounds: leaves.v_rounds[*idx],
             p_clear: leaves.p_clear[*idx],
-            q: leaves.vals[*idx],
+            p_nd: leaves.p_nd[*idx],
         },
         SearchNode::Frontier(idx) => eval_tree(&frontiers[*idx], leaves, frontiers, w_bust),
         SearchNode::Chance(children) => {
             let mut sum_bust = 0.0f32;
-            let mut sum_pr = 0.0f32;
+            let mut sum_vrnd = 0.0f32;
+            let mut sum_vrds = 0.0f32;
             let mut sum_pc = 0.0f32;
-            let mut sum_q = 0.0f32;
-            for (w, edge_r, edge_g, child) in children {
+            let mut sum_pnd = 0.0f32;
+            for (w, edge_r, child) in children {
                 let cev = eval_tree(child, leaves, frontiers, w_bust);
                 sum_bust += w * cev.bust;
-                sum_pr += w * cev.p_round;
+                sum_vrnd += w * cev.v_round;
+                sum_vrds += w * (edge_r + cev.v_rounds);
                 sum_pc += w * cev.p_clear;
-                sum_q += w * (edge_r + edge_g * cev.q);
+                sum_pnd += w * cev.p_nd;
             }
             TreeEval {
                 bust: sum_bust,
-                p_round: sum_pr,
+                v_round: sum_vrnd,
+                v_rounds: sum_vrds,
                 p_clear: sum_pc,
-                q: sum_q,
+                p_nd: sum_pnd,
             }
         }
         SearchNode::Max(children) => {
@@ -2298,16 +2088,18 @@ fn eval_leaves_batch(
 ) -> LeafEvals {
     if leaves.is_empty() {
         return LeafEvals {
-            vals: Vec::new(),
-            p_round: Vec::new(),
+            v_rounds: Vec::new(),
+            v_round: Vec::new(),
             p_clear: Vec::new(),
+            p_nd: Vec::new(),
         };
     }
     let n = leaves.len();
     cache.total += n;
-    let mut vals = vec![0.0f32; n];
-    let mut p_round = vec![0.0f32; n];
+    let mut v_rounds = vec![0.0f32; n];
+    let mut v_round = vec![0.0f32; n];
     let mut p_clear = vec![0.0f32; n];
+    let mut p_nd = vec![0.0f32; n];
 
     let mut obs_one = [0.0f32; OBS_DIM];
     cache.miss_obs.clear();
@@ -2320,9 +2112,10 @@ fn eval_leaves_batch(
         st.write_obs(data, &mut obs_one);
         let key = obs_hash128(&obs_one);
         if let Some(&cached) = cache.map.get(&key) {
-            vals[i] = cached[0];
-            p_round[i] = cached[1];
+            v_rounds[i] = cached[0];
+            v_round[i] = cached[1];
             p_clear[i] = cached[2];
+            p_nd[i] = cached[3];
             cache.hits += 1;
         } else if let Some(&slot) = cache.miss_map.get(&key) {
             cache.leaf_miss_slot[i] = slot;
@@ -2341,34 +2134,44 @@ fn eval_leaves_batch(
         cache.mv.resize(n_miss, 0.0);
         cache.mr.resize(n_miss, 0.0);
         cache.mc.resize(n_miss, 0.0);
+        cache.mnd.resize(n_miss, 0.0);
         backend.infer_batch_critic_seq(
             &cache.miss_obs,
             n_miss,
             &mut cache.mv,
             &mut cache.mr,
             &mut cache.mc,
+            &mut cache.mnd,
         );
         for (i, &slot) in cache.leaf_miss_slot.iter().enumerate() {
             if slot != usize::MAX {
-                vals[i] = cache.mv[slot];
-                p_round[i] = cache.mr[slot];
+                v_rounds[i] = cache.mv[slot];
+                v_round[i] = cache.mr[slot];
                 p_clear[i] = cache.mc[slot];
+                p_nd[i] = cache.mnd[slot];
             }
         }
         if cache.map.len() + n_miss > LEAF_CACHE_CAP {
             cache.map.clear();
         }
         for (slot, &key) in cache.miss_keys.iter().enumerate() {
-            cache
-                .map
-                .insert(key, [cache.mv[slot], cache.mr[slot], cache.mc[slot]]);
+            cache.map.insert(
+                key,
+                [
+                    cache.mv[slot],
+                    cache.mr[slot],
+                    cache.mc[slot],
+                    cache.mnd[slot],
+                ],
+            );
         }
     }
 
     LeafEvals {
-        vals,
-        p_round,
+        v_rounds,
+        v_round,
         p_clear,
+        p_nd,
     }
 }
 
@@ -2406,9 +2209,10 @@ mod tests {
 
         let same_eval = TreeEval {
             bust: 0.0,
-            p_round: 0.90,
+            v_round: 0.90,
+            v_rounds: 60.0,
             p_clear: 0.85,
-            q: 42.0,
+            p_nd: 0.50,
         };
         let scored = [(2, same_eval), (6, same_eval), (9, same_eval)];
         let (act, pi) = build_search_policy(&st, &mask, &root_lp, &scored, W_BUST_NONFATAL);
@@ -2422,9 +2226,7 @@ mod tests {
 
     #[test]
     fn non_fatal_bust_uses_bust_leaf_value_and_kl_policy_improvement() {
-        use pukey_sim::state::{
-            FAM_DOUBLE, GAMMA_INTRA, HandBuf, HandCard, TRICK_BELL_OF_CONFUSION,
-        };
+        use pukey_sim::state::{FAM_DOUBLE, HandBuf, HandCard, TRICK_BELL_OF_CONFUSION};
 
         let data = GameData::load_default().unwrap();
         let mut st = ChallengeState::new(&data, 200);
@@ -2446,26 +2248,27 @@ mod tests {
         assert_eq!(retry_st.total_busts, 1);
         assert!(!retry_st.is_terminal());
 
-        let (r, g) = st.transition_reward_gamma(&data, &retry_st);
-        assert!((r - (-4.0)).abs() < 1e-6);
-        assert!((g - GAMMA_INTRA).abs() < 1e-6);
+        let r = st.transition_round_reward(&retry_st);
+        assert!(r.abs() < 1e-6);
 
         let ctx = RootCtx::from_state(&st);
         let mut leaf_states = Vec::new();
         let node = terminal_or_outcome_node(ctx, &retry_st, &mut leaf_states)
             .expect("expected BustLeaf on continuing retry");
         assert_eq!(leaf_states.len(), 1);
-        let chance = SearchNode::Chance(vec![(1.0, r, g, node)]);
+        let chance = SearchNode::Chance(vec![(1.0, r, node)]);
         let leaves = LeafEvals {
-            vals: vec![18.0],
-            p_round: vec![0.75],
+            v_rounds: vec![52.0],
+            v_round: vec![0.75],
             p_clear: vec![0.65],
+            p_nd: vec![0.40],
         };
         let ev = eval_tree(&chance, &leaves, &[], ctx.w_bust);
         assert!((ev.bust - 1.0).abs() < 1e-6);
-        assert_eq!(ev.p_round, 0.0);
+        assert_eq!(ev.v_round, 0.0);
+        assert_eq!(ev.p_nd, 0.0);
         assert!((ev.p_clear - 0.65).abs() < 1e-6);
-        assert!((ev.q - (r + GAMMA_INTRA * 18.0)).abs() < 1e-4);
+        assert!((ev.v_rounds - 52.0).abs() < 1e-4);
 
         // build_search_policy overrides a 99.99% wrong prior on fatal bust avoidance (`lp == 0`),
         // while resisting small critic noise that falls within KL regularization.
@@ -2486,15 +2289,17 @@ mod tests {
         root_lp[5] = 0.0001f32.ln();
         let ev_noisy_end = TreeEval {
             bust: 0.0,
-            p_round: 0.80,
+            v_round: 0.80,
+            v_rounds: 50.0,
             p_clear: 0.80,
-            q: 20.0,
+            p_nd: 0.45,
         };
         let ev_noisy_bell = TreeEval {
             bust: 0.0,
-            p_round: 0.82,
+            v_round: 0.82,
+            v_rounds: 50.0,
             p_clear: 0.82,
-            q: 20.0,
+            p_nd: 0.46,
         };
         let (act_noise, _) = build_search_policy(
             &st_tr,
@@ -2510,15 +2315,17 @@ mod tests {
 
         let ev_risky_end = TreeEval {
             bust: 0.25,
-            p_round: 0.60,
+            v_round: 0.60,
+            v_rounds: 35.0,
             p_clear: 0.60,
-            q: 15.0,
+            p_nd: 0.25,
         };
         let ev_safe_bell = TreeEval {
             bust: 0.0,
-            p_round: 0.85,
+            v_round: 0.85,
+            v_rounds: 55.0,
             p_clear: 0.85,
-            q: 20.0,
+            p_nd: 0.50,
         };
         let (act_safe, _) = build_search_policy(
             &st_tr,
@@ -2614,6 +2421,8 @@ mod tests {
         st_win.phase = Phase::Terminal { cleared: true };
         let ctx = RootCtx {
             round: 99,
+            root_turn: 1,
+            turns_elapsed: 0,
             busts: 1,
             is_win_shop: false,
             w_bust: W_BUST_NONFATAL,
@@ -2623,14 +2432,16 @@ mod tests {
         let mut leaf_states = Vec::new();
         let node = terminal_or_outcome_node(ctx, &st_win, &mut leaf_states).expect("terminal node");
         let empty = LeafEvals {
-            vals: Vec::new(),
-            p_round: Vec::new(),
+            v_rounds: Vec::new(),
+            v_round: Vec::new(),
             p_clear: Vec::new(),
+            p_nd: Vec::new(),
         };
         let ev = eval_tree(&node, &empty, &[], ctx.w_bust);
         assert_eq!(ev.bust, 0.0);
-        assert_eq!(ev.p_round, 1.0);
+        assert_eq!(ev.v_round, 1.0);
         assert_eq!(ev.p_clear, 1.0);
+        assert_eq!(ev.p_nd, 1.0);
     }
 
     #[test]
@@ -2821,7 +2632,7 @@ mod tests {
                 panic!("expected Frontier node");
             };
             assert!(
-                matches!(bufs_t2.frontier_nodes[slot_id], SearchNode::Leaf(_)),
+                matches!(bufs_t2.frontier_nodes[slot_id], SearchNode::Leaf(_, _)),
                 "Turn-2 overflow slot {idx} must become SearchNode::Leaf, not close_trick_by_end"
             );
             let ev = eval_tree(node, &leaves_t2, &bufs_t2.frontier_nodes, ctx_t2.w_bust);
@@ -2834,11 +2645,12 @@ mod tests {
 
     #[test]
     fn undominated_shop_credits_block_parasitic_piggybacking_and_preserve_synergy() {
-        let mk = |q: f32| TreeEval {
+        let mk = |vr: f32| TreeEval {
             bust: 0.0,
-            p_round: 0.0,
+            v_round: 0.0,
+            v_rounds: vr,
             p_clear: 0.0,
-            q,
+            p_nd: 0.0,
         };
         let wb = W_BUST_NONFATAL;
 
@@ -2857,10 +2669,10 @@ mod tests {
             ],
             wb,
         );
-        assert!((c1[0].unwrap().q - 3.0).abs() < 1e-6);
-        assert!((c1[1].unwrap().q - (-0.2)).abs() < 1e-6);
-        assert!((c1[2].unwrap().q - (-0.2)).abs() < 1e-6);
-        assert!((c1[3].unwrap().q - 0.0).abs() < 1e-6);
+        assert!((c1[0].unwrap().v_rounds - 3.0).abs() < 1e-6);
+        assert!((c1[1].unwrap().v_rounds - (-0.2)).abs() < 1e-6);
+        assert!((c1[2].unwrap().v_rounds - (-0.2)).abs() < 1e-6);
+        assert!((c1[3].unwrap().v_rounds - 0.0).abs() < 1e-6);
 
         // Case 2: Both slots 0 and 1 are genuinely good ({0,1} = +5.0), slot 2 is trash (-0.2).
         let c2 = assign_undominated_shop_credits(
@@ -2876,9 +2688,9 @@ mod tests {
             ],
             wb,
         );
-        assert!((c2[0].unwrap().q - 5.0).abs() < 1e-6);
-        assert!((c2[1].unwrap().q - 5.0).abs() < 1e-6);
-        assert!((c2[2].unwrap().q - (-0.2)).abs() < 1e-6);
+        assert!((c2[0].unwrap().v_rounds - 5.0).abs() < 1e-6);
+        assert!((c2[1].unwrap().v_rounds - 5.0).abs() < 1e-6);
+        assert!((c2[2].unwrap().v_rounds - (-0.2)).abs() < 1e-6);
 
         // Case 3: Pure synergy ({0}=-0.1, {1}=-0.1, {0,1}=+4.0 > all proper subsets).
         let c3 = assign_undominated_shop_credits(
@@ -2890,7 +2702,7 @@ mod tests {
             ],
             wb,
         );
-        assert!((c3[0].unwrap().q - 4.0).abs() < 1e-6);
-        assert!((c3[1].unwrap().q - 4.0).abs() < 1e-6);
+        assert!((c3[0].unwrap().v_rounds - 4.0).abs() < 1e-6);
+        assert!((c3[1].unwrap().v_rounds - 4.0).abs() < 1e-6);
     }
 }

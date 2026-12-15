@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use tch::{Device, Kind, Tensor};
 
 #[cfg(has_cuda_kernels)]
-const MAX_KERNEL_BATCH: usize = 4_000_000;
+const MAX_KERNEL_BATCH: usize = 1_000_000;
 
 #[cfg(has_cuda_kernels)]
 #[inline]
@@ -1298,7 +1298,8 @@ pub fn fused_actor_heads_lsm(
     }
 }
 
-/// Fused HL-Gauss value expectation + dual-horizon survival sigmoids -> `out_crit [B, 3]`.
+/// Fused HL-Gauss expected remaining rounds + 3 survival sigmoids -> `out_crit [B, 4]`
+/// (`[v_rounds, v_round, p_clear, p_nd]`).
 pub fn fused_critic_pack(
     v_logits: &Tensor,
     bin_centers: &Tensor,
@@ -1318,8 +1319,8 @@ pub fn fused_critic_pack(
             ffi::pukey_cuda_critic_pack(
                 cuda_f32_ptr(v_logits, b * 65, dev_idx),
                 cuda_f32_ptr(bin_centers, 65, dev_idx),
-                cuda_f32_ptr(surv_logits, b * 2, dev_idx),
-                cuda_f32_mut_ptr(out_crit, b * 3, dev_idx),
+                cuda_f32_ptr(surv_logits, b * 3, dev_idx),
+                cuda_f32_mut_ptr(out_crit, b * 4, dev_idx),
                 bi,
                 di,
             )

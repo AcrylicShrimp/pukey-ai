@@ -1,6 +1,6 @@
 use anyhow::Result;
 use pukey_cuda::{AutocastBf16Guard, CudaEvent, CudaGraph, CudaStream, GraphPool};
-use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, Rng};
+use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA, Rng};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -11,14 +11,15 @@ use crate::cpu_infer::CpuNet;
 use crate::eval::{
     EvalSummary, eval_greedy_policy, eval_greedy_policy_gpu, is_better_eval, write_metrics_json,
 };
-use crate::gpu_eval::{CaptureMode, EvalBackend, FULL_OUT_STRIDE, GpuEvalServer, MAX_GPU_BATCH};
+use crate::gpu_eval::{
+    CRITIC_OUT_STRIDE, CaptureMode, EvalBackend, FULL_OUT_STRIDE, GpuEvalServer, MAX_GPU_BATCH,
+};
 use crate::model::{NUM_VALUE_BINS, PolicyValueNet, hl_gauss_targets, make_value_bin_edges};
 use crate::optim::FlatAdamW;
 
 const TARGET_KL: f64 = 0.02;
 const CRISIS_POOL_CAP: usize = 256;
 const CRISIS_TTL_UPDATES: usize = 20;
-const CRISIS_MIN_ROUND: usize = 1;
 const CRISIS_MIN_POOL: usize = 16;
 const CRISIS_REPLAY_FRAC: f32 = 0.25;
 const PREFIX_REPLAY_FRAC: f32 = 0.30;
@@ -31,11 +32,15 @@ const MIN_PHASE_NORM_SAMPLES: usize = 32;
 const MC_SAMPLE_STRIDE: usize = 16;
 const ROUND_HEAD_STRIDE1_STEPS: usize = 16;
 const ROUND_TAIL_STRIDE: usize = 4;
-/// Weight on the undiscounted `P_clear` GAE advantage (`gamma = 1.0`) combined with discounted
-/// `V_run` GAE (`GAMMA_INTRA = 0.994`), giving the PPO actor full 99-round survival foresight
-/// (preventing myopic early `+5` drink unlocks) while keeping combat speed pressure intact.
-const CLEAR_ADV_COEF: f32 = 0.5;
-const CLEAR_ADV_STD_FLOOR: f64 = 0.01;
+/// Unified Inner + Outer advantage blend weights applied uniformly across all 6 phases:
+/// - `v_rounds` (`1.0`, undiscounted `gamma = 1.0`): expected remaining rounds cleared (`0..=99`)
+/// - `v_round` (`INNER_ADV_COEF = 0.35`, resets at round boundary): low-variance 1-round combat & speed
+/// - `p_clear` (`CLEAR_ADV_COEF = 0.50`, `gamma = 1.0`): R99 clear survival pressure
+/// - `p_nd` (`ND_ADV_COEF = 0.25`, `gamma = 1.0`, resets on bust): non-saturated 99-round margin
+const INNER_ADV_COEF: f32 = 0.35;
+const CLEAR_ADV_COEF: f32 = 0.50;
+const ND_ADV_COEF: f32 = 0.25;
+const SURV_ADV_STD_FLOOR: f64 = 0.01;
 
 pub struct TrainConfig {
     pub total_steps: usize,
@@ -43,8 +48,6 @@ pub struct TrainConfig {
     pub rollout_steps: usize,
     pub device: Device,
     pub lr: f64,
-    pub gamma_intra: f32,
-    pub gamma_round: f32,
     pub gae_lambda: f32,
     pub epochs: usize,
     pub minibatch_size: usize,
@@ -73,8 +76,12 @@ struct RolloutEnv {
     is_fresh_ep: bool,
     prefix_target_round: Option<usize>,
     ep_mc_obs: Vec<f32>,
+    ep_mc_rc: Vec<u8>,
+    ep_mc_busts: Vec<u16>,
+    ep_mc_round: Vec<u8>,
     ep_mc_step: usize,
     ep_rnd_obs: Vec<f32>,
+    ep_rnd_turns: Vec<u16>,
     ep_rnd_step: usize,
 }
 
@@ -89,8 +96,12 @@ impl RolloutEnv {
             is_fresh_ep: true,
             prefix_target_round: None,
             ep_mc_obs: Vec::new(),
+            ep_mc_rc: Vec::new(),
+            ep_mc_busts: Vec::new(),
+            ep_mc_round: Vec::new(),
             ep_mc_step: 0,
             ep_rnd_obs: Vec::new(),
+            ep_rnd_turns: Vec::new(),
             ep_rnd_step: 0,
         }
     }
@@ -104,8 +115,12 @@ impl RolloutEnv {
         cliff_target: Option<usize>,
     ) {
         self.ep_mc_obs.clear();
+        self.ep_mc_rc.clear();
+        self.ep_mc_busts.clear();
+        self.ep_mc_round.clear();
         self.ep_mc_step = 0;
         self.ep_rnd_obs.clear();
+        self.ep_rnd_turns.clear();
         self.ep_rnd_step = 0;
         *next_seed = next_seed.wrapping_add(1);
         let seed = *next_seed;
@@ -142,24 +157,34 @@ struct RolloutWorker {
     step_mask: Vec<bool>,
     step_lp: Vec<f32>,
     step_val: Vec<f32>,
+    step_pr: Vec<f32>,
     step_pc: Vec<f32>,
-    pr_dummy: Vec<f32>,
+    step_pnd: Vec<f32>,
     last_vals: Vec<f32>,
+    last_prs: Vec<f32>,
     last_pcs: Vec<f32>,
+    last_pnds: Vec<f32>,
     rew: Vec<f32>,
     val: Vec<f32>,
+    pr: Vec<f32>,
     pc: Vec<f32>,
+    pnd: Vec<f32>,
     done: Vec<bool>,
     cleared: Vec<bool>,
+    busted: Vec<bool>,
+    turn_adv: Vec<bool>,
     trunc: Vec<bool>,
     trunc_next_val: Vec<f32>,
+    trunc_next_pr: Vec<f32>,
     trunc_next_pc: Vec<f32>,
+    trunc_next_pnd: Vec<f32>,
     round_cleared: Vec<bool>,
     trunc_envs: Vec<usize>,
     trunc_obs: Vec<f32>,
     trunc_vals: Vec<f32>,
     trunc_pr: Vec<f32>,
     trunc_pc: Vec<f32>,
+    trunc_pnd: Vec<f32>,
 }
 
 impl RolloutWorker {
@@ -189,33 +214,51 @@ impl RolloutWorker {
             step_mask: vec![false; k * NUM_ACTIONS],
             step_lp: vec![0.0; k * NUM_ACTIONS],
             step_val: vec![0.0; k],
+            step_pr: vec![0.0; k],
             step_pc: vec![0.0; k],
-            pr_dummy: vec![0.0; k],
+            step_pnd: vec![0.0; k],
             last_vals: vec![0.0; k],
+            last_prs: vec![0.0; k],
             last_pcs: vec![0.0; k],
+            last_pnds: vec![0.0; k],
             rew: vec![0.0; slots],
             val: vec![0.0; slots],
+            pr: vec![0.0; slots],
             pc: vec![0.0; slots],
+            pnd: vec![0.0; slots],
             done: vec![false; slots],
             cleared: vec![false; slots],
+            busted: vec![false; slots],
+            turn_adv: vec![false; slots],
             trunc: vec![false; slots],
             trunc_next_val: vec![0.0; slots],
+            trunc_next_pr: vec![0.0; slots],
             trunc_next_pc: vec![0.0; slots],
+            trunc_next_pnd: vec![0.0; slots],
             round_cleared: vec![false; slots],
             trunc_envs: Vec::with_capacity(k),
             trunc_obs: Vec::new(),
             trunc_vals: Vec::new(),
             trunc_pr: Vec::new(),
             trunc_pc: Vec::new(),
+            trunc_pnd: Vec::new(),
         }
     }
 }
 
+struct EpMcSegment {
+    obs: Vec<f32>,
+    vr: Vec<f32>,
+    clr: f32,
+    nd: Vec<f32>,
+    round: Vec<u8>,
+}
+
 #[derive(Default)]
 struct WorkerEvents {
-    rnd_segs: Vec<(Vec<f32>, f32)>,
-    clr_segs: Vec<(Vec<f32>, f32)>,
-    completed_fresh: usize,
+    rnd_segs: Vec<(Vec<f32>, Vec<f32>)>,
+    ep_segs: Vec<EpMcSegment>,
+    completed_mc_eps: usize,
     bust_rounds: Vec<usize>,
     new_crisis: Vec<CrisisEntry>,
     recent_rounds: Vec<f64>,
@@ -245,16 +288,16 @@ fn mean_std_from_moments(sum: f64, sum2: f64, cnt: usize) -> (f64, f64) {
     (mean, std)
 }
 
-fn push_mc_segment(
+fn push_rnd_segment(
     mc_obs_ring: &mut Vec<f32>,
     mc_y_ring: &mut Vec<f32>,
     mc_cursor: &mut usize,
     mc_cap: usize,
     seg_obs: &[f32],
-    y: f32,
+    ys: &[f32],
 ) {
-    let steps = seg_obs.len() / OBS_DIM;
-    for k in 0..steps {
+    debug_assert_eq!(seg_obs.len(), ys.len() * OBS_DIM);
+    for (k, &y) in ys.iter().enumerate() {
         let src = &seg_obs[k * OBS_DIM..(k + 1) * OBS_DIM];
         if mc_y_ring.len() < mc_cap {
             mc_obs_ring.extend_from_slice(src);
@@ -264,6 +307,41 @@ fn push_mc_segment(
             mc_obs_ring[idx * OBS_DIM..(idx + 1) * OBS_DIM].copy_from_slice(src);
             mc_y_ring[idx] = y;
             *mc_cursor = (idx + 1) % mc_cap;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_ep_segment(
+    obs_ring: &mut Vec<f32>,
+    vr_ring: &mut Vec<f32>,
+    clr_ring: &mut Vec<f32>,
+    nd_ring: &mut Vec<f32>,
+    round_ring: &mut Vec<u8>,
+    cursor: &mut usize,
+    cap: usize,
+    seg: &EpMcSegment,
+) {
+    let steps = seg.vr.len();
+    debug_assert_eq!(seg.obs.len(), steps * OBS_DIM);
+    debug_assert_eq!(seg.nd.len(), steps);
+    debug_assert_eq!(seg.round.len(), steps);
+    for k in 0..steps {
+        let src = &seg.obs[k * OBS_DIM..(k + 1) * OBS_DIM];
+        if clr_ring.len() < cap {
+            obs_ring.extend_from_slice(src);
+            vr_ring.push(seg.vr[k]);
+            clr_ring.push(seg.clr);
+            nd_ring.push(seg.nd[k]);
+            round_ring.push(seg.round[k]);
+        } else {
+            let idx = *cursor;
+            obs_ring[idx * OBS_DIM..(idx + 1) * OBS_DIM].copy_from_slice(src);
+            vr_ring[idx] = seg.vr[k];
+            clr_ring[idx] = seg.clr;
+            nd_ring[idx] = seg.nd[k];
+            round_ring[idx] = seg.round[k];
+            *cursor = (idx + 1) % cap;
         }
     }
 }
@@ -285,12 +363,15 @@ struct PpoCudaGraphs {
     actor_graph: CudaGraph,
     c_cat_obs: Tensor,
     c_target_probs: Tensor,
+    c_mc_vr_target_probs: Tensor,
     c_rnd_y: Tensor,
     c_clr_y: Tensor,
+    c_nd_y: Tensor,
     c_weights_gpu: Tensor,
     c_vf_acc: Tensor,
     c_rnd_acc: Tensor,
     c_clr_acc: Tensor,
+    c_nd_acc: Tensor,
     critic_graph: CudaGraph,
     critic_stream: CudaStream,
     fork_ev: CudaEvent,
@@ -367,22 +448,35 @@ impl PpoCudaGraphs {
             1.0 / (NUM_VALUE_BINS as f64),
             (Kind::Float, dev),
         );
+        let c_mc_vr_target_probs = Tensor::full(
+            [mc_mb, NUM_VALUE_BINS],
+            1.0 / (NUM_VALUE_BINS as f64),
+            (Kind::Float, dev),
+        );
         let c_rnd_y = Tensor::zeros([mc_mb], (Kind::Float, dev));
         let c_clr_y = Tensor::zeros([mc_mb], (Kind::Float, dev));
-        let c_weights_gpu = Tensor::ones([3], (Kind::Float, dev));
+        let c_nd_y = Tensor::zeros([mc_mb], (Kind::Float, dev));
+        let c_weights_gpu = Tensor::ones([5], (Kind::Float, dev));
         let c_vf_acc = Tensor::zeros([], (Kind::Float, dev));
         let c_rnd_acc = Tensor::zeros([], (Kind::Float, dev));
         let c_clr_acc = Tensor::zeros([], (Kind::Float, dev));
+        let c_nd_acc = Tensor::zeros([], (Kind::Float, dev));
 
         let critic_snap = critic_opt.snapshot_state();
         let run_critic_step = || {
-            let (critic_loss, value_loss, rnd_loss, clr_loss) = {
+            let (critic_loss, value_loss, rnd_loss, clr_loss, nd_loss) = {
                 let _ac = AutocastBf16Guard::enter();
-                let (all_v_logits, _, all_rnd_logits, all_clr_logits) =
-                    net.forward_critic(&c_cat_obs);
+                let (all_v_logits, all_rnd_logits, all_clr_logits, all_nd_logits) =
+                    net.forward_critic_logits(&c_cat_obs);
                 let value_logits = all_v_logits.narrow(0, 0, mb);
                 let value_log_probs = value_logits.log_softmax(-1, Kind::Float);
-                let value_loss = -(&c_target_probs * value_log_probs)
+                let td_val_loss = -(&c_target_probs * value_log_probs)
+                    .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
+                    .mean(Kind::Float);
+
+                let mc_val_logits = all_v_logits.narrow(0, mb + mc_mb, mc_mb);
+                let mc_val_log_probs = mc_val_logits.log_softmax(-1, Kind::Float);
+                let mc_val_loss = -(&c_mc_vr_target_probs * mc_val_log_probs)
                     .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
                     .mean(Kind::Float);
 
@@ -398,11 +492,24 @@ impl PpoCudaGraphs {
                     + (-mc_clr_logits.abs()).exp().log1p())
                 .mean(Kind::Float);
 
-                let w_val = c_weights_gpu.narrow(0, 0, 1).squeeze_dim(0);
-                let w_rnd = c_weights_gpu.narrow(0, 1, 1).squeeze_dim(0);
-                let w_clr = c_weights_gpu.narrow(0, 2, 1).squeeze_dim(0);
-                let critic_loss = &w_val * &value_loss + &w_rnd * &rnd_loss + &w_clr * &clr_loss;
-                (critic_loss, value_loss, rnd_loss, clr_loss)
+                let mc_nd_logits = all_nd_logits
+                    .narrow(0, mb + mc_mb, mc_mb)
+                    .to_kind(Kind::Float);
+                let nd_loss = (mc_nd_logits.clamp_min(0.0) - &mc_nd_logits * &c_nd_y
+                    + (-mc_nd_logits.abs()).exp().log1p())
+                .mean(Kind::Float);
+
+                let w_td = c_weights_gpu.narrow(0, 0, 1).squeeze_dim(0);
+                let w_mc = c_weights_gpu.narrow(0, 1, 1).squeeze_dim(0);
+                let w_rnd = c_weights_gpu.narrow(0, 2, 1).squeeze_dim(0);
+                let w_clr = c_weights_gpu.narrow(0, 3, 1).squeeze_dim(0);
+                let w_nd = c_weights_gpu.narrow(0, 4, 1).squeeze_dim(0);
+                let critic_loss = &w_td * &td_val_loss
+                    + &w_mc * &mc_val_loss
+                    + &w_rnd * &rnd_loss
+                    + &w_clr * &clr_loss
+                    + &w_nd * &nd_loss;
+                (critic_loss, td_val_loss, rnd_loss, clr_loss, nd_loss)
             };
             critic_opt.backward_step_graphed(&critic_loss, 0.5);
 
@@ -410,6 +517,7 @@ impl PpoCudaGraphs {
                 let _ = c_vf_acc.shallow_clone().g_add_(&value_loss.detach());
                 let _ = c_rnd_acc.shallow_clone().g_add_(&rnd_loss.detach());
                 let _ = c_clr_acc.shallow_clone().g_add_(&clr_loss.detach());
+                let _ = c_nd_acc.shallow_clone().g_add_(&nd_loss.detach());
             });
         };
         let critic_graph =
@@ -423,6 +531,7 @@ impl PpoCudaGraphs {
             let _ = c_vf_acc.shallow_clone().zero_();
             let _ = c_rnd_acc.shallow_clone().zero_();
             let _ = c_clr_acc.shallow_clone().zero_();
+            let _ = c_nd_acc.shallow_clone().zero_();
         });
 
         Self {
@@ -442,12 +551,15 @@ impl PpoCudaGraphs {
             actor_graph,
             c_cat_obs,
             c_target_probs,
+            c_mc_vr_target_probs,
             c_rnd_y,
             c_clr_y,
+            c_nd_y,
             c_weights_gpu,
             c_vf_acc,
             c_rnd_acc,
             c_clr_acc,
+            c_nd_acc,
             critic_graph,
             critic_stream: CudaStream::new(dev_idx),
             fork_ev: CudaEvent::new(),
@@ -471,9 +583,254 @@ struct RolloutParams<'a> {
     cliff_target: Option<usize>,
     update: usize,
     rollout_steps: usize,
-    gamma_round: f32,
-    gamma_intra: f32,
     gae_lambda: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_worker_gae(
+    w: &RolloutWorker,
+    rollout_steps: usize,
+    gae_lambda: f32,
+    w_adv: &mut [f32],
+    w_adv_r: &mut [f32],
+    w_adv_c: &mut [f32],
+    w_adv_nd: &mut [f32],
+    w_ret: &mut [f32],
+) {
+    let k = w.envs.len();
+    for e in 0..k {
+        let base = e * rollout_steps;
+        let mut gae_vr = 0.0f32;
+        let mut gae_r = 0.0f32;
+        let mut gae_c = 0.0f32;
+        let mut gae_nd = 0.0f32;
+        for t in (0..rollout_steps).rev() {
+            let idx = base + t;
+            let step_lambda = if w.round_cleared[idx] {
+                gae_lambda
+            } else {
+                0.98
+            };
+            let (next_vr, next_pr, next_pc, next_pnd, next_gae_mult) = if w.done[idx] {
+                (0.0, 0.0, 0.0, 0.0, 0.0)
+            } else if w.trunc[idx] {
+                (
+                    w.trunc_next_val[idx],
+                    w.trunc_next_pr[idx],
+                    w.trunc_next_pc[idx],
+                    w.trunc_next_pnd[idx],
+                    0.0,
+                )
+            } else if t + 1 < rollout_steps {
+                (
+                    w.val[idx + 1],
+                    w.pr[idx + 1],
+                    w.pc[idx + 1],
+                    w.pnd[idx + 1],
+                    1.0,
+                )
+            } else {
+                (
+                    w.last_vals[e],
+                    w.last_prs[e],
+                    w.last_pcs[e],
+                    w.last_pnds[e],
+                    1.0,
+                )
+            };
+
+            // 1. Outer `v_rounds` (undiscounted `gamma = 1.0`, `r = +1` on round clear).
+            let delta_vr = w.rew[idx] + next_vr - w.val[idx];
+            gae_vr = delta_vr + step_lambda * next_gae_mult * gae_vr;
+            w_adv[idx] = gae_vr;
+            w_ret[idx] = (gae_vr + w.val[idx]).clamp(0.0, 99.0);
+
+            // 2. Inner `v_round` (1-round tactical win * turn-speed, resets at round boundary/bust).
+            let r_rnd = if w.round_cleared[idx] { 1.0f32 } else { 0.0f32 };
+            let ended_round = w.done[idx] || w.round_cleared[idx] || w.busted[idx];
+            let turn_g = if !ended_round && w.turn_adv[idx] {
+                ROUND_TURN_GAMMA
+            } else {
+                1.0
+            };
+            let next_rnd = if ended_round { 0.0 } else { next_pr };
+            let cont_rnd = if ended_round || w.trunc[idx] {
+                0.0
+            } else {
+                1.0
+            };
+            let delta_r = r_rnd + turn_g * next_rnd - w.pr[idx];
+            gae_r = delta_r + turn_g * 0.97 * cont_rnd * gae_r;
+            w_adv_r[idx] = gae_r;
+
+            // 3. Outer `p_clear` (`gamma = 1.0`).
+            let r_clear = if w.cleared[idx] { 1.0f32 } else { 0.0f32 };
+            let delta_c = r_clear + next_pc - w.pc[idx];
+            gae_c = delta_c + step_lambda * next_gae_mult * gae_c;
+            w_adv_c[idx] = gae_c;
+
+            // 4. Outer `p_nd` (`gamma = 1.0`, resets to `0` immediately on any bust).
+            let r_nd = if w.cleared[idx] && !w.busted[idx] {
+                1.0f32
+            } else {
+                0.0f32
+            };
+            let next_nd = if w.done[idx] || w.busted[idx] {
+                0.0
+            } else {
+                next_pnd
+            };
+            let cont_nd = if w.done[idx] || w.busted[idx] || w.trunc[idx] {
+                0.0
+            } else {
+                1.0
+            };
+            let delta_nd = r_nd + next_nd - w.pnd[idx];
+            gae_nd = delta_nd + step_lambda * cont_nd * gae_nd;
+            w_adv_nd[idx] = gae_nd;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_rollout_env(
+    env: &mut RolloutEnv,
+    obs_row: &[f32],
+    act: usize,
+    data: &GameData,
+    rng: &mut Rng,
+    next_seed: &mut u64,
+    p: &RolloutParams<'_>,
+    ev: &mut WorkerEvents,
+) -> (pukey_sim::StepResult, bool, bool) {
+    let prev_turn = env.st.turn_in_round;
+    let eff_turn = env.st.effective_turn_in_round();
+    if env.ep_rnd_step < ROUND_HEAD_STRIDE1_STEPS
+        || env.ep_rnd_step.is_multiple_of(ROUND_TAIL_STRIDE)
+    {
+        env.ep_rnd_obs.extend_from_slice(obs_row);
+        env.ep_rnd_turns.push(eff_turn);
+    }
+    env.ep_rnd_step += 1;
+
+    if env.prefix_target_round.is_none() {
+        if env.ep_rnd_step == 1
+            || env.st.phase == Phase::SoulShop
+            || env.ep_mc_step.is_multiple_of(MC_SAMPLE_STRIDE)
+        {
+            env.ep_mc_obs.extend_from_slice(obs_row);
+            env.ep_mc_rc.push(env.st.rounds_cleared() as u8);
+            env.ep_mc_busts.push(env.st.total_busts);
+            env.ep_mc_round.push(env.st.round.min(99) as u8);
+        }
+        env.ep_mc_step += 1;
+    }
+
+    let res = env.st.step(data, act);
+    let turn_adv =
+        !res.done && !res.round_cleared && !res.player_busted && env.st.turn_in_round > prev_turn;
+
+    if res.cleared || res.round_cleared {
+        if !env.ep_rnd_obs.is_empty() {
+            let obs = std::mem::take(&mut env.ep_rnd_obs);
+            let turns = std::mem::take(&mut env.ep_rnd_turns);
+            let ys: Vec<f32> = turns
+                .into_iter()
+                .map(|ti| ROUND_TURN_GAMMA.powi(prev_turn.saturating_sub(ti) as i32))
+                .collect();
+            ev.rnd_segs.push((obs, ys));
+        }
+        env.ep_rnd_step = 0;
+    } else if res.player_busted || res.done {
+        if !env.ep_rnd_obs.is_empty() {
+            let obs = std::mem::take(&mut env.ep_rnd_obs);
+            let n = env.ep_rnd_turns.len();
+            env.ep_rnd_turns.clear();
+            ev.rnd_segs.push((obs, vec![0.0; n]));
+        }
+        env.ep_rnd_step = 0;
+    }
+
+    if env.prefix_target_round.is_none() && res.done {
+        if !env.ep_mc_obs.is_empty() {
+            let final_rc = env.st.rounds_cleared();
+            let final_busts = env.st.total_busts;
+            let obs = std::mem::take(&mut env.ep_mc_obs);
+            let rcs = std::mem::take(&mut env.ep_mc_rc);
+            let busts = std::mem::take(&mut env.ep_mc_busts);
+            let round = std::mem::take(&mut env.ep_mc_round);
+            let vr: Vec<f32> = rcs
+                .into_iter()
+                .map(|rc| final_rc.saturating_sub(rc as usize) as f32)
+                .collect();
+            let clr = if res.cleared { 1.0 } else { 0.0 };
+            let nd: Vec<f32> = busts
+                .into_iter()
+                .map(|b| {
+                    if res.cleared && final_busts == b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            ev.ep_segs.push(EpMcSegment {
+                obs,
+                vr,
+                clr,
+                nd,
+                round,
+            });
+        }
+        env.ep_mc_step = 0;
+        ev.completed_mc_eps += 1;
+    }
+
+    if res.done && !res.cleared && env.is_fresh_ep {
+        ev.bust_rounds.push(env.st.round);
+    }
+    if res.player_busted && env.is_fresh_ep && !env.snap_pushed {
+        ev.new_crisis.push(CrisisEntry {
+            state: env.crisis_entry_snap.clone(),
+            inserted_update: p.update,
+        });
+        env.snap_pushed = true;
+    }
+
+    let prefix_truncated = !res.done
+        && env
+            .prefix_target_round
+            .is_some_and(|target| env.st.round > target);
+    if prefix_truncated {
+        return (res, turn_adv, true);
+    }
+
+    if res.done {
+        if env.is_fresh_ep {
+            ev.recent_rounds.push(res.round_reached as f64);
+            if res.cleared {
+                ev.recent_clears += 1;
+            }
+            ev.recent_eps += 1;
+        }
+        env.reset(data, rng, next_seed, p.crisis_pool, p.cliff_target);
+    } else if env.st.phase == Phase::SoulShop && !env.st.shop_is_lose {
+        if !env.in_win_shop {
+            env.crisis_entry_snap = env.st.clone();
+            env.in_win_shop = true;
+            env.snap_pushed = false;
+        }
+    } else if res.round_advanced {
+        if !env.in_win_shop {
+            env.crisis_entry_snap = env.st.clone();
+            env.snap_pushed = false;
+        }
+        env.in_win_shop = false;
+    } else {
+        env.in_win_shop = false;
+    }
+
+    (res, turn_adv, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -488,7 +845,9 @@ fn run_one_rollout_worker(
     w_phase: &mut [u8],
     w_choice: &mut [bool],
     w_adv: &mut [f32],
+    w_adv_r: &mut [f32],
     w_adv_c: &mut [f32],
+    w_adv_nd: &mut [f32],
     w_ret: &mut [f32],
 ) -> WorkerEvents {
     let k = w.envs.len();
@@ -514,8 +873,9 @@ fn run_one_rollout_worker(
             k,
             &mut w.step_lp,
             &mut w.step_val,
-            &mut w.pr_dummy,
+            &mut w.step_pr,
             &mut w.step_pc,
+            &mut w.step_pnd,
         );
 
         w.trunc_envs.clear();
@@ -531,107 +891,33 @@ fn run_one_rollout_worker(
             w_act[idx] = act as i64;
             w_old_lp[idx] = lp_row[act];
             w.val[idx] = w.step_val[e];
+            w.pr[idx] = w.step_pr[e];
             w.pc[idx] = w.step_pc[e];
+            w.pnd[idx] = w.step_pnd[e];
 
-            let env = &mut w.envs[e];
-            if env.ep_rnd_step < ROUND_HEAD_STRIDE1_STEPS
-                || env.ep_rnd_step.is_multiple_of(ROUND_TAIL_STRIDE)
-            {
-                env.ep_rnd_obs.extend_from_slice(obs_row);
-            }
-            env.ep_rnd_step += 1;
-
-            if env.is_fresh_ep {
-                if env.st.phase == Phase::SoulShop
-                    || env.ep_mc_step.is_multiple_of(MC_SAMPLE_STRIDE)
-                {
-                    env.ep_mc_obs.extend_from_slice(obs_row);
-                }
-                env.ep_mc_step += 1;
-            }
-
-            let res = env.st.step(data, act);
+            let (res, turn_adv, prefix_trunc) = step_rollout_env(
+                &mut w.envs[e],
+                obs_row,
+                act,
+                data,
+                &mut w.rng,
+                &mut w.next_seed,
+                p,
+                &mut ev,
+            );
             w.rew[idx] = res.reward;
             w.done[idx] = res.done;
             w.cleared[idx] = res.cleared;
-            w.trunc[idx] = false;
+            w.busted[idx] = res.player_busted;
+            w.turn_adv[idx] = turn_adv;
+            w.trunc[idx] = prefix_trunc;
             w.trunc_next_val[idx] = 0.0;
+            w.trunc_next_pr[idx] = 0.0;
             w.trunc_next_pc[idx] = 0.0;
+            w.trunc_next_pnd[idx] = 0.0;
             w.round_cleared[idx] = res.round_cleared;
-
-            if res.cleared || res.round_cleared {
-                if !env.ep_rnd_obs.is_empty() {
-                    ev.rnd_segs.push((std::mem::take(&mut env.ep_rnd_obs), 1.0));
-                }
-                env.ep_rnd_step = 0;
-            } else if res.player_busted || res.done {
-                if !env.ep_rnd_obs.is_empty() {
-                    ev.rnd_segs.push((std::mem::take(&mut env.ep_rnd_obs), 0.0));
-                }
-                env.ep_rnd_step = 0;
-            }
-
-            if env.is_fresh_ep && res.done {
-                if !env.ep_mc_obs.is_empty() {
-                    ev.clr_segs.push((
-                        std::mem::take(&mut env.ep_mc_obs),
-                        if res.cleared { 1.0 } else { 0.0 },
-                    ));
-                }
-                env.ep_mc_step = 0;
-                ev.completed_fresh += 1;
-            }
-
-            if res.player_busted && env.is_fresh_ep {
-                ev.bust_rounds.push(env.st.round);
-                if !env.snap_pushed && env.st.round >= CRISIS_MIN_ROUND {
-                    ev.new_crisis.push(CrisisEntry {
-                        state: env.crisis_entry_snap.clone(),
-                        inserted_update: p.update,
-                    });
-                    env.snap_pushed = true;
-                }
-            }
-
-            let prefix_truncated = !res.done
-                && env
-                    .prefix_target_round
-                    .is_some_and(|target| env.st.round > target);
-            if prefix_truncated {
-                w.trunc[idx] = true;
+            if prefix_trunc {
                 w.trunc_envs.push(e);
-                continue;
-            }
-
-            if res.done {
-                if env.is_fresh_ep {
-                    ev.recent_rounds.push(res.round_reached as f64);
-                    if res.cleared {
-                        ev.recent_clears += 1;
-                    }
-                    ev.recent_eps += 1;
-                }
-                env.reset(
-                    data,
-                    &mut w.rng,
-                    &mut w.next_seed,
-                    p.crisis_pool,
-                    p.cliff_target,
-                );
-            } else if env.st.phase == Phase::SoulShop && !env.st.shop_is_lose {
-                if !env.in_win_shop {
-                    env.crisis_entry_snap = env.st.clone();
-                    env.in_win_shop = true;
-                    env.snap_pushed = false;
-                }
-            } else if res.round_advanced {
-                if !env.in_win_shop {
-                    env.crisis_entry_snap = env.st.clone();
-                    env.snap_pushed = false;
-                }
-                env.in_win_shop = false;
-            } else {
-                env.in_win_shop = false;
             }
         }
 
@@ -641,6 +927,7 @@ fn run_one_rollout_worker(
             w.trunc_vals.resize(nt, 0.0);
             w.trunc_pr.resize(nt, 0.0);
             w.trunc_pc.resize(nt, 0.0);
+            w.trunc_pnd.resize(nt, 0.0);
             for (row, &e) in w.trunc_envs.iter().enumerate() {
                 w.envs[e]
                     .st
@@ -652,11 +939,14 @@ fn run_one_rollout_worker(
                 &mut w.trunc_vals,
                 &mut w.trunc_pr,
                 &mut w.trunc_pc,
+                &mut w.trunc_pnd,
             );
             for (row, &e) in w.trunc_envs.iter().enumerate() {
                 let idx = e * rollout_steps + t;
                 w.trunc_next_val[idx] = w.trunc_vals[row];
+                w.trunc_next_pr[idx] = w.trunc_pr[row];
                 w.trunc_next_pc[idx] = w.trunc_pc[row];
+                w.trunc_next_pnd[idx] = w.trunc_pnd[row];
                 w.envs[e].reset(
                     data,
                     &mut w.rng,
@@ -677,46 +967,21 @@ fn run_one_rollout_worker(
         &w.step_obs,
         k,
         &mut w.last_vals,
-        &mut w.pr_dummy,
+        &mut w.last_prs,
         &mut w.last_pcs,
+        &mut w.last_pnds,
     );
 
-    for e in 0..k {
-        let base = e * rollout_steps;
-        let mut gae = 0.0f32;
-        let mut gae_c = 0.0f32;
-        for t in (0..rollout_steps).rev() {
-            let idx = base + t;
-            let step_gamma = if w.round_cleared[idx] {
-                p.gamma_round
-            } else {
-                p.gamma_intra
-            };
-            let step_lambda = if w.round_cleared[idx] {
-                p.gae_lambda
-            } else {
-                0.98
-            };
-            let (next_val, next_pc, next_gae_mult) = if w.done[idx] {
-                (0.0, 0.0, 0.0)
-            } else if w.trunc[idx] {
-                (w.trunc_next_val[idx], w.trunc_next_pc[idx], 0.0)
-            } else if t + 1 < rollout_steps {
-                (w.val[idx + 1], w.pc[idx + 1], 1.0)
-            } else {
-                (w.last_vals[e], w.last_pcs[e], 1.0)
-            };
-            let delta = w.rew[idx] + step_gamma * next_val - w.val[idx];
-            gae = delta + step_gamma * step_lambda * next_gae_mult * gae;
-            w_adv[idx] = gae;
-            w_ret[idx] = gae + w.val[idx];
-
-            let r_clear = if w.cleared[idx] { 1.0f32 } else { 0.0f32 };
-            let delta_c = r_clear + next_pc - w.pc[idx];
-            gae_c = delta_c + p.gae_lambda * next_gae_mult * gae_c;
-            w_adv_c[idx] = gae_c;
-        }
-    }
+    compute_worker_gae(
+        w,
+        rollout_steps,
+        p.gae_lambda,
+        w_adv,
+        w_adv_r,
+        w_adv_c,
+        w_adv_nd,
+        w_ret,
+    );
     ev
 }
 
@@ -735,7 +1000,9 @@ fn run_rollout_gpu_direct(
     phase_buf: &mut [u8],
     choice_buf: &mut [bool],
     adv_buf: &mut [f32],
+    adv_round_buf: &mut [f32],
     adv_clear_buf: &mut [f32],
+    adv_nd_buf: &mut [f32],
     ret_buf: &mut [f32],
 ) -> Vec<WorkerEvents> {
     let data = p.data;
@@ -795,107 +1062,33 @@ fn run_rollout_gpu_direct(
                         w_act[idx] = act as i64;
                         w_old_lp[idx] = lp_row[act];
                         w.val[idx] = out_chunk[out_base + NUM_ACTIONS];
+                        w.pr[idx] = out_chunk[out_base + NUM_ACTIONS + 1];
                         w.pc[idx] = out_chunk[out_base + NUM_ACTIONS + 2];
+                        w.pnd[idx] = out_chunk[out_base + NUM_ACTIONS + 3];
 
-                        let env = &mut w.envs[e];
-                        if env.ep_rnd_step < ROUND_HEAD_STRIDE1_STEPS
-                            || env.ep_rnd_step.is_multiple_of(ROUND_TAIL_STRIDE)
-                        {
-                            env.ep_rnd_obs.extend_from_slice(obs_row);
-                        }
-                        env.ep_rnd_step += 1;
-
-                        if env.is_fresh_ep {
-                            if env.st.phase == Phase::SoulShop
-                                || env.ep_mc_step.is_multiple_of(MC_SAMPLE_STRIDE)
-                            {
-                                env.ep_mc_obs.extend_from_slice(obs_row);
-                            }
-                            env.ep_mc_step += 1;
-                        }
-
-                        let res = env.st.step(data, act);
+                        let (res, turn_adv, prefix_trunc) = step_rollout_env(
+                            &mut w.envs[e],
+                            obs_row,
+                            act,
+                            data,
+                            &mut w.rng,
+                            &mut w.next_seed,
+                            p,
+                            ev,
+                        );
                         w.rew[idx] = res.reward;
                         w.done[idx] = res.done;
                         w.cleared[idx] = res.cleared;
-                        w.trunc[idx] = false;
+                        w.busted[idx] = res.player_busted;
+                        w.turn_adv[idx] = turn_adv;
+                        w.trunc[idx] = prefix_trunc;
                         w.trunc_next_val[idx] = 0.0;
+                        w.trunc_next_pr[idx] = 0.0;
                         w.trunc_next_pc[idx] = 0.0;
+                        w.trunc_next_pnd[idx] = 0.0;
                         w.round_cleared[idx] = res.round_cleared;
-
-                        if res.cleared || res.round_cleared {
-                            if !env.ep_rnd_obs.is_empty() {
-                                ev.rnd_segs.push((std::mem::take(&mut env.ep_rnd_obs), 1.0));
-                            }
-                            env.ep_rnd_step = 0;
-                        } else if res.player_busted || res.done {
-                            if !env.ep_rnd_obs.is_empty() {
-                                ev.rnd_segs.push((std::mem::take(&mut env.ep_rnd_obs), 0.0));
-                            }
-                            env.ep_rnd_step = 0;
-                        }
-
-                        if env.is_fresh_ep && res.done {
-                            if !env.ep_mc_obs.is_empty() {
-                                ev.clr_segs.push((
-                                    std::mem::take(&mut env.ep_mc_obs),
-                                    if res.cleared { 1.0 } else { 0.0 },
-                                ));
-                            }
-                            env.ep_mc_step = 0;
-                            ev.completed_fresh += 1;
-                        }
-
-                        if res.player_busted && env.is_fresh_ep {
-                            ev.bust_rounds.push(env.st.round);
-                            if !env.snap_pushed && env.st.round >= CRISIS_MIN_ROUND {
-                                ev.new_crisis.push(CrisisEntry {
-                                    state: env.crisis_entry_snap.clone(),
-                                    inserted_update: p.update,
-                                });
-                                env.snap_pushed = true;
-                            }
-                        }
-
-                        let prefix_truncated = !res.done
-                            && env
-                                .prefix_target_round
-                                .is_some_and(|target| env.st.round > target);
-                        if prefix_truncated {
-                            w.trunc[idx] = true;
+                        if prefix_trunc {
                             w.trunc_envs.push(e);
-                            continue;
-                        }
-
-                        if res.done {
-                            if env.is_fresh_ep {
-                                ev.recent_rounds.push(res.round_reached as f64);
-                                if res.cleared {
-                                    ev.recent_clears += 1;
-                                }
-                                ev.recent_eps += 1;
-                            }
-                            env.reset(
-                                data,
-                                &mut w.rng,
-                                &mut w.next_seed,
-                                p.crisis_pool,
-                                p.cliff_target,
-                            );
-                        } else if env.st.phase == Phase::SoulShop && !env.st.shop_is_lose {
-                            if !env.in_win_shop {
-                                env.crisis_entry_snap = env.st.clone();
-                                env.in_win_shop = true;
-                                env.snap_pushed = false;
-                            }
-                        } else if res.round_advanced {
-                            if !env.in_win_shop {
-                                env.crisis_entry_snap = env.st.clone();
-                                env.snap_pushed = false;
-                            }
-                            env.in_win_shop = false;
-                        } else {
-                            env.in_win_shop = false;
                         }
                     }
                 },
@@ -921,8 +1114,11 @@ fn run_rollout_gpu_direct(
             for (row, &(wi, e)) in trunc_list.iter().enumerate() {
                 let w = &mut workers[wi];
                 let idx = e * rollout_steps + t;
-                w.trunc_next_val[idx] = crit_src[row * 3];
-                w.trunc_next_pc[idx] = crit_src[row * 3 + 2];
+                let base = row * CRITIC_OUT_STRIDE;
+                w.trunc_next_val[idx] = crit_src[base];
+                w.trunc_next_pr[idx] = crit_src[base + 1];
+                w.trunc_next_pc[idx] = crit_src[base + 2];
+                w.trunc_next_pnd[idx] = crit_src[base + 3];
                 w.envs[e].reset(
                     data,
                     &mut w.rng,
@@ -950,53 +1146,34 @@ fn run_rollout_gpu_direct(
     let crit_src = server.run_critic_staged(num_envs);
     workers
         .par_iter_mut()
-        .zip(crit_src.par_chunks(worker_chunk_envs * 3))
+        .zip(crit_src.par_chunks(worker_chunk_envs * CRITIC_OUT_STRIDE))
         .zip(adv_buf.par_chunks_mut(worker_step_chunk))
+        .zip(adv_round_buf.par_chunks_mut(worker_step_chunk))
         .zip(adv_clear_buf.par_chunks_mut(worker_step_chunk))
+        .zip(adv_nd_buf.par_chunks_mut(worker_step_chunk))
         .zip(ret_buf.par_chunks_mut(worker_step_chunk))
-        .for_each(|((((w, c_chunk), w_adv), w_adv_c), w_ret)| {
-            let k = w.envs.len();
-            for e in 0..k {
-                w.last_vals[e] = c_chunk[e * 3];
-                w.last_pcs[e] = c_chunk[e * 3 + 2];
-            }
-            for e in 0..k {
-                let base = e * rollout_steps;
-                let mut gae = 0.0f32;
-                let mut gae_c = 0.0f32;
-                for t in (0..rollout_steps).rev() {
-                    let idx = base + t;
-                    let step_gamma = if w.round_cleared[idx] {
-                        p.gamma_round
-                    } else {
-                        p.gamma_intra
-                    };
-                    let step_lambda = if w.round_cleared[idx] {
-                        p.gae_lambda
-                    } else {
-                        0.98
-                    };
-                    let (next_val, next_pc, next_gae_mult) = if w.done[idx] {
-                        (0.0, 0.0, 0.0)
-                    } else if w.trunc[idx] {
-                        (w.trunc_next_val[idx], w.trunc_next_pc[idx], 0.0)
-                    } else if t + 1 < rollout_steps {
-                        (w.val[idx + 1], w.pc[idx + 1], 1.0)
-                    } else {
-                        (w.last_vals[e], w.last_pcs[e], 1.0)
-                    };
-                    let delta = w.rew[idx] + step_gamma * next_val - w.val[idx];
-                    gae = delta + step_gamma * step_lambda * next_gae_mult * gae;
-                    w_adv[idx] = gae;
-                    w_ret[idx] = gae + w.val[idx];
-
-                    let r_clear = if w.cleared[idx] { 1.0f32 } else { 0.0f32 };
-                    let delta_c = r_clear + next_pc - w.pc[idx];
-                    gae_c = delta_c + p.gae_lambda * next_gae_mult * gae_c;
-                    w_adv_c[idx] = gae_c;
+        .for_each(
+            |((((((w, c_chunk), w_adv), w_adv_r), w_adv_c), w_adv_nd), w_ret)| {
+                let k = w.envs.len();
+                for e in 0..k {
+                    let base = e * CRITIC_OUT_STRIDE;
+                    w.last_vals[e] = c_chunk[base];
+                    w.last_prs[e] = c_chunk[base + 1];
+                    w.last_pcs[e] = c_chunk[base + 2];
+                    w.last_pnds[e] = c_chunk[base + 3];
                 }
-            }
-        });
+                compute_worker_gae(
+                    w,
+                    rollout_steps,
+                    p.gae_lambda,
+                    w_adv,
+                    w_adv_r,
+                    w_adv_c,
+                    w_adv_nd,
+                    w_ret,
+                );
+            },
+        );
 
     events
 }
@@ -1014,7 +1191,9 @@ fn run_rollout_workers_cpu(
     phase_buf: &mut [u8],
     choice_buf: &mut [bool],
     adv_buf: &mut [f32],
+    adv_round_buf: &mut [f32],
     adv_clear_buf: &mut [f32],
+    adv_nd_buf: &mut [f32],
     ret_buf: &mut [f32],
 ) -> Vec<WorkerEvents> {
     workers
@@ -1026,19 +1205,30 @@ fn run_rollout_workers_cpu(
         .zip(phase_buf.par_chunks_mut(worker_step_chunk))
         .zip(choice_buf.par_chunks_mut(worker_step_chunk))
         .zip(adv_buf.par_chunks_mut(worker_step_chunk))
+        .zip(adv_round_buf.par_chunks_mut(worker_step_chunk))
         .zip(adv_clear_buf.par_chunks_mut(worker_step_chunk))
+        .zip(adv_nd_buf.par_chunks_mut(worker_step_chunk))
         .zip(ret_buf.par_chunks_mut(worker_step_chunk))
         .map(
             |(
                 (
-                    (((((((w, w_obs), w_mask), w_act), w_old_lp), w_phase), w_choice), w_adv),
-                    w_adv_c,
+                    (
+                        (
+                            (
+                                ((((((w, w_obs), w_mask), w_act), w_old_lp), w_phase), w_choice),
+                                w_adv,
+                            ),
+                            w_adv_r,
+                        ),
+                        w_adv_c,
+                    ),
+                    w_adv_nd,
                 ),
                 w_ret,
             )| {
                 run_one_rollout_worker(
                     w, backend, p, w_obs, w_mask, w_act, w_old_lp, w_phase, w_choice, w_adv,
-                    w_adv_c, w_ret,
+                    w_adv_r, w_adv_c, w_adv_nd, w_ret,
                 )
             },
         )
@@ -1130,14 +1320,17 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     let bin_edges_t = make_value_bin_edges(cfg.device);
 
     let mc_rnd_cap = 2 * batch_n;
-    let mc_clr_cap = batch_n.max(8192);
-    let mut mc_clr_obs_ring: Vec<f32> = Vec::new();
-    let mut mc_clr_y_ring: Vec<f32> = Vec::new();
-    let mut mc_clr_cursor: usize = 0;
+    let mc_ep_cap = (2 * batch_n).max(8192);
+    let mut mc_ep_obs_ring: Vec<f32> = Vec::new();
+    let mut mc_ep_vr_ring: Vec<f32> = Vec::new();
+    let mut mc_ep_clr_ring: Vec<f32> = Vec::new();
+    let mut mc_ep_nd_ring: Vec<f32> = Vec::new();
+    let mut mc_ep_round_ring: Vec<u8> = Vec::new();
+    let mut mc_ep_cursor: usize = 0;
     let mut mc_rnd_obs_ring: Vec<f32> = Vec::new();
     let mut mc_rnd_y_ring: Vec<f32> = Vec::new();
     let mut mc_rnd_cursor: usize = 0;
-    let mut completed_fresh_eps: usize = 0;
+    let mut completed_mc_eps: usize = 0;
 
     let mut obs_buf = vec![0.0f32; batch_n * OBS_DIM];
     let mut mask_buf = vec![false; batch_n * NUM_ACTIONS];
@@ -1147,7 +1340,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     let mut choice_buf = vec![false; batch_n];
     let mut choice_f_buf = vec![0.0f32; batch_n];
     let mut adv_buf = vec![0.0f32; batch_n];
+    let mut adv_round_buf = vec![0.0f32; batch_n];
     let mut adv_clear_buf = vec![0.0f32; batch_n];
+    let mut adv_nd_buf = vec![0.0f32; batch_n];
     let mut ret_buf = vec![0.0f32; batch_n];
 
     let mut recent_rounds = Vec::new();
@@ -1162,13 +1357,14 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
         pool_len: usize,
         cliff_target: usize,
         mc_rnd_len: usize,
-        mc_clr_len: usize,
+        mc_ep_len: usize,
         mean_train_r: f64,
         clear_train: f64,
         pg_loss: f64,
         v_loss: f64,
         rnd_loss: f64,
         clr_loss: f64,
+        nd_loss: f64,
         kl: f64,
         ent: f64,
         t_roll: f64,
@@ -1177,7 +1373,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
 
     let print_eval = |snap: &EvalSnapshot, summary: &EvalSummary, ev_dur: f64, ev_wait: f64| {
         println!(
-            "upd={:4}/{} steps={:8} ({:6.0} s/s) pool={:3} cliff=R{:2} mc={:6}/{:6} tr={:5.2}({:4.1}%) ev={:5.2} clr={:5.1}% nd={:5.1}% lp={:.2} t/R={:.2} lvl={:4.1} pg={:+.4} vf={:.3} r_bce={:.3} c_bce={:.3} kl={:.4} ent={:.3} [roll={:.1}s upd={:.1}s ev={:.1}s/w={:.1}s]",
+            "upd={:4}/{} steps={:8} ({:6.0} s/s) pool={:3} cliff=R{:2} mc={:6}/{:6} tr={:5.2}({:4.1}%) ev={:5.2} clr={:5.1}% nd={:5.1}% lp={:.2} t/R={:.2} lvl={:4.1} pg={:+.4} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} kl={:.4} ent={:.3} [roll={:.1}s upd={:.1}s ev={:.1}s/w={:.1}s]",
             snap.update_num,
             total_updates,
             snap.steps_done,
@@ -1185,7 +1381,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             snap.pool_len,
             snap.cliff_target,
             snap.mc_rnd_len,
-            snap.mc_clr_len,
+            snap.mc_ep_len,
             snap.mean_train_r,
             snap.clear_train,
             summary.mean_round,
@@ -1198,6 +1394,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             snap.v_loss,
             snap.rnd_loss,
             snap.clr_loss,
+            snap.nd_loss,
             snap.kl,
             snap.ent,
             snap.t_roll,
@@ -1271,8 +1468,6 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 cliff_target,
                 update,
                 rollout_steps: cfg.rollout_steps,
-                gamma_round: cfg.gamma_round,
-                gamma_intra: cfg.gamma_intra,
                 gae_lambda: cfg.gae_lambda,
             };
             let events: Vec<WorkerEvents> = if let Some(ref mut server) = gpu_eval {
@@ -1290,7 +1485,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     &mut phase_buf,
                     &mut choice_buf,
                     &mut adv_buf,
+                    &mut adv_round_buf,
                     &mut adv_clear_buf,
+                    &mut adv_nd_buf,
                     &mut ret_buf,
                 )
             } else {
@@ -1307,33 +1504,37 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     &mut phase_buf,
                     &mut choice_buf,
                     &mut adv_buf,
+                    &mut adv_round_buf,
                     &mut adv_clear_buf,
+                    &mut adv_nd_buf,
                     &mut ret_buf,
                 )
             };
 
             for ev in events {
-                for (seg, y) in ev.rnd_segs {
-                    push_mc_segment(
+                for (seg, ys) in ev.rnd_segs {
+                    push_rnd_segment(
                         &mut mc_rnd_obs_ring,
                         &mut mc_rnd_y_ring,
                         &mut mc_rnd_cursor,
                         mc_rnd_cap,
                         &seg,
-                        y,
+                        &ys,
                     );
                 }
-                for (seg, y) in ev.clr_segs {
-                    push_mc_segment(
-                        &mut mc_clr_obs_ring,
-                        &mut mc_clr_y_ring,
-                        &mut mc_clr_cursor,
-                        mc_clr_cap,
+                for seg in ev.ep_segs {
+                    push_ep_segment(
+                        &mut mc_ep_obs_ring,
+                        &mut mc_ep_vr_ring,
+                        &mut mc_ep_clr_ring,
+                        &mut mc_ep_nd_ring,
+                        &mut mc_ep_round_ring,
+                        &mut mc_ep_cursor,
+                        mc_ep_cap,
                         &seg,
-                        y,
                     );
                 }
-                completed_fresh_eps += ev.completed_fresh;
+                completed_mc_eps += ev.completed_mc_eps;
                 for r in ev.bust_rounds {
                     if recent_bust_rounds.len() >= BUST_WINDOW_CAP {
                         recent_bust_rounds.pop_front();
@@ -1353,64 +1554,75 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 recent_eps += ev.recent_eps;
             }
 
-            // Activate Dual-Horizon `P_clear` advantage once the clear ring has real clear/fail signal.
-            let mc_clr_pos = mc_clr_y_ring.iter().filter(|&&y| y > 0.5).count();
-            let has_clear_signal = completed_fresh_eps >= (cfg.num_envs / 2).max(1)
-                && !mc_clr_y_ring.is_empty()
-                && mc_clr_pos * 100 >= mc_clr_y_ring.len()
-                && mc_clr_pos * 100 <= mc_clr_y_ring.len() * 99;
+            // Activate Outer `P_clear` and `P_nd` advantages once the episode MC ring has real signal.
+            let min_mc_eps = (cfg.num_envs / 2).max(1);
+            let mc_clr_pos = mc_ep_clr_ring.iter().filter(|&&y| y > 0.5).count();
+            let mc_nd_pos = mc_ep_nd_ring.iter().filter(|&&y| y > 0.5).count();
+            let has_clear_signal = completed_mc_eps >= min_mc_eps
+                && !mc_ep_clr_ring.is_empty()
+                && mc_clr_pos * 100 >= mc_ep_clr_ring.len()
+                && mc_clr_pos < mc_ep_clr_ring.len();
+            let has_nd_signal = completed_mc_eps >= min_mc_eps
+                && !mc_ep_nd_ring.is_empty()
+                && mc_nd_pos * 100 >= mc_ep_nd_ring.len()
+                && mc_nd_pos < mc_ep_nd_ring.len();
 
-            // Normalize advantages per phase strictly over choice steps (`legal_count > 1`).
-            let mut g_sum = 0.0f64;
-            let mut g_sum2 = 0.0f64;
+            // Normalize all 4 separated Inner/Outer advantages per phase strictly over choice steps.
             let mut g_cnt = 0usize;
-            let mut p_sum = [0.0f64; 6];
-            let mut p_sum2 = [0.0f64; 6];
             let mut p_cnt = [0usize; 6];
-            let mut gc_sum = 0.0f64;
-            let mut gc_sum2 = 0.0f64;
-            let mut pc_sum = [0.0f64; 6];
-            let mut pc_sum2 = [0.0f64; 6];
+            let mut g_sum = [0.0f64; 4];
+            let mut g_sum2 = [0.0f64; 4];
+            let mut p_sum = [[0.0f64; 4]; 6];
+            let mut p_sum2 = [[0.0f64; 4]; 6];
             for i in 0..batch_n {
                 if choice_buf[i] {
-                    let a = adv_buf[i] as f64;
-                    let ac = adv_clear_buf[i] as f64;
+                    let vals = [
+                        adv_buf[i] as f64,
+                        adv_round_buf[i] as f64,
+                        adv_clear_buf[i] as f64,
+                        adv_nd_buf[i] as f64,
+                    ];
                     let p = (phase_buf[i] as usize).min(5);
-                    g_sum += a;
-                    g_sum2 += a * a;
-                    gc_sum += ac;
-                    gc_sum2 += ac * ac;
                     g_cnt += 1;
-                    p_sum[p] += a;
-                    p_sum2[p] += a * a;
-                    pc_sum[p] += ac;
-                    pc_sum2[p] += ac * ac;
                     p_cnt[p] += 1;
+                    for k in 0..4 {
+                        g_sum[k] += vals[k];
+                        g_sum2[k] += vals[k] * vals[k];
+                        p_sum[p][k] += vals[k];
+                        p_sum2[p][k] += vals[k] * vals[k];
+                    }
                 }
             }
-            let global_stats = mean_std_from_moments(g_sum, g_sum2, g_cnt);
-            let global_c_stats = mean_std_from_moments(gc_sum, gc_sum2, g_cnt);
+            let global_stats: [(f64, f64); 4] =
+                std::array::from_fn(|k| mean_std_from_moments(g_sum[k], g_sum2[k], g_cnt));
             let mut phase_stats = [global_stats; 6];
-            let mut phase_c_stats = [global_c_stats; 6];
             for p in 0..6 {
                 if p_cnt[p] >= MIN_PHASE_NORM_SAMPLES {
-                    phase_stats[p] = mean_std_from_moments(p_sum[p], p_sum2[p], p_cnt[p]);
-                    phase_c_stats[p] = mean_std_from_moments(pc_sum[p], pc_sum2[p], p_cnt[p]);
+                    for k in 0..4 {
+                        phase_stats[p][k] =
+                            mean_std_from_moments(p_sum[p][k], p_sum2[p][k], p_cnt[p]);
+                    }
                 }
             }
             for i in 0..batch_n {
                 if choice_buf[i] {
                     let p = (phase_buf[i] as usize).min(5);
-                    let (m, s) = phase_stats[p];
-                    let mut a_norm = ((adv_buf[i] as f64 - m) / s) as f32;
-                    // Apply undiscounted `P_clear` advantage on combat/tactical phases only (`p != 5`).
-                    // On `Phase::SoulShop`, observational `P_clear` suffers survivorship bias
-                    // (survivors accumulate unlocks), so shop macro choices are taught causally in PVI.
-                    if has_clear_signal && p != 5 {
-                        let (mc, sc) = phase_c_stats[p];
-                        let a_clr =
-                            ((adv_clear_buf[i] as f64 - mc) / sc.max(CLEAR_ADV_STD_FLOOR)) as f32;
+                    let st = &phase_stats[p];
+                    let mut a_norm = ((adv_buf[i] as f64 - st[0].0) / st[0].1) as f32;
+                    let a_rnd = ((adv_round_buf[i] as f64 - st[1].0)
+                        / st[1].1.max(SURV_ADV_STD_FLOOR)) as f32;
+                    a_norm += INNER_ADV_COEF * a_rnd;
+                    if has_clear_signal {
+                        let a_clr = ((adv_clear_buf[i] as f64 - st[2].0)
+                            / st[2].1.max(SURV_ADV_STD_FLOOR))
+                            as f32;
                         a_norm += CLEAR_ADV_COEF * a_clr;
+                    }
+                    if has_nd_signal {
+                        let a_nd = ((adv_nd_buf[i] as f64 - st[3].0)
+                            / st[3].1.max(SURV_ADV_STD_FLOOR))
+                            as f32;
+                        a_norm += ND_ADV_COEF * a_nd;
                     }
                     adv_buf[i] = a_norm;
                     choice_f_buf[i] = 1.0;
@@ -1453,7 +1665,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             } else {
                 (batch_n / 2).max(1)
             };
-            let sample_ring = |ring_obs: &[f32], ring_y: &[f32], rng: &mut Rng| {
+            let sample_rnd_ring = |ring_obs: &[f32], ring_y: &[f32], rng: &mut Rng| {
                 let n_ring = ring_y.len();
                 let take_n = if use_graph {
                     mc_batch_n
@@ -1480,39 +1692,83 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     take_n,
                 )
             };
+            let sample_ep_ring = |rng: &mut Rng| {
+                let n_ring = mc_ep_clr_ring.len();
+                let take_n = if use_graph {
+                    mc_batch_n
+                } else {
+                    n_ring.min(mc_batch_n)
+                };
+                // Round-uniform stratified sampling over active rounds so short early rounds
+                // receive equal critic gradient weight to long late-game rounds.
+                let mut round_buckets: [Vec<usize>; 100] = std::array::from_fn(|_| Vec::new());
+                for (i, &r) in mc_ep_round_ring.iter().enumerate() {
+                    round_buckets[(r as usize).min(99)].push(i);
+                }
+                let active_rounds: Vec<&Vec<usize>> =
+                    round_buckets.iter().filter(|b| !b.is_empty()).collect();
+                let n_active = active_rounds.len();
+
+                let mut s_obs = Vec::with_capacity(take_n * OBS_DIM);
+                let mut s_vr = Vec::with_capacity(take_n);
+                let mut s_clr = Vec::with_capacity(take_n);
+                let mut s_nd = Vec::with_capacity(take_n);
+                for _ in 0..take_n {
+                    let bucket = active_rounds[rng.gen_range(n_active)];
+                    let idx = bucket[rng.gen_range(bucket.len())];
+                    s_obs.extend_from_slice(&mc_ep_obs_ring[idx * OBS_DIM..(idx + 1) * OBS_DIM]);
+                    s_vr.push(mc_ep_vr_ring[idx]);
+                    s_clr.push(mc_ep_clr_ring[idx]);
+                    s_nd.push(mc_ep_nd_ring[idx]);
+                }
+                let vr_t = Tensor::from_slice(&s_vr).to_device(dev);
+                let vr_probs_t = hl_gauss_targets(&vr_t, &bin_edges_t);
+                (
+                    Tensor::from_slice(&s_obs)
+                        .view([take_n as i64, OBS_DIM as i64])
+                        .to_device(dev),
+                    vr_probs_t,
+                    Tensor::from_slice(&s_clr).to_device(dev),
+                    Tensor::from_slice(&s_nd).to_device(dev),
+                    take_n,
+                )
+            };
             let mc_rnd_tensors = (!mc_rnd_y_ring.is_empty())
-                .then(|| sample_ring(&mc_rnd_obs_ring, &mc_rnd_y_ring, &mut action_rng));
-            let mc_clr_tensors = (completed_fresh_eps >= (cfg.num_envs / 2).max(1)
-                && !mc_clr_y_ring.is_empty())
-            .then(|| sample_ring(&mc_clr_obs_ring, &mc_clr_y_ring, &mut action_rng));
+                .then(|| sample_rnd_ring(&mc_rnd_obs_ring, &mc_rnd_y_ring, &mut action_rng));
+            let mc_ep_tensors = (completed_mc_eps >= min_mc_eps && !mc_ep_clr_ring.is_empty())
+                .then(|| sample_ep_ring(&mut action_rng));
 
             let mut pg_acc = Tensor::zeros([], (Kind::Float, dev));
             let mut vf_acc = Tensor::zeros([], (Kind::Float, dev));
             let mut rnd_acc = Tensor::zeros([], (Kind::Float, dev));
             let mut clr_acc = Tensor::zeros([], (Kind::Float, dev));
+            let mut nd_acc = Tensor::zeros([], (Kind::Float, dev));
             let mut ent_acc = Tensor::zeros([], (Kind::Float, dev));
             let mut kl_acc = Tensor::zeros([], (Kind::Float, dev));
             let mut actor_batches = 0usize;
             let mut vf_batches = 0usize;
             let mut rnd_batches = 0usize;
             let mut clr_batches = 0usize;
+            let mut nd_batches = 0usize;
             let mut kl_batches = 0usize;
 
             let has_rnd = mc_rnd_tensors.is_some();
-            let has_clr = mc_clr_tensors.is_some();
+            let has_ep = mc_ep_tensors.is_some();
             if let Some(ref mut g) = ppo_graphs {
                 let cw = [
-                    cfg.value_coef as f32,
-                    if has_rnd {
-                        (0.5 * cfg.clear_coef) as f32
+                    if has_ep {
+                        (0.5 * cfg.value_coef) as f32
+                    } else {
+                        cfg.value_coef as f32
+                    },
+                    if has_ep {
+                        (0.5 * cfg.value_coef) as f32
                     } else {
                         0.0
                     },
-                    if has_clr {
-                        (0.5 * cfg.clear_coef) as f32
-                    } else {
-                        0.0
-                    },
+                    if has_rnd { cfg.clear_coef as f32 } else { 0.0 },
+                    if has_ep { cfg.clear_coef as f32 } else { 0.0 },
+                    if has_ep { cfg.clear_coef as f32 } else { 0.0 },
                 ];
                 let ent_t = Tensor::from_slice(&[cur_ent as f32]).to_device(dev);
                 let cw_t = Tensor::from_slice(&cw).to_device(dev);
@@ -1524,6 +1780,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     let _ = g.c_vf_acc.zero_();
                     let _ = g.c_rnd_acc.zero_();
                     let _ = g.c_clr_acc.zero_();
+                    let _ = g.c_nd_acc.zero_();
                 });
             }
 
@@ -1546,9 +1803,15 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     let pt = device_randperm(*n as i64, dev);
                     (mo.index_select(0, &pt), my.index_select(0, &pt), *n)
                 });
-                let shuf_mc_clr = mc_clr_tensors.as_ref().map(|(mo, my, n)| {
+                let shuf_mc_ep = mc_ep_tensors.as_ref().map(|(mo, mvr, mclr, mnd, n)| {
                     let pt = device_randperm(*n as i64, dev);
-                    (mo.index_select(0, &pt), my.index_select(0, &pt), *n)
+                    (
+                        mo.index_select(0, &pt),
+                        mvr.index_select(0, &pt),
+                        mclr.index_select(0, &pt),
+                        mnd.index_select(0, &pt),
+                        *n,
+                    )
                 });
 
                 let (actor_sched, critic_sched) = if ppo_graphs.is_some() && full_mbs_per_epoch > 0
@@ -1585,20 +1848,32 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     let b_target_probs = shuf_target_probs.narrow(0, start_idx, len);
                     let b_choice_f = shuf_choice_f.narrow(0, start_idx, len);
 
-                    let slice_for_mb = |opt: &Option<(Tensor, Tensor, usize)>| {
-                        opt.as_ref().and_then(|(mo, my, n)| {
-                            let s = (mb_idx * (*n)) / n_mbs;
-                            let e = (((mb_idx + 1) * (*n)) / n_mbs).min(*n);
-                            if e > s {
-                                let sl = (e - s) as i64;
-                                Some((mo.narrow(0, s as i64, sl), my.narrow(0, s as i64, sl), sl))
-                            } else {
-                                None
-                            }
-                        })
-                    };
-                    let rnd_slice = slice_for_mb(&shuf_mc_rnd);
-                    let clr_slice = slice_for_mb(&shuf_mc_clr);
+                    let rnd_slice = shuf_mc_rnd.as_ref().and_then(|(mo, my, n)| {
+                        let s = (mb_idx * (*n)) / n_mbs;
+                        let e = (((mb_idx + 1) * (*n)) / n_mbs).min(*n);
+                        if e > s {
+                            let sl = (e - s) as i64;
+                            Some((mo.narrow(0, s as i64, sl), my.narrow(0, s as i64, sl), sl))
+                        } else {
+                            None
+                        }
+                    });
+                    let ep_slice = shuf_mc_ep.as_ref().and_then(|(mo, mvr, mclr, mnd, n)| {
+                        let s = (mb_idx * (*n)) / n_mbs;
+                        let e = (((mb_idx + 1) * (*n)) / n_mbs).min(*n);
+                        if e > s {
+                            let sl = (e - s) as i64;
+                            Some((
+                                mo.narrow(0, s as i64, sl),
+                                mvr.narrow(0, s as i64, sl),
+                                mclr.narrow(0, s as i64, sl),
+                                mnd.narrow(0, s as i64, sl),
+                                sl,
+                            ))
+                        } else {
+                            None
+                        }
+                    });
 
                     if let Some(ref mut g) = ppo_graphs {
                         if len < g.mb {
@@ -1617,9 +1892,11 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                                     g.c_cat_obs.narrow(0, g.mb, g.mc_mb).copy_(ro);
                                     g.c_rnd_y.copy_(ry);
                                 }
-                                if let Some((co, cy, _)) = &clr_slice {
-                                    g.c_cat_obs.narrow(0, g.mb + g.mc_mb, g.mc_mb).copy_(co);
-                                    g.c_clr_y.copy_(cy);
+                                if let Some((eo, evr, eclr, end, _)) = &ep_slice {
+                                    g.c_cat_obs.narrow(0, g.mb + g.mc_mb, g.mc_mb).copy_(eo);
+                                    g.c_mc_vr_target_probs.copy_(evr);
+                                    g.c_clr_y.copy_(eclr);
+                                    g.c_nd_y.copy_(end);
                                 }
                             });
                             critic_opt.load_scheduled_step(c_sched, mb_idx);
@@ -1630,8 +1907,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                         if has_rnd {
                             rnd_batches += 1;
                         }
-                        if has_clr {
+                        if has_ep {
                             clr_batches += 1;
+                            nd_batches += 1;
                         }
 
                         if !actor_stopped {
@@ -1684,30 +1962,35 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                             actor_batches += 1;
                         }
 
-                        // Fused single forward_critic call for HL-Gauss value + P_round + P_clear.
+                        // Fused single forward_critic call for HL-Gauss v_rounds + v_round + p_clear + p_nd.
                         let mut cat_parts: Vec<&Tensor> = Vec::with_capacity(3);
                         cat_parts.push(&b_obs);
                         if let Some((ro, _, _)) = &rnd_slice {
                             cat_parts.push(ro);
                         }
-                        if let Some((co, _, _)) = &clr_slice {
-                            cat_parts.push(co);
+                        if let Some((eo, _, _, _, _)) = &ep_slice {
+                            cat_parts.push(eo);
                         }
                         let cat_obs = if cat_parts.len() == 1 {
                             b_obs.shallow_clone()
                         } else {
                             Tensor::cat(&cat_parts, 0)
                         };
-                        let (all_v_logits, _, all_rnd_logits, all_clr_logits) =
-                            net.forward_critic(&cat_obs);
+                        let (all_v_logits, all_rnd_logits, all_clr_logits, all_nd_logits) =
+                            net.forward_critic_logits(&cat_obs);
 
                         let value_logits = all_v_logits.narrow(0, 0, len);
                         let value_log_probs = value_logits.log_softmax(-1, Kind::Float);
-                        let value_loss = -(b_target_probs * value_log_probs)
+                        let td_val_loss = -(b_target_probs * value_log_probs)
                             .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
                             .mean(Kind::Float);
 
-                        let mut critic_loss = cfg.value_coef * &value_loss;
+                        let td_w = if ep_slice.is_some() {
+                            0.5 * cfg.value_coef
+                        } else {
+                            cfg.value_coef
+                        };
+                        let mut critic_loss = td_w * &td_val_loss;
                         let mut offset = len;
 
                         if let Some((_, b_mc_y, sl)) = &rnd_slice {
@@ -1715,24 +1998,42 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                             let bce_elem = mc_rnd_logits.clamp_min(0.0) - &mc_rnd_logits * b_mc_y
                                 + (-mc_rnd_logits.abs()).exp().log1p();
                             let rnd_loss = bce_elem.mean(Kind::Float);
-                            critic_loss = &critic_loss + (0.5 * cfg.clear_coef) * &rnd_loss;
+                            critic_loss = &critic_loss + cfg.clear_coef * &rnd_loss;
                             rnd_acc += rnd_loss.detach();
                             rnd_batches += 1;
                             offset += *sl;
                         }
-                        if let Some((_, b_mc_y, sl)) = &clr_slice {
+                        if let Some((_, b_mc_vr_probs, b_mc_clr, b_mc_nd, sl)) = &ep_slice {
+                            let mc_val_logits = all_v_logits.narrow(0, offset, *sl);
+                            let mc_val_lp = mc_val_logits.log_softmax(-1, Kind::Float);
+                            let mc_val_loss = -(b_mc_vr_probs * mc_val_lp)
+                                .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
+                                .mean(Kind::Float);
+
                             let mc_clr_logits = all_clr_logits.narrow(0, offset, *sl);
-                            let bce_elem = mc_clr_logits.clamp_min(0.0) - &mc_clr_logits * b_mc_y
-                                + (-mc_clr_logits.abs()).exp().log1p();
-                            let clear_loss = bce_elem.mean(Kind::Float);
-                            critic_loss = &critic_loss + (0.5 * cfg.clear_coef) * &clear_loss;
+                            let clear_loss = (mc_clr_logits.clamp_min(0.0)
+                                - &mc_clr_logits * b_mc_clr
+                                + (-mc_clr_logits.abs()).exp().log1p())
+                            .mean(Kind::Float);
+
+                            let mc_nd_logits = all_nd_logits.narrow(0, offset, *sl);
+                            let nd_loss = (mc_nd_logits.clamp_min(0.0) - &mc_nd_logits * b_mc_nd
+                                + (-mc_nd_logits.abs()).exp().log1p())
+                            .mean(Kind::Float);
+
+                            critic_loss = &critic_loss
+                                + (0.5 * cfg.value_coef) * &mc_val_loss
+                                + cfg.clear_coef * &clear_loss
+                                + cfg.clear_coef * &nd_loss;
                             clr_acc += clear_loss.detach();
                             clr_batches += 1;
+                            nd_acc += nd_loss.detach();
+                            nd_batches += 1;
                         }
 
                         critic_opt.backward_step(&critic_loss, cur_lr, 0.5);
 
-                        vf_acc += value_loss.detach();
+                        vf_acc += td_val_loss.detach();
                         vf_batches += 1;
                     }
 
@@ -1769,8 +2070,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 if has_rnd {
                     rnd_acc += &g.c_rnd_acc;
                 }
-                if has_clr {
+                if has_ep {
                     clr_acc += &g.c_clr_acc;
+                    nd_acc += &g.c_nd_acc;
                 }
             }
 
@@ -1791,6 +2093,11 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             };
             let last_clr_loss = if clr_batches > 0 {
                 f64::try_from(&clr_acc).unwrap_or(0.0) / (clr_batches as f64)
+            } else {
+                0.0
+            };
+            let last_nd_loss = if nd_batches > 0 {
+                f64::try_from(&nd_acc).unwrap_or(0.0) / (nd_batches as f64)
             } else {
                 0.0
             };
@@ -1861,13 +2168,14 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     pool_len: crisis_pool.len(),
                     cliff_target: cliff_target.unwrap_or(0),
                     mc_rnd_len: mc_rnd_y_ring.len(),
-                    mc_clr_len: mc_clr_y_ring.len(),
+                    mc_ep_len: mc_ep_clr_ring.len(),
                     mean_train_r,
                     clear_train,
                     pg_loss: last_pg_loss,
                     v_loss: last_v_loss,
                     rnd_loss: last_rnd_loss,
                     clr_loss: last_clr_loss,
+                    nd_loss: last_nd_loss,
                     kl: last_kl,
                     ent: last_ent,
                     t_roll: t_roll_acc,

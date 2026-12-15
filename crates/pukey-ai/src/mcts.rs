@@ -1,33 +1,30 @@
-use pukey_sim::{
-    ChallengeState, GAMMA_INTRA, GAMMA_ROUND, GameData, NUM_ACTIONS, OBS_DIM, Phase, Rng,
-};
+use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA, Rng};
 
 use crate::cpu_infer::{CpuNet, CpuScratch};
 use crate::search::{
-    SlotSig, W_CLEAR, W_ROUND, is_round_won, mandatory_discard_actions, obs_hash128,
-    slot_signature, w_bust_for_lp,
+    SlotSig, W_CLEAR, W_ND, W_ROUND, W_ROUNDS, is_round_won, mandatory_discard_actions,
+    obs_hash128, slot_signature, w_bust_for_lp,
 };
 
 /// MCTS exploration & progressive-widening parameters:
 /// - `C_PUCT = 1.5`: standard AlphaZero exploration scale over normalized Q in `[0, 1]`.
 /// - `FPU_ROOT = 0.35`, `FPU_INNER = 0.20`: pessimistic FPU relative to single-edge midpoint `0.5`
 ///   so unvisited zero-prior actions never invert above a proven visited action.
-/// - `Q_SPAN_FLOOR = 12.0`, `Q_SPAN_CAP = 40.0`: prevents both tiny-variance noise amplification
-///   and fatal-bust (`-135`) scale collapse among surviving sibling lines.
+/// - `Q_SPAN_FLOOR = 3.0`, `Q_SPAN_CAP = 25.0`: prevents both tiny-variance noise amplification
+///   and fatal-bust (`-100.0`) scale collapse among surviving sibling lines.
 const C_PUCT: f32 = 1.5;
 const MAX_MCTS_DEPTH: usize = 28;
 const MAX_INTERIOR_OUTCOMES: usize = 6;
 const FPU_ROOT: f32 = 0.35;
 const FPU_INNER: f32 = 0.20;
-const Q_SPAN_FLOOR: f32 = 12.0;
-const Q_SPAN_CAP: f32 = 40.0;
+const Q_SPAN_FLOOR: f32 = 3.0;
+const Q_SPAN_CAP: f32 = 25.0;
 
 struct MctsOutcome {
     sig: u128,
     child: usize,
     state: ChallengeState,
     edge_r: f32,
-    edge_g: f32,
     visits: u32,
 }
 
@@ -56,7 +53,7 @@ impl MctsNode {
             }
         }
         let has_visited = min_q.is_finite();
-        // Clamp lower bound to `max_q - Q_SPAN_CAP` so one fatal-bust (`-135`) sibling does not
+        // Clamp lower bound to `max_q - Q_SPAN_CAP` so one fatal-bust (`-100.0`) sibling does not
         // crush discrimination among surviving lines; score a single visited edge at midpoint `0.5`.
         let bounded_min = if has_visited {
             min_q.max(max_q - Q_SPAN_CAP)
@@ -206,7 +203,7 @@ fn build_edges(st: &ChallengeState, mask: &[bool], lp: &[f32]) -> Vec<MctsEdge> 
 }
 
 /// Multi-turn Progressive-Widening Belief MCTS with exact root belief stratification and
-/// Dual-Horizon Critic (`V_run`, `P_round`, `P_clear`) leaf evaluation.
+/// Inner/Outer Critic (`v_rounds`, `v_round`, `p_clear`, `p_nd`) leaf evaluation.
 pub fn select_action_mcts(
     data: &GameData,
     cpu_net: &CpuNet,
@@ -292,9 +289,10 @@ pub fn select_action_mcts(
         edges: root_edges,
     });
 
-    let mut path: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(MAX_MCTS_DEPTH);
+    let mut path: Vec<(usize, usize, f32)> = Vec::with_capacity(MAX_MCTS_DEPTH);
     let mut sim_mask = [false; NUM_ACTIONS];
     let mut sim_lp = [0.0f32; NUM_ACTIONS];
+    let root_eff_turn = state.effective_turn_in_round();
 
     for sim in 0..sims {
         path.clear();
@@ -320,7 +318,7 @@ pub fn select_action_mcts(
         let mut node_idx = 0usize;
         let mut depth = 0usize;
 
-        let (leaf_bust, leaf_pr, leaf_pc, mut q_val) = loop {
+        let (leaf_bust, leaf_vrnd, leaf_pc, leaf_pnd, mut vr_val) = loop {
             let edge_idx = arena[node_idx].select_edge(node_idx == 0);
             let act = arena[node_idx].edges[edge_idx].action;
 
@@ -331,42 +329,43 @@ pub fn select_action_mcts(
                 !root_is_win_shop && prev_round == root_round && prev_turn == bust_target_turn;
             let res = sim_st.step(data, act);
             let edge_r = res.reward;
-            let edge_g = if res.done {
-                0.0
-            } else if res.round_cleared {
-                GAMMA_ROUND
-            } else {
-                GAMMA_INTRA
-            };
-            path.push((node_idx, edge_idx, edge_r, edge_g));
+            path.push((node_idx, edge_idx, edge_r));
             depth += 1;
 
             // 1. Terminal, non-fatal bust, round clear, or depth cap -> evaluate immediately.
-            // Only charge `leaf_bust = 1.0` on immediate Turn-`t` busts so deeper paths stay
-            // martingale-consistent with interior Critic leaves (Turn `t+1+` busts are fully
-            // reflected in `q`, `p_round = 0`, and `p_clear`).
             let bust_flag = if on_bust_turn { 1.0f32 } else { 0.0f32 };
+            let turn_disc = ROUND_TURN_GAMMA.powi(prev_turn.saturating_sub(root_eff_turn) as i32);
             if matches!(sim_st.phase, Phase::Terminal { cleared: true }) {
-                break (0.0f32, 1.0f32, 1.0f32, 0.0f32);
+                let p_nd = if sim_st.total_busts == root_busts {
+                    1.0
+                } else {
+                    0.0
+                };
+                break (0.0f32, turn_disc, 1.0f32, p_nd, 0.0f32);
             }
             if matches!(sim_st.phase, Phase::Terminal { cleared: false }) {
-                break (bust_flag, 0.0f32, 0.0f32, 0.0f32);
+                break (bust_flag, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
             }
             if sim_st.total_busts > root_busts {
                 sim_st.write_obs(data, &mut obs);
-                let (v, _, pc) = cpu_net.infer_critic_one(&obs, &mut scratch);
-                break (bust_flag, 0.0f32, pc, v);
+                let (v, _, pc, _) = cpu_net.infer_critic_one(&obs, &mut scratch);
+                break (bust_flag, 0.0f32, pc, 0.0f32, v);
             }
             let exited_win_shop = !root_is_win_shop || sim_st.round > root_round;
             if exited_win_shop && is_round_won(target_round, false, &sim_st) {
                 sim_st.write_obs(data, &mut obs);
-                let (v, _, pc) = cpu_net.infer_critic_one(&obs, &mut scratch);
-                break (0.0f32, 1.0f32, pc, v);
+                let (v, _, pc, pnd) = cpu_net.infer_critic_one(&obs, &mut scratch);
+                break (0.0f32, turn_disc, pc, pnd, v);
             }
             if depth >= MAX_MCTS_DEPTH {
                 sim_st.write_obs(data, &mut obs);
-                let (v, pr, pc) = cpu_net.infer_critic_one(&obs, &mut scratch);
-                break (0.0f32, pr, pc, v);
+                let (v, pr, pc, pnd) = cpu_net.infer_critic_one(&obs, &mut scratch);
+                let leaf_disc = ROUND_TURN_GAMMA.powi(
+                    sim_st
+                        .effective_turn_in_round()
+                        .saturating_sub(root_eff_turn) as i32,
+                );
+                break (0.0f32, leaf_disc * pr, pc, pnd, v);
             }
 
             // 2. Interior chance matching / progressive widening keyed by exact (obs, legal mask).
@@ -393,9 +392,14 @@ pub fn select_action_mcts(
 
             if cur_len < max_out {
                 // Expand a brand-new interior node with Actor + Critic evaluation.
-                let (v, pr, pc) =
+                let (v, pr, pc, pnd) =
                     cpu_net.infer_full_one(&obs, &sim_mask, &mut sim_lp, &mut scratch);
                 let child_edges = build_edges(&sim_st, &sim_mask, &sim_lp);
+                let leaf_disc = ROUND_TURN_GAMMA.powi(
+                    sim_st
+                        .effective_turn_in_round()
+                        .saturating_sub(root_eff_turn) as i32,
+                );
                 if !child_edges.is_empty() {
                     let child_idx = arena.len();
                     arena.push(MctsNode {
@@ -407,11 +411,10 @@ pub fn select_action_mcts(
                         child: child_idx,
                         state: sim_st,
                         edge_r,
-                        edge_g,
                         visits: 1,
                     });
                 }
-                break (0.0f32, pr, pc, v);
+                break (0.0f32, leaf_disc * pr, pc, pnd, v);
             } else {
                 // Progressive-widening cap reached: DPW visit-proportional sampling among stored
                 // outcomes (preserves empirical chance weights) + resample hidden interior board.
@@ -433,7 +436,6 @@ pub fn select_action_mcts(
                 let child = out.child;
                 if let Some(last) = path.last_mut() {
                     last.2 = out.edge_r;
-                    last.3 = out.edge_g;
                 }
                 sim_st = out.state.clone();
                 sim_st.rng =
@@ -456,10 +458,11 @@ pub fn select_action_mcts(
             }
         };
 
-        // Exact Bellman discounted backup along the traversed path.
-        for &(n_idx, e_idx, edge_r, edge_g) in path.iter().rev() {
-            q_val = edge_r + edge_g * q_val;
-            let u = W_ROUND * leaf_pr + W_CLEAR * leaf_pc + q_val - w_bust * leaf_bust;
+        // Exact undiscounted remaining-rounds backup along the traversed path.
+        for &(n_idx, e_idx, edge_r) in path.iter().rev() {
+            vr_val += edge_r;
+            let u = W_ROUND * leaf_vrnd + W_ROUNDS * vr_val + W_CLEAR * leaf_pc + W_ND * leaf_pnd
+                - w_bust * leaf_bust;
             arena[n_idx].total_visits += 1;
             let edge = &mut arena[n_idx].edges[e_idx];
             edge.visits += 1;

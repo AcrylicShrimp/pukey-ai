@@ -387,10 +387,11 @@ __global__ void critic_pack_kernel(
     sum += e;
     weighted = fmaf(e, bin_centers[k], weighted);
   }
-  float* dst = out_crit + b * 3;
-  dst[0] = weighted / sum;
-  dst[1] = 1.0f / (1.0f + expf(-surv_logits[b * 2]));
-  dst[2] = 1.0f / (1.0f + expf(-surv_logits[b * 2 + 1]));
+  reinterpret_cast<float4*>(out_crit)[b] = make_float4(
+      weighted / sum,
+      1.0f / (1.0f + expf(-surv_logits[b * 3])),
+      1.0f / (1.0f + expf(-surv_logits[b * 3 + 1])),
+      1.0f / (1.0f + expf(-surv_logits[b * 3 + 2])));
 }
 
 }  // namespace
