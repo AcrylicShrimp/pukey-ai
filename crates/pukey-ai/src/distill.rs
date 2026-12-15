@@ -5,6 +5,7 @@ use pukey_sim::{
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tch::{Device, Kind, Tensor};
 
@@ -29,7 +30,9 @@ const MC_UPLOAD_CHUNK: usize = 65_536;
 /// not selected for the 20% random anchor sample, skip full search when symmetry-class policy
 /// mass is >= 0.99.
 const ANCHOR_CONF_GATE: f32 = 0.99;
-const RECENT_SHOP_ROUNDS: usize = 1;
+/// Rolling window of recent Win SoulShop rounds harvested into DAgger upon any bust (8 rounds
+/// spans R1->R9*, R10->R18*, and R91->R99* so delayed `+5` unlock mistakes enter DAgger).
+const RECENT_SHOP_ROUNDS: usize = 8;
 const ROUND_HEAD_STRIDE1_STEPS: usize = 16;
 const MAX_CLIFF_ANCHOR_EPISODES: usize = 32;
 const MAX_ROUND_REPEAT: usize = 2;
@@ -382,7 +385,7 @@ fn collect_policy_episodes_batched(
             break;
         }
 
-        // 2. Run batched micro-tiled CpuNet only on choice states (`legal_count > 1`).
+        // 2. Run batched BLAS CpuNet only on choice states (`legal_count > 1`).
         let nn_n = nn_indices.len();
         if nn_n > 0 {
             batch_lp.resize(nn_n * NUM_ACTIONS, 0.0);
@@ -886,8 +889,9 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             _ => 0,
         };
 
-        // Unified single Rayon worklist (longest-first: anchor, then cliff, then DAgger chunks).
-        // Search uses `_seq` CpuNet calls internally so workers never nest Rayon or oversubscribe cores.
+        // Unified single Rayon pool with AtomicUsize LPT dispatch (longest-first: anchor, then
+        // cliff, then DAgger chunks) so long anchor episodes never start late on the tail.
+        // Search uses `_seq` CpuNet calls internally so workers never nest Rayon or oversubscribe.
         enum SearchTask<'a> {
             Anchor(u64),
             Cliff(u64),
@@ -916,49 +920,72 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             tasks.push(SearchTask::Dagger(chunk));
         }
 
-        let outputs: Vec<SearchOut> = tasks
+        let next_task = AtomicUsize::new(0);
+        let n_workers = rayon::current_num_threads().max(1).min(tasks.len().max(1));
+        let mut indexed_outputs: Vec<(usize, SearchOut)> = (0..n_workers)
             .into_par_iter()
-            .map(|task| match task {
-                SearchTask::Anchor(ep_seed) => SearchOut::Anchor(collect_anchor_search_episode(
-                    data,
-                    &cpu_net,
-                    ep_seed,
-                    None,
-                    cliff_round,
-                )),
-                SearchTask::Cliff(ep_seed) => SearchOut::Cliff(collect_anchor_search_episode(
-                    data,
-                    &cpu_net,
-                    ep_seed,
-                    cliff_round,
-                    cliff_round,
-                )),
-                SearchTask::Dagger(chunk) => {
-                    let mut leaf_cache = LeafCache::new();
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for hst in chunk {
-                        let mut o = [0.0f32; OBS_DIM];
-                        let mut m = [false; NUM_ACTIONS];
-                        hst.write_obs(data, &mut o);
-                        hst.legal_action_mask(data, &mut m);
-                        let dec =
-                            select_action_for_distill_cached(data, &cpu_net, hst, &mut leaf_cache);
-                        let mut st = PhaseStats::default();
-                        st.record(hst.phase, hst.lp, dec.disagreed);
-                        let pw = if dec.disagreed { 6.0 } else { 1.5 };
-                        out.push(LabeledCrisis {
-                            stats: st,
-                            obs: o,
-                            mask: m,
-                            pi: dec.pi,
-                            pw,
-                            disagreed: dec.disagreed,
-                        });
+            .flat_map(|_| {
+                let mut local = Vec::new();
+                loop {
+                    let t_idx = next_task.fetch_add(1, Ordering::Relaxed);
+                    if t_idx >= tasks.len() {
+                        break;
                     }
-                    SearchOut::Dagger(out, leaf_cache.hits, leaf_cache.total)
+                    let out = match tasks[t_idx] {
+                        SearchTask::Anchor(ep_seed) => {
+                            SearchOut::Anchor(collect_anchor_search_episode(
+                                data,
+                                &cpu_net,
+                                ep_seed,
+                                None,
+                                cliff_round,
+                            ))
+                        }
+                        SearchTask::Cliff(ep_seed) => {
+                            SearchOut::Cliff(collect_anchor_search_episode(
+                                data,
+                                &cpu_net,
+                                ep_seed,
+                                cliff_round,
+                                cliff_round,
+                            ))
+                        }
+                        SearchTask::Dagger(chunk) => {
+                            let mut leaf_cache = LeafCache::new();
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for hst in chunk {
+                                let mut o = [0.0f32; OBS_DIM];
+                                let mut m = [false; NUM_ACTIONS];
+                                hst.write_obs(data, &mut o);
+                                hst.legal_action_mask(data, &mut m);
+                                let dec = select_action_for_distill_cached(
+                                    data,
+                                    &cpu_net,
+                                    hst,
+                                    &mut leaf_cache,
+                                );
+                                let mut st = PhaseStats::default();
+                                st.record(hst.phase, hst.lp, dec.disagreed);
+                                let pw = if dec.disagreed { 6.0 } else { 1.5 };
+                                out.push(LabeledCrisis {
+                                    stats: st,
+                                    obs: o,
+                                    mask: m,
+                                    pi: dec.pi,
+                                    pw,
+                                    disagreed: dec.disagreed,
+                                });
+                            }
+                            SearchOut::Dagger(out, leaf_cache.hits, leaf_cache.total)
+                        }
+                    };
+                    local.push((t_idx, out));
                 }
+                local
             })
             .collect();
+        indexed_outputs.sort_unstable_by_key(|(idx, _)| *idx);
+        let outputs: Vec<SearchOut> = indexed_outputs.into_iter().map(|(_, o)| o).collect();
         let dt_srch = t_srch.elapsed().as_secs_f64();
 
         let mut labeled = Vec::with_capacity(harvested.len());

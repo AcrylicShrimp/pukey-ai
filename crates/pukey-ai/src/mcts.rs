@@ -1,20 +1,29 @@
-use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, Rng};
+use pukey_sim::{
+    ChallengeState, GAMMA_INTRA, GAMMA_ROUND, GameData, NUM_ACTIONS, OBS_DIM, Phase, Rng,
+};
 
 use crate::cpu_infer::{CpuNet, CpuScratch};
 use crate::search::{
-    SlotSig, W_CLEAR, W_ROUND, is_round_won, mandatory_discard_actions, slot_signature,
-    w_bust_for_lp,
+    SlotSig, W_CLEAR, W_ROUND, is_round_won, mandatory_discard_actions, obs_hash128,
+    slot_signature, w_bust_for_lp,
 };
 
+/// MCTS exploration & progressive-widening parameters:
+/// - `C_PUCT = 1.5`: standard AlphaZero exploration scale over normalized Q in `[0, 1]`.
+/// - `FPU_ROOT = 0.35`, `FPU_INNER = 0.20`: pessimistic FPU relative to single-edge midpoint `0.5`
+///   so unvisited zero-prior actions never invert above a proven visited action.
+/// - `Q_SPAN_FLOOR = 12.0`, `Q_SPAN_CAP = 40.0`: prevents both tiny-variance noise amplification
+///   and fatal-bust (`-135`) scale collapse among surviving sibling lines.
 const C_PUCT: f32 = 1.5;
 const MAX_MCTS_DEPTH: usize = 28;
 const MAX_INTERIOR_OUTCOMES: usize = 6;
-const FPU_ROOT: f32 = 0.55;
-const FPU_INNER: f32 = 0.35;
+const FPU_ROOT: f32 = 0.35;
+const FPU_INNER: f32 = 0.20;
 const Q_SPAN_FLOOR: f32 = 12.0;
+const Q_SPAN_CAP: f32 = 40.0;
 
 struct MctsOutcome {
-    sig: u64,
+    sig: u128,
     child: usize,
     state: ChallengeState,
     edge_r: f32,
@@ -47,8 +56,16 @@ impl MctsNode {
             }
         }
         let has_visited = min_q.is_finite();
-        let inv_span = if has_visited {
-            1.0 / (max_q - min_q).max(Q_SPAN_FLOOR)
+        // Clamp lower bound to `max_q - Q_SPAN_CAP` so one fatal-bust (`-135`) sibling does not
+        // crush discrimination among surviving lines; score a single visited edge at midpoint `0.5`.
+        let bounded_min = if has_visited {
+            min_q.max(max_q - Q_SPAN_CAP)
+        } else {
+            0.0
+        };
+        let multi_distinct = has_visited && (max_q - bounded_min) > 1.0e-5;
+        let inv_span = if multi_distinct {
+            1.0 / (max_q - bounded_min).max(Q_SPAN_FLOOR)
         } else {
             1.0
         };
@@ -59,7 +76,11 @@ impl MctsNode {
         let mut best_score = f32::NEG_INFINITY;
         for (i, e) in self.edges.iter().enumerate() {
             let q_norm = if e.visits > 0 {
-                ((e.total_u / (e.visits as f32)) - min_q) * inv_span
+                if multi_distinct {
+                    (((e.total_u / (e.visits as f32)) - bounded_min) * inv_span).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                }
             } else {
                 fpu
             };
@@ -74,94 +95,46 @@ impl MctsNode {
     }
 }
 
-/// Complete observable state signature hashing phase, round/turn, alcohol/LP/coins,
-/// board belief state, Fam rules, SoulShop offers, hand multiset, and turn-local modifiers
-/// so distinct stochastic boards/proposals never collide inside the same MCTS child node.
-fn observable_state_sig(st: &ChallengeState) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |v: u64| {
-        h ^= v;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    let phase_id = match st.phase {
-        Phase::BoardReroll => 0u64,
-        Phase::TrickPhase => 1,
-        Phase::SelectGlass => 2,
-        Phase::DiscardExcess => 3,
-        Phase::FamRuleSuggest => 4,
-        Phase::SoulShop => 5,
-        Phase::Terminal { cleared: false } => 6,
-        Phase::Terminal { cleared: true } => 7,
-    };
-    mix(phase_id);
-    mix(st.round as u64);
-    mix(st.turn_in_round as u64);
-    mix(st.player_alcohol as u64);
-    mix(st.player_alcohol_max as u64);
-    mix(st.fam_alcohol as u64);
-    mix(st.fam_alcohol_max as u64);
-    mix(st.lp as u64);
-    mix(st.coins as u64);
-    mix(st.total_busts as u64);
-    mix((st.reroll_count as u64) | ((st.free_changes_left as u64) << 16));
-
-    // Board belief state & per-slot visible modifiers (prevents unopened-board collisions).
-    let b_packed = (st.belief.multiset_drinks[0] as u64)
-        | ((st.belief.multiset_drinks[1] as u64) << 8)
-        | ((st.belief.multiset_drinks[2] as u64) << 16)
-        | ((st.belief.valid_mask as u64) << 24);
-    mix(b_packed);
-    for s in 0..3 {
-        let ov = st.belief.overridden[s].map_or(0xffu64, u64::from);
-        let slot_bits = (u64::from(st.glass_intact[s]))
-            | (u64::from(st.glass_opened[s]) << 1)
-            | ((st.glass_mult[s].max(0) as u64) << 2)
-            | (ov << 16)
-            | (if st.glass_opened[s] {
-                (st.glass_drinks[s] as u64) << 24
-            } else {
-                0xff00_0000
-            });
-        mix(slot_bits);
-    }
-
-    // Active & pending Fam rules.
-    mix(st.active_fam_rules as u64);
-    for &r in st.pending_fam_rules_slice() {
-        mix(0x5500 | (r as u64));
-    }
-
-    // SoulShop visible offers & budget.
-    if st.phase == Phase::SoulShop {
-        mix(u64::from(st.shop_is_lose) | ((st.shop_searches_left.max(0) as u64) << 1));
-        for offer in st.shop_offers {
-            mix(offer.map_or(0xffffu64, |v| v as u64));
+/// Exact observable-state + action-legality signature (`obs_hash128` XOR packed legal mask).
+/// Guarantees states differing in any observable field or legal action (including `FAM_PROHIBITION`
+/// sealed cards, coin costs, Doping eligibility, or unseen board belief) never share an MCTS node.
+#[inline]
+fn mcts_state_sig(obs: &[f32], mask: &[bool]) -> u128 {
+    let mut mask_bits = 0u128;
+    for (i, &ok) in mask.iter().enumerate() {
+        if ok {
+            mask_bits |= 1u128 << i;
         }
     }
+    obs_hash128(obs) ^ mask_bits.wrapping_mul(0x9e37_79b9_7f4a_7c15_6c62_272e_07bb_0142)
+}
 
-    // Turn-local trick modifiers.
-    let mods = (st.double_fist_remaining as u64)
-        | (st.first_player_pick.map_or(3u64, |p| p as u64) << 4)
-        | (u64::from(st.bell_of_confusion_active) << 8)
-        | (u64::from(st.pukey_kiss_active) << 9)
-        | (st.locked_trick_type.map_or(0xffu64, u64::from) << 12)
-        | ((st.pending_doping_livers[0] as u64) << 20)
-        | ((st.pending_doping_livers[1] as u64) << 28)
-        | ((st.pending_doping_livers[2] as u64) << 36)
-        | ((st.pending_doping_livers[3] as u64) << 44);
-    mix(mods);
-
-    let mut hand_counts = [0u16; 15];
-    for c in &st.hand {
-        hand_counts[c.kind.type_index()] += 1;
+/// Resamples a hidden board permutation consistent with `st.belief` using `st.rng`, preventing
+/// frozen interior board permutations when progressive widening re-traverses a stored outcome.
+fn resample_interior_board(st: &mut ChallengeState) {
+    if !st.is_board_phase() {
+        return;
     }
-    for (i, &cnt) in hand_counts.iter().enumerate() {
-        if cnt > 0 {
-            mix(((i as u64) << 16) | (cnt as u64));
+    let worlds = st.belief.consistent_worlds();
+    if worlds.len <= 1 {
+        if let Some(&(w, _)) = worlds.as_slice().first() {
+            st.glass_drinks = w;
         }
+        return;
     }
-    mix(st.hand.len() as u64);
-    h
+    let total_p: f32 = worlds.as_slice().iter().map(|&(_, p)| p).sum();
+    if total_p <= 0.0 {
+        return;
+    }
+    let mut u = st.rng.next_f32() * total_p;
+    for &(w, p) in worlds.as_slice() {
+        if u <= p {
+            st.glass_drinks = w;
+            return;
+        }
+        u -= p;
+    }
+    st.glass_drinks = worlds.as_slice().last().unwrap().0;
 }
 
 /// Builds deduplicated PUCT edges from actor log-probabilities, pooling symmetry-equivalent
@@ -274,6 +247,13 @@ pub fn select_action_mcts(
     let root_turn = state.turn_in_round;
     let root_busts = state.total_busts;
     let root_is_win_shop = state.phase == Phase::SoulShop && !state.shop_is_lose;
+    // Macro phases (`FamRuleSuggest`, `DiscardExcess`, Lose `SoulShop`) call `setup_turn_board`
+    // which increments `turn_in_round` before the upcoming Turn-1 Cheer; match `search.rs`.
+    let bust_target_turn = if state.is_board_phase() {
+        root_turn
+    } else {
+        root_turn + 1
+    };
     let target_round = if root_is_win_shop {
         root_round + 1
     } else {
@@ -344,11 +324,20 @@ pub fn select_action_mcts(
             let edge_idx = arena[node_idx].select_edge(node_idx == 0);
             let act = arena[node_idx].edges[edge_idx].action;
 
-            // Step from the current simulated state.
-            let prev_st = sim_st.clone();
-            let on_root_turn = prev_st.round == root_round && prev_st.turn_in_round == root_turn;
-            sim_st.step(data, act);
-            let (edge_r, edge_g) = prev_st.transition_reward_gamma(data, &sim_st);
+            // Step from the current simulated state (zero ChallengeState clone).
+            let prev_round = sim_st.round;
+            let prev_turn = sim_st.turn_in_round;
+            let on_bust_turn =
+                !root_is_win_shop && prev_round == root_round && prev_turn == bust_target_turn;
+            let res = sim_st.step(data, act);
+            let edge_r = res.reward;
+            let edge_g = if res.done {
+                0.0
+            } else if res.round_cleared {
+                GAMMA_ROUND
+            } else {
+                GAMMA_INTRA
+            };
             path.push((node_idx, edge_idx, edge_r, edge_g));
             depth += 1;
 
@@ -356,7 +345,7 @@ pub fn select_action_mcts(
             // Only charge `leaf_bust = 1.0` on immediate Turn-`t` busts so deeper paths stay
             // martingale-consistent with interior Critic leaves (Turn `t+1+` busts are fully
             // reflected in `q`, `p_round = 0`, and `p_clear`).
-            let bust_flag = if on_root_turn { 1.0f32 } else { 0.0f32 };
+            let bust_flag = if on_bust_turn { 1.0f32 } else { 0.0f32 };
             if matches!(sim_st.phase, Phase::Terminal { cleared: true }) {
                 break (0.0f32, 1.0f32, 1.0f32, 0.0f32);
             }
@@ -380,8 +369,10 @@ pub fn select_action_mcts(
                 break (0.0f32, pr, pc, v);
             }
 
-            // 2. Interior chance matching / progressive widening.
-            let sig = observable_state_sig(&sim_st);
+            // 2. Interior chance matching / progressive widening keyed by exact (obs, legal mask).
+            sim_st.write_obs(data, &mut obs);
+            sim_st.legal_action_mask(data, &mut sim_mask);
+            let sig = mcts_state_sig(&obs, &sim_mask);
             let existing = arena[node_idx].edges[edge_idx]
                 .outcomes
                 .iter()
@@ -397,13 +388,11 @@ pub fn select_action_mcts(
 
             let edge_visits = arena[node_idx].edges[edge_idx].visits;
             let max_out =
-                ((edge_visits as f32).sqrt().ceil() as usize).clamp(1, MAX_INTERIOR_OUTCOMES);
+                (((edge_visits + 1) as f32).sqrt().ceil() as usize).clamp(1, MAX_INTERIOR_OUTCOMES);
             let cur_len = arena[node_idx].edges[edge_idx].outcomes.len();
 
             if cur_len < max_out {
                 // Expand a brand-new interior node with Actor + Critic evaluation.
-                sim_st.write_obs(data, &mut obs);
-                sim_st.legal_action_mask(data, &mut sim_mask);
                 let (v, pr, pc) =
                     cpu_net.infer_full_one(&obs, &sim_mask, &mut sim_lp, &mut scratch);
                 let child_edges = build_edges(&sim_st, &sim_mask, &sim_lp);
@@ -424,14 +413,21 @@ pub fn select_action_mcts(
                 }
                 break (0.0f32, pr, pc, v);
             } else {
-                // Progressive-widening cap reached: re-traverse the least-visited stored outcome
-                // while preserving the root stratified hidden world if still on the root board.
+                // Progressive-widening cap reached: DPW visit-proportional sampling among stored
+                // outcomes (preserves empirical chance weights) + resample hidden interior board.
                 let outcomes = &mut arena[node_idx].edges[edge_idx].outcomes;
-                let pick_idx = outcomes
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, o)| o.visits)
-                    .map_or(0, |(i, _)| i);
+                let total_v: u32 = outcomes.iter().map(|o| o.visits).sum();
+                let mut pick_idx = 0usize;
+                if total_v > 0 {
+                    let mut draw = sim_st.rng.gen_range(total_v as usize) as u32;
+                    for (i, o) in outcomes.iter().enumerate() {
+                        if draw < o.visits {
+                            pick_idx = i;
+                            break;
+                        }
+                        draw -= o.visits;
+                    }
+                }
                 let out = &mut outcomes[pick_idx];
                 out.visits += 1;
                 let child = out.child;
@@ -440,6 +436,8 @@ pub fn select_action_mcts(
                     last.3 = out.edge_g;
                 }
                 sim_st = out.state.clone();
+                sim_st.rng =
+                    Rng::new(sim_seed ^ ((depth as u64).wrapping_mul(0x2545_f491_4f6c_dd1d)));
                 if state.is_board_phase()
                     && sim_st.round == root_round
                     && sim_st.turn_in_round == root_turn
@@ -451,9 +449,9 @@ pub fn select_action_mcts(
                         .any(|&(w, _)| w == worlds[w_idx].0)
                 {
                     sim_st.glass_drinks = worlds[w_idx].0;
+                } else {
+                    resample_interior_board(&mut sim_st);
                 }
-                sim_st.rng =
-                    Rng::new(sim_seed ^ ((depth as u64).wrapping_mul(0x2545_f491_4f6c_dd1d)));
                 node_idx = child;
             }
         };
@@ -596,10 +594,19 @@ mod tests {
     }
 
     #[test]
-    fn observable_state_sig_distinguishes_unopened_boards_and_fam_rules() {
+    fn mcts_state_sig_distinguishes_boards_fam_rules_and_sealed_cards() {
+        use pukey_sim::state::{HandBuf, HandCard};
+
         let data = GameData::load_default().unwrap();
         let water = data.water_idx as u8;
         let hell = data.hellspirytus_idx as u8;
+        let sig_of = |st: &ChallengeState| {
+            let mut o = [0.0f32; OBS_DIM];
+            let mut m = [false; NUM_ACTIONS];
+            st.write_obs(&data, &mut o);
+            st.legal_action_mask(&data, &mut m);
+            mcts_state_sig(&o, &m)
+        };
 
         let mut st_a = ChallengeState::new(&data, 303);
         st_a.phase = Phase::BoardReroll;
@@ -612,8 +619,8 @@ mod tests {
         st_b.belief = BoardBelief::from_dealt([hell, hell, hell]);
 
         assert_ne!(
-            observable_state_sig(&st_a),
-            observable_state_sig(&st_b),
+            sig_of(&st_a),
+            sig_of(&st_b),
             "unopened boards with different drink multisets must not collide"
         );
 
@@ -623,9 +630,25 @@ mod tests {
         let mut st_r2 = st_r.clone();
         st_r2.set_pending_fam_rules(&[1]);
         assert_ne!(
-            observable_state_sig(&st_r),
-            observable_state_sig(&st_r2),
+            sig_of(&st_r),
+            sig_of(&st_r2),
             "different pending Fam rules must not collide"
+        );
+
+        // Sealed vs unsealed card under FAM_PROHIBITION must never share a child node.
+        let mut st_s1 = ChallengeState::new(&data, 304);
+        st_s1.phase = Phase::TrickPhase;
+        st_s1.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(0),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+        let mut st_s2 = st_s1.clone();
+        st_s2.hand[0].sealed = true;
+        assert_ne!(
+            sig_of(&st_s1),
+            sig_of(&st_s2),
+            "sealed vs unsealed active trick card must produce distinct MCTS signatures"
         );
     }
 }

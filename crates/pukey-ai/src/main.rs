@@ -90,7 +90,7 @@ enum Command {
         device: String,
         #[arg(long, default_value_t = 2e-4)]
         lr: f64,
-        #[arg(long, default_value_t = 200)]
+        #[arg(long, default_value_t = 512)]
         eval_episodes: usize,
         #[arg(long, default_value_t = 500_000)]
         seed: u64,

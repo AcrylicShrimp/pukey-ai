@@ -27,6 +27,11 @@ const MIN_PHASE_NORM_SAMPLES: usize = 32;
 const MC_SAMPLE_STRIDE: usize = 16;
 const ROUND_HEAD_STRIDE1_STEPS: usize = 16;
 const ROUND_TAIL_STRIDE: usize = 4;
+/// Weight on the undiscounted `P_clear` GAE advantage (`gamma = 1.0`) combined with discounted
+/// `V_run` GAE (`GAMMA_INTRA = 0.994`), giving the PPO actor full 99-round survival foresight
+/// (preventing myopic early `+5` drink unlocks) while keeping combat speed pressure intact.
+const CLEAR_ADV_COEF: f32 = 0.5;
+const CLEAR_ADV_STD_FLOOR: f64 = 0.01;
 
 pub struct TrainConfig {
     pub total_steps: usize,
@@ -164,13 +169,17 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     let mut old_lp_buf = vec![0.0f32; batch_n];
     let mut rew_buf = vec![0.0f32; batch_n];
     let mut val_buf = vec![0.0f32; batch_n];
+    let mut pc_buf = vec![0.0f32; batch_n];
     let mut phase_buf = vec![0u8; batch_n];
     let mut choice_buf = vec![false; batch_n];
     let mut done_buf = vec![false; batch_n];
+    let mut cleared_buf = vec![false; batch_n];
     let mut trunc_buf = vec![false; batch_n];
     let mut trunc_next_val_buf = vec![0.0f32; batch_n];
+    let mut trunc_next_pc_buf = vec![0.0f32; batch_n];
     let mut round_cleared_buf = vec![false; batch_n];
     let mut adv_buf = vec![0.0f32; batch_n];
+    let mut adv_clear_buf = vec![0.0f32; batch_n];
     let mut ret_buf = vec![0.0f32; batch_n];
     let mut trunc_envs: Vec<usize> = Vec::with_capacity(cfg.num_envs);
     let mut trunc_obs: Vec<f32> = Vec::new();
@@ -182,10 +191,11 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     let mut step_mask = vec![false; cfg.num_envs * NUM_ACTIONS];
     let mut step_lp = vec![0.0f32; cfg.num_envs * NUM_ACTIONS];
     let mut step_val = vec![0.0f32; cfg.num_envs];
+    let mut step_pc = vec![0.0f32; cfg.num_envs];
     let mut step_meta = vec![RollStepMeta::default(); cfg.num_envs];
     let mut last_vals = vec![0.0f32; cfg.num_envs];
+    let mut last_pcs = vec![0.0f32; cfg.num_envs];
     let mut pr_dummy = vec![0.0f32; cfg.num_envs];
-    let mut pc_dummy = vec![0.0f32; cfg.num_envs];
 
     let mut recent_rounds = Vec::new();
     let mut recent_clears = 0usize;
@@ -214,6 +224,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
 
     let pending_ot = cfg.out_dir.join("eval_pending.ot");
     let best_ot = cfg.out_dir.join("best.ot");
+    let best_tmp = cfg.out_dir.join("best.ot.tmp");
     let best_metrics_path = cfg.out_dir.join("best_metrics.json");
     let latest_ot = cfg.out_dir.join("latest.ot");
     let mut deferred_eval: Option<(EvalSnapshot, CpuNet)> = None;
@@ -221,7 +232,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     let start = Instant::now();
     let mut t_roll_acc = 0.0f64;
     let mut t_upd_acc = 0.0f64;
-    std::thread::scope(|eval_scope| -> Result<()> {
+    let run_res = std::thread::scope(|eval_scope| -> Result<()> {
         for update in 0..total_updates {
             let progress = (update as f64) / (total_updates.max(1) as f64);
             let cur_lr = if warmup_updates > 0 && update < warmup_updates {
@@ -254,7 +265,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 None
             };
 
-            // 1. Collect rollout across parallel vectorized environments using batched micro-tiled CpuNet.
+            // 1. Collect rollout across parallel vectorized environments using batched BLAS CpuNet.
             for t in 0..cfg.rollout_steps {
                 envs.par_iter()
                     .zip(step_obs.par_chunks_mut(OBS_DIM))
@@ -274,7 +285,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     &mut step_lp,
                     &mut step_val,
                     &mut pr_dummy,
-                    &mut pc_dummy,
+                    &mut step_pc,
                 );
 
                 for e in 0..cfg.num_envs {
@@ -290,6 +301,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     act_buf[idx] = act as i64;
                     old_lp_buf[idx] = act_lp;
                     val_buf[idx] = step_val[e];
+                    pc_buf[idx] = step_pc[e];
                     phase_buf[idx] = step_meta[e].phase;
                     choice_buf[idx] = step_meta[e].choice;
 
@@ -301,7 +313,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     ep_rnd_step[e] += 1;
 
                     if is_fresh_ep[e] {
-                        if ep_mc_step[e].is_multiple_of(MC_SAMPLE_STRIDE) {
+                        if envs[e].phase == Phase::SoulShop
+                            || ep_mc_step[e].is_multiple_of(MC_SAMPLE_STRIDE)
+                        {
                             ep_mc_obs[e].extend_from_slice(obs_row);
                         }
                         ep_mc_step[e] += 1;
@@ -322,8 +336,10 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     let idx = t * cfg.num_envs + e;
                     rew_buf[idx] = res.reward;
                     done_buf[idx] = res.done;
+                    cleared_buf[idx] = res.cleared;
                     trunc_buf[idx] = false;
                     trunc_next_val_buf[idx] = 0.0;
+                    trunc_next_pc_buf[idx] = 0.0;
                     round_cleared_buf[idx] = res.round_cleared;
 
                     // Per-round clean-win supervision (`P_round`) from every completed round segment.
@@ -466,6 +482,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     for (row, &e) in trunc_envs.iter().enumerate() {
                         let idx = t * cfg.num_envs + e;
                         trunc_next_val_buf[idx] = trunc_vals[row];
+                        trunc_next_pc_buf[idx] = trunc_pc[row];
                         ep_mc_obs[e].clear();
                         ep_mc_step[e] = 0;
                         ep_rnd_obs[e].clear();
@@ -510,11 +527,12 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 cfg.num_envs,
                 &mut last_vals,
                 &mut pr_dummy,
-                &mut pc_dummy,
+                &mut last_pcs,
             );
 
             for e in 0..cfg.num_envs {
                 let mut gae = 0.0f32;
+                let mut gae_c = 0.0f32;
                 for t in (0..cfg.rollout_steps).rev() {
                     let idx = t * cfg.num_envs + e;
                     let step_gamma = if round_cleared_buf[idx] {
@@ -527,21 +545,38 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     } else {
                         0.98
                     };
-                    let (next_val, next_gae_mult) = if done_buf[idx] {
-                        (0.0, 0.0)
+                    let (next_val, next_pc, next_gae_mult) = if done_buf[idx] {
+                        (0.0, 0.0, 0.0)
                     } else if trunc_buf[idx] {
-                        (trunc_next_val_buf[idx], 0.0)
+                        (trunc_next_val_buf[idx], trunc_next_pc_buf[idx], 0.0)
                     } else if t + 1 < cfg.rollout_steps {
-                        (val_buf[(t + 1) * cfg.num_envs + e], 1.0)
+                        (
+                            val_buf[(t + 1) * cfg.num_envs + e],
+                            pc_buf[(t + 1) * cfg.num_envs + e],
+                            1.0,
+                        )
                     } else {
-                        (last_vals[e], 1.0)
+                        (last_vals[e], last_pcs[e], 1.0)
                     };
                     let delta = rew_buf[idx] + step_gamma * next_val - val_buf[idx];
                     gae = delta + step_gamma * step_lambda * next_gae_mult * gae;
                     adv_buf[idx] = gae;
                     ret_buf[idx] = gae + val_buf[idx];
+
+                    // Undiscounted (`gamma = 1.0`) run-clear GAE from the supervised `P_clear` head.
+                    let r_clear = if cleared_buf[idx] { 1.0f32 } else { 0.0f32 };
+                    let delta_c = r_clear + next_pc - pc_buf[idx];
+                    gae_c = delta_c + cfg.gae_lambda * next_gae_mult * gae_c;
+                    adv_clear_buf[idx] = gae_c;
                 }
             }
+
+            // Activate Dual-Horizon `P_clear` advantage once the clear ring has real clear/fail signal.
+            let mc_clr_pos = mc_clr_y_ring.iter().filter(|&&y| y > 0.5).count();
+            let has_clear_signal = completed_fresh_eps >= (cfg.num_envs / 2).max(1)
+                && !mc_clr_y_ring.is_empty()
+                && mc_clr_pos * 100 >= mc_clr_y_ring.len()
+                && mc_clr_pos * 100 <= mc_clr_y_ring.len() * 99;
 
             // Normalize advantages per phase strictly over choice steps (`legal_count > 1`).
             let mut g_sum = 0.0f64;
@@ -550,23 +585,35 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             let mut p_sum = [0.0f64; 6];
             let mut p_sum2 = [0.0f64; 6];
             let mut p_cnt = [0usize; 6];
+            let mut gc_sum = 0.0f64;
+            let mut gc_sum2 = 0.0f64;
+            let mut pc_sum = [0.0f64; 6];
+            let mut pc_sum2 = [0.0f64; 6];
             for i in 0..batch_n {
                 if choice_buf[i] {
                     let a = adv_buf[i] as f64;
+                    let ac = adv_clear_buf[i] as f64;
                     let p = (phase_buf[i] as usize).min(5);
                     g_sum += a;
                     g_sum2 += a * a;
+                    gc_sum += ac;
+                    gc_sum2 += ac * ac;
                     g_cnt += 1;
                     p_sum[p] += a;
                     p_sum2[p] += a * a;
+                    pc_sum[p] += ac;
+                    pc_sum2[p] += ac * ac;
                     p_cnt[p] += 1;
                 }
             }
             let global_stats = mean_std_from_moments(g_sum, g_sum2, g_cnt);
+            let global_c_stats = mean_std_from_moments(gc_sum, gc_sum2, g_cnt);
             let mut phase_stats = [global_stats; 6];
+            let mut phase_c_stats = [global_c_stats; 6];
             for p in 0..6 {
                 if p_cnt[p] >= MIN_PHASE_NORM_SAMPLES {
                     phase_stats[p] = mean_std_from_moments(p_sum[p], p_sum2[p], p_cnt[p]);
+                    phase_c_stats[p] = mean_std_from_moments(pc_sum[p], pc_sum2[p], p_cnt[p]);
                 }
             }
             let mut choice_f_buf = vec![0.0f32; batch_n];
@@ -574,7 +621,17 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 if choice_buf[i] {
                     let p = (phase_buf[i] as usize).min(5);
                     let (m, s) = phase_stats[p];
-                    adv_buf[i] = ((adv_buf[i] as f64 - m) / s) as f32;
+                    let mut a_norm = ((adv_buf[i] as f64 - m) / s) as f32;
+                    // Apply undiscounted `P_clear` advantage on combat/tactical phases only (`p != 5`).
+                    // On `Phase::SoulShop`, observational `P_clear` suffers survivorship bias
+                    // (survivors accumulate unlocks), so shop macro choices are taught causally in PVI.
+                    if has_clear_signal && p != 5 {
+                        let (mc, sc) = phase_c_stats[p];
+                        let a_clr =
+                            ((adv_clear_buf[i] as f64 - mc) / sc.max(CLEAR_ADV_STD_FLOOR)) as f32;
+                        a_norm += CLEAR_ADV_COEF * a_clr;
+                    }
+                    adv_buf[i] = a_norm;
                     choice_f_buf[i] = 1.0;
                 } else {
                     adv_buf[i] = 0.0;
@@ -881,7 +938,8 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     .is_none_or(|b| is_better_eval(&summary, b));
                 if better {
                     best_summary = Some(summary.clone());
-                    std::fs::copy(&pending_ot, &best_ot)?;
+                    std::fs::copy(&pending_ot, &best_tmp)?;
+                    std::fs::rename(&best_tmp, &best_ot)?;
                     write_metrics_json(&best_metrics_path, &summary)?;
                 }
             }
@@ -927,7 +985,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 net.save(&latest_ot)?;
                 let eval_cpu = CpuNet::from_net(&net);
                 if !is_last {
-                    net.save(&pending_ot)?;
+                    std::fs::copy(&latest_ot, &pending_ot)?;
                     deferred_eval = Some((snap, eval_cpu));
                 } else {
                     let t_eval = Instant::now();
@@ -980,10 +1038,10 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             }
         }
         Ok(())
-    })?;
+    });
     let _ = std::fs::remove_file(&pending_ot);
-
-    Ok(())
+    let _ = std::fs::remove_file(&best_tmp);
+    run_res
 }
 
 fn sample_categorical(log_probs: &[f32], mask: &[bool], rng: &mut Rng) -> usize {

@@ -14,6 +14,7 @@ use crate::model::{
 
 const NEG_MASK_F32: f32 = -1.0e9;
 const MIN_PAR_CHUNK: usize = 8;
+const SEQ_BLAS_TILE: usize = 256;
 const CAT_DIM: usize = GLOBAL_DIM + 5 * ENTITY_DIM as usize;
 const N_EXP: usize = MOE_EXPERTS as usize;
 const EXP_D: usize = MOE_EXPERT_DIM as usize;
@@ -545,7 +546,7 @@ impl CpuTrunk {
     }
 }
 
-/// Pure-Rust `Send + Sync` inference snapshot of `PolicyValueNet` using safe auto-vectorized kernels.
+/// `Send + Sync` CPU inference snapshot of `PolicyValueNet` backed by `pukey-blas` (`cblas_sgemm`).
 #[derive(Clone, Debug)]
 pub struct CpuNet {
     actor_trunk: CpuTrunk,
@@ -954,8 +955,8 @@ impl CpuNet {
         silu_inplace(&mut scratch.critic_hidden);
         let mut surv_logits = [0.0f32; 2];
         matvec_bias(&self.survival_fc2, &scratch.critic_hidden, &mut surv_logits);
-        let p_round = 1.0f32 / (1.0f32 + (-surv_logits[0]).exp());
-        let p_clear = 1.0f32 / (1.0f32 + (-surv_logits[1]).exp());
+        let p_round = 1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[0]));
+        let p_clear = 1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[1]));
         (val, p_round, p_clear)
     }
 
@@ -1016,11 +1017,16 @@ impl CpuNet {
             return;
         }
 
-        self.infer_actor_chunk_blas(
-            &obs_flat[..batch * OBS_DIM],
-            &mask_flat[..batch * NUM_ACTIONS],
-            &mut out_lp[..batch * NUM_ACTIONS],
-        );
+        let mut off = 0usize;
+        while off < batch {
+            let n = SEQ_BLAS_TILE.min(batch - off);
+            self.infer_actor_chunk_blas(
+                &obs_flat[off * OBS_DIM..(off + n) * OBS_DIM],
+                &mask_flat[off * NUM_ACTIONS..(off + n) * NUM_ACTIONS],
+                &mut out_lp[off * NUM_ACTIONS..(off + n) * NUM_ACTIONS],
+            );
+            off += n;
+        }
     }
 
     pub fn infer_batch_actor(
@@ -1139,12 +1145,17 @@ impl CpuNet {
             return;
         }
 
-        self.infer_critic_chunk_blas(
-            &obs_flat[..batch * OBS_DIM],
-            &mut out_v[..batch],
-            &mut out_pr[..batch],
-            &mut out_pc[..batch],
-        );
+        let mut off = 0usize;
+        while off < batch {
+            let n = SEQ_BLAS_TILE.min(batch - off);
+            self.infer_critic_chunk_blas(
+                &obs_flat[off * OBS_DIM..(off + n) * OBS_DIM],
+                &mut out_v[off..off + n],
+                &mut out_pr[off..off + n],
+                &mut out_pc[off..off + n],
+            );
+            off += n;
+        }
     }
 
     pub fn infer_batch_critic(

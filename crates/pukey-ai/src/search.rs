@@ -4,8 +4,8 @@ use pukey_sim::action::CardKind;
 use pukey_sim::data::NUM_DRINKS;
 use pukey_sim::state::TRICK_DOPING;
 use pukey_sim::{
-    Action, ChallengeState, GLOBAL_DIM, GameData, NUM_ACTIONS, OBS_DIM, Phase, Rng, SLOT_DIM,
-    SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,
+    Action, ChallengeState, GAMMA_INTRA, GAMMA_ROUND, GLOBAL_DIM, GameData, NUM_ACTIONS, OBS_DIM,
+    Phase, Rng, SLOT_DIM, SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,
 };
 
 use crate::cpu_infer::{CpuNet, CpuScratch};
@@ -58,6 +58,13 @@ const MAX_KEPT_MULTISETS: usize = 64;
 const RESETTING_SHOT_ROOT_K: usize = 6;
 const RESETTING_SHOT_INNER_K: usize = 3;
 const FAM_CHANGE_TOP_K: usize = 6;
+/// Causal CRN-paired rollout oracle for early Win-Shop states (`round <= 17`): rolls each valid
+/// purchase subset forward through both early killer milestones (`R9*` and `R18*`) under the
+/// current greedy `CpuNet`, eliminating observational `P_clear` survivorship bias (Simpson's paradox).
+const EARLY_SHOP_CAUSAL_MAX_ROUND: usize = 17;
+const EARLY_SHOP_TARGET_ROUND: usize = 18;
+const EARLY_SHOP_ROLLOUT_K: usize = 12;
+const EARLY_SHOP_MAX_CHOICE_STEPS: usize = 500;
 
 pub struct SearchDecision {
     pub action: usize,
@@ -181,7 +188,7 @@ impl LeafCache {
 /// Computes a fast 128-bit hash (two independent 64-bit SplitMix/FxHash accumulators)
 /// over exact IEEE-754 bit patterns of `obs`.
 #[inline]
-fn obs_hash128(obs: &[f32]) -> u128 {
+pub(crate) fn obs_hash128(obs: &[f32]) -> u128 {
     let mut h1: u64 = 0x517c_c1b7_2722_0a95;
     let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
     for &x in obs {
@@ -819,7 +826,7 @@ fn resolve_trick_frontiers(
             break;
         }
         let is_last_ply = ply + 1 == max_extra_plies;
-        let ply_turn2 = enable_turn2 && ply == 0;
+        let ply_turn2 = enable_turn2;
         if current_queue.len() > frontier_cap {
             let max_root = current_queue
                 .iter()
@@ -1279,10 +1286,10 @@ fn enumerate_kept_multisets(
     }
 }
 
-/// Conservative upper bound on a single non-mirroring unlocked drink (floor 5 = Hellquila
-/// base strong-drink ABV) used to gate next-turn danger lookahead during DiscardExcess.
+/// Upper bound on a single non-mirroring unlocked drink derived from `data.drinks`
+/// used to gate next-turn danger lookahead during DiscardExcess.
 fn max_unlocked_single_drink_alc(data: &GameData, state: &ChallengeState) -> i32 {
-    let mut max_drink = 5i32;
+    let mut max_drink = 0i32;
     for d_idx in 0..NUM_DRINKS {
         let d = data.drink(d_idx);
         if state.is_drink_unlocked(d_idx) && !d.alcohol_follows_bartender {
@@ -1485,6 +1492,206 @@ fn search_discard_excess(
     )
 }
 
+/// Evaluates all valid early Win-Shop purchase subsets (`round <= 17`) via batched CRN-paired
+/// greedy `CpuNet` rollouts through `EARLY_SHOP_TARGET_ROUND` (`R18*`), measuring true causal
+/// survival (`p_clear`), zero-bust survival (`p_round`), and discounted return (`q`).
+fn eval_early_shop_subsets_causal(
+    data: &GameData,
+    cpu_net: &CpuNet,
+    state: &ChallengeState,
+    ctx: RootCtx,
+    valid_subsets: &[usize],
+    cache: &mut LeafCache,
+) -> Vec<(usize, TreeEval)> {
+    struct ShopSim {
+        sub_idx: usize,
+        st: ChallengeState,
+        mask: [bool; NUM_ACTIONS],
+        disc_ret: f32,
+        disc_g: f32,
+        survived: bool,
+        done: bool,
+    }
+
+    let leave_act = Action::LeaveSoulShop.to_index();
+    let n_sub = valid_subsets.len();
+    let mut sims = Vec::with_capacity(n_sub * EARLY_SHOP_ROLLOUT_K);
+    for (sub_idx, &sub_mask) in valid_subsets.iter().enumerate() {
+        for k in 0..EARLY_SHOP_ROLLOUT_K {
+            let seed_k = ctx.crn
+                ^ ((k as u64)
+                    .wrapping_add(1)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut st = state.clone();
+            st.rng = Rng::new(seed_k);
+            for slot in 0..3 {
+                if (sub_mask & (1 << slot)) != 0 {
+                    st.step(data, Action::BuySoulOffer(slot).to_index());
+                }
+            }
+            if st.phase == Phase::SoulShop {
+                st.step(data, leave_act);
+            }
+            let (r1, g1) = state.transition_reward_gamma(data, &st);
+            let cleared = matches!(st.phase, Phase::Terminal { cleared: true });
+            let failed = matches!(st.phase, Phase::Terminal { cleared: false });
+            let reached = cleared || st.round > EARLY_SHOP_TARGET_ROUND;
+            sims.push(ShopSim {
+                sub_idx,
+                st,
+                mask: [false; NUM_ACTIONS],
+                disc_ret: r1,
+                disc_g: g1,
+                survived: reached,
+                done: reached || failed,
+            });
+        }
+    }
+
+    let mut active: Vec<usize> = (0..sims.len()).filter(|&i| !sims[i].done).collect();
+    let mut obs_buf = Vec::new();
+    let mut mask_buf = Vec::new();
+    let mut lp_buf = Vec::new();
+    let mut choice_ticks = 0usize;
+
+    while !active.is_empty() && choice_ticks < EARLY_SHOP_MAX_CHOICE_STEPS {
+        // Fast-forward forced 1-action steps before batched actor eval.
+        let mut need_nn = Vec::with_capacity(active.len());
+        for &si in &active {
+            let sim = &mut sims[si];
+            loop {
+                sim.st.legal_action_mask(data, &mut sim.mask);
+                let mut legal_cnt = 0usize;
+                let mut single_act = 0usize;
+                for (a, &ok) in sim.mask.iter().enumerate() {
+                    if ok {
+                        single_act = a;
+                        legal_cnt += 1;
+                        if legal_cnt > 1 {
+                            break;
+                        }
+                    }
+                }
+                if legal_cnt > 1 {
+                    need_nn.push(si);
+                    break;
+                }
+                let res = sim.st.step(data, single_act);
+                sim.disc_ret += sim.disc_g * res.reward;
+                sim.disc_g *= if res.done {
+                    0.0
+                } else if res.round_cleared {
+                    GAMMA_ROUND
+                } else {
+                    GAMMA_INTRA
+                };
+                if res.cleared || sim.st.round > EARLY_SHOP_TARGET_ROUND {
+                    sim.survived = true;
+                    sim.done = true;
+                    break;
+                }
+                if res.done {
+                    sim.done = true;
+                    break;
+                }
+            }
+        }
+
+        if need_nn.is_empty() {
+            break;
+        }
+        let n = need_nn.len();
+        obs_buf.resize(n * OBS_DIM, 0.0);
+        mask_buf.resize(n * NUM_ACTIONS, false);
+        lp_buf.resize(n * NUM_ACTIONS, 0.0);
+        for (row, &si) in need_nn.iter().enumerate() {
+            sims[si]
+                .st
+                .write_obs(data, &mut obs_buf[row * OBS_DIM..(row + 1) * OBS_DIM]);
+            mask_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&sims[si].mask);
+        }
+        cpu_net.infer_batch_actor_seq(&obs_buf, &mask_buf, n, &mut lp_buf);
+
+        let mut next_active = Vec::with_capacity(n);
+        for (row, &si) in need_nn.iter().enumerate() {
+            let sim = &mut sims[si];
+            let act = select_greedy_action(
+                &lp_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS],
+                &sim.mask,
+            );
+            let res = sim.st.step(data, act);
+            sim.disc_ret += sim.disc_g * res.reward;
+            sim.disc_g *= if res.done {
+                0.0
+            } else if res.round_cleared {
+                GAMMA_ROUND
+            } else {
+                GAMMA_INTRA
+            };
+            if res.cleared || sim.st.round > EARLY_SHOP_TARGET_ROUND {
+                sim.survived = true;
+                sim.done = true;
+            } else if res.done {
+                sim.done = true;
+            } else {
+                next_active.push(si);
+            }
+        }
+        active = next_active;
+        choice_ticks += 1;
+    }
+
+    // Bootstrap discounted continuation `V_run` (never observational `P_clear`) for non-terminal endpoints.
+    let mut boot_states = Vec::new();
+    let mut boot_map = vec![usize::MAX; sims.len()];
+    for (i, sim) in sims.iter().enumerate() {
+        if !sim.st.is_terminal() {
+            boot_map[i] = boot_states.len();
+            boot_states.push(sim.st.clone());
+        }
+    }
+    let boot_evals = eval_leaves_batch(data, cpu_net, &boot_states, cache);
+
+    let mut sum_surv = vec![0.0f32; n_sub];
+    let mut sum_clean = vec![0.0f32; n_sub];
+    let mut sum_q = vec![0.0f32; n_sub];
+    let root_busts = state.total_busts;
+    for (i, sim) in sims.iter().enumerate() {
+        let s = sim.sub_idx;
+        let surv = if sim.survived { 1.0f32 } else { 0.0f32 };
+        let clean = if sim.survived && sim.st.total_busts == root_busts {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        let end_v = if boot_map[i] != usize::MAX {
+            boot_evals.vals[boot_map[i]]
+        } else {
+            0.0
+        };
+        sum_surv[s] += surv;
+        sum_clean[s] += clean;
+        sum_q[s] += sim.disc_ret + sim.disc_g * end_v;
+    }
+
+    let inv_k = 1.0f32 / (EARLY_SHOP_ROLLOUT_K as f32);
+    valid_subsets
+        .iter()
+        .enumerate()
+        .map(|(s, &sub_mask)| {
+            (
+                sub_mask,
+                TreeEval {
+                    bust: 0.0,
+                    p_round: sum_clean[s] * inv_k,
+                    p_clear: sum_surv[s] * inv_k,
+                    q: sum_q[s] * inv_k,
+                },
+            )
+        })
+        .collect()
+}
+
 fn search_soul_shop(
     data: &GameData,
     cpu_net: &CpuNet,
@@ -1497,9 +1704,7 @@ fn search_soul_shop(
     let max_buys = state.shop_searches_left.max(0) as usize;
     let leave_act = Action::LeaveSoulShop.to_index();
 
-    let mut leaf_states = Vec::with_capacity(32);
-    let mut subset_nodes: Vec<(usize, SearchNode)> = Vec::with_capacity(8);
-
+    let mut valid_subsets: Vec<usize> = Vec::with_capacity(8);
     for sub_mask in 0..8usize {
         if sub_mask.count_ones() as usize > max_buys {
             continue;
@@ -1516,45 +1721,59 @@ fn search_soul_shop(
                 }
             }
         }
-        if !valid || total_cost > state.coins {
-            continue;
+        if valid && total_cost <= state.coins {
+            valid_subsets.push(sub_mask);
         }
-
-        let mut next_st = state.clone();
-        next_st.rng = Rng::new(ctx.crn);
-        for slot in 0..3 {
-            if (sub_mask & (1 << slot)) != 0 {
-                next_st.step(data, Action::BuySoulOffer(slot).to_index());
-            }
-        }
-        if next_st.phase == Phase::SoulShop {
-            next_st.step(data, leave_act);
-        }
-        let (r1, g1) = state.transition_reward_gamma(data, &next_st);
-        let inner = if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut leaf_states) {
-            term
-        } else if next_st.phase == Phase::BoardReroll {
-            let boards = next_st.deal_stratified_next_boards(data, ctx.crn, 0x5555);
-            let mut ch = Vec::with_capacity(boards.len());
-            for (p2, b_st) in boards {
-                ch.push((p2, 0.0, 1.0, push_leaf(&mut leaf_states, b_st)));
-            }
-            SearchNode::Chance(ch)
-        } else {
-            push_leaf(&mut leaf_states, next_st)
-        };
-        subset_nodes.push((sub_mask, SearchNode::Chance(vec![(1.0, r1, g1, inner)])));
     }
 
-    if subset_nodes.is_empty() {
+    if valid_subsets.is_empty() {
         let act = select_greedy_action(lp, root_mask);
         return (act, one_hot_action(act));
     }
 
-    let leaves = eval_leaves_batch(data, cpu_net, &leaf_states, cache);
+    let subset_evals: Vec<(usize, TreeEval)> = if !state.shop_is_lose
+        && state.round <= EARLY_SHOP_CAUSAL_MAX_ROUND
+    {
+        eval_early_shop_subsets_causal(data, cpu_net, state, ctx, &valid_subsets, cache)
+    } else {
+        let mut leaf_states = Vec::with_capacity(32);
+        let mut subset_nodes: Vec<(usize, SearchNode)> = Vec::with_capacity(valid_subsets.len());
+        for &sub_mask in &valid_subsets {
+            let mut next_st = state.clone();
+            next_st.rng = Rng::new(ctx.crn);
+            for slot in 0..3 {
+                if (sub_mask & (1 << slot)) != 0 {
+                    next_st.step(data, Action::BuySoulOffer(slot).to_index());
+                }
+            }
+            if next_st.phase == Phase::SoulShop {
+                next_st.step(data, leave_act);
+            }
+            let (r1, g1) = state.transition_reward_gamma(data, &next_st);
+            let inner =
+                if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut leaf_states) {
+                    term
+                } else if next_st.phase == Phase::BoardReroll {
+                    let boards = next_st.deal_stratified_next_boards(data, ctx.crn, 0x5555);
+                    let mut ch = Vec::with_capacity(boards.len());
+                    for (p2, b_st) in boards {
+                        ch.push((p2, 0.0, 1.0, push_leaf(&mut leaf_states, b_st)));
+                    }
+                    SearchNode::Chance(ch)
+                } else {
+                    push_leaf(&mut leaf_states, next_st)
+                };
+            subset_nodes.push((sub_mask, SearchNode::Chance(vec![(1.0, r1, g1, inner)])));
+        }
+        let leaves = eval_leaves_batch(data, cpu_net, &leaf_states, cache);
+        subset_nodes
+            .into_iter()
+            .map(|(sub_mask, node)| (sub_mask, eval_tree(&node, &leaves, &[], ctx.w_bust)))
+            .collect()
+    };
+
     let mut best_for_action: [Option<TreeEval>; 4] = [None; 4]; // [Buy0, Buy1, Buy2, Leave]
-    for (sub_mask, node) in subset_nodes {
-        let ev = eval_tree(&node, &leaves, &[], ctx.w_bust);
+    for (sub_mask, ev) in subset_evals {
         if sub_mask == 0 {
             update_max_eval(&mut best_for_action[3], ev, ctx.w_bust);
         } else {
@@ -2267,6 +2486,13 @@ mod tests {
         );
         let leaves_t2 = eval_leaves_batch(&data, &cpu_net, &bufs_t2.leaf_states, &mut cache);
         for (idx, node) in slots_t2.iter().enumerate().skip(MAX_TURN2_FRONTIER) {
+            let SearchNode::Frontier(slot_id) = *node else {
+                panic!("expected Frontier node");
+            };
+            assert!(
+                matches!(bufs_t2.frontier_nodes[slot_id], SearchNode::Leaf(_)),
+                "Turn-2 overflow slot {idx} must become SearchNode::Leaf, not close_trick_by_end"
+            );
             let ev = eval_tree(node, &leaves_t2, &bufs_t2.frontier_nodes, ctx_t2.w_bust);
             assert_eq!(
                 ev.bust, 0.0,
