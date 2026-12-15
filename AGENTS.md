@@ -5,7 +5,7 @@
 - Configure the repository root as a virtual Cargo workspace (`resolver = "3"`, `edition = "2024"`, `rust-version = "1.95"`).
 - Place all first-party crates under `crates/pukey-*`.
 - Declare shared dependency versions centrally under `[workspace.dependencies]` in the root `Cargo.toml` and inherit them with `workspace = true` in member crates.
-- Enforce `[workspace.lints.rust]` `unsafe_code = "forbid"` across the workspace (if an isolated LibTorch FFI bridge crate is added later, confine FFI to a single bridge module and use `unsafe_code = "deny"` only in that crate).
+- Enforce `[workspace.lints.rust]` `unsafe_code = "forbid"` across the workspace (isolated C/FFI bridge crates such as `crates/pukey-blas` for Accelerate CBLAS or a future LibTorch/Metal bridge must confine FFI to a single bridge module and use `unsafe_code = "deny"` only in that crate).
 - Write all repository code, comments, and documentation in English. Converse with the user in Korean.
 - Keep `bin/` strictly read-only and gitignored. Never modify, stage, or commit files inside `bin/`.
 - Load game data and balance tables from `data/` rather than hardcoding them in simulation or learning code.
@@ -30,6 +30,7 @@
   scripts/torch-cargo build --locked --workspace
   ```
 - Keep `tch` and PyTorch versions paired as a verified pair (`torch==2.13.0` + `tch = "0.26"`, or update both together after verifying compatibility).
+- When running `target/release/pukey-ai` directly without `scripts/torch-cargo`, set `VECLIB_MAXIMUM_THREADS=1` so Apple Accelerate does not spawn GCD worker threads on top of Rayon.
 
 ## Implementation Philosophy
 

@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+
 use pukey_sim::action::CardKind;
 use pukey_sim::data::NUM_DRINKS;
+use pukey_sim::state::TRICK_DOPING;
 use pukey_sim::{
     Action, ChallengeState, GLOBAL_DIM, GameData, NUM_ACTIONS, OBS_DIM, Phase, Rng, SLOT_DIM,
     SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,
@@ -8,14 +11,35 @@ use pukey_sim::{
 use crate::cpu_infer::{CpuNet, CpuScratch};
 use crate::model::select_greedy_action;
 
-// Heuristic Zero-Death risk tie-breaking & phase-aware KL search calibration:
-// `KL_TAU_COMBAT = 2.0` keeps 4-ply tactical search calibrated without chasing critic noise,
-// while softer `KL_TAU_MACRO = 3.0` shields multi-round SoulShop/BoardReroll policy from 1-step noise.
-const W_ND: f32 = 25.0;
-const W_BUST: f32 = 200.0;
+// Dual-horizon search utility & phase-aware KL policy improvement:
+// - `W_ROUND = 8.0` drives decisive 1-2 turn round kills (`RoundWinLeaf` locks `p_round = 1.0`).
+// - `W_CLEAR = 25.0` anchors full 99-round survival across macro shop/reroll choices.
+// - LP-aware bust weight: mild caution (`6.0`) when spare LP exists so bold 75-90% lethal lines
+//   are taken; strict clutch protection (`100.0`) on last life (`lp == 0`).
+pub(crate) const W_ROUND: f32 = 8.0;
+pub(crate) const W_CLEAR: f32 = 25.0;
+pub(crate) const W_BUST_FATAL: f32 = 100.0;
+pub(crate) const W_BUST_NONFATAL: f32 = 6.0;
 const KL_TAU_COMBAT: f32 = 2.0;
 const KL_TAU_MACRO: f32 = 3.0;
 const BUST_EPS: f32 = 1e-4;
+
+#[inline]
+pub(crate) fn w_bust_for_lp(lp: i32) -> f32 {
+    if lp <= 0 {
+        W_BUST_FATAL
+    } else {
+        W_BUST_NONFATAL
+    }
+}
+
+#[inline]
+pub(crate) fn is_round_won(root_round: usize, root_is_win_shop: bool, st: &ChallengeState) -> bool {
+    if root_is_win_shop {
+        return false;
+    }
+    (!st.shop_is_lose && st.phase == Phase::SoulShop) || st.round > root_round
+}
 
 #[inline]
 fn phase_kl_tau(phase: Phase) -> f32 {
@@ -27,7 +51,9 @@ fn phase_kl_tau(phase: Phase) -> f32 {
 
 const MAX_TRICK_ROOT_EXTRA_PLIES: usize = 3; // Total 4 plies (root + 3 frontier plies)
 const MAX_LOOKAHEAD_TRICK_PLIES: usize = 2; // 2 trick plies after BoardReroll / FamSuggest / Discard
+const MAX_TURN2_TRICK_PLIES: usize = 1; // 1 fast trick ply on Turn t+1 lookahead
 const MAX_TRICK_FRONTIER_PER_PLY: usize = 48;
+const MAX_TURN2_FRONTIER: usize = 24;
 const MAX_KEPT_MULTISETS: usize = 64;
 const RESETTING_SHOT_ROOT_K: usize = 6;
 const RESETTING_SHOT_INNER_K: usize = 3;
@@ -45,28 +71,60 @@ pub struct SearchDecision {
 #[derive(Clone, Copy)]
 struct TreeEval {
     bust: f32,
-    p_nd: f32,
+    p_round: f32,
+    p_clear: f32,
     q: f32,
 }
 
 impl TreeEval {
     #[inline]
-    fn utility(self) -> f32 {
-        W_ND * self.p_nd + self.q - W_BUST * self.bust
+    fn utility(self, w_bust: f32) -> f32 {
+        W_ROUND * self.p_round + W_CLEAR * self.p_clear + self.q - w_bust * self.bust
     }
+}
+
+#[derive(Clone, Copy)]
+struct RootCtx {
+    round: usize,
+    busts: u16,
+    is_win_shop: bool,
+    w_bust: f32,
+    charge_bust: bool,
+    crn: u64,
+}
+
+impl RootCtx {
+    #[inline]
+    fn from_state(state: &ChallengeState) -> Self {
+        Self {
+            round: state.round,
+            busts: state.total_busts,
+            is_win_shop: state.phase == Phase::SoulShop && !state.shop_is_lose,
+            w_bust: w_bust_for_lp(state.lp),
+            charge_bust: true,
+            crn: state.root_crn_seed(),
+        }
+    }
+}
+
+struct LeafEvals {
+    vals: Vec<f32>,
+    p_round: Vec<f32>,
+    p_clear: Vec<f32>,
 }
 
 enum SearchNode {
     Placeholder,
     Terminal(TreeEval),
-    BustLeaf(usize),
+    BustLeaf(usize, f32),
+    RoundWinLeaf(usize),
     Leaf(usize),
     Frontier(usize),
     Chance(Vec<(f32, f32, f32, SearchNode)>),
     Max(Vec<SearchNode>),
 }
 
-type SlotSig = (bool, bool, i32, bool, [i64; NUM_DRINKS]);
+pub(crate) type SlotSig = (bool, bool, i32, bool, [i64; NUM_DRINKS]);
 
 #[inline]
 fn one_hot_action(act: usize) -> [f32; NUM_ACTIONS] {
@@ -98,9 +156,70 @@ pub fn board_bust_risk(obs: &[f32]) -> (f32, f32) {
     }
 }
 
+const LEAF_CACHE_CAP: usize = 16_384;
+
+/// Exact observation-bit-hash leaf evaluation cache (`obs_hash128 -> [v, p_round, p_clear]`).
+/// Deduplicates identical post-cheer/transposition leaves within a single search and across
+/// consecutive searches inside one episode (fixed `CpuNet`), with zero quality approximation.
+#[derive(Default)]
+pub struct LeafCache {
+    map: HashMap<u128, [f32; 3]>,
+    pub hits: usize,
+    pub total: usize,
+}
+
+impl LeafCache {
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(1024),
+            hits: 0,
+            total: 0,
+        }
+    }
+}
+
+/// Computes a fast 128-bit hash (two independent 64-bit SplitMix/FxHash accumulators)
+/// over exact IEEE-754 bit patterns of `obs`.
+#[inline]
+fn obs_hash128(obs: &[f32]) -> u128 {
+    let mut h1: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    for &x in obs {
+        let bits = x.to_bits() as u64;
+        h1 = (h1.rotate_left(5) ^ bits).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h2 = (h2.rotate_left(13) ^ bits.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+            .wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    ((h1 as u128) << 64) | (h2 as u128)
+}
+
+/// Symmetry-class total probability of `action` under policy log-probs `lp`.
+pub fn symmetric_class_prob(
+    state: &ChallengeState,
+    mask: &[bool],
+    lp: &[f32],
+    action: usize,
+) -> f32 {
+    let equiv = symmetric_equiv_actions(state, mask, action);
+    let class_lps: Vec<f32> = equiv.iter().map(|&a| lp[a]).collect();
+    logsumexp_slice(&class_lps).exp()
+}
+
 /// Selects the search-optimal legal action using Expectimax with fast early-exit shortcuts enabled.
+#[cfg(test)]
 pub fn select_best_action(data: &GameData, cpu_net: &CpuNet, state: &ChallengeState) -> usize {
-    select_action_internal(data, cpu_net, state, true).action
+    let mut cache = LeafCache::new();
+    select_action_internal(data, cpu_net, state, true, &mut cache).action
+}
+
+/// Same as `select_best_action`, reusing a caller-owned `LeafCache` across an episode.
+pub fn select_best_action_cached(
+    data: &GameData,
+    cpu_net: &CpuNet,
+    state: &ChallengeState,
+    cache: &mut LeafCache,
+) -> usize {
+    select_action_internal(data, cpu_net, state, true, cache).action
 }
 
 /// Computes exact unshort-circuited search targets and KL policy `pi` for distillation & diagnostics.
@@ -109,7 +228,18 @@ pub fn select_action_for_distill(
     cpu_net: &CpuNet,
     state: &ChallengeState,
 ) -> SearchDecision {
-    select_action_internal(data, cpu_net, state, false)
+    let mut cache = LeafCache::new();
+    select_action_internal(data, cpu_net, state, false, &mut cache)
+}
+
+/// Same as `select_action_for_distill`, reusing a caller-owned `LeafCache` across an episode.
+pub fn select_action_for_distill_cached(
+    data: &GameData,
+    cpu_net: &CpuNet,
+    state: &ChallengeState,
+    cache: &mut LeafCache,
+) -> SearchDecision {
+    select_action_internal(data, cpu_net, state, false, cache)
 }
 
 fn select_action_internal(
@@ -117,6 +247,7 @@ fn select_action_internal(
     cpu_net: &CpuNet,
     state: &ChallengeState,
     allow_fast_exit: bool,
+    cache: &mut LeafCache,
 ) -> SearchDecision {
     let mut mask = [false; NUM_ACTIONS];
     state.legal_action_mask(data, &mut mask);
@@ -153,14 +284,16 @@ fn select_action_internal(
     cpu_net.infer_actor_one(&obs, &mask, &mut lp, &mut scratch);
 
     let (action, pi) = match state.phase {
-        Phase::SelectGlass => search_select_glass(data, cpu_net, state, &legal, &mask, &lp),
-        Phase::TrickPhase => search_trick_phase(data, cpu_net, state, &obs, &mask, &lp),
+        Phase::SelectGlass => search_select_glass(data, cpu_net, state, &legal, &mask, &lp, cache),
+        Phase::TrickPhase => search_trick_phase(data, cpu_net, state, &obs, &mask, &lp, cache),
         Phase::BoardReroll => {
-            search_board_reroll(data, cpu_net, state, &mask, &lp, allow_fast_exit)
+            search_board_reroll(data, cpu_net, state, &mask, &lp, allow_fast_exit, cache)
         }
-        Phase::FamRuleSuggest => search_fam_rule_suggest(data, cpu_net, state, &mask, &lp),
-        Phase::DiscardExcess => search_discard_excess(data, cpu_net, state, &legal, &mask, &lp),
-        Phase::SoulShop => search_soul_shop(data, cpu_net, state, &mask, &lp),
+        Phase::FamRuleSuggest => search_fam_rule_suggest(data, cpu_net, state, &mask, &lp, cache),
+        Phase::DiscardExcess => {
+            search_discard_excess(data, cpu_net, state, &legal, &mask, &lp, cache)
+        }
+        Phase::SoulShop => search_soul_shop(data, cpu_net, state, &mask, &lp, cache),
         Phase::Terminal { .. } => (legal[0], one_hot_action(legal[0])),
     };
 
@@ -183,32 +316,52 @@ fn select_action_internal(
 }
 
 #[inline]
-fn terminal_or_bust_node(
-    root_busts: u16,
+fn terminal_or_outcome_node(
+    ctx: RootCtx,
     st: &ChallengeState,
     leaf_states: &mut Vec<ChallengeState>,
 ) -> Option<SearchNode> {
+    let bust_flag = if ctx.charge_bust { 1.0 } else { 0.0 };
     if matches!(st.phase, Phase::Terminal { cleared: false }) {
         Some(SearchNode::Terminal(TreeEval {
-            bust: 1.0,
-            p_nd: 0.0,
+            bust: bust_flag,
+            p_round: 0.0,
+            p_clear: 0.0,
             q: 0.0,
         }))
     } else if matches!(st.phase, Phase::Terminal { cleared: true }) {
-        // Critic `P_nodeath` predicts P(clear with zero FURTHER busts from search root);
-        // any in-tree bust already returned `BustLeaf`, so reaching cleared Terminal => p_nd = 1.0.
         Some(SearchNode::Terminal(TreeEval {
             bust: 0.0,
-            p_nd: 1.0,
+            p_round: 1.0,
+            p_clear: 1.0,
             q: 0.0,
         }))
-    } else if st.total_busts > root_busts {
+    } else if st.total_busts > ctx.busts {
         let idx = leaf_states.len();
         leaf_states.push(st.clone());
-        Some(SearchNode::BustLeaf(idx))
+        Some(SearchNode::BustLeaf(idx, bust_flag))
+    } else if is_round_won(ctx.round, ctx.is_win_shop, st) {
+        let idx = leaf_states.len();
+        leaf_states.push(st.clone());
+        Some(SearchNode::RoundWinLeaf(idx))
     } else {
         None
     }
+}
+
+/// Gate for adaptive Turn `t+1` lookahead on critical, early-cliff, immediate-danger, or Doping states.
+#[inline]
+fn should_expand_second_turn(state: &ChallengeState) -> bool {
+    state.lp == 0
+        || state.round <= 18
+        || state.pending_doping_livers != [0; 4]
+        || state.player_alcohol + 6 >= state.player_alcohol_max
+        || (state.round <= 30 && state.fam_alcohol + 15 >= state.fam_alcohol_max)
+        || (state.player_alcohol * 2 >= state.player_alcohol_max
+            && state
+                .hand
+                .iter()
+                .any(|c| matches!(c.kind, CardKind::Active(k) if k as usize == TRICK_DOPING)))
 }
 
 #[inline]
@@ -241,7 +394,7 @@ fn reserve_frontier(
     SearchNode::Frontier(slot_id)
 }
 
-fn slot_signature(st: &ChallengeState, slot: usize) -> SlotSig {
+pub(crate) fn slot_signature(st: &ChallengeState, slot: usize) -> SlotSig {
     let dist = st.belief.slot_drink_distribution(slot);
     let mut q = [0i64; NUM_DRINKS];
     for (i, &p) in dist.iter().enumerate() {
@@ -379,10 +532,11 @@ fn trick_inner_candidates(
 
     let (min_bust, max_bust) = board_bust_risk(obs);
     if max_bust > 0.0 {
-        for r in [9..12, 18..21] {
-            if let Some(a) = best_slot_in_range(mask, lp, r) {
-                maybe_push(a);
-            }
+        if let Some(a) = best_slot_in_range(mask, lp, 9..12) {
+            maybe_push(a);
+        }
+        for a in 18..21 {
+            maybe_push(a);
         }
     }
     if min_bust > 0.0 {
@@ -400,13 +554,43 @@ fn trick_inner_candidates(
     filter_symmetric_trick_actions(state, &out)
 }
 
+/// Exact mandatory-discard dominance: returns all legal actions for card types with
+/// `cnt > hand_limit`, which MUST be discarded at least once on every optimal path.
+pub(crate) fn mandatory_discard_actions(state: &ChallengeState, mask: &[bool]) -> Vec<usize> {
+    let keep_target = state.hand_limit as usize;
+    if state.phase != Phase::DiscardExcess || state.hand.len() <= keep_target {
+        return Vec::new();
+    }
+    let mut groups: Vec<(CardKind, usize)> = Vec::new();
+    for card in &state.hand {
+        if let Some(entry) = groups.iter_mut().find(|(k, _)| *k == card.kind) {
+            entry.1 += 1;
+        } else {
+            groups.push((card.kind, 1));
+        }
+    }
+    groups.sort_by_key(|(k, _)| k.type_index());
+    groups
+        .into_iter()
+        .filter_map(|(kind, cnt)| {
+            if cnt > keep_target {
+                let act = Action::DiscardCardType(kind).to_index();
+                mask[act].then_some(act)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn expand_glass_decision(
     data: &GameData,
     st: &ChallengeState,
     steps_taken: u8,
-    root_busts: u16,
-    root_crn: u64,
-    leaf_states: &mut Vec<ChallengeState>,
+    ctx: RootCtx,
+    root_idx: usize,
+    enable_turn2: bool,
+    bufs: &mut SearchTreeBufs,
 ) -> SearchNode {
     let mut mask = [false; NUM_ACTIONS];
     st.legal_action_mask(data, &mut mask);
@@ -424,41 +608,103 @@ fn expand_glass_decision(
             st,
             act,
             steps_taken,
-            root_busts,
-            root_crn,
-            leaf_states,
+            ctx,
+            root_idx,
+            enable_turn2,
+            bufs,
         ));
     }
     SearchNode::Max(children)
 }
 
+/// Routes a surviving same-round post-Cheer state (`SelectGlass` or `UseBreakthrough`)
+/// into Turn `t+1`'s stratified frontier queue when `enable_turn2` is active, or evaluates
+/// it directly as a Critic leaf otherwise.
+fn post_cheer_node(
+    data: &GameData,
+    next_st: ChallengeState,
+    ctx: RootCtx,
+    root_idx: usize,
+    enable_turn2: bool,
+    bufs: &mut SearchTreeBufs,
+) -> SearchNode {
+    if enable_turn2 && next_st.phase == Phase::BoardReroll {
+        let boards = next_st.deal_stratified_next_boards(data, ctx.crn ^ 0x7777, 0x7777);
+        let turn2_ctx = RootCtx {
+            charge_bust: false,
+            ..ctx
+        };
+        let mut ch = Vec::with_capacity(boards.len());
+        for (p2, mut b_st) in boards {
+            b_st.step(data, Action::AcceptBoard.to_index());
+            let (r2, g2) = next_st.transition_reward_gamma(data, &b_st);
+            let n2 = if let Some(term) =
+                terminal_or_outcome_node(turn2_ctx, &b_st, &mut bufs.leaf_states)
+            {
+                term
+            } else if b_st.phase == Phase::TrickPhase {
+                reserve_frontier(
+                    &mut bufs.turn2_queue,
+                    &mut bufs.frontier_nodes,
+                    root_idx,
+                    b_st,
+                )
+            } else {
+                push_leaf(&mut bufs.leaf_states, b_st)
+            };
+            ch.push((p2, r2, g2, n2));
+        }
+        SearchNode::Chance(ch)
+    } else if enable_turn2 && next_st.phase == Phase::FamRuleSuggest {
+        let fa_br = next_st.belief_fam_accept_branches(data, ctx.crn ^ 0x7777, 0x7777);
+        let turn2_ctx = RootCtx {
+            charge_bust: false,
+            ..ctx
+        };
+        let mut ch = Vec::with_capacity(fa_br.len());
+        for (p2, b_st) in fa_br {
+            let (r2, g2, n2) = advance_to_trick_frontier_into(
+                data, &next_st, b_st, turn2_ctx, root_idx, true, bufs,
+            );
+            ch.push((p2, r2, g2, n2));
+        }
+        SearchNode::Chance(ch)
+    } else {
+        push_leaf(&mut bufs.leaf_states, next_st)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn expand_glass_action(
     data: &GameData,
     st: &ChallengeState,
     action: usize,
     steps_taken: u8,
-    root_busts: u16,
-    root_crn: u64,
-    leaf_states: &mut Vec<ChallengeState>,
+    ctx: RootCtx,
+    root_idx: usize,
+    enable_turn2: bool,
+    bufs: &mut SearchTreeBufs,
 ) -> SearchNode {
-    let branches = st.belief_select_glass_branches(data, action, root_crn);
+    let branches = st.belief_select_glass_branches(data, action, ctx.crn);
     let mut children = Vec::with_capacity(branches.len());
     for (prob, next_st) in branches {
         let (r, g) = st.transition_reward_gamma(data, &next_st);
-        let node = if let Some(term) = terminal_or_bust_node(root_busts, &next_st, leaf_states) {
-            term
-        } else if next_st.phase == Phase::SelectGlass && steps_taken < 2 {
-            expand_glass_decision(
-                data,
-                &next_st,
-                steps_taken + 1,
-                root_busts,
-                root_crn,
-                leaf_states,
-            )
-        } else {
-            push_leaf(leaf_states, next_st)
-        };
+        let node =
+            if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states) {
+                term
+            } else if next_st.phase == Phase::SelectGlass && steps_taken < 2 {
+                expand_glass_decision(
+                    data,
+                    &next_st,
+                    steps_taken + 1,
+                    ctx,
+                    root_idx,
+                    enable_turn2,
+                    bufs,
+                )
+            } else {
+                post_cheer_node(data, next_st, ctx, root_idx, enable_turn2, bufs)
+            };
         children.push((prob, r, g, node));
     }
     SearchNode::Chance(children)
@@ -467,19 +713,21 @@ fn expand_glass_action(
 fn close_trick_by_end(
     data: &GameData,
     st: &ChallengeState,
-    root_busts: u16,
-    root_crn: u64,
-    leaf_states: &mut Vec<ChallengeState>,
+    ctx: RootCtx,
+    root_idx: usize,
+    enable_turn2: bool,
+    bufs: &mut SearchTreeBufs,
 ) -> SearchNode {
-    let end_br = st.belief_trick_branches(data, Action::EndTrickPhase.to_index(), root_crn, 1);
+    let end_br = st.belief_trick_branches(data, Action::EndTrickPhase.to_index(), ctx.crn, 1);
     let (_, st_glass) = end_br.into_iter().next().expect("EndTrickPhase branch");
     let (r, g) = st.transition_reward_gamma(data, &st_glass);
-    let inner = if let Some(term) = terminal_or_bust_node(root_busts, &st_glass, leaf_states) {
+    let inner = if let Some(term) = terminal_or_outcome_node(ctx, &st_glass, &mut bufs.leaf_states)
+    {
         term
     } else if st_glass.phase == Phase::SelectGlass {
-        expand_glass_decision(data, &st_glass, 1, root_busts, root_crn, leaf_states)
+        expand_glass_decision(data, &st_glass, 1, ctx, root_idx, enable_turn2, bufs)
     } else {
-        push_leaf(leaf_states, st_glass)
+        push_leaf(&mut bufs.leaf_states, st_glass)
     };
     SearchNode::Chance(vec![(1.0, r, g, inner)])
 }
@@ -487,68 +735,82 @@ fn close_trick_by_end(
 #[derive(Default)]
 struct SearchTreeBufs {
     frontier_queue: Vec<FrontierItem>,
+    turn2_queue: Vec<FrontierItem>,
     frontier_nodes: Vec<SearchNode>,
     leaf_states: Vec<ChallengeState>,
 }
 
-/// Steps `next_st` past `Phase::BoardReroll` (AcceptBoard) and queues it into `bufs.frontier_queue`
-/// under `root_idx` if it enters `Phase::TrickPhase`.
-fn advance_to_trick_frontier(
+/// Steps `next_st` past `Phase::BoardReroll` (AcceptBoard) and queues it into either
+/// `bufs.frontier_queue` or `bufs.turn2_queue` under `root_idx` if it enters `Phase::TrickPhase`.
+fn advance_to_trick_frontier_into(
     data: &GameData,
     parent: &ChallengeState,
     mut next_st: ChallengeState,
-    root_busts: u16,
+    ctx: RootCtx,
     root_idx: usize,
+    to_turn2: bool,
     bufs: &mut SearchTreeBufs,
 ) -> (f32, f32, SearchNode) {
     let (r1, g1) = parent.transition_reward_gamma(data, &next_st);
-    if let Some(term) = terminal_or_bust_node(root_busts, &next_st, &mut bufs.leaf_states) {
+    if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states) {
         return (r1, g1, term);
     }
     if next_st.phase == Phase::BoardReroll {
         let prev = next_st.clone();
         next_st.step(data, Action::AcceptBoard.to_index());
         let (r2, g2) = prev.transition_reward_gamma(data, &next_st);
-        let node = if let Some(term) =
-            terminal_or_bust_node(root_busts, &next_st, &mut bufs.leaf_states)
-        {
-            term
-        } else if next_st.phase == Phase::TrickPhase {
-            reserve_frontier(
-                &mut bufs.frontier_queue,
-                &mut bufs.frontier_nodes,
-                root_idx,
-                next_st,
-            )
-        } else {
-            push_leaf(&mut bufs.leaf_states, next_st)
-        };
+        let node =
+            if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states) {
+                term
+            } else if next_st.phase == Phase::TrickPhase {
+                let q = if to_turn2 {
+                    &mut bufs.turn2_queue
+                } else {
+                    &mut bufs.frontier_queue
+                };
+                reserve_frontier(q, &mut bufs.frontier_nodes, root_idx, next_st)
+            } else {
+                push_leaf(&mut bufs.leaf_states, next_st)
+            };
         (r1 + g1 * r2, g1 * g2, node)
     } else if next_st.phase == Phase::TrickPhase {
+        let q = if to_turn2 {
+            &mut bufs.turn2_queue
+        } else {
+            &mut bufs.frontier_queue
+        };
         (
             r1,
             g1,
-            reserve_frontier(
-                &mut bufs.frontier_queue,
-                &mut bufs.frontier_nodes,
-                root_idx,
-                next_st,
-            ),
+            reserve_frontier(q, &mut bufs.frontier_nodes, root_idx, next_st),
         )
     } else {
         (r1, g1, push_leaf(&mut bufs.leaf_states, next_st))
     }
 }
 
+fn advance_to_trick_frontier(
+    data: &GameData,
+    parent: &ChallengeState,
+    next_st: ChallengeState,
+    ctx: RootCtx,
+    root_idx: usize,
+    bufs: &mut SearchTreeBufs,
+) -> (f32, f32, SearchNode) {
+    advance_to_trick_frontier_into(data, parent, next_st, ctx, root_idx, false, bufs)
+}
+
 /// Multi-ply iterative batched `TrickPhase` frontier expander using actor-only `CpuNet`.
-/// Balances `MAX_TRICK_FRONTIER_PER_PLY` round-robin across `root_idx` branches so late branches
+/// Balances `frontier_cap` round-robin across `root_idx` branches so late branches
 /// receive equal expansion depth instead of tail truncation.
+#[allow(clippy::too_many_arguments)]
 fn resolve_trick_frontiers(
     data: &GameData,
     cpu_net: &CpuNet,
-    root_busts: u16,
-    root_crn: u64,
+    ctx: RootCtx,
     max_extra_plies: usize,
+    frontier_cap: usize,
+    enable_turn2: bool,
     bufs: &mut SearchTreeBufs,
 ) {
     let mut current_queue = std::mem::take(&mut bufs.frontier_queue);
@@ -557,7 +819,8 @@ fn resolve_trick_frontiers(
             break;
         }
         let is_last_ply = ply + 1 == max_extra_plies;
-        if current_queue.len() > MAX_TRICK_FRONTIER_PER_PLY {
+        let ply_turn2 = enable_turn2 && ply == 0;
+        if current_queue.len() > frontier_cap {
             let max_root = current_queue
                 .iter()
                 .map(|it| it.root_idx)
@@ -574,14 +837,12 @@ fn resolve_trick_frontiers(
                 .collect();
             ranked.sort_by_key(|&(seq, r, _)| (seq, r));
             current_queue = ranked.into_iter().map(|(_, _, it)| it).collect();
-            for item in current_queue.drain(MAX_TRICK_FRONTIER_PER_PLY..) {
-                bufs.frontier_nodes[item.slot_id] = close_trick_by_end(
-                    data,
-                    &item.state,
-                    root_busts,
-                    root_crn,
-                    &mut bufs.leaf_states,
-                );
+            for item in current_queue.drain(frontier_cap..) {
+                bufs.frontier_nodes[item.slot_id] = if ctx.charge_bust {
+                    close_trick_by_end(data, &item.state, ctx, item.root_idx, false, bufs)
+                } else {
+                    push_leaf(&mut bufs.leaf_states, item.state)
+                };
             }
         }
 
@@ -596,9 +857,9 @@ fn resolve_trick_frontiers(
             item.state
                 .legal_action_mask(data, &mut f_mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]);
         }
-        cpu_net.infer_batch_actor(&f_obs, &f_mask, nf, &mut f_lp);
+        cpu_net.infer_batch_actor_seq(&f_obs, &f_mask, nf, &mut f_lp);
 
-        let ply_crn = root_crn ^ ((ply as u64 + 1).wrapping_mul(0x1000_0000_01b3));
+        let ply_crn = ctx.crn ^ ((ply as u64 + 1).wrapping_mul(0x1000_0000_01b3));
         let mut next_queue: Vec<FrontierItem> = Vec::new();
 
         for (i, item) in current_queue.into_iter().enumerate() {
@@ -623,7 +884,7 @@ fn resolve_trick_frontiers(
                 for (prob, next_st) in branches {
                     let (r, g) = item.state.transition_reward_gamma(data, &next_st);
                     let node = if let Some(term) =
-                        terminal_or_bust_node(root_busts, &next_st, &mut bufs.leaf_states)
+                        terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states)
                     {
                         term
                     } else if next_st.phase == Phase::SelectGlass {
@@ -631,19 +892,14 @@ fn resolve_trick_frontiers(
                             data,
                             &next_st,
                             1,
-                            root_busts,
-                            root_crn,
-                            &mut bufs.leaf_states,
+                            ctx,
+                            item.root_idx,
+                            ply_turn2,
+                            bufs,
                         )
                     } else if next_st.phase == Phase::TrickPhase {
                         if is_last_ply {
-                            close_trick_by_end(
-                                data,
-                                &next_st,
-                                root_busts,
-                                root_crn,
-                                &mut bufs.leaf_states,
-                            )
+                            close_trick_by_end(data, &next_st, ctx, item.root_idx, ply_turn2, bufs)
                         } else {
                             reserve_frontier(
                                 &mut next_queue,
@@ -653,7 +909,7 @@ fn resolve_trick_frontiers(
                             )
                         }
                     } else {
-                        push_leaf(&mut bufs.leaf_states, next_st)
+                        post_cheer_node(data, next_st, ctx, item.root_idx, ply_turn2, bufs)
                     };
                     chance_children.push((prob, r, g, node));
                 }
@@ -666,14 +922,41 @@ fn resolve_trick_frontiers(
     }
 
     for item in current_queue {
-        bufs.frontier_nodes[item.slot_id] = close_trick_by_end(
-            data,
-            &item.state,
-            root_busts,
-            root_crn,
-            &mut bufs.leaf_states,
-        );
+        bufs.frontier_nodes[item.slot_id] = if ctx.charge_bust {
+            close_trick_by_end(data, &item.state, ctx, item.root_idx, false, bufs)
+        } else {
+            push_leaf(&mut bufs.leaf_states, item.state)
+        };
     }
+}
+
+/// Resolves queued Turn `t+1` frontiers with 1 fast trick ply terminating cleanly at leaves.
+/// Sets `charge_bust = false` so Turn `t+1` remains strictly martingale-consistent with `Leaf`
+/// nodes (fatal/non-fatal busts are still fully penalized via `q`, `p_round`, and `p_clear`).
+fn resolve_turn2_frontiers(
+    data: &GameData,
+    cpu_net: &CpuNet,
+    ctx: RootCtx,
+    bufs: &mut SearchTreeBufs,
+) {
+    if bufs.turn2_queue.is_empty() {
+        return;
+    }
+    let turn2_ctx = RootCtx {
+        charge_bust: false,
+        crn: ctx.crn ^ 0x9e37_79b9_0000_0002,
+        ..ctx
+    };
+    bufs.frontier_queue = std::mem::take(&mut bufs.turn2_queue);
+    resolve_trick_frontiers(
+        data,
+        cpu_net,
+        turn2_ctx,
+        MAX_TURN2_TRICK_PLIES,
+        MAX_TURN2_FRONTIER,
+        false,
+        bufs,
+    );
 }
 
 fn search_select_glass(
@@ -683,30 +966,34 @@ fn search_select_glass(
     legal: &[usize],
     mask: &[bool],
     lp: &[f32],
+    cache: &mut LeafCache,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let root_busts = state.total_busts;
-    let root_crn = state.root_crn_seed();
+    let ctx = RootCtx::from_state(state);
+    let enable_turn2 = should_expand_second_turn(state);
     let mut seen: Vec<SlotSig> = Vec::with_capacity(3);
     let mut root_branches = Vec::with_capacity(3);
-    let mut leaf_states = Vec::new();
-    for &act in legal {
+    let mut bufs = SearchTreeBufs::default();
+    for (root_idx, &act) in legal.iter().enumerate() {
         let sig = slot_signature(state, act - 24);
         if seen.contains(&sig) {
             continue;
         }
         seen.push(sig);
-        let node = expand_glass_action(data, state, act, 1, root_busts, root_crn, &mut leaf_states);
+        let node = expand_glass_action(data, state, act, 1, ctx, root_idx, enable_turn2, &mut bufs);
         root_branches.push((act, node));
     }
+    resolve_turn2_frontiers(data, cpu_net, ctx, &mut bufs);
     pick_best_from_nodes(
         data,
         cpu_net,
         state,
+        ctx,
         mask,
         lp,
         root_branches,
-        leaf_states,
-        &[],
+        bufs.leaf_states,
+        &bufs.frontier_nodes,
+        cache,
     )
 }
 
@@ -717,20 +1004,21 @@ fn search_trick_phase(
     obs: &[f32],
     mask: &[bool],
     lp: &[f32],
+    cache: &mut LeafCache,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let root_busts = state.total_busts;
-    let root_crn = state.root_crn_seed();
+    let ctx = RootCtx::from_state(state);
+    let enable_turn2 = should_expand_second_turn(state);
     let candidates = trick_root_candidates(data, state, obs, lp, mask);
     let mut bufs = SearchTreeBufs::default();
     let mut root_branches = Vec::with_capacity(candidates.len());
 
     for (root_idx, act) in candidates.into_iter().enumerate() {
-        let branches = state.belief_trick_branches(data, act, root_crn, RESETTING_SHOT_ROOT_K);
+        let branches = state.belief_trick_branches(data, act, ctx.crn, RESETTING_SHOT_ROOT_K);
         let mut children = Vec::with_capacity(branches.len());
         for (prob, next_st) in branches {
             let (r, g) = state.transition_reward_gamma(data, &next_st);
             let node = if let Some(term) =
-                terminal_or_bust_node(root_busts, &next_st, &mut bufs.leaf_states)
+                terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states)
             {
                 term
             } else if next_st.phase == Phase::TrickPhase {
@@ -741,16 +1029,9 @@ fn search_trick_phase(
                     next_st,
                 )
             } else if next_st.phase == Phase::SelectGlass {
-                expand_glass_decision(
-                    data,
-                    &next_st,
-                    1,
-                    root_busts,
-                    root_crn,
-                    &mut bufs.leaf_states,
-                )
+                expand_glass_decision(data, &next_st, 1, ctx, root_idx, enable_turn2, &mut bufs)
             } else {
-                push_leaf(&mut bufs.leaf_states, next_st)
+                post_cheer_node(data, next_st, ctx, root_idx, enable_turn2, &mut bufs)
             };
             children.push((prob, r, g, node));
         }
@@ -760,20 +1041,24 @@ fn search_trick_phase(
     resolve_trick_frontiers(
         data,
         cpu_net,
-        root_busts,
-        root_crn,
+        ctx,
         MAX_TRICK_ROOT_EXTRA_PLIES,
+        MAX_TRICK_FRONTIER_PER_PLY,
+        enable_turn2,
         &mut bufs,
     );
+    resolve_turn2_frontiers(data, cpu_net, ctx, &mut bufs);
     pick_best_from_nodes(
         data,
         cpu_net,
         state,
+        ctx,
         mask,
         lp,
         root_branches,
         bufs.leaf_states,
         &bufs.frontier_nodes,
+        cache,
     )
 }
 
@@ -784,9 +1069,9 @@ fn search_board_reroll(
     mask: &[bool],
     lp: &[f32],
     allow_fast_exit: bool,
+    cache: &mut LeafCache,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let root_busts = state.total_busts;
-    let root_crn = state.root_crn_seed();
+    let ctx = RootCtx::from_state(state);
     let accept_act = Action::AcceptBoard.to_index();
     let reroll_act = Action::RerollBoard.to_index();
 
@@ -795,21 +1080,22 @@ fn search_board_reroll(
     // accepted board has zero bust probability across all 2-ply trick escapes.
     if allow_fast_exit && state.free_changes_left == 0 && lp[accept_act] > -0.22 {
         let mut fast_bufs = SearchTreeBufs::default();
-        let acc_branches = state.belief_board_reroll_branches(data, accept_act, root_crn, 0);
+        let acc_branches = state.belief_board_reroll_branches(data, accept_act, ctx.crn, 0);
         let (_, acc_st) = acc_branches.into_iter().next().expect("AcceptBoard branch");
         let (acc_r, acc_g, acc_inner) =
-            advance_to_trick_frontier(data, state, acc_st, root_busts, 0, &mut fast_bufs);
+            advance_to_trick_frontier(data, state, acc_st, ctx, 0, &mut fast_bufs);
         let acc_node = SearchNode::Chance(vec![(1.0, acc_r, acc_g, acc_inner)]);
         resolve_trick_frontiers(
             data,
             cpu_net,
-            root_busts,
-            root_crn,
+            ctx,
             MAX_LOOKAHEAD_TRICK_PLIES,
+            MAX_TRICK_FRONTIER_PER_PLY,
+            false,
             &mut fast_bufs,
         );
-        let (l_vals, l_probs) = eval_leaves_batch(data, cpu_net, &fast_bufs.leaf_states);
-        let acc_eval = eval_tree(&acc_node, &l_vals, &l_probs, &fast_bufs.frontier_nodes);
+        let leaves = eval_leaves_batch(data, cpu_net, &fast_bufs.leaf_states, cache);
+        let acc_eval = eval_tree(&acc_node, &leaves, &fast_bufs.frontier_nodes, ctx.w_bust);
         if acc_eval.bust <= BUST_EPS {
             return (accept_act, one_hot_action(accept_act));
         }
@@ -818,23 +1104,23 @@ fn search_board_reroll(
     let mut bufs = SearchTreeBufs::default();
 
     // Accept branch (`root_idx = 0`)
-    let acc_branches = state.belief_board_reroll_branches(data, accept_act, root_crn, 0);
+    let acc_branches = state.belief_board_reroll_branches(data, accept_act, ctx.crn, 0);
     let (_, acc_st) = acc_branches.into_iter().next().expect("AcceptBoard branch");
     let (acc_r, acc_g, acc_inner) =
-        advance_to_trick_frontier(data, state, acc_st, root_busts, 0, &mut bufs);
+        advance_to_trick_frontier(data, state, acc_st, ctx, 0, &mut bufs);
     let acc_node = SearchNode::Chance(vec![(1.0, acc_r, acc_g, acc_inner)]);
 
     // Multi-reroll DP (`reroll_depth = 2`, `root_idx = 1 + r_idx`)
-    let rer_branches = state.belief_board_reroll_branches(data, reroll_act, root_crn, 0x1111);
+    let rer_branches = state.belief_board_reroll_branches(data, reroll_act, ctx.crn, 0x1111);
     let mut rer_children = Vec::with_capacity(rer_branches.len());
     for (r_idx, (prob, next_st)) in rer_branches.into_iter().enumerate() {
         let root_idx = 1 + r_idx;
         let (r1, g1) = state.transition_reward_gamma(data, &next_st);
         let mut choices = Vec::with_capacity(2);
-        let acc1_br = next_st.belief_board_reroll_branches(data, accept_act, root_crn, 0);
+        let acc1_br = next_st.belief_board_reroll_branches(data, accept_act, ctx.crn, 0);
         let (_, acc1_st) = acc1_br.into_iter().next().expect("AcceptBoard branch");
         let (r_a1, g_a1, node_a1) =
-            advance_to_trick_frontier(data, &next_st, acc1_st, root_busts, root_idx, &mut bufs);
+            advance_to_trick_frontier(data, &next_st, acc1_st, ctx, root_idx, &mut bufs);
         choices.push(SearchNode::Chance(vec![(1.0, r_a1, g_a1, node_a1)]));
 
         if next_st.phase == Phase::BoardReroll
@@ -842,12 +1128,11 @@ fn search_board_reroll(
                 || next_st.coins >= next_st.current_board_reroll_cost(data))
         {
             let rr2_branches =
-                next_st.belief_board_reroll_branches(data, reroll_act, root_crn, 0x2222);
+                next_st.belief_board_reroll_branches(data, reroll_act, ctx.crn, 0x2222);
             let mut rr2_children = Vec::with_capacity(rr2_branches.len());
             for (p2, rr2_st) in rr2_branches {
-                let (r2, g2, node2) = advance_to_trick_frontier(
-                    data, &next_st, rr2_st, root_busts, root_idx, &mut bufs,
-                );
+                let (r2, g2, node2) =
+                    advance_to_trick_frontier(data, &next_st, rr2_st, ctx, root_idx, &mut bufs);
                 rr2_children.push((p2, r2, g2, node2));
             }
             choices.push(SearchNode::Chance(rr2_children));
@@ -860,20 +1145,23 @@ fn search_board_reroll(
     resolve_trick_frontiers(
         data,
         cpu_net,
-        root_busts,
-        root_crn,
+        ctx,
         MAX_LOOKAHEAD_TRICK_PLIES,
+        MAX_TRICK_FRONTIER_PER_PLY,
+        false,
         &mut bufs,
     );
     pick_best_from_nodes(
         data,
         cpu_net,
         state,
+        ctx,
         mask,
         lp,
         vec![(accept_act, acc_node), (reroll_act, rer_node)],
         bufs.leaf_states,
         &bufs.frontier_nodes,
+        cache,
     )
 }
 
@@ -883,34 +1171,33 @@ fn search_fam_rule_suggest(
     state: &ChallengeState,
     mask: &[bool],
     lp: &[f32],
+    cache: &mut LeafCache,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let root_busts = state.total_busts;
-    let root_crn = state.root_crn_seed();
+    let ctx = RootCtx::from_state(state);
     let accept_act = Action::AcceptFamRule.to_index();
     let change_act = Action::ChangeFamRule.to_index();
 
     let mut bufs = SearchTreeBufs::default();
 
     // AcceptFamRule -> 4-pattern stratified boards -> 2 trick plies -> SelectGlass (`root_idx = 0`)
-    let acc_branches = state.belief_fam_accept_branches(data, root_crn, 0x3333);
+    let acc_branches = state.belief_fam_accept_branches(data, ctx.crn, 0x3333);
     let mut acc_children = Vec::with_capacity(acc_branches.len());
     for (prob, next_st) in acc_branches {
-        let (r, g, node) =
-            advance_to_trick_frontier(data, state, next_st, root_busts, 0, &mut bufs);
+        let (r, g, node) = advance_to_trick_frontier(data, state, next_st, ctx, 0, &mut bufs);
         acc_children.push((prob, r, g, node));
     }
     let acc_node = SearchNode::Chance(acc_children);
 
     // ChangeFamRule -> analytical top-6 proposals (`root_idx = 1 + p_idx`) -> SAME AcceptFamRule + 4-pattern + 2 trick plies!
-    let proposals = state.belief_fam_change_branches(data, root_crn, FAM_CHANGE_TOP_K);
+    let proposals = state.belief_fam_change_branches(data, ctx.crn, FAM_CHANGE_TOP_K);
     let mut chg_children = Vec::with_capacity(proposals.len());
     for (p_idx, (prob, pst)) in proposals.into_iter().enumerate() {
         let (r1, g1) = state.transition_reward_gamma(data, &pst);
-        let sub_accept = pst.belief_fam_accept_branches(data, root_crn, 0x3333);
+        let sub_accept = pst.belief_fam_accept_branches(data, ctx.crn, 0x3333);
         let mut sub_ch = Vec::with_capacity(sub_accept.len());
         for (p2, b_st) in sub_accept {
             let (r2, g2, node) =
-                advance_to_trick_frontier(data, &pst, b_st, root_busts, 1 + p_idx, &mut bufs);
+                advance_to_trick_frontier(data, &pst, b_st, ctx, 1 + p_idx, &mut bufs);
             sub_ch.push((p2, r2, g2, node));
         }
         chg_children.push((prob, r1, g1, SearchNode::Chance(sub_ch)));
@@ -920,20 +1207,23 @@ fn search_fam_rule_suggest(
     resolve_trick_frontiers(
         data,
         cpu_net,
-        root_busts,
-        root_crn,
+        ctx,
         MAX_LOOKAHEAD_TRICK_PLIES,
+        MAX_TRICK_FRONTIER_PER_PLY,
+        false,
         &mut bufs,
     );
     pick_best_from_nodes(
         data,
         cpu_net,
         state,
+        ctx,
         mask,
         lp,
         vec![(accept_act, acc_node), (change_act, chg_node)],
         bufs.leaf_states,
         &bufs.frontier_nodes,
+        cache,
     )
 }
 
@@ -1009,38 +1299,16 @@ fn search_discard_excess(
     legal: &[usize],
     mask: &[bool],
     lp: &[f32],
+    cache: &mut LeafCache,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let root_busts = state.total_busts;
-    let root_crn = state.root_crn_seed();
+    let ctx = RootCtx::from_state(state);
     let keep_target = state.hand_limit as usize;
     if state.hand.len() <= keep_target {
         let act = legal[0];
         return (act, one_hot_action(act));
     }
 
-    let mut groups: Vec<(CardKind, usize)> = Vec::new();
-    for card in &state.hand {
-        if let Some(entry) = groups.iter_mut().find(|(k, _)| *k == card.kind) {
-            entry.1 += 1;
-        } else {
-            groups.push((card.kind, 1));
-        }
-    }
-    groups.sort_by_key(|(k, _)| k.type_index());
-
-    // Exact dominance: any card type with `cnt > keep_target` MUST be discarded at least
-    // `cnt - keep_target` times on every optimal path, and excess discards are commutative.
-    let mandatory: Vec<usize> = groups
-        .iter()
-        .filter_map(|&(kind, cnt)| {
-            if cnt > keep_target {
-                let act = Action::DiscardCardType(kind).to_index();
-                mask[act].then_some(act)
-            } else {
-                None
-            }
-        })
-        .collect();
+    let mandatory = mandatory_discard_actions(state, mask);
     if !mandatory.is_empty() {
         let best_act = mandatory
             .iter()
@@ -1056,6 +1324,15 @@ fn search_discard_excess(
         return (best_act, pi);
     }
 
+    let mut groups: Vec<(CardKind, usize)> = Vec::new();
+    for card in &state.hand {
+        if let Some(entry) = groups.iter_mut().find(|(k, _)| *k == card.kind) {
+            entry.1 += 1;
+        } else {
+            groups.push((card.kind, 1));
+        }
+    }
+    groups.sort_by_key(|(k, _)| k.type_index());
     let counts: Vec<usize> = groups.iter().map(|&(_, c)| c).collect();
 
     if let Some(multisets) = enumerate_kept_multisets(&counts, keep_target, MAX_KEPT_MULTISETS) {
@@ -1085,7 +1362,7 @@ fn search_discard_excess(
             }
 
             let mut next_st = state.clone();
-            next_st.rng = Rng::new(root_crn ^ 0x4444_0001);
+            next_st.rng = Rng::new(ctx.crn ^ 0x4444_0001);
             for (i, &(kind, cnt)) in groups.iter().enumerate() {
                 let d_act = Action::DiscardCardType(kind).to_index();
                 for _ in 0..(cnt - kept[i]) {
@@ -1095,27 +1372,26 @@ fn search_discard_excess(
             let (r1, g1) = state.transition_reward_gamma(data, &next_st);
 
             let inner = if let Some(term) =
-                terminal_or_bust_node(root_busts, &next_st, &mut bufs.leaf_states)
+                terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states)
             {
                 term
             } else if frontier_lookahead && next_st.phase == Phase::FamRuleSuggest {
-                let fa_br = next_st.belief_fam_accept_branches(data, root_crn, 0x4444);
+                let fa_br = next_st.belief_fam_accept_branches(data, ctx.crn, 0x4444);
                 let mut ch = Vec::with_capacity(fa_br.len());
                 for (p2, b_st) in fa_br {
-                    let (r2, g2, node) = advance_to_trick_frontier(
-                        data, &next_st, b_st, root_busts, m_idx, &mut bufs,
-                    );
+                    let (r2, g2, node) =
+                        advance_to_trick_frontier(data, &next_st, b_st, ctx, m_idx, &mut bufs);
                     ch.push((p2, r2, g2, node));
                 }
                 SearchNode::Chance(ch)
             } else if frontier_lookahead && next_st.phase == Phase::BoardReroll {
-                let boards = next_st.deal_stratified_next_boards(data, root_crn, 0x4444);
+                let boards = next_st.deal_stratified_next_boards(data, ctx.crn, 0x4444);
                 let mut ch = Vec::with_capacity(boards.len());
                 for (p2, mut b_st) in boards {
                     b_st.step(data, Action::AcceptBoard.to_index());
                     let (r2, g2) = next_st.transition_reward_gamma(data, &b_st);
                     let node = if let Some(term) =
-                        terminal_or_bust_node(root_busts, &b_st, &mut bufs.leaf_states)
+                        terminal_or_outcome_node(ctx, &b_st, &mut bufs.leaf_states)
                     {
                         term
                     } else if b_st.phase == Phase::TrickPhase {
@@ -1132,7 +1408,7 @@ fn search_discard_excess(
                 }
                 SearchNode::Chance(ch)
             } else if next_st.phase == Phase::BoardReroll {
-                let boards = next_st.deal_stratified_next_boards(data, root_crn, 0x4444);
+                let boards = next_st.deal_stratified_next_boards(data, ctx.crn, 0x4444);
                 let mut ch = Vec::with_capacity(boards.len());
                 for (p2, b_st) in boards {
                     ch.push((p2, 0.0, 1.0, push_leaf(&mut bufs.leaf_states, b_st)));
@@ -1148,19 +1424,20 @@ fn search_discard_excess(
         resolve_trick_frontiers(
             data,
             cpu_net,
-            root_busts,
-            root_crn,
+            ctx,
             MAX_LOOKAHEAD_TRICK_PLIES,
+            MAX_TRICK_FRONTIER_PER_PLY,
+            false,
             &mut bufs,
         );
-        let (leaf_vals, leaf_probs) = eval_leaves_batch(data, cpu_net, &bufs.leaf_states);
+        let leaves = eval_leaves_batch(data, cpu_net, &bufs.leaf_states, cache);
 
         let subset_evals: Vec<(Vec<usize>, TreeEval)> = subset_nodes
             .into_iter()
             .map(|(acts, node)| {
                 (
                     acts,
-                    eval_tree(&node, &leaf_vals, &leaf_probs, &bufs.frontier_nodes),
+                    eval_tree(&node, &leaves, &bufs.frontier_nodes, ctx.w_bust),
                 )
             })
             .collect();
@@ -1172,11 +1449,11 @@ fn search_discard_excess(
                 .filter_map(|(acts, ev)| acts.contains(&act).then_some(*ev))
                 .collect();
             if !matching.is_empty() {
-                scored.push((act, pick_best_eval(&matching)));
+                scored.push((act, pick_best_eval(&matching, ctx.w_bust)));
             }
         }
         if !scored.is_empty() {
-            return build_search_policy(state, mask, lp, &scored);
+            return build_search_policy(state, mask, lp, &scored, ctx.w_bust);
         }
     }
 
@@ -1184,11 +1461,10 @@ fn search_discard_excess(
     let mut root_branches = Vec::with_capacity(legal.len());
     for &act in legal {
         let mut next_st = state.clone();
-        next_st.rng = Rng::new(root_crn);
+        next_st.rng = Rng::new(ctx.crn);
         next_st.step(data, act);
         let (r, g) = state.transition_reward_gamma(data, &next_st);
-        let node = if let Some(term) = terminal_or_bust_node(root_busts, &next_st, &mut leaf_states)
-        {
+        let node = if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut leaf_states) {
             term
         } else {
             push_leaf(&mut leaf_states, next_st)
@@ -1199,11 +1475,13 @@ fn search_discard_excess(
         data,
         cpu_net,
         state,
+        ctx,
         mask,
         lp,
         root_branches,
         leaf_states,
         &[],
+        cache,
     )
 }
 
@@ -1213,9 +1491,9 @@ fn search_soul_shop(
     state: &ChallengeState,
     root_mask: &[bool],
     lp: &[f32],
+    cache: &mut LeafCache,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let root_busts = state.total_busts;
-    let root_crn = state.root_crn_seed();
+    let ctx = RootCtx::from_state(state);
     let max_buys = state.shop_searches_left.max(0) as usize;
     let leave_act = Action::LeaveSoulShop.to_index();
 
@@ -1243,7 +1521,7 @@ fn search_soul_shop(
         }
 
         let mut next_st = state.clone();
-        next_st.rng = Rng::new(root_crn);
+        next_st.rng = Rng::new(ctx.crn);
         for slot in 0..3 {
             if (sub_mask & (1 << slot)) != 0 {
                 next_st.step(data, Action::BuySoulOffer(slot).to_index());
@@ -1253,19 +1531,18 @@ fn search_soul_shop(
             next_st.step(data, leave_act);
         }
         let (r1, g1) = state.transition_reward_gamma(data, &next_st);
-        let inner =
-            if let Some(term) = terminal_or_bust_node(root_busts, &next_st, &mut leaf_states) {
-                term
-            } else if next_st.phase == Phase::BoardReroll {
-                let boards = next_st.deal_stratified_next_boards(data, root_crn, 0x5555);
-                let mut ch = Vec::with_capacity(boards.len());
-                for (p2, b_st) in boards {
-                    ch.push((p2, 0.0, 1.0, push_leaf(&mut leaf_states, b_st)));
-                }
-                SearchNode::Chance(ch)
-            } else {
-                push_leaf(&mut leaf_states, next_st)
-            };
+        let inner = if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut leaf_states) {
+            term
+        } else if next_st.phase == Phase::BoardReroll {
+            let boards = next_st.deal_stratified_next_boards(data, ctx.crn, 0x5555);
+            let mut ch = Vec::with_capacity(boards.len());
+            for (p2, b_st) in boards {
+                ch.push((p2, 0.0, 1.0, push_leaf(&mut leaf_states, b_st)));
+            }
+            SearchNode::Chance(ch)
+        } else {
+            push_leaf(&mut leaf_states, next_st)
+        };
         subset_nodes.push((sub_mask, SearchNode::Chance(vec![(1.0, r1, g1, inner)])));
     }
 
@@ -1274,16 +1551,16 @@ fn search_soul_shop(
         return (act, one_hot_action(act));
     }
 
-    let (leaf_vals, leaf_probs) = eval_leaves_batch(data, cpu_net, &leaf_states);
+    let leaves = eval_leaves_batch(data, cpu_net, &leaf_states, cache);
     let mut best_for_action: [Option<TreeEval>; 4] = [None; 4]; // [Buy0, Buy1, Buy2, Leave]
     for (sub_mask, node) in subset_nodes {
-        let ev = eval_tree(&node, &leaf_vals, &leaf_probs, &[]);
+        let ev = eval_tree(&node, &leaves, &[], ctx.w_bust);
         if sub_mask == 0 {
-            update_max_eval(&mut best_for_action[3], ev);
+            update_max_eval(&mut best_for_action[3], ev, ctx.w_bust);
         } else {
             for (slot, dst) in best_for_action.iter_mut().take(3).enumerate() {
                 if (sub_mask & (1 << slot)) != 0 {
-                    update_max_eval(dst, ev);
+                    update_max_eval(dst, ev, ctx.w_bust);
                 }
             }
         }
@@ -1302,22 +1579,22 @@ fn search_soul_shop(
         let act = select_greedy_action(lp, root_mask);
         return (act, one_hot_action(act));
     }
-    build_search_policy(state, root_mask, lp, &scored)
+    build_search_policy(state, root_mask, lp, &scored, ctx.w_bust)
 }
 
 #[inline]
-fn update_max_eval(slot: &mut Option<TreeEval>, ev: TreeEval) {
+fn update_max_eval(slot: &mut Option<TreeEval>, ev: TreeEval, w_bust: f32) {
     match slot {
-        Some(cur) if cur.utility() >= ev.utility() => {}
+        Some(cur) if cur.utility(w_bust) >= ev.utility(w_bust) => {}
         _ => *slot = Some(ev),
     }
 }
 
-fn pick_best_eval(evals: &[TreeEval]) -> TreeEval {
+fn pick_best_eval(evals: &[TreeEval], w_bust: f32) -> TreeEval {
     let mut best = evals[0];
-    let mut best_u = best.utility();
+    let mut best_u = best.utility(w_bust);
     for &ev in &evals[1..] {
-        let u = ev.utility();
+        let u = ev.utility(w_bust);
         if u > best_u {
             best_u = u;
             best = ev;
@@ -1347,6 +1624,7 @@ fn build_search_policy(
     mask: &[bool],
     root_lp: &[f32],
     scored: &[(usize, TreeEval)],
+    w_bust: f32,
 ) -> (usize, [f32; NUM_ACTIONS]) {
     debug_assert!(
         !scored.is_empty(),
@@ -1355,7 +1633,7 @@ fn build_search_policy(
     let mut dedup: Vec<(usize, TreeEval)> = Vec::with_capacity(scored.len());
     for &(act, ev) in scored {
         if let Some(pos) = dedup.iter().position(|(a, _)| *a == act) {
-            if ev.utility() > dedup[pos].1.utility() {
+            if ev.utility(w_bust) > dedup[pos].1.utility(w_bust) {
                 dedup[pos].1 = ev;
             }
         } else {
@@ -1373,7 +1651,7 @@ fn build_search_policy(
         let equiv = symmetric_equiv_actions(state, mask, act);
         let lps: Vec<f32> = equiv.iter().map(|&a| root_lp[a]).collect();
         let class_lp = logsumexp_slice(&lps);
-        let u = ev.utility();
+        let u = ev.utility(w_bust);
         let logit = u / tau + class_lp;
         if logit > best_logit + 1e-6 || ((logit - best_logit).abs() <= 1e-6 && u > best_u) {
             best_logit = logit;
@@ -1409,46 +1687,57 @@ fn build_search_policy(
 
 fn eval_tree(
     node: &SearchNode,
-    leaf_vals: &[f32],
-    leaf_probs: &[f32],
+    leaves: &LeafEvals,
     frontiers: &[SearchNode],
+    w_bust: f32,
 ) -> TreeEval {
     match node {
         SearchNode::Placeholder => unreachable!("unexpanded frontier placeholder in eval_tree"),
         SearchNode::Terminal(ev) => *ev,
-        SearchNode::BustLeaf(idx) => TreeEval {
-            bust: 1.0,
-            p_nd: 0.0,
-            q: leaf_vals[*idx],
+        SearchNode::BustLeaf(idx, bust_flag) => TreeEval {
+            bust: *bust_flag,
+            p_round: 0.0,
+            p_clear: leaves.p_clear[*idx],
+            q: leaves.vals[*idx],
+        },
+        SearchNode::RoundWinLeaf(idx) => TreeEval {
+            bust: 0.0,
+            p_round: 1.0,
+            p_clear: leaves.p_clear[*idx],
+            q: leaves.vals[*idx],
         },
         SearchNode::Leaf(idx) => TreeEval {
             bust: 0.0,
-            p_nd: leaf_probs[*idx],
-            q: leaf_vals[*idx],
+            p_round: leaves.p_round[*idx],
+            p_clear: leaves.p_clear[*idx],
+            q: leaves.vals[*idx],
         },
-        SearchNode::Frontier(idx) => eval_tree(&frontiers[*idx], leaf_vals, leaf_probs, frontiers),
+        SearchNode::Frontier(idx) => eval_tree(&frontiers[*idx], leaves, frontiers, w_bust),
         SearchNode::Chance(children) => {
             let mut sum_bust = 0.0f32;
-            let mut sum_p = 0.0f32;
+            let mut sum_pr = 0.0f32;
+            let mut sum_pc = 0.0f32;
             let mut sum_q = 0.0f32;
             for (w, edge_r, edge_g, child) in children {
-                let cev = eval_tree(child, leaf_vals, leaf_probs, frontiers);
+                let cev = eval_tree(child, leaves, frontiers, w_bust);
                 sum_bust += w * cev.bust;
-                sum_p += w * cev.p_nd;
+                sum_pr += w * cev.p_round;
+                sum_pc += w * cev.p_clear;
                 sum_q += w * (edge_r + edge_g * cev.q);
             }
             TreeEval {
                 bust: sum_bust,
-                p_nd: sum_p,
+                p_round: sum_pr,
+                p_clear: sum_pc,
                 q: sum_q,
             }
         }
         SearchNode::Max(children) => {
             let evals: Vec<TreeEval> = children
                 .iter()
-                .map(|c| eval_tree(c, leaf_vals, leaf_probs, frontiers))
+                .map(|c| eval_tree(c, leaves, frontiers, w_bust))
                 .collect();
-            pick_best_eval(&evals)
+            pick_best_eval(&evals, w_bust)
         }
     }
 }
@@ -1458,37 +1747,93 @@ fn pick_best_from_nodes(
     data: &GameData,
     cpu_net: &CpuNet,
     state: &ChallengeState,
+    ctx: RootCtx,
     mask: &[bool],
     root_lp: &[f32],
     branches: Vec<(usize, SearchNode)>,
-    leaves: Vec<ChallengeState>,
+    leaf_states: Vec<ChallengeState>,
     frontiers: &[SearchNode],
+    cache: &mut LeafCache,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let (leaf_vals, leaf_probs) = eval_leaves_batch(data, cpu_net, &leaves);
+    let leaves = eval_leaves_batch(data, cpu_net, &leaf_states, cache);
     let scored: Vec<(usize, TreeEval)> = branches
         .into_iter()
-        .map(|(act, node)| (act, eval_tree(&node, &leaf_vals, &leaf_probs, frontiers)))
+        .map(|(act, node)| (act, eval_tree(&node, &leaves, frontiers, ctx.w_bust)))
         .collect();
-    build_search_policy(state, mask, root_lp, &scored)
+    build_search_policy(state, mask, root_lp, &scored, ctx.w_bust)
 }
 
 fn eval_leaves_batch(
     data: &GameData,
     cpu_net: &CpuNet,
     leaves: &[ChallengeState],
-) -> (Vec<f32>, Vec<f32>) {
+    cache: &mut LeafCache,
+) -> LeafEvals {
     if leaves.is_empty() {
-        return (Vec::new(), Vec::new());
+        return LeafEvals {
+            vals: Vec::new(),
+            p_round: Vec::new(),
+            p_clear: Vec::new(),
+        };
     }
     let n = leaves.len();
-    let mut obs_buf = vec![0.0f32; n * OBS_DIM];
-    for (i, st) in leaves.iter().enumerate() {
-        st.write_obs(data, &mut obs_buf[i * OBS_DIM..(i + 1) * OBS_DIM]);
-    }
+    cache.total += n;
     let mut vals = vec![0.0f32; n];
-    let mut nodeath_probs = vec![0.0f32; n];
-    cpu_net.infer_batch_critic(&obs_buf, n, &mut vals, &mut nodeath_probs);
-    (vals, nodeath_probs)
+    let mut p_round = vec![0.0f32; n];
+    let mut p_clear = vec![0.0f32; n];
+
+    let mut obs_one = [0.0f32; OBS_DIM];
+    let mut miss_obs = Vec::new();
+    let mut miss_keys = Vec::new();
+    let mut miss_map: HashMap<u128, usize> = HashMap::new();
+    let mut leaf_miss_slot = vec![usize::MAX; n];
+
+    for (i, st) in leaves.iter().enumerate() {
+        st.write_obs(data, &mut obs_one);
+        let key = obs_hash128(&obs_one);
+        if let Some(&cached) = cache.map.get(&key) {
+            vals[i] = cached[0];
+            p_round[i] = cached[1];
+            p_clear[i] = cached[2];
+            cache.hits += 1;
+        } else if let Some(&slot) = miss_map.get(&key) {
+            leaf_miss_slot[i] = slot;
+            cache.hits += 1;
+        } else {
+            let slot = miss_keys.len();
+            miss_map.insert(key, slot);
+            miss_keys.push(key);
+            miss_obs.extend_from_slice(&obs_one);
+            leaf_miss_slot[i] = slot;
+        }
+    }
+
+    let n_miss = miss_keys.len();
+    if n_miss > 0 {
+        let mut mv = vec![0.0f32; n_miss];
+        let mut mr = vec![0.0f32; n_miss];
+        let mut mc = vec![0.0f32; n_miss];
+        cpu_net.infer_batch_critic_seq(&miss_obs, n_miss, &mut mv, &mut mr, &mut mc);
+        for (i, &slot) in leaf_miss_slot.iter().enumerate() {
+            if slot != usize::MAX {
+                vals[i] = mv[slot];
+                p_round[i] = mr[slot];
+                p_clear[i] = mc[slot];
+            }
+        }
+        if cache.map.len() + n_miss > LEAF_CACHE_CAP {
+            cache.map.clear();
+        }
+        for (slot, key) in miss_keys.into_iter().enumerate() {
+            cache.map.insert(key, [mv[slot], mr[slot], mc[slot]]);
+        }
+    }
+
+    LeafEvals {
+        vals,
+        p_round,
+        p_clear,
+    }
 }
 
 #[cfg(test)]
@@ -1525,11 +1870,12 @@ mod tests {
 
         let same_eval = TreeEval {
             bust: 0.0,
-            p_nd: 0.85,
+            p_round: 0.90,
+            p_clear: 0.85,
             q: 42.0,
         };
         let scored = [(2, same_eval), (6, same_eval), (9, same_eval)];
-        let (act, pi) = build_search_policy(&st, &mask, &root_lp, &scored);
+        let (act, pi) = build_search_policy(&st, &mask, &root_lp, &scored, W_BUST_NONFATAL);
         assert_eq!(act, 9); // Check family has total prior 0.60 > 0.25 > 0.15
         assert!((pi[2] - p_end).abs() < 1e-5);
         assert!((pi[6] - p_doping).abs() < 1e-5);
@@ -1565,22 +1911,30 @@ mod tests {
         assert!(!retry_st.is_terminal());
 
         let (r, g) = st.transition_reward_gamma(&data, &retry_st);
-        assert!((r - (-25.0)).abs() < 1e-6);
+        assert!((r - (-4.0)).abs() < 1e-6);
         assert!((g - GAMMA_INTRA).abs() < 1e-6);
 
-        let mut leaves = Vec::new();
-        let node = terminal_or_bust_node(st.total_busts, &retry_st, &mut leaves)
+        let ctx = RootCtx::from_state(&st);
+        let mut leaf_states = Vec::new();
+        let node = terminal_or_outcome_node(ctx, &retry_st, &mut leaf_states)
             .expect("expected BustLeaf on continuing retry");
-        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaf_states.len(), 1);
         let chance = SearchNode::Chance(vec![(1.0, r, g, node)]);
-        let ev = eval_tree(&chance, &[18.0], &[0.0], &[]);
+        let leaves = LeafEvals {
+            vals: vec![18.0],
+            p_round: vec![0.75],
+            p_clear: vec![0.65],
+        };
+        let ev = eval_tree(&chance, &leaves, &[], ctx.w_bust);
         assert!((ev.bust - 1.0).abs() < 1e-6);
-        assert_eq!(ev.p_nd, 0.0);
+        assert_eq!(ev.p_round, 0.0);
+        assert!((ev.p_clear - 0.65).abs() < 1e-6);
         assert!((ev.q - (r + GAMMA_INTRA * 18.0)).abs() < 1e-4);
 
-        // build_search_policy overrides a 99.99% wrong prior on real bust avoidance,
+        // build_search_policy overrides a 99.99% wrong prior on fatal bust avoidance (`lp == 0`),
         // while resisting small critic noise that falls within KL regularization.
         let mut st_tr = ChallengeState::new(&data, 201);
+        st_tr.lp = 0;
         st_tr.phase = Phase::TrickPhase;
         st_tr.hand = HandBuf::from_slice(&[HandCard {
             kind: CardKind::Active(TRICK_BELL_OF_CONFUSION as u8),
@@ -1596,12 +1950,14 @@ mod tests {
         root_lp[5] = 0.0001f32.ln();
         let ev_noisy_end = TreeEval {
             bust: 0.0,
-            p_nd: 0.80,
+            p_round: 0.80,
+            p_clear: 0.80,
             q: 20.0,
         };
         let ev_noisy_bell = TreeEval {
             bust: 0.0,
-            p_nd: 0.82,
+            p_round: 0.82,
+            p_clear: 0.82,
             q: 20.0,
         };
         let (act_noise, _) = build_search_policy(
@@ -1609,6 +1965,7 @@ mod tests {
             &mask,
             &root_lp,
             &[(2, ev_noisy_end), (5, ev_noisy_bell)],
+            W_BUST_FATAL,
         );
         assert_eq!(
             act_noise, 2,
@@ -1617,12 +1974,14 @@ mod tests {
 
         let ev_risky_end = TreeEval {
             bust: 0.25,
-            p_nd: 0.60,
+            p_round: 0.60,
+            p_clear: 0.60,
             q: 15.0,
         };
         let ev_safe_bell = TreeEval {
             bust: 0.0,
-            p_nd: 0.85,
+            p_round: 0.85,
+            p_clear: 0.85,
             q: 20.0,
         };
         let (act_safe, _) = build_search_policy(
@@ -1630,10 +1989,11 @@ mod tests {
             &mask,
             &root_lp,
             &[(2, ev_risky_end), (5, ev_safe_bell)],
+            W_BUST_FATAL,
         );
         assert_eq!(
             act_safe, 5,
-            "real bust avoidance must override 99.99% prior"
+            "fatal bust avoidance must override 99.99% prior"
         );
     }
 
@@ -1710,17 +2070,83 @@ mod tests {
     }
 
     #[test]
-    fn round99_after_prior_bust_terminal_clear_scores_p_nd_one() {
+    fn round99_after_prior_bust_terminal_clear_scores_ones() {
         let data = GameData::load_default().unwrap();
         let mut st_win = ChallengeState::new(&data, 203);
         st_win.round = 99;
         st_win.total_busts = 1;
         st_win.phase = Phase::Terminal { cleared: true };
-        let mut leaves = Vec::new();
-        let node = terminal_or_bust_node(1, &st_win, &mut leaves).expect("terminal node");
-        let ev = eval_tree(&node, &[], &[], &[]);
+        let ctx = RootCtx {
+            round: 99,
+            busts: 1,
+            is_win_shop: false,
+            w_bust: W_BUST_NONFATAL,
+            charge_bust: true,
+            crn: 1,
+        };
+        let mut leaf_states = Vec::new();
+        let node = terminal_or_outcome_node(ctx, &st_win, &mut leaf_states).expect("terminal node");
+        let empty = LeafEvals {
+            vals: Vec::new(),
+            p_round: Vec::new(),
+            p_clear: Vec::new(),
+        };
+        let ev = eval_tree(&node, &empty, &[], ctx.w_bust);
         assert_eq!(ev.bust, 0.0);
-        assert_eq!(ev.p_nd, 1.0);
+        assert_eq!(ev.p_round, 1.0);
+        assert_eq!(ev.p_clear, 1.0);
+    }
+
+    #[test]
+    fn two_turn_lookahead_expands_doping_demons_liver_next_turn() {
+        use pukey_sim::state::{HandBuf, HandCard};
+
+        let data = GameData::load_default().unwrap();
+        let mouth = 0u8;
+        let mut st = ChallengeState::new(&data, 205);
+        st.round = 30;
+        st.phase = Phase::TrickPhase;
+        st.player_alcohol = 18;
+        st.player_alcohol_max = 30;
+        st.fam_alcohol = 10;
+        st.fam_alcohol_max = 100;
+        st.player_drinks_drunk_round = 2;
+        st.hand_limit = 5;
+        st.glass_drinks = [mouth, mouth, mouth];
+        st.glass_opened = [true; 3];
+        st.glass_intact = [true; 3];
+        st.belief = BoardBelief::from_dealt([mouth, mouth, mouth]);
+        st.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(TRICK_DOPING as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+        assert!(should_expand_second_turn(&st));
+
+        // Expanding UseDoping -> EndTrickPhase -> SelectGlass queues Turn t+1 boards with 2 Demon's Livers!
+        let ctx = RootCtx::from_state(&st);
+        let mut bufs = SearchTreeBufs::default();
+        let (_, mut doping_st) = st
+            .belief_trick_branches(&data, Action::UseDoping.to_index(), ctx.crn, 1)
+            .into_iter()
+            .next()
+            .unwrap();
+        doping_st.step(&data, Action::EndTrickPhase.to_index());
+        let _ = expand_glass_decision(&data, &doping_st, 1, ctx, 0, true, &mut bufs);
+        assert!(
+            !bufs.turn2_queue.is_empty(),
+            "Turn t+1 frontier must be queued after Turn t Cheer"
+        );
+        assert!(
+            bufs.turn2_queue.iter().all(|it| it
+                .state
+                .hand
+                .iter()
+                .filter(|c| matches!(c.kind, CardKind::DemonsLiver(_)))
+                .count()
+                == 2),
+            "Turn t+1 states must contain Doping's 2 freshly spawned Demon's Liver cards"
+        );
     }
 
     #[test]
@@ -1749,5 +2175,103 @@ mod tests {
             !dec.low_conf,
             "full symmetry class probability == 1.0 must not be marked low_conf"
         );
+    }
+
+    #[test]
+    fn turn1_frontier_overflow_pays_bust_penalty_consistently() {
+        use crate::model::PolicyValueNet;
+        use tch::Device;
+
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new(Device::Cpu);
+        let cpu_net = CpuNet::from_net(&net);
+        let strong = data
+            .drinks
+            .iter()
+            .position(|d| d.alcohol >= 4)
+            .expect("high-ABV drink") as u8;
+
+        let mut base = ChallengeState::new(&data, 303);
+        base.round = 15;
+        base.lp = 0;
+        base.phase = Phase::TrickPhase;
+        base.player_alcohol = 14;
+        base.player_alcohol_max = 15;
+        base.fam_alcohol = 0;
+        base.fam_alcohol_max = 80;
+        base.glass_drinks = [strong, strong, strong];
+        base.glass_opened = [true; 3];
+        base.glass_intact = [true; 3];
+        base.belief = BoardBelief::from_dealt([strong, strong, strong]);
+        base.hand.clear();
+
+        // Turn 1 (`charge_bust = true`): all 60 frontiers (including 12 overflowing frontier_cap=48)
+        // must resolve SelectGlass -> Cheer and pay `bust == 1.0` with no fake `bust == 0.0` escape.
+        let ctx_t1 = RootCtx::from_state(&base);
+        assert!(ctx_t1.charge_bust);
+        let mut bufs_t1 = SearchTreeBufs::default();
+        let mut slots_t1 = Vec::new();
+        for root_idx in 0..60 {
+            let slot = reserve_frontier(
+                &mut bufs_t1.frontier_queue,
+                &mut bufs_t1.frontier_nodes,
+                root_idx,
+                base.clone(),
+            );
+            slots_t1.push(slot);
+        }
+        resolve_trick_frontiers(
+            &data,
+            &cpu_net,
+            ctx_t1,
+            MAX_LOOKAHEAD_TRICK_PLIES,
+            MAX_TRICK_FRONTIER_PER_PLY,
+            false,
+            &mut bufs_t1,
+        );
+        let mut cache = LeafCache::new();
+        let leaves_t1 = eval_leaves_batch(&data, &cpu_net, &bufs_t1.leaf_states, &mut cache);
+        for (idx, node) in slots_t1.iter().enumerate() {
+            let ev = eval_tree(node, &leaves_t1, &bufs_t1.frontier_nodes, ctx_t1.w_bust);
+            assert!(
+                (ev.bust - 1.0).abs() < 1e-6,
+                "Turn-1 frontier slot {idx} escaped bust penalty: bust={}",
+                ev.bust
+            );
+        }
+
+        // Turn 2 (`charge_bust = false`): overflowing slots keep martingale-consistent `Leaf(bust=0)`.
+        let ctx_t2 = RootCtx {
+            charge_bust: false,
+            ..ctx_t1
+        };
+        let mut bufs_t2 = SearchTreeBufs::default();
+        let mut slots_t2 = Vec::new();
+        for root_idx in 0..60 {
+            let slot = reserve_frontier(
+                &mut bufs_t2.frontier_queue,
+                &mut bufs_t2.frontier_nodes,
+                root_idx,
+                base.clone(),
+            );
+            slots_t2.push(slot);
+        }
+        resolve_trick_frontiers(
+            &data,
+            &cpu_net,
+            ctx_t2,
+            MAX_TURN2_TRICK_PLIES,
+            MAX_TURN2_FRONTIER,
+            false,
+            &mut bufs_t2,
+        );
+        let leaves_t2 = eval_leaves_batch(&data, &cpu_net, &bufs_t2.leaf_states, &mut cache);
+        for (idx, node) in slots_t2.iter().enumerate().skip(MAX_TURN2_FRONTIER) {
+            let ev = eval_tree(node, &leaves_t2, &bufs_t2.frontier_nodes, ctx_t2.w_bust);
+            assert_eq!(
+                ev.bust, 0.0,
+                "Turn-2 overflow slot {idx} should stay Leaf(bust=0.0)"
+            );
+        }
     }
 }

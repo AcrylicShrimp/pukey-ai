@@ -1,0 +1,631 @@
+use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, Rng};
+
+use crate::cpu_infer::{CpuNet, CpuScratch};
+use crate::search::{
+    SlotSig, W_CLEAR, W_ROUND, is_round_won, mandatory_discard_actions, slot_signature,
+    w_bust_for_lp,
+};
+
+const C_PUCT: f32 = 1.5;
+const MAX_MCTS_DEPTH: usize = 28;
+const MAX_INTERIOR_OUTCOMES: usize = 6;
+const FPU_ROOT: f32 = 0.55;
+const FPU_INNER: f32 = 0.35;
+const Q_SPAN_FLOOR: f32 = 12.0;
+
+struct MctsOutcome {
+    sig: u64,
+    child: usize,
+    state: ChallengeState,
+    edge_r: f32,
+    edge_g: f32,
+    visits: u32,
+}
+
+struct MctsEdge {
+    action: usize,
+    prior: f32,
+    visits: u32,
+    total_u: f32,
+    outcomes: Vec<MctsOutcome>,
+}
+
+struct MctsNode {
+    total_visits: u32,
+    edges: Vec<MctsEdge>,
+}
+
+impl MctsNode {
+    fn select_edge(&self, is_root: bool) -> usize {
+        let mut min_q = f32::INFINITY;
+        let mut max_q = f32::NEG_INFINITY;
+        for e in &self.edges {
+            if e.visits > 0 {
+                let q = e.total_u / (e.visits as f32);
+                min_q = min_q.min(q);
+                max_q = max_q.max(q);
+            }
+        }
+        let has_visited = min_q.is_finite();
+        let inv_span = if has_visited {
+            1.0 / (max_q - min_q).max(Q_SPAN_FLOOR)
+        } else {
+            1.0
+        };
+        let fpu = if is_root { FPU_ROOT } else { FPU_INNER };
+        let sqrt_n = ((self.total_visits.max(1)) as f32).sqrt();
+
+        let mut best_idx = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for (i, e) in self.edges.iter().enumerate() {
+            let q_norm = if e.visits > 0 {
+                ((e.total_u / (e.visits as f32)) - min_q) * inv_span
+            } else {
+                fpu
+            };
+            let u = C_PUCT * e.prior * sqrt_n / (1.0 + e.visits as f32);
+            let score = q_norm + u;
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        best_idx
+    }
+}
+
+/// Complete observable state signature hashing phase, round/turn, alcohol/LP/coins,
+/// board belief state, Fam rules, SoulShop offers, hand multiset, and turn-local modifiers
+/// so distinct stochastic boards/proposals never collide inside the same MCTS child node.
+fn observable_state_sig(st: &ChallengeState) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let phase_id = match st.phase {
+        Phase::BoardReroll => 0u64,
+        Phase::TrickPhase => 1,
+        Phase::SelectGlass => 2,
+        Phase::DiscardExcess => 3,
+        Phase::FamRuleSuggest => 4,
+        Phase::SoulShop => 5,
+        Phase::Terminal { cleared: false } => 6,
+        Phase::Terminal { cleared: true } => 7,
+    };
+    mix(phase_id);
+    mix(st.round as u64);
+    mix(st.turn_in_round as u64);
+    mix(st.player_alcohol as u64);
+    mix(st.player_alcohol_max as u64);
+    mix(st.fam_alcohol as u64);
+    mix(st.fam_alcohol_max as u64);
+    mix(st.lp as u64);
+    mix(st.coins as u64);
+    mix(st.total_busts as u64);
+    mix((st.reroll_count as u64) | ((st.free_changes_left as u64) << 16));
+
+    // Board belief state & per-slot visible modifiers (prevents unopened-board collisions).
+    let b_packed = (st.belief.multiset_drinks[0] as u64)
+        | ((st.belief.multiset_drinks[1] as u64) << 8)
+        | ((st.belief.multiset_drinks[2] as u64) << 16)
+        | ((st.belief.valid_mask as u64) << 24);
+    mix(b_packed);
+    for s in 0..3 {
+        let ov = st.belief.overridden[s].map_or(0xffu64, u64::from);
+        let slot_bits = (u64::from(st.glass_intact[s]))
+            | (u64::from(st.glass_opened[s]) << 1)
+            | ((st.glass_mult[s].max(0) as u64) << 2)
+            | (ov << 16)
+            | (if st.glass_opened[s] {
+                (st.glass_drinks[s] as u64) << 24
+            } else {
+                0xff00_0000
+            });
+        mix(slot_bits);
+    }
+
+    // Active & pending Fam rules.
+    mix(st.active_fam_rules as u64);
+    for &r in st.pending_fam_rules_slice() {
+        mix(0x5500 | (r as u64));
+    }
+
+    // SoulShop visible offers & budget.
+    if st.phase == Phase::SoulShop {
+        mix(u64::from(st.shop_is_lose) | ((st.shop_searches_left.max(0) as u64) << 1));
+        for offer in st.shop_offers {
+            mix(offer.map_or(0xffffu64, |v| v as u64));
+        }
+    }
+
+    // Turn-local trick modifiers.
+    let mods = (st.double_fist_remaining as u64)
+        | (st.first_player_pick.map_or(3u64, |p| p as u64) << 4)
+        | (u64::from(st.bell_of_confusion_active) << 8)
+        | (u64::from(st.pukey_kiss_active) << 9)
+        | (st.locked_trick_type.map_or(0xffu64, u64::from) << 12)
+        | ((st.pending_doping_livers[0] as u64) << 20)
+        | ((st.pending_doping_livers[1] as u64) << 28)
+        | ((st.pending_doping_livers[2] as u64) << 36)
+        | ((st.pending_doping_livers[3] as u64) << 44);
+    mix(mods);
+
+    let mut hand_counts = [0u16; 15];
+    for c in &st.hand {
+        hand_counts[c.kind.type_index()] += 1;
+    }
+    for (i, &cnt) in hand_counts.iter().enumerate() {
+        if cnt > 0 {
+            mix(((i as u64) << 16) | (cnt as u64));
+        }
+    }
+    mix(st.hand.len() as u64);
+    h
+}
+
+/// Builds deduplicated PUCT edges from actor log-probabilities, pooling symmetry-equivalent
+/// board slot actions so simulations are never split across identical closed glasses.
+fn build_edges(st: &ChallengeState, mask: &[bool], lp: &[f32]) -> Vec<MctsEdge> {
+    let mut edges: Vec<MctsEdge> = Vec::with_capacity(12);
+    let mut seen_slots: Vec<(usize, SlotSig, usize)> = Vec::new();
+
+    for (act, &ok) in mask.iter().enumerate() {
+        if !ok {
+            continue;
+        }
+        let prob = lp[act].exp();
+        if (9..=23).contains(&act) {
+            let fam = (act - 9) / 3;
+            let sig = slot_signature(st, (act - 9) % 3);
+            if let Some(&(_, _, idx)) = seen_slots.iter().find(|&&(f, s, _)| f == fam && s == sig) {
+                edges[idx].prior += prob;
+                continue;
+            }
+            let idx = edges.len();
+            seen_slots.push((fam, sig, idx));
+            edges.push(MctsEdge {
+                action: act,
+                prior: prob,
+                visits: 0,
+                total_u: 0.0,
+                outcomes: Vec::new(),
+            });
+        } else if (24..=26).contains(&act) {
+            let sig = slot_signature(st, act - 24);
+            if let Some(&(_, _, idx)) = seen_slots.iter().find(|&&(f, s, _)| f == 99 && s == sig) {
+                edges[idx].prior += prob;
+                continue;
+            }
+            let idx = edges.len();
+            seen_slots.push((99, sig, idx));
+            edges.push(MctsEdge {
+                action: act,
+                prior: prob,
+                visits: 0,
+                total_u: 0.0,
+                outcomes: Vec::new(),
+            });
+        } else {
+            edges.push(MctsEdge {
+                action: act,
+                prior: prob,
+                visits: 0,
+                total_u: 0.0,
+                outcomes: Vec::new(),
+            });
+        }
+    }
+
+    let sum_p: f32 = edges.iter().map(|e| e.prior).sum();
+    if sum_p > 0.0 && sum_p.is_finite() {
+        let inv = 1.0 / sum_p;
+        for e in &mut edges {
+            e.prior *= inv;
+        }
+    } else if !edges.is_empty() {
+        let u = 1.0 / (edges.len() as f32);
+        for e in &mut edges {
+            e.prior = u;
+        }
+    }
+    edges
+}
+
+/// Multi-turn Progressive-Widening Belief MCTS with exact root belief stratification and
+/// Dual-Horizon Critic (`V_run`, `P_round`, `P_clear`) leaf evaluation.
+pub fn select_action_mcts(
+    data: &GameData,
+    cpu_net: &CpuNet,
+    state: &ChallengeState,
+    num_sims: usize,
+) -> usize {
+    let mut mask = [false; NUM_ACTIONS];
+    state.legal_action_mask(data, &mut mask);
+    let legal: Vec<usize> = mask
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &ok)| ok.then_some(i))
+        .collect();
+    if legal.len() <= 1 {
+        return legal.first().copied().unwrap_or(0);
+    }
+
+    let mut obs = [0.0f32; OBS_DIM];
+    state.write_obs(data, &mut obs);
+    let mut lp = [0.0f32; NUM_ACTIONS];
+    let mut scratch = CpuScratch::new();
+    cpu_net.infer_actor_one(&obs, &mask, &mut lp, &mut scratch);
+
+    let mandatory = mandatory_discard_actions(state, &mask);
+    if !mandatory.is_empty() {
+        return mandatory
+            .into_iter()
+            .max_by(|&a, &b| lp[a].total_cmp(&lp[b]))
+            .unwrap_or(legal[0]);
+    }
+
+    let root_edges = build_edges(state, &mask, &lp);
+    if root_edges.len() <= 1 {
+        return root_edges.first().map_or(legal[0], |e| e.action);
+    }
+
+    let root_round = state.round;
+    let root_turn = state.turn_in_round;
+    let root_busts = state.total_busts;
+    let root_is_win_shop = state.phase == Phase::SoulShop && !state.shop_is_lose;
+    let target_round = if root_is_win_shop {
+        root_round + 1
+    } else {
+        root_round
+    };
+    let w_bust = w_bust_for_lp(state.lp);
+    let root_crn = state.root_crn_seed();
+
+    // Analytical root belief worlds with cumulative distribution for zero-variance stratification.
+    let worlds: Vec<([u8; 3], f32)> = if state.is_board_phase() {
+        let w = state.belief.consistent_worlds();
+        if w.is_empty() {
+            vec![(state.glass_drinks, 1.0)]
+        } else {
+            w.as_slice().to_vec()
+        }
+    } else {
+        vec![(state.glass_drinks, 1.0)]
+    };
+    let mut world_cdf = Vec::with_capacity(worlds.len());
+    let mut acc_w = 0.0f32;
+    for &(_, p) in &worlds {
+        acc_w += p;
+        world_cdf.push(acc_w);
+    }
+    if acc_w > 0.0 {
+        for c in &mut world_cdf {
+            *c /= acc_w;
+        }
+    }
+
+    let sims = num_sims.max(1);
+    let mut arena = Vec::with_capacity(sims + 1);
+    arena.push(MctsNode {
+        total_visits: 0,
+        edges: root_edges,
+    });
+
+    let mut path: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(MAX_MCTS_DEPTH);
+    let mut sim_mask = [false; NUM_ACTIONS];
+    let mut sim_lp = [0.0f32; NUM_ACTIONS];
+
+    for sim in 0..sims {
+        path.clear();
+
+        // Interleaved golden-ratio low-discrepancy world schedule: preserves exact analytical
+        // belief stratification without biasing early PUCT growth toward `worlds[0]`.
+        let u_world = ((((sim as f64) + 0.5) * 0.618_033_988_749_894_9).fract()) as f32;
+        let w_idx = world_cdf
+            .iter()
+            .position(|&c| u_world <= c)
+            .unwrap_or(worlds.len() - 1);
+
+        let mut sim_st = state.clone();
+        if state.is_board_phase() {
+            sim_st.glass_drinks = worlds[w_idx].0;
+        }
+        let sim_seed = root_crn
+            ^ ((sim as u64)
+                .wrapping_add(1)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        sim_st.rng = Rng::new(sim_seed);
+
+        let mut node_idx = 0usize;
+        let mut depth = 0usize;
+
+        let (leaf_bust, leaf_pr, leaf_pc, mut q_val) = loop {
+            let edge_idx = arena[node_idx].select_edge(node_idx == 0);
+            let act = arena[node_idx].edges[edge_idx].action;
+
+            // Step from the current simulated state.
+            let prev_st = sim_st.clone();
+            let on_root_turn = prev_st.round == root_round && prev_st.turn_in_round == root_turn;
+            sim_st.step(data, act);
+            let (edge_r, edge_g) = prev_st.transition_reward_gamma(data, &sim_st);
+            path.push((node_idx, edge_idx, edge_r, edge_g));
+            depth += 1;
+
+            // 1. Terminal, non-fatal bust, round clear, or depth cap -> evaluate immediately.
+            // Only charge `leaf_bust = 1.0` on immediate Turn-`t` busts so deeper paths stay
+            // martingale-consistent with interior Critic leaves (Turn `t+1+` busts are fully
+            // reflected in `q`, `p_round = 0`, and `p_clear`).
+            let bust_flag = if on_root_turn { 1.0f32 } else { 0.0f32 };
+            if matches!(sim_st.phase, Phase::Terminal { cleared: true }) {
+                break (0.0f32, 1.0f32, 1.0f32, 0.0f32);
+            }
+            if matches!(sim_st.phase, Phase::Terminal { cleared: false }) {
+                break (bust_flag, 0.0f32, 0.0f32, 0.0f32);
+            }
+            if sim_st.total_busts > root_busts {
+                sim_st.write_obs(data, &mut obs);
+                let (v, _, pc) = cpu_net.infer_critic_one(&obs, &mut scratch);
+                break (bust_flag, 0.0f32, pc, v);
+            }
+            let exited_win_shop = !root_is_win_shop || sim_st.round > root_round;
+            if exited_win_shop && is_round_won(target_round, false, &sim_st) {
+                sim_st.write_obs(data, &mut obs);
+                let (v, _, pc) = cpu_net.infer_critic_one(&obs, &mut scratch);
+                break (0.0f32, 1.0f32, pc, v);
+            }
+            if depth >= MAX_MCTS_DEPTH {
+                sim_st.write_obs(data, &mut obs);
+                let (v, pr, pc) = cpu_net.infer_critic_one(&obs, &mut scratch);
+                break (0.0f32, pr, pc, v);
+            }
+
+            // 2. Interior chance matching / progressive widening.
+            let sig = observable_state_sig(&sim_st);
+            let existing = arena[node_idx].edges[edge_idx]
+                .outcomes
+                .iter()
+                .position(|o| o.sig == sig);
+
+            if let Some(o_idx) = existing {
+                let out = &mut arena[node_idx].edges[edge_idx].outcomes[o_idx];
+                out.visits += 1;
+                let child = out.child;
+                node_idx = child;
+                continue;
+            }
+
+            let edge_visits = arena[node_idx].edges[edge_idx].visits;
+            let max_out =
+                ((edge_visits as f32).sqrt().ceil() as usize).clamp(1, MAX_INTERIOR_OUTCOMES);
+            let cur_len = arena[node_idx].edges[edge_idx].outcomes.len();
+
+            if cur_len < max_out {
+                // Expand a brand-new interior node with Actor + Critic evaluation.
+                sim_st.write_obs(data, &mut obs);
+                sim_st.legal_action_mask(data, &mut sim_mask);
+                let (v, pr, pc) =
+                    cpu_net.infer_full_one(&obs, &sim_mask, &mut sim_lp, &mut scratch);
+                let child_edges = build_edges(&sim_st, &sim_mask, &sim_lp);
+                if !child_edges.is_empty() {
+                    let child_idx = arena.len();
+                    arena.push(MctsNode {
+                        total_visits: 0,
+                        edges: child_edges,
+                    });
+                    arena[node_idx].edges[edge_idx].outcomes.push(MctsOutcome {
+                        sig,
+                        child: child_idx,
+                        state: sim_st,
+                        edge_r,
+                        edge_g,
+                        visits: 1,
+                    });
+                }
+                break (0.0f32, pr, pc, v);
+            } else {
+                // Progressive-widening cap reached: re-traverse the least-visited stored outcome
+                // while preserving the root stratified hidden world if still on the root board.
+                let outcomes = &mut arena[node_idx].edges[edge_idx].outcomes;
+                let pick_idx = outcomes
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, o)| o.visits)
+                    .map_or(0, |(i, _)| i);
+                let out = &mut outcomes[pick_idx];
+                out.visits += 1;
+                let child = out.child;
+                if let Some(last) = path.last_mut() {
+                    last.2 = out.edge_r;
+                    last.3 = out.edge_g;
+                }
+                sim_st = out.state.clone();
+                if state.is_board_phase()
+                    && sim_st.round == root_round
+                    && sim_st.turn_in_round == root_turn
+                    && sim_st
+                        .belief
+                        .consistent_worlds()
+                        .as_slice()
+                        .iter()
+                        .any(|&(w, _)| w == worlds[w_idx].0)
+                {
+                    sim_st.glass_drinks = worlds[w_idx].0;
+                }
+                sim_st.rng =
+                    Rng::new(sim_seed ^ ((depth as u64).wrapping_mul(0x2545_f491_4f6c_dd1d)));
+                node_idx = child;
+            }
+        };
+
+        // Exact Bellman discounted backup along the traversed path.
+        for &(n_idx, e_idx, edge_r, edge_g) in path.iter().rev() {
+            q_val = edge_r + edge_g * q_val;
+            let u = W_ROUND * leaf_pr + W_CLEAR * leaf_pc + q_val - w_bust * leaf_bust;
+            arena[n_idx].total_visits += 1;
+            let edge = &mut arena[n_idx].edges[e_idx];
+            edge.visits += 1;
+            edge.total_u += u;
+        }
+    }
+
+    // Standard AlphaZero visit-count selection, breaking ties by mean utility then prior.
+    let best_edge = arena[0]
+        .edges
+        .iter()
+        .max_by(|a, b| {
+            a.visits
+                .cmp(&b.visits)
+                .then_with(|| {
+                    let qa = if a.visits > 0 {
+                        a.total_u / (a.visits as f32)
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                    let qb = if b.visits > 0 {
+                        b.total_u / (b.visits as f32)
+                    } else {
+                        f32::NEG_INFINITY
+                    };
+                    qa.total_cmp(&qb)
+                })
+                .then_with(|| a.prior.total_cmp(&b.prior))
+        })
+        .expect("root MCTS edges non-empty");
+
+    best_edge.action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::PolicyValueNet;
+    use pukey_sim::Action;
+    use pukey_sim::action::CardKind;
+    use pukey_sim::belief::BoardBelief;
+    use tch::Device;
+
+    #[test]
+    fn mcts_finds_guaranteed_lethal_and_avoids_immediate_bust() {
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new(Device::Cpu);
+        let cpu_net = CpuNet::from_net(&net);
+
+        let water = data.water_idx as u8; // +0
+        let hell = data.hellspirytus_idx as u8; // +10
+
+        // Slot 0 = Water (safe, Fam drinks Hell -> lethal!), Slots 1,2 = Hell (immediate player bust!)
+        let mut st = ChallengeState::new(&data, 301);
+        st.phase = Phase::SelectGlass;
+        st.lp = 0;
+        st.player_alcohol = 10;
+        st.player_alcohol_max = 15;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = 6;
+        st.glass_drinks = [water, hell, hell];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [true; 3];
+        st.belief = BoardBelief::from_dealt([water, hell, hell]);
+        st.belief.observe_original_slot(0, water);
+        st.belief.observe_original_slot(1, hell);
+        st.belief.observe_original_slot(2, hell);
+
+        let act = select_action_mcts(&data, &cpu_net, &st, 64);
+        assert_eq!(
+            act,
+            Action::SelectGlass(0).to_index(),
+            "MCTS must pick the guaranteed safe lethal slot over immediate bust"
+        );
+    }
+
+    #[test]
+    fn mcts_respects_mandatory_discard_dominance() {
+        use pukey_sim::state::{HandBuf, HandCard};
+
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new(Device::Cpu);
+        let cpu_net = CpuNet::from_net(&net);
+
+        let mut st = ChallengeState::new(&data, 302);
+        st.phase = Phase::DiscardExcess;
+        st.hand_limit = 5;
+        st.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 2,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 2,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 2,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 2,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 2,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::DemonsLiver(1),
+                remain_turns: 2,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(0),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+
+        let act = select_action_mcts(&data, &cpu_net, &st, 32);
+        assert_eq!(
+            act,
+            Action::DiscardCardType(CardKind::DemonsLiver(1)).to_index(),
+            "MCTS must discard mandatory excess card type immediately"
+        );
+    }
+
+    #[test]
+    fn observable_state_sig_distinguishes_unopened_boards_and_fam_rules() {
+        let data = GameData::load_default().unwrap();
+        let water = data.water_idx as u8;
+        let hell = data.hellspirytus_idx as u8;
+
+        let mut st_a = ChallengeState::new(&data, 303);
+        st_a.phase = Phase::BoardReroll;
+        st_a.glass_opened = [false; 3];
+        st_a.glass_drinks = [water, water, water];
+        st_a.belief = BoardBelief::from_dealt([water, water, water]);
+
+        let mut st_b = st_a.clone();
+        st_b.glass_drinks = [hell, hell, hell];
+        st_b.belief = BoardBelief::from_dealt([hell, hell, hell]);
+
+        assert_ne!(
+            observable_state_sig(&st_a),
+            observable_state_sig(&st_b),
+            "unopened boards with different drink multisets must not collide"
+        );
+
+        let mut st_r = st_a.clone();
+        st_r.phase = Phase::FamRuleSuggest;
+        st_r.set_pending_fam_rules(&[0]);
+        let mut st_r2 = st_r.clone();
+        st_r2.set_pending_fam_rules(&[1]);
+        assert_ne!(
+            observable_state_sig(&st_r),
+            observable_state_sig(&st_r2),
+            "different pending Fam rules must not collide"
+        );
+    }
+}

@@ -7,7 +7,7 @@ use crate::data::{
 use crate::rng::Rng;
 use std::ops::{Index, IndexMut};
 
-pub const GAMMA_INTRA: f32 = 0.9998;
+pub const GAMMA_INTRA: f32 = 0.994;
 pub const GAMMA_ROUND: f32 = 0.995;
 pub const FEMME_BLESSING_MAX_PENALTY: i32 = 10;
 
@@ -1233,34 +1233,14 @@ impl ChallengeState {
         let round_advanced = self.round > prev_round || cleared;
 
         let reward = match self.phase {
-            Phase::Terminal { cleared: true } => {
-                if self.total_busts == 0 {
-                    40.0
-                } else {
-                    25.0
-                }
-            }
-            Phase::Terminal { cleared: false } => {
-                let unforced_death = self.cool_off_uses >= data.self_destruct_use_count
-                    || self.turn_in_round >= MAX_TURNS_PER_ROUND;
-                if prev_busts == 0 || unforced_death {
-                    -25.0
-                } else {
-                    -1.0
-                }
-            }
-            _ if player_busted => {
-                if prev_busts == 0 {
-                    -25.0
-                } else {
-                    -1.0
-                }
-            }
+            Phase::Terminal { cleared: true } => 40.0,
+            Phase::Terminal { cleared: false } => -35.0,
+            _ if player_busted => -4.0,
             _ if won_entering_shop || won_skipping_shop => {
                 if was_milestone {
-                    2.5
+                    4.0
                 } else {
-                    1.0
+                    2.0
                 }
             }
             _ => 0.0,
@@ -2201,36 +2181,30 @@ impl ChallengeState {
     }
 
     /// Exact Bellman edge `(reward, gamma)` matching [`Self::step`]:
-    /// Zero-Death clear `+40.0`, 1+ bust clear `+25.0` (`gamma = 0.0`);
-    /// first bust or unforced fatal death `-25.0`, subsequent normal bust `-1.0`
-    /// (`gamma = 0.0` on terminal, `GAMMA_INTRA` on continuing Lose retry); Win `SoulShop` identical.
+    /// Round-99 clear `+40.0` (`gamma = 0.0`), Game Over `-35.0` (`gamma = 0.0`),
+    /// non-fatal bust `-4.0` (`gamma = GAMMA_INTRA`), round clear `+4.0` (milestone) / `+2.0`
+    /// (`gamma = GAMMA_ROUND`), intra-round step `0.0` (`gamma = GAMMA_INTRA`).
     pub fn transition_reward_gamma(&self, data: &GameData, next: &ChallengeState) -> (f32, f32) {
-        if matches!(next.phase, Phase::Terminal { cleared: true }) {
-            let r = if next.total_busts == 0 { 40.0 } else { 25.0 };
-            return (r, 0.0);
+        if self.is_terminal() {
+            return (0.0, 0.0);
         }
-        if next.total_busts > self.total_busts
-            || matches!(next.phase, Phase::Terminal { cleared: false })
-        {
-            let unforced_death = matches!(next.phase, Phase::Terminal { cleared: false })
-                && (next.cool_off_uses >= data.self_destruct_use_count
-                    || next.turn_in_round >= MAX_TURNS_PER_ROUND);
-            let r = if self.total_busts == 0 || unforced_death {
-                -25.0
-            } else {
-                -1.0
-            };
-            let g = if next.is_terminal() { 0.0 } else { GAMMA_INTRA };
-            return (r, g);
+        if matches!(next.phase, Phase::Terminal { cleared: true }) {
+            return (40.0, 0.0);
+        }
+        if matches!(next.phase, Phase::Terminal { cleared: false }) {
+            return (-35.0, 0.0);
+        }
+        if next.total_busts > self.total_busts {
+            return (-4.0, GAMMA_INTRA);
         }
         let won_entering_shop =
             !next.shop_is_lose && next.phase == Phase::SoulShop && self.phase != Phase::SoulShop;
         let won_skipping_shop = next.round > self.round && self.phase != Phase::SoulShop;
         if won_entering_shop || won_skipping_shop {
             let bonus = if self.is_level4_milestone(data) {
-                2.5
+                4.0
             } else {
-                1.0
+                2.0
             };
             return (bonus, GAMMA_ROUND);
         }
@@ -3778,14 +3752,14 @@ mod tests {
         let res_win = assert_step_matches_trg(&mut st, Action::SelectGlass(0));
         assert!(res_win.round_cleared);
         assert!(!res_win.round_advanced);
-        assert!((res_win.reward - 1.0).abs() < 1e-6);
+        assert!((res_win.reward - 2.0).abs() < 1e-6);
         assert_eq!(st.phase, Phase::SoulShop);
         let res_exit = assert_step_matches_trg(&mut st, Action::LeaveSoulShop);
         assert!(!res_exit.round_cleared);
         assert!(res_exit.round_advanced);
         assert!(res_exit.reward.abs() < 1e-6);
 
-        // 2. Milestone round 9 kill -> +2.5 on entering Win SoulShop, 0.0 on exiting.
+        // 2. Milestone round 9 kill -> +4.0 on entering Win SoulShop, 0.0 on exiting.
         let mut st_m = ChallengeState::new(&data, 41);
         st_m.round = 9;
         st_m.phase = Phase::SelectGlass;
@@ -3794,7 +3768,7 @@ mod tests {
         st_m.glass_drinks = [mouth, hell, hell];
         let res_m = assert_step_matches_trg(&mut st_m, Action::SelectGlass(0));
         assert!(res_m.round_cleared);
-        assert!((res_m.reward - 2.5).abs() < 1e-6);
+        assert!((res_m.reward - 4.0).abs() < 1e-6);
         if st_m.phase == Phase::SoulShop {
             let res_me = assert_step_matches_trg(&mut st_m, Action::LeaveSoulShop);
             assert!(!res_me.round_cleared);
@@ -3813,7 +3787,7 @@ mod tests {
         assert!(res_99.done);
         assert!((res_99.reward - 40.0).abs() < 1e-6);
 
-        // 4. Round 99 1-bust clear -> +25.0, done=true, gamma=0.0.
+        // 4. Round 99 1-bust clear -> +40.0 flat, done=true, gamma=0.0.
         let mut st_99_b1 = ChallengeState::new(&data, 43);
         st_99_b1.round = 99;
         st_99_b1.phase = Phase::SelectGlass;
@@ -3823,9 +3797,9 @@ mod tests {
         st_99_b1.glass_drinks = [mouth, hell, hell];
         let res_99_b1 = assert_step_matches_trg(&mut st_99_b1, Action::SelectGlass(0));
         assert!(res_99_b1.cleared);
-        assert!((res_99_b1.reward - 25.0).abs() < 1e-6);
+        assert!((res_99_b1.reward - 40.0).abs() < 1e-6);
 
-        // 5. 1st bust -> -25.0; 2nd normal bust (LP=1 -> LP=0 -> GameOver) -> -1.0 (no R9* trap).
+        // 5. Non-fatal bust (LP=1 -> LP=0) -> -4.0; fatal GameOver bust -> -35.0.
         let mut st_b = ChallengeState::new(&data, 44);
         st_b.round = 10;
         st_b.phase = Phase::SelectGlass;
@@ -3840,10 +3814,10 @@ mod tests {
         let res_b1 = st_b.step(&data, Action::SelectGlass(0).to_index());
         assert!(res_b1.player_busted);
         assert!(!res_b1.done);
-        assert!((res_b1.reward - (-25.0)).abs() < 1e-6);
+        assert!((res_b1.reward - (-4.0)).abs() < 1e-6);
         assert_eq!(
             snap1.transition_reward_gamma(&data, &st_b),
-            (-25.0, GAMMA_INTRA)
+            (-4.0, GAMMA_INTRA)
         );
 
         st_b.phase = Phase::SelectGlass;
@@ -3856,9 +3830,9 @@ mod tests {
         let res_b2 = assert_step_matches_trg(&mut st_b, Action::SelectGlass(0));
         assert!(res_b2.player_busted);
         assert!(res_b2.done);
-        assert!((res_b2.reward - (-1.0)).abs() < 1e-6);
+        assert!((res_b2.reward - (-35.0)).abs() < 1e-6);
 
-        // 6. Fatal CoolOff self-destruct after prior bust (`prev_busts == 1`, `lp == 0`) -> -25.0.
+        // 6. Fatal CoolOff self-destruct -> -35.0.
         let mut st_cool = ChallengeState::new(&data, 45);
         st_cool.round = 10;
         st_cool.phase = Phase::TrickPhase;
@@ -3875,7 +3849,7 @@ mod tests {
         let res_cool = assert_step_matches_trg(&mut st_cool, Action::UseCoolOff);
         assert!(res_cool.player_busted);
         assert!(res_cool.done);
-        assert!((res_cool.reward - (-25.0)).abs() < 1e-6);
+        assert!((res_cool.reward - (-35.0)).abs() < 1e-6);
     }
 
     #[test]
