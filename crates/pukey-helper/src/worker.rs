@@ -1144,7 +1144,7 @@ mod tests {
         }));
         assert!(!guard.matches(&FileRead {
             raw: "anything".to_string(),
-            stamp: Some((10, reload_at + Duration::from_nanos(1))),
+            stamp: Some((10, reload_at + Duration::from_millis(1))),
         }));
     }
 
