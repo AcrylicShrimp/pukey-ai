@@ -1,4 +1,7 @@
+#![forbid(unsafe_code)]
+use crate::screen::{ScreenLayout, ScreenRect};
 use pukey_engine::advisor::AdviceOutput;
+use pukey_sim::{Action, action::CardKind, state::*};
 
 /// Win32 `COLORREF` colors (`0x00BBGGRR`).
 pub const CLR_BG: u32 = 0x0018_100D;
@@ -41,12 +44,12 @@ pub struct OverlayMetrics {
 }
 
 impl OverlayMetrics {
-    /// Computes resolution-scaled geometry anchored to a `1080p` baseline (`0.85x..=2.5x`).
+    /// Computes resolution-scaled geometry anchored to a `1080p` baseline (`0.85x..=1.50x`).
     pub fn for_client_height(client_h: i32) -> Self {
-        let scale = (client_h.max(480) as f32 / 1080.0).clamp(0.85, 2.5);
+        let scale = (client_h.max(480) as f32 / 1080.0).clamp(0.85, 1.50);
         let sc = |base: i32| ((base as f32) * scale).round() as i32;
         Self {
-            width: sc(560),
+            width: sc(500),
             font_px: sc(15).max(12),
             border: sc(2).max(1),
             pad_x: sc(12),
@@ -69,39 +72,32 @@ impl OverlayMetrics {
             + self.footer_h
             + self.pad_y
     }
-
-    /// Places the overlay on the upper-left directly below the in-game `[ESC]` button.
-    pub fn window_rect(
-        &self,
-        client_left: i32,
-        client_top: i32,
-        client_w: i32,
-        client_h: i32,
-        line_count: usize,
-        has_bar: bool,
-    ) -> (i32, i32, i32, i32) {
-        let top_offset = ((client_h as f32) * 0.10).round() as i32;
-        let safe_w = client_w.max(1);
-        let max_w = (client_w - self.margin_x * 2).clamp(160.min(safe_w), safe_w);
-        let w = self.width.min(max_w);
-        let safe_h = (client_h - top_offset).max(1);
-        let max_h = (client_h - top_offset - self.margin_x).clamp(80.min(safe_h), safe_h);
-        let h = self.panel_height(line_count, has_bar).min(max_h);
-        (client_left + self.margin_x, client_top + top_offset, w, h)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct OverlayModel {
-    pub visible: bool,
+pub struct HudPanel {
     pub title: String,
     pub bar: Option<OverlayBar>,
     pub lines: Vec<OverlayLine>,
     pub footer: String,
 }
 
-/// Builds a pure-Rust HUD layout model rendered by the Win32 layered click-through overlay.
-pub fn build_overlay_model(visible: bool, advice: &AdviceOutput) -> OverlayModel {
+impl HudPanel {
+    pub fn hud_rect(&self, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        let m = OverlayMetrics::for_client_height(h);
+        let gap = m.margin_x.min(w.min(h).max(0) / 3);
+        let width = m.width.min(w - 2 * gap);
+        (
+            w - gap - width,
+            gap,
+            width,
+            m.panel_height(self.lines.len(), self.bar.is_some())
+                .min(h - 2 * gap),
+        )
+    }
+}
+
+fn hud(advice: &AdviceOutput) -> HudPanel {
     let title = format!(
         "PUKEY AI v8 | R{} {} ({:.1}ms)",
         advice.round, advice.phase, advice.search_ms
@@ -179,68 +175,6 @@ pub fn build_overlay_model(visible: bool, advice: &AdviceOutput) -> OverlayModel
         }
     }
 
-    if !advice.slots.is_empty() {
-        lines.push(OverlayLine {
-            text: "Glasses Belief (Left / Center / Right):".to_string(),
-            color: CLR_CYAN,
-            bold: true,
-        });
-        for sl in &advice.slots {
-            let tag = if !sl.intact {
-                "GONE"
-            } else if sl.first_pick {
-                "PICK"
-            } else if sl.opened {
-                "OPEN"
-            } else {
-                "HIDN"
-            };
-            let pos = match sl.slot {
-                0 => "L",
-                1 => "C",
-                _ => "R",
-            };
-            let mult_tag = if sl.mult > 1 {
-                format!("x{}", sl.mult)
-            } else {
-                "  ".to_string()
-            };
-            let top: String = sl
-                .top_drinks
-                .iter()
-                .take(2)
-                .map(|d| {
-                    let short_name: String = d.name.chars().take(9).collect();
-                    format!("{short_name} {:.0}%", d.prob * 100.0)
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            let color = if !sl.intact || sl.first_pick {
-                CLR_MUTED
-            } else if sl.p_player_bust > 0.25 {
-                CLR_RED
-            } else if sl.certain && sl.p_player_bust < 0.01 {
-                CLR_GREEN
-            } else {
-                CLR_WHITE
-            };
-            lines.push(OverlayLine {
-                text: format!(
-                    "G{}({}) [{}] {} E:{:+4.1} B:{:3.0}% {}",
-                    sl.slot + 1,
-                    pos,
-                    tag,
-                    mult_tag,
-                    sl.expected_alc,
-                    sl.p_player_bust * 100.0,
-                    top
-                ),
-                color,
-                bold: false,
-            });
-        }
-    }
-
     if let Some(shop) = &advice.shop {
         let shop_hdr = format!("Shop ({}/{}): {}", shop.scanned, shop.total, shop.headline);
         for line in wrap_text(&shop_hdr, 56, 3) {
@@ -268,8 +202,7 @@ pub fn build_overlay_model(visible: bool, advice: &AdviceOutput) -> OverlayModel
         }
     }
 
-    OverlayModel {
-        visible,
+    HudPanel {
         title,
         bar,
         lines,
@@ -372,6 +305,357 @@ fn wrap_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayBox {
+    pub rect: ScreenRect,
+    pub color: u32,
+    pub fill_alpha: u8,
+    pub badge: Option<String>,
+    pub badge_color: u32,
+    pub emphasized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayPill {
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub text: String,
+    pub text_color: u32,
+    pub border_color: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayMarker {
+    pub x: f32,
+    pub y: f32,
+    pub text: String,
+    pub color: u32,
+    pub emphasized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayBanner {
+    pub headline: String,
+    pub subline: Option<String>,
+    pub accent_color: u32,
+    pub prominent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayModel {
+    pub visible: bool,
+    pub viewport_w: i32,
+    pub viewport_h: i32,
+    pub hud: HudPanel,
+    pub boxes: Vec<OverlayBox>,
+    pub pills: Vec<OverlayPill>,
+    pub markers: Vec<OverlayMarker>,
+    pub banner: Option<OverlayBanner>,
+}
+
+pub struct OverlayContext<'a> {
+    pub advice: &'a AdviceOutput,
+    pub screen: Option<&'a ScreenLayout>,
+    pub latched_targeted: Option<Action>,
+}
+pub(crate) fn target(action: Action) -> Option<(&'static str, usize, Option<bool>)> {
+    use Action::*;
+    Some(match action {
+        UseCheck(s) => ("CHECK", s, None),
+        UseDemonsBlessing(s) => ("DEMON'S BLESSING", s, None),
+        UseBreakthrough(s) => ("BREAKTHROUGH", s, None),
+        UseHeavenOrHell { slot, want_hell } => ("HEAVEN OR HELL", slot, Some(want_hell)),
+        _ => return None,
+    })
+}
+
+fn skill(action: Action) -> Option<i32> {
+    use Action::*;
+    let idx = match action {
+        UseCheck(_) => TRICK_CHECK,
+        UseDoubleFist => TRICK_DOUBLE_FIST,
+        UseCoolOff => TRICK_COOL_OFF,
+        UseDemonsBlessing(_) => TRICK_DEMONS_BLESSING,
+        UseBellOfConfusion => TRICK_BELL_OF_CONFUSION,
+        UseBreakthrough(_) => TRICK_BREAKTHROUGH,
+        UseDoping => TRICK_DOPING,
+        UseHeavenOrHell { .. } => TRICK_HEAVEN_OR_HELL,
+        UsePukeyKiss => TRICK_PUKEY_KISS,
+        UseResettingShot => TRICK_RESETTING_SHOT,
+        _ => return None,
+    };
+    Some(idx as i32 + 1)
+}
+
+impl OverlayModel {
+    fn announce(&mut self, headline: String, color: u32, prominent: bool) {
+        self.banner = Some(OverlayBanner {
+            headline,
+            subline: None,
+            accent_color: color,
+            prominent,
+        })
+    }
+
+    fn highlight(&mut self, rect: Option<ScreenRect>, color: u32, badge: String) {
+        if let Some(rect) = rect.filter(|r| r.is_valid()) {
+            self.boxes.push(OverlayBox {
+                rect,
+                color,
+                fill_alpha: 40,
+                badge: Some(badge),
+                badge_color: color,
+                emphasized: true,
+            })
+        } else {
+            self.announce(badge, color, false)
+        }
+    }
+
+    fn show_target(&mut self, screen: &ScreenLayout, action: Action) {
+        let Some((name, slot, hell)) = target(action) else {
+            return;
+        };
+        let Some(pos) = ["L", "C", "R"].get(slot) else {
+            return;
+        };
+        let stop = screen.hoh_coinflip_open;
+        if !stop {
+            self.highlight(
+                screen.glasses[slot].map(|g| g.rect),
+                CLR_CYAN,
+                "TARGET".into(),
+            )
+        }
+        let click = if !stop && screen.waiting_glass_select {
+            "CLICK "
+        } else {
+            ""
+        };
+        let verb = if stop { "STOP ON" } else { "PICK" };
+        let subline = hell.map(|back| {
+            if back {
+                format!("{verb} BACK (HELLSPIRYTUS +9)")
+            } else {
+                format!("{verb} FRONT (WATER -3)")
+            }
+        });
+        self.banner = Some(OverlayBanner {
+            headline: format!("{name} -> {click}GLASS {} ({pos})", slot + 1),
+            subline,
+            accent_color: if hell == Some(true) {
+                CLR_RED
+            } else {
+                CLR_CYAN
+            },
+            prominent: hell.is_some() || screen.waiting_glass_select,
+        })
+    }
+
+    fn shop(&mut self, a: &AdviceOutput, s: &ScreenLayout, best: Option<Action>) {
+        let Some(shop) = &a.shop else { return };
+        let leave = best == Some(Action::LeaveSoulShop);
+        if leave {
+            self.announce("SHOP DONE -> EXIT TO BAR".into(), CLR_GREEN, true);
+            if let Some(p) = s.shop_exit {
+                self.markers.push(OverlayMarker {
+                    x: p.x,
+                    y: p.y,
+                    text: "EXIT".into(),
+                    color: CLR_GREEN,
+                    emphasized: true,
+                })
+            }
+        } else if let Some(o) = shop.offers.iter().find(|o| o.buy_recommended) {
+            self.announce(format!("BUY {}", o.name), CLR_GREEN, true)
+        } else {
+            self.announce(
+                format!("INSPECT SPOTS ({}/{})", shop.scanned, shop.total),
+                CLR_GOLD,
+                true,
+            )
+        }
+        for spot in &s.shop_spots {
+            let buy = shop
+                .offers
+                .iter()
+                .find(|o| Some(&o.soul_id) == spot.soul_id.as_ref() && o.buy_recommended);
+            let (text, color) = if buy.is_some() {
+                ("BUY", CLR_GREEN)
+            } else if !spot.inspected || a.status != "ok" {
+                ("INSPECT", CLR_GOLD)
+            } else {
+                ("SKIP", CLR_MUTED)
+            };
+            self.markers.push(OverlayMarker {
+                x: spot.x,
+                y: spot.y,
+                text: text.into(),
+                color,
+                emphasized: text != "SKIP",
+            });
+            if spot.is_interacting && s.shop_confirm_yes.is_some() && s.shop_confirm_no.is_some() {
+                if let Some(o) = buy {
+                    self.highlight(s.shop_confirm_yes, CLR_GREEN, "BUY".into());
+                    self.announce(format!("BUY {}", o.name), CLR_GREEN, true)
+                } else if a.status == "ok" {
+                    self.highlight(s.shop_confirm_no, CLR_GOLD, "SKIP".into());
+                    self.announce("SKIP OFFER".into(), CLR_GOLD, true)
+                }
+            }
+        }
+    }
+}
+
+pub fn build_overlay_model(visible: bool, ctx: &OverlayContext<'_>) -> OverlayModel {
+    use Action::*;
+    let a = ctx.advice;
+    let empty = ScreenLayout::default();
+    let s = ctx.screen.unwrap_or(&empty);
+    let mut m = OverlayModel {
+        visible,
+        viewport_w: s.viewport_w,
+        viewport_h: s.viewport_h,
+        hud: hud(a),
+        boxes: vec![],
+        pills: vec![],
+        markers: vec![],
+        banner: None,
+    };
+    let rec = a.best_action.as_ref();
+    let best = rec.and_then(|r| Action::from_index(r.action));
+    let p = rec.map_or(0., |r| r.prob * 100.);
+    let phase = a.phase.as_str();
+    if s.hoh_coinflip_open {
+        if let Some(action) = [ctx.latched_targeted, best]
+            .into_iter()
+            .flatten()
+            .find(|act| matches!(act, UseHeavenOrHell { .. }))
+        {
+            m.show_target(s, action)
+        } else {
+            m.banner = Some(OverlayBanner {
+                headline: "HEAVEN OR HELL".into(),
+                subline: Some("FRONT = WATER (-3)  |  BACK = HELLSPIRYTUS (+9)".into()),
+                accent_color: CLR_GOLD,
+                prominent: true,
+            })
+        }
+        return m;
+    }
+    if matches!(phase, "SelectGlass" | "TrickPhase" | "Resolving") {
+        for sl in &a.slots {
+            let Some(Some(g)) = s.glasses.get(sl.slot) else {
+                continue;
+            };
+            let pick = SelectGlass(sl.slot);
+            let mut text = String::new();
+            if phase == "SelectGlass"
+                && let Some(r) = rec
+                    .into_iter()
+                    .chain(&a.recommendations)
+                    .find(|r| r.action == pick.to_index())
+            {
+                if best == Some(pick) {
+                    text.push_str("PICK ")
+                }
+                text.push_str(&format!("{:.0}% | ", r.prob * 100.))
+            }
+            text.push_str(&format!("BUST {:.0}%", sl.p_player_bust * 100.));
+            if sl.p_fam_kill >= 0.01 {
+                text.push_str(&format!(" | KILL {:.0}%", sl.p_fam_kill * 100.))
+            }
+            m.pills.push(OverlayPill {
+                anchor_x: g.label_x,
+                anchor_y: g.label_y,
+                text,
+                text_color: CLR_WHITE,
+                border_color: if best == Some(pick) {
+                    CLR_GREEN
+                } else {
+                    CLR_CYAN
+                },
+            })
+        }
+    }
+    if s.waiting_glass_select {
+        if let Some(action) = ctx.latched_targeted.or(best) {
+            m.show_target(s, action)
+        }
+        return m;
+    }
+    match (phase, best) {
+        ("BoardReroll", Some(AcceptBoard)) | ("FamRuleSuggest", Some(AcceptFamRule)) => {
+            m.highlight(s.choice_right, CLR_GREEN, format!("ACCEPT {p:.0}%"))
+        }
+        ("BoardReroll", Some(RerollBoard)) => {
+            m.highlight(s.choice_left, CLR_GOLD, format!("REROLL {p:.0}%"))
+        }
+        ("FamRuleSuggest", Some(ChangeFamRule)) => {
+            m.highlight(s.choice_left, CLR_GOLD, format!("CHANGE {p:.0}%"))
+        }
+        ("TrickPhase", Some(EndTrickPhase)) => {
+            m.highlight(s.right_button, CLR_GREEN, format!("PASS / DRINK {p:.0}%"))
+        }
+        ("TrickPhase", Some(act)) => {
+            if let Some(id) = skill(act) {
+                let card = s.hand_cards.iter().find(|c| !c.sealed && c.skill_id == id);
+                if let Some(c) = card {
+                    m.highlight(Some(c.rect), CLR_GOLD, "USE".into())
+                } else if let Some(r) = rec {
+                    m.announce(r.label.clone(), CLR_GOLD, false)
+                }
+                m.show_target(s, act)
+            }
+        }
+        ("SelectGlass", Some(SelectGlass(i))) => {
+            let safe = a
+                .slots
+                .iter()
+                .any(|sl| sl.slot == i && sl.p_player_bust <= 0.15);
+            if let Some(g) = s.glasses[i] {
+                m.highlight(
+                    Some(g.rect),
+                    if safe { CLR_GREEN } else { CLR_GOLD },
+                    format!("PICK {p:.0}%"),
+                )
+            } else {
+                m.announce(format!("PICK GLASS {} {p:.0}%", i + 1), CLR_GOLD, false)
+            }
+        }
+        ("DiscardExcess", _) if s.discard_can_confirm => {
+            m.highlight(s.right_button, CLR_GREEN, "CONFIRM DISCARD".into())
+        }
+        ("DiscardExcess", _) => {
+            let card = a.recommendations.iter().find_map(|r| {
+                let DiscardCardType(kind) = Action::from_index(r.action)? else {
+                    return None;
+                };
+                s.hand_cards.iter().find(|c| {
+                    !c.selected
+                        && match kind {
+                            CardKind::Active(i) => c.skill_id == i as i32 + 1,
+                            CardKind::DemonsLiver(l) => c.skill_id == 100 + l as i32,
+                            CardKind::BadBuzz => (201..=204).contains(&c.skill_id),
+                        }
+                })
+            });
+            if let Some(c) = card {
+                m.highlight(Some(c.rect), CLR_RED, "DISCARD".into())
+            } else {
+                m.announce(
+                    rec.map_or_else(|| "DISCARD".into(), |r| r.label.clone()),
+                    CLR_RED,
+                    false,
+                )
+            }
+        }
+        ("SoulShop", _) => m.shop(a, s, best),
+        _ => {}
+    }
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,8 +664,7 @@ mod tests {
         SlotBeliefSummary,
     };
 
-    #[test]
-    fn overlay_model_formats_slots_mult_pick_and_shop() {
+    fn fixture() -> (AdviceOutput, ScreenLayout, ScreenRect) {
         let advice = AdviceOutput {
             seq: 1,
             status: "ok".to_string(),
@@ -471,87 +754,190 @@ mod tests {
             search_ms: 1.2,
         };
 
-        let model = build_overlay_model(true, &advice);
-        assert!(model.visible);
-        assert!(model.bar.is_some());
-        assert_eq!(model.bar.unwrap().color, CLR_GREEN);
-        assert!(
-            model
-                .lines
-                .iter()
-                .any(|l| l.text == ">> DRINK Glass 2 (90%)")
-        );
-        assert!(
-            model
-                .lines
-                .iter()
-                .any(|l| l.text.contains("1) DRINK Glass 2") && l.text.contains("90% | Rnd  91.0%"))
-        );
-        assert!(
-            model
-                .lines
-                .iter()
-                .any(|l| l.text.contains("G1(L) [PICK] x3") && l.text.contains("Hellquila 100%"))
-        );
-        assert!(
-            model
-                .lines
-                .iter()
-                .any(|l| l.text.contains("G2(C) [OPEN]") && l.text.contains("Hellmouth 100%"))
-        );
-        assert!(
-            model
-                .lines
-                .iter()
-                .any(|l| l.text.contains("[BUY]  Blessed Soul (50c)"))
-        );
+        let rect = ScreenRect {
+            x0: 1.,
+            y0: 2.,
+            x1: 4.,
+            y1: 6.,
+        };
+        let glass = crate::screen::ScreenGlass {
+            rect,
+            label_x: 3.,
+            label_y: 1.,
+        };
+        let mut screen = ScreenLayout {
+            glasses: [Some(glass); 3],
+            choice_left: Some(rect),
+            choice_right: Some(rect),
+            right_button: Some(rect),
+            ..Default::default()
+        };
+        screen.hand_cards=serde_json::from_str(r#"[{"slot":0,"skill_id":8,"sealed":true,"selected":true,"rect":{"x0":0,"y0":0,"x1":1,"y1":1}},{"slot":1,"skill_id":8,"rect":{"x0":1,"y0":2,"x1":4,"y1":6}}]"#).unwrap();
+        (advice, screen, rect)
+    }
 
-        let hidden = build_overlay_model(false, &advice);
-        assert!(!hidden.visible);
+    #[test]
+    fn overlay_model_formats_slots_mult_pick_and_shop() {
+        let (advice, screen, _) = fixture();
+
+        let model = build(&advice, &screen, None);
+        assert!(model.visible);
+        assert_eq!(model.hud.bar.unwrap().color, CLR_GREEN);
+        for text in [
+            ">> DRINK Glass 2 (90%)",
+            "1) DRINK Glass 2",
+            "[BUY]  Blessed Soul (50c)",
+        ] {
+            assert!(model.hud.lines.iter().any(|l| l.text.contains(text)))
+        }
+        assert_eq!(model.pills[1].text, "PICK 90% | BUST 0% | KILL 50%");
+        assert_eq!(model.boxes[0].color, CLR_GREEN);
+        assert!(
+            !build_overlay_model(
+                false,
+                &OverlayContext {
+                    advice: &advice,
+                    screen: None,
+                    latched_targeted: None
+                }
+            )
+            .visible
+        );
+    }
+
+    #[test]
+    fn button_recommendations_and_missing_geometry() {
+        let (mut advice, screen, _) = fixture();
+        for (phase, action, badge) in [
+            ("BoardReroll", 0, "ACCEPT"),
+            ("BoardReroll", 1, "REROLL"),
+            ("FamRuleSuggest", 42, "ACCEPT"),
+            ("FamRuleSuggest", 43, "CHANGE"),
+            ("TrickPhase", 2, "PASS / DRINK"),
+        ] {
+            advice.phase = phase.into();
+            advice.best_action.as_mut().unwrap().action = action;
+            assert!(
+                build(&advice, &ScreenLayout::default(), None)
+                    .banner
+                    .unwrap()
+                    .headline
+                    .starts_with(badge)
+            );
+            assert!(
+                build(&advice, &screen, None).boxes[0]
+                    .badge
+                    .as_ref()
+                    .unwrap()
+                    .starts_with(badge)
+            );
+        }
+    }
+
+    #[test]
+    fn targeted_card_skips_sealed_duplicate_and_latches_through_resolution() {
+        let (mut advice, mut screen, rect) = fixture();
+        advice.phase = "TrickPhase".into();
+        advice.best_action.as_mut().unwrap().action = 18;
+        let model = build(&advice, &screen, None);
+        assert_eq!(model.boxes.len(), 2);
+        assert_eq!(model.boxes[0].rect, rect);
+        assert_eq!(model.pills[1].text, "BUST 0% | KILL 50%");
+        advice.phase = "Resolving".into();
+        screen.waiting_glass_select = true;
+        assert!(
+            build(&advice, &screen, Some(Action::UseCheck(1)))
+                .banner
+                .unwrap()
+                .headline
+                .contains("CLICK GLASS 2 (C)")
+        );
+        screen.hoh_coinflip_open = true;
+        let model = build(&advice, &screen, Action::from_index(23));
+        assert!(model.boxes.is_empty() && model.pills.is_empty());
+        assert_eq!(
+            model.banner.unwrap().subline.unwrap(),
+            "STOP ON BACK (HELLSPIRYTUS +9)"
+        );
+    }
+
+    #[test]
+    fn discard_skips_selected_duplicate_and_switches_to_confirmation() {
+        let (mut advice, mut screen, rect) = fixture();
+
+        advice.phase = "DiscardExcess".into();
+        advice.recommendations[0].action = 34;
+        assert_eq!(build(&advice, &screen, None).boxes[0].rect, rect);
+        screen.discard_can_confirm = true;
+        assert_eq!(
+            build(&advice, &screen, None).boxes[0].badge.as_deref(),
+            Some("CONFIRM DISCARD")
+        );
+    }
+
+    #[test]
+    fn shop_markers_and_confirmation_follow_offer_identity() {
+        let (mut advice, mut screen, rect) = fixture();
+        advice.phase = "SoulShop".into();
+        screen.shop_spots=serde_json::from_str(r#"[{"point_id":1,"x":1,"y":3,"soul_id":"SOULS_COMMON_BLESSED01","inspected":true,"is_interacting":true}]"#).unwrap();
+        screen.shop_confirm_yes = Some(rect);
+        screen.shop_confirm_no = Some(ScreenRect { x0: 0., ..rect });
+        advice.status = "waiting".into();
+        advice.shop.as_mut().unwrap().offers[0].buy_recommended = false;
+        let scanning = build(&advice, &screen, None);
+        assert_eq!(scanning.markers[0].text, "INSPECT");
+        assert!(scanning.boxes.is_empty());
+        advice.status = "ok".into();
+        advice.shop.as_mut().unwrap().offers[0].buy_recommended = true;
+        let model = build(&advice, &screen, None);
+        assert_eq!(model.markers[0].text, "BUY");
+        assert_eq!(model.boxes[0].badge.as_deref(), Some("BUY"));
+        advice.shop.as_mut().unwrap().offers[0].buy_recommended = false;
+        assert_eq!(
+            build(&advice, &screen, None).boxes[0].badge.as_deref(),
+            Some("SKIP")
+        );
+        screen.shop_spots[0].is_interacting = false;
+        screen.shop_exit = Some(crate::screen::ScreenPoint { x: 0., y: 1. });
+        advice.best_action.as_mut().unwrap().action = 47;
+        assert_eq!(build(&advice, &screen, None).markers[0].text, "EXIT");
+    }
+
+    fn build(
+        advice: &AdviceOutput,
+        screen: &ScreenLayout,
+        latched_targeted: Option<Action>,
+    ) -> OverlayModel {
+        build_overlay_model(
+            true,
+            &OverlayContext {
+                advice,
+                screen: Some(screen),
+                latched_targeted,
+            },
+        )
     }
 
     #[test]
     fn overlay_metrics_scales_across_resolutions_and_clamps_within_client() {
-        let m720 = OverlayMetrics::for_client_height(720);
-        let m1080 = OverlayMetrics::for_client_height(1080);
-        let m1440 = OverlayMetrics::for_client_height(1440);
-        let m4k = OverlayMetrics::for_client_height(2160);
-
-        assert_eq!(m1080.font_px, 15);
-        assert_eq!(m1080.width, 560);
-        assert_eq!(m4k.font_px, 30);
-        assert_eq!(m4k.width, 1120);
-        assert!(m720.font_px < m1080.font_px);
-        assert!(m1080.font_px < m1440.font_px);
-        assert!(m1440.font_px < m4k.font_px);
-
-        let (x4k, y4k, w4k, h4k) = m4k.window_rect(0, 0, 3840, 2160, 8, true);
-        assert_eq!(w4k, 1120);
-        assert_eq!(x4k, m4k.margin_x);
-        assert_eq!(y4k, 216);
-        assert_eq!(h4k, m4k.panel_height(8, true));
-        assert!(x4k + w4k <= 3840 - m4k.margin_x);
-        assert!(y4k + h4k <= 2160 - m4k.margin_x);
-
-        let (xs, ys, ws, hs) =
-            OverlayMetrics::for_client_height(480).window_rect(100, 50, 640, 480, 12, true);
-        assert!(xs >= 100);
-        assert!(ys >= 50 + 48);
-        assert!(ws <= 640 - 2 * OverlayMetrics::for_client_height(480).margin_x);
-        assert!(hs <= 480 - 48 - OverlayMetrics::for_client_height(480).margin_x);
-
-        let m320 = OverlayMetrics::for_client_height(240);
-        let (x320, y320, w320, h320) = m320.window_rect(0, 0, 320, 240, 9, true);
-        assert_eq!(x320, m320.margin_x);
-        assert_eq!(y320, 24);
-        assert!(w320 <= 320 - 2 * m320.margin_x);
-        assert!(h320 <= 240 - 24 - m320.margin_x);
-        assert!(h320 > m320.border * 2 + m320.header_h + m320.footer_h);
-
-        let m_tiny = OverlayMetrics::for_client_height(60);
-        let (_, _, wt, ht) = m_tiny.window_rect(0, 0, 100, 60, 9, true);
-        assert!(wt <= 100);
-        assert!(ht <= 54);
+        let panel = HudPanel {
+            title: String::new(),
+            bar: None,
+            lines: vec![],
+            footer: String::new(),
+        };
+        for (w, h) in [
+            (3840, 2160),
+            (1920, 1080),
+            (640, 480),
+            (320, 240),
+            (100, 60),
+        ] {
+            let (x, y, pw, ph) = panel.hud_rect(w, h);
+            assert_eq!(x + pw, w - y);
+            assert!(x >= y && y + ph <= h);
+        }
+        assert_eq!(OverlayMetrics::for_client_height(2160).width, 750);
     }
 
     #[test]
@@ -651,7 +1037,7 @@ mod tests {
             shop: None,
             search_ms: 1.0,
         };
-        let model = build_overlay_model(true, &advice);
+        let model = hud(&advice);
         assert!(
             model
                 .lines
@@ -692,7 +1078,7 @@ mod tests {
             shop: None,
             search_ms: 0.0,
         };
-        let err_model = build_overlay_model(true, &long_path_err);
+        let err_model = hud(&long_path_err);
         assert!((2..=3).contains(&err_model.lines.len()));
         for line in &err_model.lines {
             assert!(line.text.chars().count() <= 56);
@@ -729,7 +1115,7 @@ mod tests {
             }),
             search_ms: 0.5,
         };
-        let shop_model = build_overlay_model(true, &shop_long);
+        let shop_model = hud(&shop_long);
         let gold_shop_lines: Vec<_> = shop_model
             .lines
             .iter()
@@ -788,7 +1174,7 @@ mod tests {
             }),
             search_ms: 0.1,
         };
-        let scan_model = build_overlay_model(true, &scanning_shop);
+        let scan_model = hud(&scanning_shop);
         let seen_lines: Vec<_> = scan_model
             .lines
             .iter()

@@ -1,7 +1,9 @@
 #![allow(unsafe_code)]
 
-use crate::overlay::{
-    CLR_BAR_BG, CLR_BG, CLR_CYAN, CLR_HEADER_BG, CLR_MUTED, OverlayMetrics, OverlayModel,
+use crate::{
+    canvas::{Bounds, Canvas, Color},
+    overlay::*,
+    screen::ClientScale,
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString, c_void};
@@ -10,6 +12,7 @@ use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut, without_provenance_mut};
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -26,7 +29,8 @@ const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const WS_EX_LAYERED: u32 = 0x0008_0000;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
-const LWA_ALPHA: u32 = 0x0000_0002;
+const ULW_ALPHA: u32 = 2;
+const AC_SRC_ALPHA: u8 = 1;
 const SW_HIDE: i32 = 0;
 const SW_SHOWNOACTIVATE: i32 = 4;
 const SWP_NOACTIVATE: u32 = 0x0010;
@@ -35,18 +39,16 @@ const GW_OWNER: u32 = 4;
 
 const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
-const WM_PAINT: u32 = 0x000F;
-const WM_ERASEBKGND: u32 = 0x0014;
 const WM_TIMER: u32 = 0x0113;
 const WM_APP_UPDATE: u32 = 0x8001;
 
 const TRANSPARENT_BK: i32 = 1;
-const SRCCOPY: u32 = 0x00CC_0020;
+const DT_CALCRECT: u32 = 0x400;
 const DT_LEFT_VCENTER_SINGLE_NOPREFIX: u32 = 0x0000_0824;
 const FW_NORMAL: i32 = 400;
 const FW_BOLD: i32 = 700;
 const DEFAULT_CHARSET: u32 = 1;
-const CLEARTYPE_QUALITY: u32 = 5;
+const ANTIALIASED_QUALITY: u32 = 4;
 const FIXED_PITCH_MODERN: u32 = 0x31;
 
 type Hmodule = *mut c_void;
@@ -69,7 +71,7 @@ struct Point {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Rect {
     left: i32,
     top: i32,
@@ -77,17 +79,27 @@ struct Rect {
     bottom: i32,
 }
 
-#[allow(dead_code)]
 #[repr(C)]
-struct PaintStruct {
-    hdc: Hdc,
-    f_erase: i32,
-    rc_paint: Rect,
-    f_restore: i32,
-    f_inc_update: i32,
-    rgb_reserved: [u8; 32],
+struct BitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    image_size: u32,
+    xppm: i32,
+    yppm: i32,
+    used: u32,
+    important: u32,
 }
-
+#[repr(C)]
+struct BlendFunction {
+    op: u8,
+    flags: u8,
+    alpha: u8,
+    format: u8,
+}
 #[allow(dead_code)]
 #[repr(C)]
 struct Msg {
@@ -147,7 +159,17 @@ unsafe extern "system" {
     fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min_f: u32, max_f: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
-    fn SetLayeredWindowAttributes(hwnd: Hwnd, cr_key: u32, alpha: u8, flags: u32) -> i32;
+    fn UpdateLayeredWindow(
+        hwnd: Hwnd,
+        dest: Hdc,
+        pos: *const Point,
+        size: *const Point,
+        src: Hdc,
+        origin: *const Point,
+        key: u32,
+        blend: *const BlendFunction,
+        flags: u32,
+    ) -> i32;
     fn SetWindowPos(
         hwnd: Hwnd,
         insert_after: Hwnd,
@@ -158,10 +180,6 @@ unsafe extern "system" {
         flags: u32,
     ) -> i32;
     fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> i32;
-    fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
-    fn BeginPaint(hwnd: Hwnd, ps: *mut PaintStruct) -> Hdc;
-    fn EndPaint(hwnd: Hwnd, ps: *const PaintStruct) -> i32;
-    fn FillRect(hdc: Hdc, rect: *const Rect, hbr: Hbrush) -> i32;
     fn DrawTextW(
         hdc: Hdc,
         lpch_text: *const u16,
@@ -184,23 +202,19 @@ unsafe extern "system" {
 
 #[link(name = "gdi32")]
 unsafe extern "system" {
-    fn CreateSolidBrush(color: u32) -> Hbrush;
+    fn CreateDIBSection(
+        dc: Hdc,
+        info: *const BitmapInfoHeader,
+        usage: u32,
+        bits: *mut *mut c_void,
+        section: *mut c_void,
+        offset: u32,
+    ) -> Hbitmap;
+    fn GdiFlush() -> i32;
     fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
-    fn CreateCompatibleBitmap(hdc: Hdc, cx: i32, cy: i32) -> Hbitmap;
     fn SelectObject(hdc: Hdc, obj: *mut c_void) -> *mut c_void;
     fn DeleteObject(obj: *mut c_void) -> i32;
     fn DeleteDC(hdc: Hdc) -> i32;
-    fn BitBlt(
-        hdc: Hdc,
-        x: i32,
-        y: i32,
-        cx: i32,
-        cy: i32,
-        hdc_src: Hdc,
-        x1: i32,
-        y1: i32,
-        rop: u32,
-    ) -> i32;
     fn SetBkMode(hdc: Hdc, mode: i32) -> i32;
     fn SetTextColor(hdc: Hdc, color: u32) -> u32;
     fn CreateFontW(
@@ -224,82 +238,12 @@ unsafe extern "system" {
 static OVERLAY_MODEL: Mutex<Option<OverlayModel>> = Mutex::new(None);
 static OVERLAY_HWND: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct OverlayGeom {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    visible: bool,
-}
-
+static OVERLAY_REV: AtomicU64 = AtomicU64::new(0);
 thread_local! {
-    static FONT_REG: Cell<Hfont> = const { Cell::new(null_mut()) };
-    static FONT_BOLD: Cell<Hfont> = const { Cell::new(null_mut()) };
-    static FONT_PX: Cell<i32> = const { Cell::new(0) };
-    static LAST_CLIENT_H: Cell<i32> = const { Cell::new(1080) };
-    static LAST_POS: RefCell<Option<OverlayGeom>> = const { RefCell::new(None) };
-}
-
-fn create_consolas_font(font_px: i32, weight: i32, face: &[u16]) -> Hfont {
-    unsafe {
-        CreateFontW(
-            -font_px,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            0,
-            0,
-            CLEARTYPE_QUALITY,
-            FIXED_PITCH_MODERN,
-            face.as_ptr(),
-        )
-    }
-}
-
-fn free_fonts() {
-    let old_reg = FONT_REG.with(|c| c.replace(null_mut()));
-    if !old_reg.is_null() {
-        unsafe {
-            let _ = DeleteObject(old_reg);
-        }
-    }
-    let old_bold = FONT_BOLD.with(|c| c.replace(null_mut()));
-    if !old_bold.is_null() {
-        unsafe {
-            let _ = DeleteObject(old_bold);
-        }
-    }
-    FONT_PX.with(|c| c.set(0));
-}
-
-fn ensure_fonts(font_px: i32) {
-    let cur_px = FONT_PX.with(Cell::get);
-    let cur_reg = FONT_REG.with(Cell::get);
-    let cur_bold = FONT_BOLD.with(Cell::get);
-    if cur_px == font_px && (!cur_reg.is_null() || !cur_bold.is_null()) {
-        return;
-    }
-
-    free_fonts();
-
-    let face = str_to_wide_null("Consolas");
-    let f_reg = create_consolas_font(font_px, FW_NORMAL, &face);
-    let f_bold = create_consolas_font(font_px, FW_BOLD, &face);
-    FONT_REG.with(|c| c.set(f_reg));
-    FONT_BOLD.with(|c| c.set(f_bold));
-    FONT_PX.with(|c| {
-        c.set(if !f_reg.is_null() || !f_bold.is_null() {
-            font_px
-        } else {
-            0
-        });
-    });
+static LAST_RENDERED_REV:Cell<u64>=const{Cell::new(0)};
+static LAST_POS:Cell<Option<Rect>>=const{Cell::new(None)};
+static TIMER_TICKS:Cell<u64>=const{Cell::new(0)};
+static SURFACE:RefCell<Option<MainSurface>>=const{RefCell::new(None)};
 }
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -339,7 +283,11 @@ pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
 /// Updates the shared overlay model and notifies the Win32 overlay GUI thread.
 pub fn update_overlay(model: &OverlayModel) {
     if let Ok(mut guard) = OVERLAY_MODEL.lock() {
+        if guard.as_ref() == Some(model) {
+            return;
+        }
         *guard = Some(model.clone());
+        OVERLAY_REV.fetch_add(1, Ordering::Release);
     }
     let raw = OVERLAY_HWND.load(Ordering::Acquire);
     if raw != 0 {
@@ -455,336 +403,13 @@ fn find_game_window_rect(overlay: Hwnd) -> Option<(Rect, bool)> {
     }
 }
 
-fn sync_overlay_window(hwnd: Hwnd, force_repaint: bool) {
-    let model_opt = OVERLAY_MODEL.lock().ok().and_then(|g| g.clone());
-    let Some(model) = model_opt else {
-        LAST_POS.with(|p| {
-            *p.borrow_mut() = Some(OverlayGeom {
-                x: 0,
-                y: 0,
-                w: 0,
-                h: 0,
-                visible: false,
-            });
-        });
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-        return;
-    };
-
-    let desired = if model.visible {
-        match find_game_window_rect(hwnd) {
-            Some((rc, true)) => {
-                let client_w = (rc.right - rc.left).max(1);
-                let client_h = (rc.bottom - rc.top).max(1);
-                LAST_CLIENT_H.with(|c| c.set(client_h));
-                let metrics = OverlayMetrics::for_client_height(client_h);
-                let (x, y, w, h) = metrics.window_rect(
-                    rc.left,
-                    rc.top,
-                    client_w,
-                    client_h,
-                    model.lines.len(),
-                    model.bar.is_some(),
-                );
-                OverlayGeom {
-                    x,
-                    y,
-                    w,
-                    h,
-                    visible: true,
-                }
-            }
-            _ => OverlayGeom {
-                x: 0,
-                y: 0,
-                w: 0,
-                h: 0,
-                visible: false,
-            },
-        }
-    } else {
-        OverlayGeom {
-            x: 0,
-            y: 0,
-            w: 0,
-            h: 0,
-            visible: false,
-        }
-    };
-    let prev = LAST_POS.with(|p| *p.borrow());
-    if prev != Some(desired) {
-        LAST_POS.with(|p| *p.borrow_mut() = Some(desired));
-        unsafe {
-            if desired.visible {
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    desired.x,
-                    desired.y,
-                    desired.w,
-                    desired.h,
-                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                );
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            } else {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-        }
-    }
-    if (force_repaint || prev != Some(desired)) && desired.visible {
-        unsafe {
-            let _ = InvalidateRect(hwnd, null(), 0);
-        }
-    }
-}
-
-fn paint_overlay(hwnd: Hwnd) {
-    let model = OVERLAY_MODEL.lock().ok().and_then(|g| g.clone());
-    let mut ps = PaintStruct {
-        hdc: null_mut(),
-        f_erase: 0,
-        rc_paint: Rect::default(),
-        f_restore: 0,
-        f_inc_update: 0,
-        rgb_reserved: [0; 32],
-    };
-    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-    if hdc.is_null() {
-        return;
-    }
-
-    let mut rc = Rect::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut rc);
-    }
-    let w = (rc.right - rc.left).max(1);
-    let h = (rc.bottom - rc.top).max(1);
-
-    let metrics = OverlayMetrics::for_client_height(LAST_CLIENT_H.with(Cell::get));
-    ensure_fonts(metrics.font_px);
-    let max_b = (w / 4).min(h / 4).max(1);
-    let b = metrics.border.clamp(1, max_b);
-    let inner_x0 = (b + metrics.pad_x).min((w - b - 1).max(b));
-    let inner_x1 = (w - inner_x0).max(inner_x0 + 1);
-    let inner_w = (inner_x1 - inner_x0).max(1);
-
-    unsafe {
-        let mem_dc = CreateCompatibleDC(hdc);
-        if !mem_dc.is_null() {
-            let mut dc_deleted = false;
-            let bmp = CreateCompatibleBitmap(hdc, w, h);
-            if !bmp.is_null() {
-                let old_bmp = SelectObject(mem_dc, bmp);
-                if !old_bmp.is_null() {
-                    let bg_br = CreateSolidBrush(CLR_BG);
-                    if !bg_br.is_null() {
-                        let _ = FillRect(mem_dc, &rc, bg_br);
-                        let _ = DeleteObject(bg_br);
-                    }
-
-                    if let Some(ref m) = model {
-                        let hdr_hi = (h - b).max(b);
-                        let hdr_bottom = (b + metrics.header_h).clamp(b, hdr_hi);
-                        let hdr_rc = Rect {
-                            left: b,
-                            top: b,
-                            right: (w - b).max(b),
-                            bottom: hdr_bottom,
-                        };
-                        let hdr_br = CreateSolidBrush(CLR_HEADER_BG);
-                        if !hdr_br.is_null() {
-                            let _ = FillRect(mem_dc, &hdr_rc, hdr_br);
-                            let _ = DeleteObject(hdr_br);
-                        }
-
-                        let _ = SetBkMode(mem_dc, TRANSPARENT_BK);
-                        let font_reg = FONT_REG.with(Cell::get);
-                        let font_bold = FONT_BOLD.with(Cell::get);
-                        let old_font = if !font_reg.is_null() {
-                            SelectObject(mem_dc, font_reg)
-                        } else if !font_bold.is_null() {
-                            SelectObject(mem_dc, font_bold)
-                        } else {
-                            null_mut()
-                        };
-
-                        if !font_bold.is_null() && !font_reg.is_null() {
-                            let _ = SelectObject(mem_dc, font_bold);
-                        }
-                        let _ = SetTextColor(mem_dc, CLR_CYAN);
-                        let mut title_rc = Rect {
-                            left: inner_x0,
-                            top: b,
-                            right: inner_x1,
-                            bottom: hdr_bottom,
-                        };
-                        let title_w = str_to_wide_null(&m.title);
-                        let _ = DrawTextW(
-                            mem_dc,
-                            title_w.as_ptr(),
-                            -1,
-                            &mut title_rc,
-                            DT_LEFT_VCENTER_SINGLE_NOPREFIX,
-                        );
-
-                        let ftr_bottom = (h - b).max(hdr_bottom);
-                        let ftr_top = (ftr_bottom - metrics.footer_h).max(hdr_bottom);
-                        let body_limit = (ftr_top - metrics.pad_y / 2).max(hdr_bottom);
-
-                        let mut y = b + metrics.header_h + metrics.pad_y;
-                        for (idx, line) in m.lines.iter().enumerate() {
-                            if idx == 1
-                                && let Some(bar) = m.bar
-                            {
-                                if y + metrics.bar_advance > body_limit {
-                                    break;
-                                }
-                                let bar_rc = Rect {
-                                    left: inner_x0,
-                                    top: y,
-                                    right: inner_x1,
-                                    bottom: y + metrics.bar_h,
-                                };
-                                let bar_bg = CreateSolidBrush(CLR_BAR_BG);
-                                if !bar_bg.is_null() {
-                                    let _ = FillRect(mem_dc, &bar_rc, bar_bg);
-                                    let _ = DeleteObject(bar_bg);
-                                }
-                                let fill_w = ((inner_w as f32) * bar.fill.clamp(0.0, 1.0)) as i32;
-                                if fill_w > 2 {
-                                    let fill_rc = Rect {
-                                        left: inner_x0,
-                                        top: y,
-                                        right: inner_x0 + fill_w,
-                                        bottom: y + metrics.bar_h,
-                                    };
-                                    let fill_br = CreateSolidBrush(bar.color);
-                                    if !fill_br.is_null() {
-                                        let _ = FillRect(mem_dc, &fill_rc, fill_br);
-                                        let _ = DeleteObject(fill_br);
-                                    }
-                                }
-                                y += metrics.bar_advance;
-                            }
-
-                            if y + metrics.line_h > body_limit {
-                                break;
-                            }
-
-                            let target_font = if line.bold && !font_bold.is_null() {
-                                font_bold
-                            } else {
-                                font_reg
-                            };
-                            if !target_font.is_null() {
-                                let _ = SelectObject(mem_dc, target_font);
-                            }
-                            let _ = SetTextColor(mem_dc, line.color);
-                            let mut line_rc = Rect {
-                                left: inner_x0,
-                                top: y,
-                                right: inner_x1,
-                                bottom: y + metrics.line_h,
-                            };
-                            let line_w = str_to_wide_null(&line.text);
-                            let _ = DrawTextW(
-                                mem_dc,
-                                line_w.as_ptr(),
-                                -1,
-                                &mut line_rc,
-                                DT_LEFT_VCENTER_SINGLE_NOPREFIX,
-                            );
-                            y += metrics.line_h;
-                        }
-
-                        if ftr_bottom > ftr_top {
-                            if !font_reg.is_null() {
-                                let _ = SelectObject(mem_dc, font_reg);
-                            }
-                            let _ = SetTextColor(mem_dc, CLR_MUTED);
-                            let mut ftr_rc = Rect {
-                                left: inner_x0,
-                                top: ftr_top,
-                                right: inner_x1,
-                                bottom: ftr_bottom,
-                            };
-                            let ftr_w = str_to_wide_null(&m.footer);
-                            let _ = DrawTextW(
-                                mem_dc,
-                                ftr_w.as_ptr(),
-                                -1,
-                                &mut ftr_rc,
-                                DT_LEFT_VCENTER_SINGLE_NOPREFIX,
-                            );
-                        }
-
-                        if !old_font.is_null() {
-                            let _ = SelectObject(mem_dc, old_font);
-                        }
-                    }
-
-                    let border_br = CreateSolidBrush(CLR_CYAN);
-                    if !border_br.is_null() {
-                        let edges = [
-                            Rect {
-                                left: 0,
-                                top: 0,
-                                right: w,
-                                bottom: b,
-                            },
-                            Rect {
-                                left: 0,
-                                top: (h - b).max(0),
-                                right: w,
-                                bottom: h,
-                            },
-                            Rect {
-                                left: 0,
-                                top: 0,
-                                right: b,
-                                bottom: h,
-                            },
-                            Rect {
-                                left: (w - b).max(0),
-                                top: 0,
-                                right: w,
-                                bottom: h,
-                            },
-                        ];
-                        for edge in &edges {
-                            let _ = FillRect(mem_dc, edge, border_br);
-                        }
-                        let _ = DeleteObject(border_br);
-                    }
-
-                    let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-                    if SelectObject(mem_dc, old_bmp).is_null() {
-                        let _ = DeleteDC(mem_dc);
-                        dc_deleted = true;
-                    }
-                }
-                let _ = DeleteObject(bmp);
-            }
-            if !dc_deleted {
-                let _ = DeleteDC(mem_dc);
-            }
-        }
-        let _ = EndPaint(hwnd, &ps);
-    }
-}
-
 unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize {
     let res = std::panic::catch_unwind(|| unsafe {
         match msg {
             WM_CREATE => {
-                ensure_fonts(OverlayMetrics::for_client_height(1080).font_px);
-                let _ = SetLayeredWindowAttributes(hwnd, 0, 242, LWA_ALPHA);
-                let _ = SetTimer(hwnd, 1, 250, null());
+                let _ = SetTimer(hwnd, 1, 50, null());
                 0
             }
-            WM_ERASEBKGND => 1,
             WM_APP_UPDATE => {
                 sync_overlay_window(hwnd, true);
                 0
@@ -793,13 +418,9 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: 
                 sync_overlay_window(hwnd, false);
                 0
             }
-            WM_PAINT => {
-                paint_overlay(hwnd);
-                0
-            }
             WM_DESTROY => {
                 let _ = KillTimer(hwnd, 1);
-                free_fonts();
+                SURFACE.with_borrow_mut(|s| *s = None);
                 OVERLAY_HWND.store(0, Ordering::Release);
                 PostQuitMessage(0);
                 0
@@ -840,7 +461,7 @@ fn run_overlay_thread(log_path: PathBuf) {
 
     let ex_style =
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-    let init_w = OverlayMetrics::for_client_height(1080).width;
+
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
@@ -849,8 +470,8 @@ fn run_overlay_thread(log_path: PathBuf) {
             WS_POPUP,
             0,
             0,
-            init_w,
-            260,
+            1,
+            1,
             null_mut(),
             null_mut(),
             hinst,
@@ -904,6 +525,8 @@ pub extern "C" fn pukey_start(_lua_state: *mut c_void) -> i32 {
             let _ = fs::create_dir_all(&runtime_dir);
             let _ = fs::remove_file(runtime_dir.join("state.json"));
             let _ = fs::remove_file(runtime_dir.join("state.tmp"));
+            let _ = fs::remove_file(runtime_dir.join("screen.json"));
+            let _ = fs::remove_file(runtime_dir.join("screen.tmp"));
             let log_path = runtime_dir.join("engine.log");
 
             let overlay_log = log_path.clone();
@@ -929,4 +552,531 @@ pub extern "C" fn pukey_start(_lua_state: *mut c_void) -> i32 {
         });
     });
     0
+}
+
+struct Dib {
+    dc: Hdc,
+    bmp: Hbitmap,
+    old: Hbitmap,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+
+impl Dib {
+    fn new(w: i32, h: i32) -> Option<Self> {
+        let bytes = usize::try_from(w)
+            .ok()?
+            .checked_mul(usize::try_from(h).ok()?)?
+            .checked_mul(4)?;
+        if bytes == 0 || bytes > isize::MAX as usize || bytes > u32::MAX as usize {
+            return None;
+        }
+        let info = BitmapInfoHeader {
+            size: size_of::<BitmapInfoHeader>() as u32,
+            width: w,
+            height: -h,
+            planes: 1,
+            bit_count: 32,
+            compression: 0,
+            image_size: bytes as u32,
+            xppm: 0,
+            yppm: 0,
+            used: 0,
+            important: 0,
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut bits = null_mut();
+            let bmp = CreateDIBSection(dc, &info, 0, &mut bits, null_mut(), 0);
+            if bmp.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bmp);
+            if old.is_null() {
+                DeleteObject(bmp);
+                DeleteDC(dc);
+                return None;
+            }
+            // Initialize every pixel before exposing the DIB as a Rust slice.
+            bits.cast::<u8>().write_bytes(0, bytes);
+            Some(Self {
+                dc,
+                bmp,
+                old,
+                bits: bits.cast(),
+                w,
+                h,
+            })
+        }
+    }
+
+    fn pixels(&mut self) -> &mut [u32] {
+        // The selected top-down DIB has a DWORD-aligned stride of exactly w pixels.
+        // Its DC is thread-local. GDI writes are flushed before accessing the bits.
+        unsafe { std::slice::from_raw_parts_mut(self.bits, self.w as usize * self.h as usize) }
+    }
+}
+
+impl Drop for Dib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+#[derive(Default)]
+struct FontCache(Vec<(i32, bool, bool, Hfont)>);
+impl FontCache {
+    fn get(&mut self, px: i32, bold: bool, unicode: bool) -> Hfont {
+        if let Some(entry) = self
+            .0
+            .iter()
+            .find(|e| (e.0, e.1, e.2) == (px, bold, unicode))
+        {
+            return entry.3;
+        }
+        let face = str_to_wide_null(if unicode { "Malgun Gothic" } else { "Consolas" });
+        let font = unsafe {
+            CreateFontW(
+                -px,
+                0,
+                0,
+                0,
+                if bold || unicode { FW_BOLD } else { FW_NORMAL },
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                0,
+                0,
+                ANTIALIASED_QUALITY,
+                if unicode { 0 } else { FIXED_PITCH_MODERN },
+                face.as_ptr(),
+            )
+        };
+        if !font.is_null() {
+            self.0.push((px, bold, unicode, font))
+        }
+        font
+    }
+}
+
+impl Drop for FontCache {
+    fn drop(&mut self) {
+        for &(_, _, _, font) in &self.0 {
+            unsafe {
+                DeleteObject(font);
+            }
+        }
+    }
+}
+
+struct TextScratch {
+    mask: Dib,
+    fonts: FontCache,
+}
+
+struct MainSurface {
+    frame: Dib,
+    text: TextScratch,
+}
+
+struct Painter<'a> {
+    canvas: Canvas<'a>,
+    text: &'a mut TextScratch,
+    w: i32,
+    h: i32,
+    px: i32,
+}
+
+fn color(c: u32, a: u8) -> Color {
+    Color::from_colorref(c, a)
+}
+
+struct MeasuredText {
+    font: Hfont,
+    wide: Vec<u16>,
+    bounds: Rect,
+}
+
+impl Painter<'_> {
+    fn measure(&mut self, text: &str, bold: bool, px: i32) -> Option<MeasuredText> {
+        let font = self.text.fonts.get(px, bold, !text.is_ascii());
+        if font.is_null() {
+            return None;
+        }
+        let wide: Vec<_> = text.encode_utf16().collect();
+        let mut rc = Rect::default();
+        let mask = &mut self.text.mask;
+        unsafe {
+            let old = SelectObject(mask.dc, font);
+            if old.is_null() {
+                return None;
+            }
+            DrawTextW(
+                mask.dc,
+                wide.as_ptr(),
+                wide.len() as i32,
+                &mut rc,
+                DT_LEFT_VCENTER_SINGLE_NOPREFIX | DT_CALCRECT,
+            );
+            SelectObject(mask.dc, old);
+        }
+        Some(MeasuredText {
+            font,
+            wide,
+            bounds: rc,
+        })
+    }
+
+    fn label(&mut self, text: &str, area: Bounds, ink: u32, bold: bool, center: bool, px: i32) {
+        if let Some(run) = self.measure(text, bold, px) {
+            self.draw_text(run, area, ink, center)
+        }
+    }
+
+    fn draw_text(&mut self, run: MeasuredText, area: Bounds, ink: u32, center: bool) {
+        let [l, t, r, b] = area;
+        let MeasuredText {
+            font,
+            wide,
+            bounds: mut rc,
+        } = run;
+        let mask = &mut self.text.mask;
+        let w = rc.right.min(r - l);
+        let h = rc.bottom.min(b - t);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if w > mask.w || h > mask.h {
+            let Some(new) = Dib::new(w.max(mask.w), h.max(mask.h)) else {
+                return;
+            };
+            *mask = new
+        }
+        let stride = mask.w;
+        mask.pixels()[..stride as usize * h as usize].fill(0);
+        rc = Rect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        unsafe {
+            let old = SelectObject(mask.dc, font);
+            if old.is_null() {
+                return;
+            }
+            SetBkMode(mask.dc, TRANSPARENT_BK);
+            SetTextColor(mask.dc, 0xffffff);
+            DrawTextW(
+                mask.dc,
+                wide.as_ptr(),
+                wide.len() as i32,
+                &mut rc,
+                DT_LEFT_VCENTER_SINGLE_NOPREFIX,
+            );
+            SelectObject(mask.dc, old);
+            GdiFlush();
+        }
+        let x = if center { l + (r - l - w) / 2 } else { l };
+        self.canvas.composite_alpha_mask(
+            x,
+            t + (b - t - h) / 2,
+            mask.pixels(),
+            stride,
+            w,
+            h,
+            color(ink, 255),
+        )
+    }
+
+    fn tag(&mut self, x: i32, y: i32, text: &str, ink: u32, border: u32, strong: bool) {
+        let px = self.px;
+        let Some(run) = self.measure(text, true, px) else {
+            return;
+        };
+        let w = (run.bounds.right + px).min(self.w);
+        let h = px * 2;
+        let l = x.saturating_sub(w / 2).clamp(0, self.w - w);
+        let t = y.saturating_sub(h / 2).clamp(0, self.h - h);
+        let area = [l, t, l + w, t + h];
+        self.canvas
+            .fill_rounded_rect(area, h / 2, color(CLR_BG, 235));
+        self.canvas.stroke_rounded_rect(
+            area,
+            h / 2,
+            if strong { 3 } else { 1 },
+            color(border, 255),
+        );
+        self.draw_text(run, area, ink, true)
+    }
+
+    fn paint(&mut self, m: &OverlayModel) {
+        self.canvas.clear();
+        let (w, h) = (self.w, self.h);
+        let scale = ClientScale::new((m.viewport_w, m.viewport_h), (w, h));
+        let metrics = OverlayMetrics::for_client_height(h);
+        let px = self.px;
+        for highlight in &m.boxes {
+            let Some(r) = scale.rect(highlight.rect) else {
+                continue;
+            };
+            let [l, t, right, bottom] = [r.x0, r.y0, r.x1, r.y1].map(|v| v.round() as i32);
+            if right <= 0 || bottom <= 0 || l >= w || t >= h {
+                continue;
+            }
+            let area = [l, t, right, bottom];
+            self.canvas
+                .fill_rounded_rect(area, 8, color(highlight.color, highlight.fill_alpha));
+            self.canvas.stroke_rounded_rect(
+                area,
+                8,
+                metrics.border + i32::from(highlight.emphasized),
+                color(highlight.color, 255),
+            );
+            if let Some(badge) = &highlight.badge {
+                self.tag(
+                    l.midpoint(right),
+                    t,
+                    badge,
+                    highlight.badge_color,
+                    highlight.color,
+                    highlight.emphasized,
+                )
+            }
+        }
+        for pill in &m.pills {
+            if let Some((x, y)) = scale.point(pill.anchor_x, pill.anchor_y) {
+                self.tag(
+                    x as i32,
+                    y as i32,
+                    &pill.text,
+                    pill.text_color,
+                    pill.border_color,
+                    false,
+                )
+            }
+        }
+        for marker in &m.markers {
+            if let Some((x, y)) = scale.point(marker.x, marker.y) {
+                self.tag(
+                    x as i32,
+                    y as i32,
+                    &marker.text,
+                    marker.color,
+                    marker.color,
+                    marker.emphasized,
+                )
+            }
+        }
+        let hud = &m.hud;
+        let (x, y, pw, ph) = hud.hud_rect(w, h);
+        let right = x + pw;
+        let bottom = y + ph;
+        self.canvas
+            .fill_rounded_rect([x, y, right, bottom], 8, color(CLR_BG, 221));
+        self.canvas.fill_rounded_rect(
+            [x, y, right, y + metrics.header_h],
+            8,
+            color(CLR_HEADER_BG, 240),
+        );
+        self.canvas.stroke_rounded_rect(
+            [x, y, right, bottom],
+            8,
+            metrics.border,
+            color(CLR_CYAN, 200),
+        );
+        let l = x + metrics.pad_x;
+        let r = right - metrics.pad_x;
+        self.label(
+            &hud.title,
+            [l, y, r, y + metrics.header_h],
+            CLR_CYAN,
+            true,
+            false,
+            px,
+        );
+        let mut row = y + metrics.header_h + metrics.pad_y;
+        if let Some(bar) = hud.bar {
+            self.canvas
+                .fill_rect([l, row, r, row + metrics.bar_h], color(CLR_BAR_BG, 255));
+            self.canvas.fill_rect(
+                [
+                    l,
+                    row,
+                    l + ((r - l) as f32 * bar.fill) as i32,
+                    row + metrics.bar_h,
+                ],
+                color(bar.color, 255),
+            );
+            row += metrics.bar_advance;
+        }
+        for line in &hud.lines {
+            if row + metrics.line_h > bottom - metrics.footer_h {
+                break;
+            }
+            self.label(
+                &line.text,
+                [l, row, r, row + metrics.line_h],
+                line.color,
+                line.bold,
+                false,
+                px,
+            );
+            row += metrics.line_h;
+        }
+        self.label(
+            &hud.footer,
+            [l, bottom - metrics.footer_h, r, bottom],
+            CLR_MUTED,
+            false,
+            false,
+            px,
+        );
+        if let Some(banner) = &m.banner {
+            let size = if banner.prominent { px * 4 / 3 } else { px };
+            let bw = (size * 30).min(w - 2 * y);
+            let (bx, by) = if x >= bw + 2 * y {
+                (((w - bw) / 2).min(x - bw - y), y)
+            } else {
+                ((w - bw) / 2, bottom + y)
+            };
+            let bh = 2 * size + if banner.subline.is_some() { 2 * px } else { 0 };
+            let bounds = [bx, by, bx + bw, by + bh];
+            self.canvas
+                .fill_rounded_rect(bounds, 10, color(CLR_BG, 242));
+            self.canvas.stroke_rounded_rect(
+                bounds,
+                10,
+                metrics.border,
+                color(banner.accent_color, 255),
+            );
+            self.label(
+                &banner.headline,
+                [bx, by, bx + bw, by + size * 2],
+                banner.accent_color,
+                true,
+                true,
+                size,
+            );
+            if let Some(sub) = &banner.subline {
+                self.label(
+                    sub,
+                    [bx, by + size * 2, bx + bw, by + bh],
+                    CLR_WHITE,
+                    true,
+                    true,
+                    px,
+                )
+            }
+        }
+    }
+}
+
+fn sync_overlay_window(hwnd: Hwnd, update: bool) {
+    let periodic = !update
+        && TIMER_TICKS.with(|t| {
+            let n = t.get().wrapping_add(1);
+            t.set(n);
+            n.is_multiple_of(20)
+        });
+    let old = LAST_POS.with(Cell::get);
+    let rev = OVERLAY_REV.load(Ordering::Acquire);
+    let changed = LAST_RENDERED_REV.with(Cell::get) != rev;
+    let visible = OVERLAY_MODEL
+        .lock()
+        .is_ok_and(|g| g.as_ref().is_some_and(|m| m.visible));
+    let Some((rc, true)) = visible.then(|| find_game_window_rect(hwnd)).flatten() else {
+        if old.is_some() {
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            LAST_POS.with(|p| p.set(None))
+        }
+        return;
+    };
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    let pos = Point {
+        x: rc.left,
+        y: rc.top,
+    };
+    if changed || old.is_none_or(|r| r.right - r.left != w || r.bottom - r.top != h) {
+        let Some(model) = OVERLAY_MODEL.lock().ok().and_then(|g| g.clone()) else {
+            return;
+        };
+        let committed = SURFACE.with_borrow_mut(|surface| {
+            if surface.is_none() {
+                *surface = Some(MainSurface {
+                    frame: Dib::new(w, h)?,
+                    text: TextScratch {
+                        mask: Dib::new(1, 1)?,
+                        fonts: FontCache::default(),
+                    },
+                })
+            }
+            let MainSurface { frame, text } = surface.as_mut()?;
+            if (frame.w, frame.h) != (w, h) {
+                *frame = Dib::new(w, h)?
+            }
+            let canvas = Canvas::new(frame.pixels(), w, h);
+            Painter {
+                canvas,
+                text,
+                w,
+                h,
+                px: OverlayMetrics::for_client_height(h).font_px,
+            }
+            .paint(&model);
+            let blend = BlendFunction {
+                op: 0,
+                flags: 0,
+                alpha: 255,
+                format: AC_SRC_ALPHA,
+            };
+            let result = unsafe {
+                UpdateLayeredWindow(
+                    hwnd,
+                    null_mut(),
+                    &pos,
+                    &Point { x: w, y: h },
+                    frame.dc,
+                    &Point::default(),
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                )
+            };
+            (result != 0).then_some(())
+        });
+        if committed.is_none() {
+            return;
+        }
+        LAST_RENDERED_REV.with(|r| r.set(rev));
+    }
+    if old != Some(rc) || periodic {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                pos.x,
+                pos.y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            if old.is_none() {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        LAST_POS.with(|p| p.set(Some(rc)))
+    }
 }
