@@ -1,8 +1,12 @@
-#[cfg(target_os = "windows")]
-use crate::overlay::build_overlay_model;
+#![forbid(unsafe_code)]
+use crate::{
+    overlay::{OverlayContext, target},
+    screen::ScreenLayout,
+};
 use anyhow::{Context, Result};
 use pukey_engine::advisor::{AdviceOutput, AdvisorSession, LiveStateSnapshot};
 use pukey_engine::cpu_infer::CpuNet;
+use pukey_sim::Action;
 use pukey_sim::GameData;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -83,6 +87,7 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
         crate::win_entry::replace_file_atomic(&tmp, path)
             .with_context(|| format!("replace {} -> {}", tmp.display(), path.display()))
     }
+
     #[cfg(not(target_os = "windows"))]
     {
         fs::rename(&tmp, path)
@@ -128,24 +133,48 @@ fn resolve_model_path(mod_root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn publish_advice(
-    advice_path: &Path,
-    log_path: &Path,
-    out: &AdviceOutput,
-    hud_visible: bool,
-) -> bool {
-    let _ = hud_visible;
+fn show_startup_error(message: &str) {
+    let advice = make_status_advice(0, "error", message);
+    render(
+        true,
+        &OverlayContext {
+            advice: &advice,
+            screen: None,
+            latched_targeted: None,
+        },
+    );
+}
+
+fn render(visible: bool, ctx: &OverlayContext<'_>) {
     #[cfg(target_os = "windows")]
-    {
-        let model = build_overlay_model(hud_visible, out);
-        crate::win_entry::update_overlay(&model);
+    crate::win_entry::update_overlay(&crate::overlay::build_overlay_model(visible, ctx));
+    #[cfg(not(target_os = "windows"))]
+    let _ = (visible, ctx);
+}
+
+fn update_latch(
+    latch: &mut Option<(u64, Action)>,
+    board: u64,
+    phase: &str,
+    ok: bool,
+    best: Option<Action>,
+    flight: bool,
+) {
+    if latch.is_some_and(|(gen_id, _)| gen_id != board) {
+        *latch = None
     }
-    match write_json_atomic(advice_path, out) {
-        Ok(()) => true,
-        Err(err) => {
-            append_log(log_path, &format!("write advice failed: {err:#}"));
-            false
-        }
+    if !matches!(phase, "TrickPhase" | "Resolving") {
+        *latch = None;
+        return;
+    }
+    // A new recommendation can arrive while the previous card is still targeting.
+    if !ok || flight && latch.is_some() {
+        return;
+    }
+    if let Some(act) = best.filter(|&act| target(act).is_some()) {
+        *latch = Some((board, act))
+    } else if phase == "TrickPhase" {
+        *latch = None
     }
 }
 
@@ -174,7 +203,7 @@ impl JsonErrTracker {
 }
 
 enum StateProcessOutcome {
-    Ok(Box<AdviceOutput>, bool),
+    Ok(Box<AdviceOutput>, bool, u64),
     ParseErr(serde_json::Error),
     Panic(String),
 }
@@ -193,7 +222,7 @@ fn process_state_guarded(
     match catch_unwind(AssertUnwindSafe(|| {
         session.process_snapshot(data, net, &snap)
     })) {
-        Ok(out) => StateProcessOutcome::Ok(Box::new(out), hud_visible),
+        Ok(out) => StateProcessOutcome::Ok(Box::new(out), hud_visible, snap.board_gen),
         Err(payload) => {
             let msg = if let Some(s) = payload.downcast_ref::<&str>() {
                 (*s).to_string()
@@ -222,8 +251,6 @@ pub fn run_worker_loop(mod_root: PathBuf) {
 
     let cfg = load_config_checked(&mod_root, &log_path);
     if !cfg.enabled {
-        let out = make_status_advice(0, "disabled", "PukeyHelper disabled in config.json");
-        publish_advice(&advice_path, &log_path, &out, false);
         append_log(&log_path, "Disabled by config.json; exiting worker loop.");
         return;
     }
@@ -233,8 +260,7 @@ pub fn run_worker_loop(mod_root: PathBuf) {
         Err(err) => {
             let msg = format!("Failed to load embedded GameData: {err:#}");
             append_log(&log_path, &msg);
-            let out = make_status_advice(0, "error", msg);
-            publish_advice(&advice_path, &log_path, &out, true);
+            show_startup_error(&msg);
             return;
         }
     };
@@ -260,8 +286,7 @@ pub fn run_worker_loop(mod_root: PathBuf) {
                     );
                     if last_model_err.as_deref() != Some(msg.as_str()) {
                         append_log(&log_path, &msg);
-                        let out = make_status_advice(0, "error", &msg);
-                        publish_advice(&advice_path, &log_path, &out, true);
+                        show_startup_error(&msg);
                         last_model_err = Some(msg);
                     }
                 }
@@ -270,8 +295,7 @@ pub fn run_worker_loop(mod_root: PathBuf) {
             let msg = "Missing model weights: place v8_champion.pukey as ue4ss/Mods/PukeyHelper/model.pukey";
             if last_model_err.as_deref() != Some(msg) {
                 append_log(&log_path, msg);
-                let out = make_status_advice(0, "error", msg);
-                publish_advice(&advice_path, &log_path, &out, true);
+                show_startup_error(msg);
                 last_model_err = Some(msg.to_string());
             }
         }
@@ -283,40 +307,97 @@ pub fn run_worker_loop(mod_root: PathBuf) {
     let mut last_raw = String::new();
     let mut err_tracker = JsonErrTracker::default();
     let waiting = make_status_advice(0, "waiting", "Engine ready; waiting for live match state");
-    publish_advice(&advice_path, &log_path, &waiting, false);
 
+    let screen_path = runtime_dir.join("screen.json");
+    let mut last_screen = String::new();
+    let mut screen_errors = JsonErrTracker::default();
+    let mut screen = None;
+    let mut advice = Box::new(waiting);
+    let mut visible = false;
+    let mut board = 0;
+    let mut latch = None;
     loop {
+        let mut dirty = false;
+        if let Ok(raw) = fs::read_to_string(&screen_path)
+            && raw != last_screen
+        {
+            match serde_json::from_str::<ScreenLayout>(&raw) {
+                Ok(layout) => {
+                    screen = Some(layout);
+                    last_screen = raw;
+                    screen_errors.reset();
+                    dirty = true
+                }
+                Err(err) if screen_errors.record_error(&raw) => {
+                    append_log(&log_path, &format!("Malformed screen.json: {err}"));
+                    last_screen = raw;
+                    screen_errors.reset()
+                }
+                Err(_) => {}
+            }
+        }
         if let Ok(raw) = fs::read_to_string(&state_path)
             && !raw.is_empty()
             && raw != last_raw
         {
-            match process_state_guarded(&mut session, &data, &net, &raw) {
-                StateProcessOutcome::Ok(out, hud_visible) => {
-                    err_tracker.reset();
-                    if publish_advice(&advice_path, &log_path, &out, hud_visible) {
-                        last_raw = raw;
-                    }
+            let result = match process_state_guarded(&mut session, &data, &net, &raw) {
+                StateProcessOutcome::Ok(out, vis, generation) => Some((out, vis, generation)),
+                StateProcessOutcome::ParseErr(err) if err_tracker.record_error(&raw) => Some((
+                    Box::new(make_status_advice(
+                        0,
+                        "error",
+                        format!("Malformed state.json: {err}"),
+                    )),
+                    true,
+                    board,
+                )),
+                StateProcessOutcome::ParseErr(_) => None,
+                StateProcessOutcome::Panic(msg) => Some((
+                    Box::new(make_status_advice(
+                        0,
+                        "error",
+                        format!("Internal advisor panic: {msg}"),
+                    )),
+                    true,
+                    board,
+                )),
+            };
+            if let Some(result) = result {
+                (advice, visible, board) = result;
+                if advice.status == "error" {
+                    append_log(&log_path, &advice.message)
                 }
-                StateProcessOutcome::ParseErr(err) => {
-                    // Retry 1-2 ticks in case Lua write raced; surface persistent schema errors.
-                    if err_tracker.record_error(&raw) {
-                        let msg = format!("Malformed state.json: {err}");
-                        append_log(&log_path, &msg);
-                        let out = make_status_advice(0, "error", msg);
-                        publish_advice(&advice_path, &log_path, &out, true);
-                        last_raw = raw;
-                        err_tracker.reset();
-                    }
+                err_tracker.reset();
+                last_raw = raw;
+                if let Err(err) = write_json_atomic(&advice_path, &advice) {
+                    append_log(&log_path, &format!("write advice failed: {err:#}"))
                 }
-                StateProcessOutcome::Panic(panic_msg) => {
-                    err_tracker.reset();
-                    let msg = format!("Internal advisor panic: {panic_msg}");
-                    append_log(&log_path, &msg);
-                    let out = make_status_advice(0, "error", msg);
-                    publish_advice(&advice_path, &log_path, &out, true);
-                    last_raw = raw;
-                }
+                dirty = true;
             }
+        }
+        if dirty {
+            let flight = screen
+                .as_ref()
+                .is_some_and(|s| s.waiting_glass_select || s.hoh_coinflip_open);
+            update_latch(
+                &mut latch,
+                board,
+                &advice.phase,
+                advice.status == "ok",
+                advice
+                    .best_action
+                    .as_ref()
+                    .and_then(|r| Action::from_index(r.action)),
+                flight,
+            );
+            render(
+                visible,
+                &OverlayContext {
+                    advice: &advice,
+                    screen: screen.as_ref(),
+                    latched_targeted: latch.map(|(_, act)| act),
+                },
+            );
         }
         std::thread::sleep(poll_dur);
     }
@@ -343,7 +424,7 @@ mod tests {
         let raw = fs::read_to_string(&state_path).unwrap();
 
         let (out, hud_visible) = match process_state_guarded(&mut session, &data, &net, &raw) {
-            StateProcessOutcome::Ok(out, vis) => (*out, vis),
+            StateProcessOutcome::Ok(out, vis, _) => (*out, vis),
             StateProcessOutcome::ParseErr(err) => panic!("unexpected parse error: {err}"),
             StateProcessOutcome::Panic(msg) => panic!("unexpected panic: {msg}"),
         };
@@ -393,4 +474,36 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn latch_tracks_board_and_pending_selection() {
+    let act = Action::UseCheck(1);
+    let mut l = None;
+    update_latch(&mut l, 1, "TrickPhase", true, Some(act), false);
+    update_latch(&mut l, 1, "Resolving", false, None, true);
+    update_latch(
+        &mut l,
+        1,
+        "TrickPhase",
+        true,
+        Some(Action::EndTrickPhase),
+        true,
+    );
+    assert_eq!(l, Some((1, act)));
+    update_latch(
+        &mut l,
+        1,
+        "TrickPhase",
+        true,
+        Some(Action::EndTrickPhase),
+        false,
+    );
+    assert_eq!(l, None);
+    l = Some((1, act));
+    update_latch(&mut l, 2, "Resolving", false, None, true);
+    assert_eq!(l, None);
+    l = Some((1, act));
+    update_latch(&mut l, 1, "SelectGlass", true, None, false);
+    assert_eq!(l, None);
 }
