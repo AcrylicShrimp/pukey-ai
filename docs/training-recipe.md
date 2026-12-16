@@ -1,78 +1,87 @@
-# Training Recipe & Engineering Notes
+# Training Recipe & Engineering Notes (`v8` Inner/Outer Architecture)
 
-This document records the complete, reproducible architecture, search formulation, training pipeline, empirical ablations, and lessons learned for training the **PUKEY GODDESS SHOT TRICK** 99-Round Challenge Mode AI (`pukey-ai`).
+This document records the complete, reproducible architecture, search formulation, CUDA/BLAS acceleration stack, multi-stage training pipeline, and empirical ablations for training the **PUKEY GODDESS SHOT TRICK** 99-Round Challenge Mode AI (`pukey-ai`).
 
-All metrics below are evaluated on **unseen fixed seeds (`--seed 20000`)** under the full binary-verified Challenge Mode rules (`DA_GameLevel_05`, Lv.1 -> Lv.20 XP progression, Soul Shop purchases & trick upgrades, tip-based round skipping disabled). See [docs/game-rules.md](game-rules.md) for the exact UE5.8 binary specification.
+All evaluation metrics below are measured under the full binary-verified Challenge Mode rules (`DA_GameLevel_05`, Lv.1 -> Lv.20 XP progression, Soul Shop purchases & trick upgrades, tip-based round skipping disabled) on held-out seeds (`--seed 9200000` and `--seed 20000`). See [docs/game-rules.md](game-rules.md) for the exact UE5.8 binary specification.
 
 ---
 
-## 1. Environment & Reward Formulation (`pukey-sim`)
+## 1. Environment & Pure Physical Reward Formulation (`pukey-sim`)
 
 - **Simulator**: Pure-Rust, zero-`unsafe`, binary-verified implementation (`crates/pukey-sim/src/state.rs`) loaded strictly from `data/*.json` tables.
 - **Exact Belief Tracker** (`crates/pukey-sim/src/belief.rs`): Analytical, particle-free distribution over consistent hidden drink worlds (`consistent_worlds`), updated on `Check`, `Heaven or Hell`, and `Cheer` observations with zero information leakage (deferred `Double-Fist` and `Bell of Confusion` RNG rolls at `Cheer` resolution).
 - **Observation (`OBS_DIM = 398`)** (`crates/pukey-sim/src/obs.rs`):
-  - `GLOBAL_DIM = 182`: player/Fam alcohol & max-alcohol ratios, persistent `Cool Off` max-alcohol penalty (`obs[26]`), round/milestone/LP/XP/level/coins/hand counts/trick ranks/unlocked drinks/active Fam rules/pending turn effects.
+  - `GLOBAL_DIM = 182`: player/Fam alcohol & max-alcohol ratios, persistent `Cool Off` max-alcohol penalty, clean Win-Shop next-round Fam projections, round/milestone/LP/XP/level/coins/hand counts/trick ranks/unlocked drinks/active Fam rules/pending turn effects.
   - `3 × SLOT_DIM (24) = 72`: per-glass intact/opened/first-pick flags, exact analytical drink belief distribution, expected alcohol deltas, exact bust/kill/draw probabilities.
   - `3 × OFFER_DIM (48) = 144`: per-SoulShop offer presence, cost, affordability, soul category, unlocked drink/trick target embeddings.
 - **Action Space (`NUM_ACTIONS = 48`)** (`crates/pukey-sim/src/action.rs`):
   - Board reroll (`AcceptBoard`, `RerollBoard`), trick phase (`EndTrickPhase`, untargeted & slot-targeted active tricks including `Heaven or Hell` Water/Hell choice), glass selection (`0..3`), card-type excess discard, Fam rule suggest (`AcceptFamRule`, `ChangeFamRule`), Soul Shop (`BuySoulOffer(0..3)`, `LeaveSoulShop`).
-- **Reward & Discount Schedule**:
-  - `GAMMA_INTRA = 0.9998` (within a round), `GAMMA_ROUND = 0.995` (across round clears).
-  - Round clear: `+1.0` (`+2.5` on milestone rounds `9, 18, 27, 36, 45, 54, 63, 72, 81, 90`).
-  - Final Round-99 clear: `+40.0` (Zero-Death, `total_busts == 0`) or `+25.0` (with prior busts).
-  - First bust (or unforced death via `Cool Off` overuse / 80-turn timeout): `-25.0`; subsequent busts: `-1.0`.
-  - `transition_reward_gamma` matches `step()` bit-for-bit across all terminal, continuing non-fatal bust (`gamma = GAMMA_INTRA`), and Win/Lose `SoulShop` transitions.
+- **Pure Physical Transition Rewards (Zero Shaped Rewards)**:
+  - `step().reward` and `transition_round_reward()` return strictly **`1.0` when `round_cleared` else `0.0`** (`gamma = 1.0` across rounds).
+  - Intra-round turn-speed discounting uses **`ROUND_TURN_GAMMA = 0.995`** per turn strictly within the current round (resetting on every round boundary or bust).
+  - Every heuristic shaped reward (`+2/+4/-4/+40/-35`, `GAMMA_INTRA`, `GAMMA_ROUND`) was deleted in the `v8` hard cutover.
 
 ---
 
-## 2. Network Architecture (`crates/pukey-ai/src/model.rs`)
+## 2. Network Architecture & Inner/Outer 4-Head Critic (`crates/pukey-ai/src/model.rs`)
 
 ### Decoupled Actor & Critic Backbones
-Actor (`actor_vs`) and Critic (`critic_vs`) share **zero parameters** and use independent `AdamW` optimizers (`eps = 1e-5`, `wd = 1e-4` on 2D weights only, `0.0` on biases and LayerNorm). Decoupling eliminates long-run value-gradient interference (plasticity collapse), doubles CPU inference throughput during single-role calls (`infer_batch_actor` vs `infer_batch_critic`), and allows on-policy Critic refitting inside PVI without perturbing the Actor.
+Actor (`actor_vs`) and Critic (`critic_vs`) share **zero parameters** and use independent grouped `FlatAdamW` optimizers (`eps = 1e-5`, `wd = 1e-4` on 2D weights only, `0.0` on biases and LayerNorm). Decoupling eliminates long-run value-gradient interference (plasticity collapse), enables 2-stream Actor||Critic CUDA Graph concurrency during PPO updates, and allows on-policy Critic refitting inside PVI without perturbing the Actor.
 
-### Encoder & Heads
-- **Entity Self-Attention Encoder**:
-  - Projects glass slots (`3 × 24 -> 3 × 64`) and Soul Shop offers (`3 × 48 -> 3 × 64`) into `ENTITY_DIM = 64` tokens with masked 4-head self-attention (`HEAD_DIM = 16`, `TOKEN_FFN_DIM = 128`) and masked pooling into `TRUNK_IN_DIM = 182 + 5 × 64 = 502`.
-- **Residual Trunk**: `HIDDEN_DIM = 256` LayerNorm residual MLP with orthogonal initialization.
+### 7-Token Entity-Attention + Shared+Soft Residual MoE Trunk
+- **7-Token Masked Entity Self-Attention**:
+  - Encodes `1` global token + `3` glass slot tokens + `3` Soul Shop offer tokens into `ENTITY_DIM = 64` tokens with masked `ATTN_HEADS = 4` (`HEAD_DIM = 16`, `TOKEN_FFN_DIM = 128`) pre-norm attention and masked mean/max pooling into `TRUNK_IN_DIM = GLOBAL_DIM (182) + 5 × 64 = 502`.
+- **Shared+Soft Residual MoE Trunk (`MoeResBlock`, 2 blocks)**:
+  - Always-on `HIDDEN_DIM = 256` shared path concatenated with `MOE_EXPERTS = 4` x `64`-dim continuous L2-normalized softmax specialists (`MOE_TOTAL_DIM = 512`) inside a single fused `fc1`/`fc2` projection.
 - **Actor Policy Head**: Factorized hierarchical masked log-softmax over phase action families, pairing global trunk logits with entity-specific slot/offer cross-scoring (`ENTITY_HEAD_HIDDEN = 64`). Two-stage greedy decoding (`select_greedy_action`) picks the highest-probability action family, then the best slot/offer within it.
-- **Critic Value & Survival Heads** (`CRITIC_HEAD_HIDDEN = 128`):
-  - **HL-Gauss Distributional Value Head**: `NUM_VALUE_BINS = 65` bins spanning `[VALUE_MIN = -60.0, VALUE_MAX = 124.0]` (`BIN_WIDTH = 2.875`, `HL_GAUSS_SIGMA = 0.75 * BIN_WIDTH`), trained with cross-entropy against Gaussian-smoothed return targets.
-  - **Zero-Death Probability Head (`P_nodeath`)**: Predicts `P(clear Round 99 with zero FURTHER busts from current state)`, trained via binary cross-entropy on exact Monte Carlo outcomes.
-- **Pure-Rust CPU Inference (`crates/pukey-ai/src/cpu_infer.rs`)**: Lock-free micro-tiled `CpuNet` mirrored directly from LibTorch weights (parity-tested against `tch`), used for Rayon-parallelized rollouts and batched Expectimax leaf evaluation.
+- **4-Head Inner/Outer Critic (`CRITIC_HEAD_HIDDEN = 128`)**:
+  1. **`v_rounds`**: 65-bin **HL-Gauss** distributional expectation (`VALUE_MIN = 0.0`, `VALUE_MAX = 99.0`, `BIN_WIDTH = 1.546875`, `HL_GAUSS_SIGMA = 0.75 * BIN_WIDTH`) over undiscounted (`gamma = 1.0`) remaining rounds cleared.
+  2. **`v_round`**: Binary-cross-entropy logit predicting 1-round win x turn-speed (`0.995^(win_turn - eff_turn)` on round clear, `0.0` on bust/loss). Isolates low-variance tactical combat & speed from multi-round survival noise.
+  3. **`p_clear`**: Full-run probability `P(clear Round 99)` from the current state.
+  4. **`p_nd`**: Non-saturated long-horizon probability `P(clear Round 99 with zero FURTHER busts from the current state)`. Remains informative across `R19..R99` even when `p_clear` approaches `100%`.
 
 ---
 
-## 3. Belief Expectimax Search (`crates/pukey-ai/src/search.rs`)
+## 3. Inference & CUDA/BLAS Acceleration Stack (`pukey-blas`, `pukey-cuda`, `gpu_eval.rs`)
 
-Search performs exact belief-weighted Expectimax across every decision phase:
+- **Linux RTX 4090 CUDA Acceleration (`crates/pukey-cuda`, `gpu_eval.rs`, `optim.rs`)**:
+  - **Fused `nvcc` Kernels** (`kernels.cu`): `build_tokens`, 7-token attention (`attn7`), masked entity pool+cat, MoE gate+SiLU (`moe_gate_silu`), masked residual LayerNorm (`residual_mask`), hierarchical actor masked `log_softmax` (`actor_heads_lsm`), and vectorized `float4` `critic_pack_kernel`.
+  - **Zero-Sync Training Graphs**: `FlatAdamW` packs tensor updates with GPU tensor-scalar schedules (eliminating host-sync `clip_grad_norm` overhead). PPO overlaps the `B = 2048` FP32 Actor graph on the default stream concurrently with the `B = 4096` BF16 Critic graph on a side `CudaStream`, overlapping CPU evaluation on a bounded Rayon pool (`~95k steps/s` PPO rollouts+updates on RTX 4090).
+  - **2-Deep Idle-Dispatch `GpuEvalServer`**: Bucketed CUDA Graphs (`[16, 64, 128, 256, 512, 1024, 2048]`) + fused `WithFull(256)` Actor||Critic graph for synchronous PPO rollout + double-buffered pinned host staging for 80 concurrent CPU search workers during PVI.
+- **CPU / macOS Parity (`crates/pukey-ai/src/cpu_infer.rs`, `crates/pukey-blas`)**:
+  - Isolated CBLAS `sgemm_nt` bridge (`Accelerate.framework` on macOS, `libopenblas` on Linux) + vectorized `fast_exp_f32` + lock-free scratch `CpuNet`, bit-verified against LibTorch and CUDA Graph outputs across all phases.
+
+---
+
+## 4. Belief Expectimax Search (`crates/pukey-ai/src/search.rs`)
+
+Search performs exact belief-weighted Expectimax across all 6 phases with **zero hardcoded round cutoffs or Soul Shop heuristics**:
 - **`SelectGlass`**: Exact world enumeration + deferred `Double-Fist`/`Bell` proc branching.
-- **`TrickPhase`**: 4-ply iterative batched frontier expansion (`MAX_TRICK_ROOT_EXTRA_PLIES = 3`, `MAX_TRICK_FRONTIER_PER_PLY = 48`), round-robin balanced across root actions, ensuring every offensive/combo trick family in hand is explored via its top-prior slot plus defensive escapes whenever `board_bust_risk > 0`.
-- **`BoardReroll`**: 2-step multi-reroll dynamic programming over 4-pattern stratified boards + 2-ply trick lookahead (`allow_fast_exit` eval-only shortcut disabled during distillation).
-- **`FamRuleSuggest`**: Exact `Hangover` hand-slot enumeration + CRN-deduplicated `Prohibition`/`Chaos Trick` sampling + analytical top-6 `ChangeFamRule` proposals with 2-ply trick lookahead.
-- **`DiscardExcess`**:
-  - **Exact Mandatory-Discard Dominance Theorem**: Since excess discards are commutative and no final hand can retain more than `hand_limit` copies of any card type, any card type with `count > hand_limit` is immediately discarded with zero tree expansion (crucial after `Doping` spawns 20–35 `Demon's Liver` cards).
-  - Otherwise exact kept-multiset enumeration (`MAX_KEPT_MULTISETS = 64`) with next-turn danger lookahead.
-- **`SoulShop`**: Evaluates all valid purchase subsets (`2^3 = 8` masks bounded by `shop_searches_left` and coins) against stratified next-round boards.
+- **`TrickPhase`**: 4-ply iterative batched frontier expansion (`MAX_TRICK_ROOT_EXTRA_PLIES = 3`, `MAX_TRICK_FRONTIER_PER_PLY = 48`), backed by `LeafCache` (128-bit observation hash for Critic leaves and `(obs, mask)` hash for Actor priors).
+- **Adaptive Turn `t+1` Lookahead**: Pure state-based gate (`lp == 0`, pending `Doping` livers, player/Fam bust danger, or `Doping` combo range) expands stratified next-turn `BoardReroll`/`FamRuleSuggest` frontiers.
+- **`BoardReroll` / `FamRuleSuggest`**: 2-step multi-reroll DP over 4-pattern stratified boards and analytical top-6 `ChangeFamRule` proposals with 2-ply trick lookahead.
+- **`DiscardExcess`**: Exact **Mandatory-Discard Dominance** (`count > hand_limit` discarded in O(1)) or exact kept-multiset enumeration (`MAX_KEPT_MULTISETS = 64`) with next-turn danger lookahead.
+- **`SoulShop`**: Evaluates all valid purchase subsets (`<= 8`) uniformly across all rounds `1..=99` against next-round stratified boards, assigning credit via **Pareto-undominated subset dominance** (a multi-buy subset `S` only credits slots if `U(S) > max_{T ⊂ S} U(T)`, eliminating parasitic credit-stealing onto weak Common offers).
 
-### Value Objective & Phase-Aware KL Policy Improvement
-Each tree node propagates `(bust, p_nd, q)` with Bellman-exact `BustLeaf` evaluation on continuing non-fatal busts and `p_nd = 1.0` on `Terminal { cleared: true }`:
+### Decision Objective & Phase-Aware KL Policy Improvement
+Each tree node propagates `(bust, v_round, v_rounds, p_clear, p_nd)` (`BustLeaf` enforces `v_round = 0.0` and `p_nd = 0.0`; `Terminal { cleared: true }` sets `p_clear = 1.0`, `p_nd = 1_{total_busts == root_busts}`):
 
 ```text
-U(a) = W_ND * p_nd(a) + q(a) - W_BUST * bust(a)
-       (W_ND = 25.0, W_BUST = 200.0)
+U(a) = W_ROUND * v_round(a) + W_ROUNDS * v_rounds(a) + W_CLEAR * p_clear(a) + W_ND * p_nd(a) - w_bust(lp) * bust(a)
+
+Weights: W_ROUND = 5.0, W_ROUNDS = 0.5, W_CLEAR = 25.0, W_ND = 6.0
+         w_bust(lp) = W_BUST_FATAL (100.0) if lp == 0 else W_BUST_NONFATAL (2.0)
 
 pi*(a) ∝ pi_0(a) * exp(U(a) / tau(phase))
 best_act = argmax_a (U(a) / tau(phase) + log pi_0(class(a)))
 ```
 
-- Symmetry-equivalent glass actions share pooled `logsumexp` class priors and uniform within-class splits, eliminating spurious disagreement flags on identical unopened glasses.
-- **Phase-aware temperature**:
-  - `KL_TAU_COMBAT = 2.0` (`TrickPhase`, `SelectGlass`): calibrated 4-ply tactical search overrides.
-  - `KL_TAU_MACRO = 3.0` (`SoulShop`, `BoardReroll`, `DiscardExcess`, `FamRuleSuggest`): shields multi-round PPO deck building from 1-step Critic estimation noise while still guaranteeing 100% override on preventable busts (`ΔU = 200 * Δbust`).
+- Symmetry-equivalent glass actions share pooled `logsumexp` class priors, preventing spurious disagreement flags.
+- **Phase-aware temperature**: `KL_TAU_COMBAT = 2.0` (`TrickPhase`, `SelectGlass`) and `KL_TAU_MACRO = 3.0` (`SoulShop`, `BoardReroll`, `DiscardExcess`, `FamRuleSuggest`).
 
 ---
 
-## 4. Reproducible End-to-End Training Recipe
+## 5. Reproducible `v8` Champion Pipeline (`1x RTX 4090`, ~2.5h Training Total)
 
 ### Prerequisites
 ```sh
@@ -81,122 +90,80 @@ uv pip install --python .venv/bin/python -r requirements.txt
 scripts/torch-cargo build --release --locked --workspace
 ```
 
-### Stage 1: From-Scratch PPO (`12M` steps, ~30 min on Apple Silicon MPS)
-Trains a strong full-run macro+micro foundation policy with round-aware GAE (`lambda = 0.98` intra-round, `0.95` across rounds), phase-normalized advantages (so ~1% `SoulShop` steps are never drowned out by combat steps), cosine LR decay, Crisis Replay (`25%`), and Dynamic Cliff Prefix rollouts (`30%`, automatically tracking the empirical `p75 + 2` bust round with exact Pardo et al. Critic value bootstrapping on truncation).
+### Stage 1: From-Scratch Inner/Outer PPO (`120M` steps, ~24 min at `~95k s/s`)
+Trains a strong foundation policy over all 6 phases (including `SoulShop`, with no phase exclusions) using separated Inner (`0.97` lambda, `ROUND_TURN_GAMMA` turn discount) + Outer (`0.98` intra-round / `0.95` cross-round GAE lambda, `gamma = 1.0`) per-phase normalized advantages (`a_vr + 0.35 * a_rnd + 0.50 * a_clr + 0.25 * a_nd`), mixed TD + **round-uniform stratified full-run MC** Critic targets, Crisis Replay (`25%`), and Game-Over cliff prefixes (`30%`).
 
 ```sh
 scripts/torch-cargo run --release --bin pukey-ai -- train \
-  --steps 12000000 \
-  --envs 128 \
-  --rollout-steps 256 \
-  --lr 0.0003 \
-  --ent-start 0.015 \
-  --ent-end 0.002 \
-  --eval-every 15 \
-  --eval-episodes 128 \
-  --device mps \
-  --out-dir checkpoints/challenge_v2_ppo
+  --steps 120000000 --envs 256 --rollout-steps 256 --device cuda \
+  --lr 3e-4 --ent-start 0.03 --ent-end 0.01 \
+  --eval-every 50 --eval-episodes 256 --seed 42 \
+  --out-dir checkpoints/v8_long_ppo
 ```
+*Observed Stage 1 result*: `1,024`-ep baseline at PVI start (`seed=401`): **`84.3%` Clear / `56.1%` Zero-Death / `mean_lp = 2.202` / `13.41 t/R`**, `ev_r = 84.70`.
 
-*Observed Stage 1 result (`--seed 20000`, 500 eps Policy)*: `78.0%` Clear, `49.2%` Zero-Death, `mean_round = 81.49`, `mean_lp = 1.928`.
-
-### Stage 2: AlphaZero Policy+Value Iteration (`v2`, 4 iters, ~26 min on MPS)
-Alternates **Policy Evaluation BEFORE Policy Improvement** every iteration:
-1. Collect `policy_episodes` greedy episodes in parallel (`CpuNet`), harvesting bust tails (`ROUND_CRISIS_TAIL = 128`) + preceding Win `SoulShop` (`RECENT_SHOP_ROUNDS = 1`) + exact Greedy Monte Carlo returns and Zero-Death targets.
-2. **Refit Critic (`critic_vs`) first** using dynamic per-round downsampling (`base_cap = p25(N_r)` across active rounds, `MAX_ROUND_REPEAT = 2`, `CRITIC_REFIT_EPOCHS = 2`) so short early rounds (`R1–R9*`) are never drowned out by 48-turn late rounds or overfitted by repeated oversampling.
-3. Rebuild `CpuNet` with the calibrated Critic and label harvested crisis states + full-run Search anchors + fast dynamic cliff Search anchors (stopping at empirical `p75_bust_round`).
-4. Update Actor (`actor_vs`) on 50/50 stratified `DAgger` + `Anchor` minibatches with decayed pool weights (`DAGGER_POOL_DECAY = 0.70`, `MAX_DAGGER_POOL = 120_000`).
+### Stages 2–4: Large-Batch `v8` AlphaZero PVI (`3 x 16 = 48` iters, ~2h08m total)
+Each PVI iteration executes **Policy Evaluation before Policy Improvement**:
+1. Collect greedy `policy_episodes` (20% **Uniform Exploring Starts**, injecting one random non-greedy legal action at a random round and recording clean post-perturbation MC suffixes) + bust combat tails (`ROUND_CRISIS_TAIL = 128`) + preceding `Win-Shop` states.
+2. **Refit Critic (`critic_vs`) first** on round-balanced MC datasets (`base_cap = p25(N_r)` + 25% empirical bust-round boost, `MAX_ROUND_REPEAT = 12`, `CRITIC_REFIT_EPOCHS = 2`, batch `4096`, `BF16` CUDA Graph) across all 4 heads (`v_rounds`, `v_round`, `p_clear`, `p_nd`).
+3. Run Belief Expectimax Search (`80` concurrent workers over `GpuEvalServer`) on `anchor_episodes`, failure-focused cliff episodes (`CLIFF_ROUND_BUDGET = 320`), and harvested crisis combat/`Win-Shop` states (`ANCHOR_CONF_GATE = 0.99` outside local cliff/`LP=0`/risk/strategic states).
+4. **Update Actor (`actor_vs`)** using **3-pool round-uniform stratified minibatches** (`45%` DAgger combat / `45%` round-uniform Anchor combat / `10%` round-uniform DAgger+Anchor `SoulShop`, `p75` round cap) with decayed pool weights (`DAGGER_POOL_DECAY = 0.70`, `MAX_DAGGER_POOL = 120_000`).
 
 ```sh
+# Stage 2 (16 iters, ~38 min)
 scripts/torch-cargo run --release --bin pukey-ai -- distill \
-  --resume checkpoints/challenge_v2_ppo/best.ot \
-  --iters 4 \
-  --policy-episodes 600 \
-  --anchor-episodes 10 \
-  --lr 0.0002 \
-  --seed 500000 \
-  --device mps \
-  --out-dir checkpoints/challenge_v2
-```
+  --resume checkpoints/v8_long_ppo/best.ot \
+  --iters 16 --policy-episodes 3000 --anchor-episodes 96 --eval-episodes 1024 \
+  --lr 8e-5 --device cuda --seed 401 --out-dir checkpoints/v8_long_pvi
 
-*Observed Stage 2 result (`--seed 20000`)*: Policy (2,000 eps) `84.3%` Clear / `62.6%` Zero-Death; Search (40 eps) `82.5%` Clear / `70.0%` Zero-Death; Critic `EV = +0.486`, `Brier = 0.0878`.
-
-### Stage 3: High-Sample Dynamic-Downsampled PVI Polish (`v4` Champion, 4 iters, ~37 min on MPS)
-Resumes from Stage 2 on fresh seeds (`1200000`) with `800` policy episodes/iter and lower cosine LR (`1.2e-4`), driving Critic calibration to `EV = +0.673 / Brier = 0.0538` and pushing `R9*` milestone deaths down by **80%** (`5 -> 1` out of 40):
-
-```sh
+# Stage 3 (16 iters, ~45 min -> Policy jumps 86.6% -> 92.2% on 2,048 eps)
 scripts/torch-cargo run --release --bin pukey-ai -- distill \
-  --resume checkpoints/challenge_v2/best.ot \
-  --iters 4 \
-  --policy-episodes 800 \
-  --anchor-episodes 10 \
-  --lr 0.00012 \
-  --seed 1200000 \
-  --device mps \
-  --out-dir checkpoints/challenge_v4
-```
+  --resume checkpoints/v8_long_pvi/best.ot \
+  --iters 16 --policy-episodes 2800 --anchor-episodes 128 --eval-episodes 1024 \
+  --lr 5e-5 --device cuda --seed 501 --out-dir checkpoints/v8_long_pvi2
 
-> **Shortcut**: With the current `distill.rs` (which already includes dynamic per-round downsampling, Policy Evaluation before Search, `RECENT_SHOP_ROUNDS = 1`, and `KL_TAU 2.0 / 3.0`), a single 6–8 iteration `distill` run (`--policy-episodes 800 --anchor-episodes 10`) from Stage 1 PPO reproduces the full `v4` progression directly.
-
-### Evaluation & Diagnostics
-```sh
-# Policy-only benchmark (2,000 unseen episodes + tactical autopsy)
-scripts/torch-cargo run --release --bin pukey-ai -- eval \
-  --mode policy --model checkpoints/challenge_v4/best.ot \
-  --episodes 2000 --seed 20000 --autopsy
-
-# Belief Expectimax Search benchmark (40 unseen episodes + tactical autopsy)
-scripts/torch-cargo run --release --bin pukey-ai -- eval \
-  --mode search --model checkpoints/challenge_v4/best.ot \
-  --episodes 40 --seed 20000 --autopsy
-
-# Critic calibration diagnostics (per-round EV, Brier, ECE10, BCE)
-scripts/torch-cargo run --release --bin pukey-ai -- diagnose \
-  --model checkpoints/challenge_v4/best.ot \
-  --episodes 200 --search-episodes 0 --seed 20000
+# Stage 4 Polish (16 iters, ~45 min -> v8 Champion)
+scripts/torch-cargo run --release --bin pukey-ai -- distill \
+  --resume checkpoints/v8_long_pvi2/best.ot \
+  --iters 16 --policy-episodes 2800 --anchor-episodes 128 --eval-episodes 1024 \
+  --lr 2.5e-5 --device cuda --seed 601 --out-dir checkpoints/v8_long_pvi3
 ```
 
 ---
 
-## 5. Benchmark Progression (`--seed 20000`, Unseen)
+## 6. Benchmark Progression
 
-| Stage / Checkpoint | Policy Clear (eps) | Policy Zero-Death | Policy `R27->99` | Search Clear (40ep) | Search Zero-Death | Search `R9*` Deaths | Critic `EV` / `Brier` (200ep) |
-|---|---:|---:|---|---:|---:|---:|---|
-| Stage 1 PPO (`v2_ppo`) | 78.0% (500) | 49.2% | 96.3% | — | — | — | `+0.210` / `0.5386` |
-| Stage 2 PVI (`v2`) | 84.3% (2,000) | 62.6% | 99.47% | 82.5% (33/40) | 70.0% (28/40) | 5 | `+0.486` / `0.0878` |
-| Dynamic PVI (`v3`, 3-round shop) | 78.8% (500) | 60.8% | 99.49% | 85.0% (34/40) | 70.0% (28/40) | 2 | `+0.643` / `0.0706` |
-| **Champion PVI (`v4`)** | **85.1% (2,000)** | **65.2%** | **99.65%** | **87.5% (35/40)** | **77.5% (31/40)** | **1** | **`+0.673` / `0.0538`** |
+### Architecture Evolution (Held-Out `--seed 9200000` on RTX 4090)
 
-Highlights of the **`v4` Champion** (`checkpoints/challenge_v4/best.ot`):
-- **Search (40 unseen eps)**: `87.5%` Clear (`35/40`), `77.5%` Zero-Death (`31/40`), `mean_round = 87.78`, `mean_lp = 2.525` (`2.89 / 3.00` among clears, `88.6%` Zero-Death among clears, zero runs with 2+ busts, **`100.0%` (`35/35`) clear rate past Round 16**).
-- **Policy-only (2,000 unseen eps)**: `85.10%` Clear (`1,702/2,000`), `65.15%` Zero-Death, `99.65%` clear rate past Round 26 (`1,702/1,708`, `0` deaths in `R54–80`), `0` timeouts, `0` `Cool Off` self-destructs (`115s` total for 24.9M steps).
-- **Critic Calibration (200 unseen eps)**: `ALL EV = +0.673`, `Brier = 0.0538`, `BCE = 0.2587`, `R81–99 Brier = 0.0298`.
+| Checkpoint / Iteration | Policy Clear (eps) | Policy ND | Policy `t/R` | Search Clear (eps) | Search ND | Critic `ALL` Calibration / Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `v6.5` (Myopic `V_run`, pre-`CF-Shop`) | 83.59% (512) | — | — | 87.50% (32) | 18.75% | Stalled by myopic shop values |
+| `v7_cf_shop` (+510L `CF-Shop` heuristic) | 85.55% (512) | — | — | 90.63% (32) | 40.63% | Effective workaround, heavy shop heuristics |
+| `v8` Initial (`30M`->`6-iter`, step MC) | 83.79% (512) | 56.84% | 24.12 | 78.13% (32) | 62.50% | Pure 4-head critic; `R1-8 C br=0.1849` starved |
+| `v8.3` (`+`Round-Uniform MC/Actor, clean) | 87.89% (512) | 56.84% | 22.35 | 90.63% (32) | 65.63% | `R1-8 C br=0.1435`, `ND br=0.0753`, 0 heuristics |
+| `v8_long` Stage 2 (`120M`->`16-iter` PVI1) | 86.57% (2,048) | 60.40% | 13.48 | 95.31% (64) | 70.31% | `120M` PPO discovers 13.5 t/R speed combos |
+| `v8_long_pvi2` Stage 3 (`+16-iter`, `anc=128`) | 92.19% (2,048) | 65.33% | 13.73 | 95.31% (64) | 70.31% | `R1-8 C br=0.0754`, `LP=0 SS dis=11.8%` |
+| **`v8_long_pvi3` Champion (`+16-iter`)** | **95.02% (2,048)** | **72.71%** | **13.73** | **96.88% (64)** | **78.13%** | **`R1-8 C br=0.0322`, `ALL ev=+0.983`, `dis=0.9%`** |
 
----
+### Unseen Benchmark Comparison (`--seed 20000`)
 
-## 6. Key Ablations & Lessons Learned
-
-Every major design choice above was validated by controlled ablation:
-
-1. **Critic Refit Order in PVI (`Policy Evaluation -> Policy Improvement`)**:
-   - After Stage 1 stochastic PPO, the Critic severely underestimated greedy survival (`predP = 0.277 vs empND = 0.796`, `R51–80 EV = -0.188`) because stochastic 11k-step rollouts bust far more often than greedy play. Moving Greedy MC Critic refit *before* Search inside each PVI iteration calibrated the Critic from iteration 0 (`Brier 0.5386 -> 0.1826` in one refit).
-2. **KL-Regularized `best_act` vs Unregularized `argmax U`**:
-   - Using unregularized `argmax_a (50 * p_nd + q)` for Search action selection caused Search to chase `±0.02` leaf Critic noise in `DiscardExcess` (`83.4%` disagreement) and `SoulShop`, collapsing Search clear rate to **`0%` (`0/16`)**. Aligning `best_act` with the exact KL-regularized optimal policy `argmax_a (U / tau + log pi_0)` instantly lifted Search from **`0% -> 100%` (`10/10`)** on the exact same checkpoint.
-3. **Dynamic Downsampling vs Oversampling for Round Imbalance**:
-   - Because late rounds take ~48 turns while `R1–R9*` takes ~5 turns, uniform-over-steps sampling gave `R1–R9*` only `1.2%` of Critic updates (`R1–8 EV = +0.029`) despite accounting for `97%+` of deaths.
-   - Oversampling `R9*` via `P(r) = 0.5*Uniform + 0.5*BustFreq` over 3 full epochs repeated the same ~15k `R9*` samples **55×**, causing severe memorization (`unseen R9* BCE: 0.58 -> 2.99`, `R81–99 EV: +0.22 -> -0.28`).
-   - Switching to **dynamic per-round downsampling** (`base_cap = p25(N_r)`, `MAX_ROUND_REPEAT = 2`) eliminated overfitting completely and boosted Critic `EV` across every regime (`R1–8: +0.029 -> +0.145`, `R81–99: +0.221 -> +0.645`, `ALL: +0.486 -> +0.673`).
-4. **Protecting Multi-Round `SoulShop` Builds (`RECENT_SHOP_ROUNDS = 1`, `KL_TAU_MACRO = 3.0`)**:
-   - Harvesting 3 prior shop rounds (`RECENT_SHOP_ROUNDS = 3`) flooded `DAgger` with noisy 1-step `SoulShop` targets (`31.5%` disagreement), delaying `Lucifabsinthe` (`Weak +1 / Heaven or Hell`) from `R3.8` to `R15.1` and costing `-5.5%p` Policy clear rate.
-   - Similarly, setting `KL_TAU_COMBAT = 1.0` during distillation made `TrickPhase` targets too sharp (`Anchor Tr dis%` jumped `2.4% -> 6.2%`, collapsing `pol_nd 66.5% -> 23.0%`).
-   - Combining `KL_TAU_COMBAT = 2.0`, `KL_TAU_MACRO = 3.0`, and `RECENT_SHOP_ROUNDS = 1` achieved the best of all worlds (`v4`: `85.1%` Policy / `87.5%` Search / `77.5%` Zero-Death).
+| Generation | Policy Clear (2,000 eps) | Policy ND | Policy Mean Round | Policy `R27->99` | Search Clear (eps) | Search ND | Search Mean LP |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `v4` (Shaped Rewards + Heuristic PVI) | 85.10% | 65.15% | 85.72 | 99.65% (`1702/1708`) | 87.50% (40) | 77.50% | 2.525 |
+| **`v8` Champion (`v8_long_pvi3`)** | **94.10%** (`1882/2000`) | **73.00%** (`1460/2000`) | **93.78** | **99.84%** (`1882/1885`) | **98.44%** (`63/64`) | **75.00%** | **2.672** |
 
 ---
 
-## 7. Emergent Strategy Discovery: "Doping + Demon's Liver" Economy
+## 7. Key Ablations & Architectural Lessons Learned
 
-Under the true UE5.8 binary rules (where `Cool Off` permanently reduces `PersistentAlcoholMaxBonus` across the entire run, `GetLastDrink` accumulates drinks across turns in the V2 loop, and `DiscardCurrentSkillItems` refunds `+20` coins for any excess card including passive buffs), the RL agent autonomously abandoned `Cool Off` (`1.17 uses/run`) and discovered an emergent late-game engine:
-- Unlocks `Beelzebourbon` early (`avg_R = 6.1`) and maxes `Doping` to `Lv.4 (100%)`.
-- Plays `Doping` mid-round to draw `10–30+` `Demon's Liver` cards at `DrawCard`.
-- Retains `6–7` `Demon's Liver` cards (`-18` to `-28` intoxication per drink = near-total immunity to even `Hellspirytus +9`) while discarding all excess copies for `+20` coins each (`960+` coins maintained continuously).
-- Uses the unlimited coin bank to reroll lethal Fam rules (`Femme's Blessing` `95.4%`, `Demon's Decree` `93.4%`), driving post-R16 Search clear rate to **`100.0%` (`35/35`)**.
+1. **Inner/Outer Physical Separation + Uniform Rewards (`v7_cf_shop` -> `v8`)**:
+   - Pre-v8 agents used `GAMMA_INTRA = 0.994..0.9998`, `GAMMA_ROUND = 0.995`, and arbitrary `+2/+4/-4/+40/-35` rewards. That compressed Critic credit horizons to ~3–20 rounds, breaking permanent Soul Shop investment decisions and forcing ~510 lines of counterfactual rollout heuristics (`CF-Shop`, `R<=17` cutoffs, and `p != 5` PPO exemptions).
+   - Splitting into pure undiscounted outer heads (`v_rounds ∈ [0, 99]`, `p_clear`, `p_nd`) + resetting 1-round tactical head (`v_round`) + **Uniform Exploring Starts** collapsed `SoulShop` disagreement from `21–34%` down to `3.9%` (`LP=0: 6.0%`) with **zero shop heuristics**, pushing Search to `96.88–98.44%` and Policy to `94.10–95.02%`.
+2. **Round-Uniform Sampling in Both Critic MC and Actor Distillation (`v8` -> `v8.3`)**:
+   - Because `R19–R99` generates ~97% of game steps while ~98% of Game-Over deaths occur in `R1–R18` (especially milestone `R9*`), uniform-over-steps sampling starved `R1–R8` (`C Brier = 0.1849`, `RemR mae = 26.98R`) and bottlenecked `Win R1-17` Shop distillation.
+   - Stratifying `mc_ep` by active round in PPO/PVI Critic refit AND pairing it with 3-pool round-uniform Actor distillation (`45%` DAgger combat / `45%` Anchor combat / `10%` DAgger+Anchor SoulShop) cut `R1-8 C Brier` by **5.7x** (`0.1849 -> 0.0322`) and lifted `v8` Policy from `83.79% -> 87.89%` -> **`95.02%`**.
+3. **`120M` PPO Horizon + Fast-Kill Burst Discovery (`13.73 t/R`)**:
+   - Extending PPO from `30M` to `120M` steps allowed PPO itself to discover multi-`Blessing` + `Bell` + `Heaven or Hell (Hell)` + `Double-Fist` kill combos (`24 t/R` -> `13.48 t/R`), slashing per-round bust exposure by ~40% while still retaining `Doping -> Demon's Liver` discard coin generation (`~882–934` coins/run).
+   - On `--seed 20000` (2,000 policy runs), lethal turns in `R81–99` average **`43.1` damage** using `3.32` tricks (`36.9%` multi-`Blessing`, `126` max 1-turn damage, `125x` max glass multiplier), holding `R81–99` survival to `99.89%` (`1,882/1,884`) and `R27–53` to **`100.0%` (`0` deaths)**.
+4. **Large-Batch On-Policy PVI Scale-Up (`2,800–3,000` Policy Eps, `128` Anchor Eps)**:
+   - At `1,000` policy eps/iter (~120–150 early failures/iter), Critic calibration in `R1–R9*` oscillated across iterations. Scaling on-policy rollouts to `2,800–3,000` eps (`~6.6M` MC rows/iter) and search anchors to `128` eps stabilized `R1–R8` / `R9*` calibration monotonically through 48 PVI iterations down to **`0.9%` Policy-vs-Search disagreement (`kl = 0.000`)**.
