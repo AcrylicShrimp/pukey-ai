@@ -222,10 +222,19 @@ unsafe extern "system" {
 static OVERLAY_MODEL: Mutex<Option<OverlayModel>> = Mutex::new(None);
 static OVERLAY_HWND: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OverlayGeom {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    visible: bool,
+}
+
 thread_local! {
     static FONT_REG: Cell<Hfont> = const { Cell::new(null_mut()) };
     static FONT_BOLD: Cell<Hfont> = const { Cell::new(null_mut()) };
-    static LAST_POS: RefCell<Option<(i32, i32, i32, i32, bool)>> = const { RefCell::new(None) };
+    static LAST_POS: RefCell<Option<OverlayGeom>> = const { RefCell::new(None) };
 }
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -384,7 +393,15 @@ fn find_game_window_rect(overlay: Hwnd) -> Option<(Rect, bool)> {
 fn sync_overlay_window(hwnd: Hwnd, force_repaint: bool) {
     let model_opt = OVERLAY_MODEL.lock().ok().and_then(|g| g.clone());
     let Some(model) = model_opt else {
-        LAST_POS.with(|p| *p.borrow_mut() = Some((0, 0, 0, 0, false)));
+        LAST_POS.with(|p| {
+            *p.borrow_mut() = Some(OverlayGeom {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+                visible: false,
+            });
+        });
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
@@ -404,19 +421,25 @@ fn sync_overlay_window(hwnd: Hwnd, force_repaint: bool) {
         (0, 0, false)
     };
 
-    let desired = (x, y, model.width, model.height, should_show);
+    let desired = OverlayGeom {
+        x,
+        y,
+        w: model.width,
+        h: model.height,
+        visible: should_show,
+    };
     let prev = LAST_POS.with(|p| *p.borrow());
     if prev != Some(desired) {
         LAST_POS.with(|p| *p.borrow_mut() = Some(desired));
         unsafe {
-            if should_show {
+            if desired.visible {
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
-                    x,
-                    y,
-                    model.width,
-                    model.height,
+                    desired.x,
+                    desired.y,
+                    desired.w,
+                    desired.h,
                     SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 );
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -425,7 +448,7 @@ fn sync_overlay_window(hwnd: Hwnd, force_repaint: bool) {
             }
         }
     }
-    if (force_repaint || prev != Some(desired)) && should_show {
+    if (force_repaint || prev != Some(desired)) && desired.visible {
         unsafe {
             let _ = InvalidateRect(hwnd, null(), 0);
         }
