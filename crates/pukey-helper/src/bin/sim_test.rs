@@ -23,7 +23,7 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let data = GameData::load_embedded()?;
+    let data = GameData::load_default()?;
     let net = CpuNet::load_pukey(&args.model)?;
 
     let mut total_decisions = 0usize;

@@ -17,9 +17,11 @@ Real-time **Belief Expectimax Search** advisor for **PUKEY GODDESS SHOT TRICK** 
 2. Extract `PukeyHelper-windows.zip` so that the mod resides at:
    `<GameDir>/Bacchus/Binaries/Win64/ue4ss/Mods/PukeyHelper/`
    (Verify `enabled.txt`, `config.json`, and `Scripts/{main.lua, json.lua, pukey_helper.dll}` are inside).
-3. Download **`model.pukey`** (`v8_champion.pukey`) from the GitHub Releases page (`v8-champion` tag) and place it at:
+3. Place your local `data/*.json` tables (not distributed in this repository) under:
+   `<GameDir>/Bacchus/Binaries/Win64/ue4ss/Mods/PukeyHelper/data/`
+4. Download **`model.pukey`** (`v8_champion.pukey`) from the GitHub Releases page (`v8-champion` tag) and place it at:
    `<GameDir>/Bacchus/Binaries/Win64/ue4ss/Mods/PukeyHelper/model.pukey`
-4. Launch the game normally from Steam and start **Challenge Mode**.
+5. Launch the game normally from Steam and start **Challenge Mode**.
 
 ## Hotkeys & Configuration
 

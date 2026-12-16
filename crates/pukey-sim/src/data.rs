@@ -253,51 +253,24 @@ impl GameData {
         if manifest_data.join("main_game_rule.json").exists() {
             return Self::load(&manifest_data);
         }
-        Self::load_embedded()
-    }
-
-    pub fn load_embedded() -> Result<Self> {
-        Self::load_from_strs(
-            include_str!("../../../data/main_game_rule.json"),
-            include_str!("../../../data/drinks.json"),
-            include_str!("../../../data/tricks.json"),
-            include_str!("../../../data/fam_ai.json"),
-            include_str!("../../../data/decks.json"),
-            include_str!("../../../data/souls.json"),
+        bail!(
+            "Missing game data directory 'data/': data/*.json tables are not distributed in this repository and must be supplied locally under data/"
         )
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
-        let rule_raw = fs::read_to_string(dir.join("main_game_rule.json"))?;
-        let drinks_raw = fs::read_to_string(dir.join("drinks.json"))?;
-        let tricks_raw = fs::read_to_string(dir.join("tricks.json"))?;
-        let fam_raw = fs::read_to_string(dir.join("fam_ai.json"))?;
-        let decks_raw = fs::read_to_string(dir.join("decks.json"))?;
-        let souls_raw = fs::read_to_string(dir.join("souls.json"))?;
-        Self::load_from_strs(
-            &rule_raw,
-            &drinks_raw,
-            &tricks_raw,
-            &fam_raw,
-            &decks_raw,
-            &souls_raw,
-        )
-    }
-
-    pub fn load_from_strs(
-        main_game_rule_json: &str,
-        drinks_json: &str,
-        tricks_json: &str,
-        fam_ai_json: &str,
-        decks_json: &str,
-        souls_json: &str,
-    ) -> Result<Self> {
-        let rule_raw: RawMainGameRuleFile = serde_json::from_str(main_game_rule_json)?;
-        let drinks_raw: RawDrinksFile = serde_json::from_str(drinks_json)?;
-        let tricks_raw: RawTricksFile = serde_json::from_str(tricks_json)?;
-        let fam_raw: RawFamAiFile = serde_json::from_str(fam_ai_json)?;
-        let decks_raw: RawDecksFile = serde_json::from_str(decks_json)?;
-        let souls_raw: RawSoulsFile = serde_json::from_str(souls_json)?;
+        let rule_raw: RawMainGameRuleFile =
+            serde_json::from_str(&fs::read_to_string(dir.join("main_game_rule.json"))?)?;
+        let drinks_raw: RawDrinksFile =
+            serde_json::from_str(&fs::read_to_string(dir.join("drinks.json"))?)?;
+        let tricks_raw: RawTricksFile =
+            serde_json::from_str(&fs::read_to_string(dir.join("tricks.json"))?)?;
+        let fam_raw: RawFamAiFile =
+            serde_json::from_str(&fs::read_to_string(dir.join("fam_ai.json"))?)?;
+        let decks_raw: RawDecksFile =
+            serde_json::from_str(&fs::read_to_string(dir.join("decks.json"))?)?;
+        let souls_raw: RawSoulsFile =
+            serde_json::from_str(&fs::read_to_string(dir.join("souls.json"))?)?;
 
         let mut drink_by_id = HashMap::new();
         let mut drinks_vec: Vec<DrinkDef> = Vec::with_capacity(NUM_DRINKS);

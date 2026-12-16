@@ -1256,7 +1256,7 @@ mod tests {
 
     #[test]
     fn fair_play_belief_tracking_check_and_hoh_override() {
-        let data = GameData::load_embedded().expect("embedded GameData");
+        let data = GameData::load_default().expect("local GameData in data/");
         let net = CpuNet::new_deterministic_for_test();
         let mut session = AdvisorSession::new();
 
@@ -1385,7 +1385,7 @@ mod tests {
 
     #[test]
     fn soul_shop_scan_gating_prevents_spoilers_and_recommends_bundle() {
-        let data = GameData::load_embedded().expect("embedded GameData");
+        let data = GameData::load_default().expect("local GameData in data/");
         let net = CpuNet::new_deterministic_for_test();
         let mut session = AdvisorSession::new();
 
@@ -1423,7 +1423,7 @@ mod tests {
 
     #[test]
     fn reconstructed_snapshot_matches_direct_search_action() {
-        let data = GameData::load_embedded().expect("embedded GameData");
+        let data = GameData::load_default().expect("local GameData in data/");
         let net = CpuNet::new_deterministic_for_test();
         let mut session = AdvisorSession::new();
         let mut cache = LeafCache::new();

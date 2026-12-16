@@ -6,7 +6,6 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
-      - "data/**"
       - "crates/pukey-blas/**"
       - "crates/pukey-sim/**"
       - "crates/pukey-engine/**"
@@ -30,8 +29,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run pure-Rust engine and helper tests
-        run: cargo test --locked --release -p pukey-blas -p pukey-sim -p pukey-engine -p pukey-helper
+      - name: Clippy and data-independent pure-Rust tests
+        run: |
+          cargo clippy --locked -p pukey-blas -p pukey-sim -p pukey-engine -p pukey-helper --all-targets -- -D warnings
+          cargo test --locked --release -p pukey-blas
+          cargo test --locked --release -p pukey-engine cpu_infer::tests
 
       - name: Build pukey_helper.dll (release)
         run: cargo build --locked --release -p pukey-helper
