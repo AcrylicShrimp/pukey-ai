@@ -3,7 +3,7 @@
 use crate::{
     canvas::{Bounds, Canvas, Color},
     overlay::*,
-    screen::ClientScale,
+    screen::{ClientScale, ScreenHandCard, ScreenRect, ScreenRequest},
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString, c_void};
@@ -11,7 +11,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut, without_provenance_mut};
+use std::ptr::{
+    null, null_mut, with_exposed_provenance, without_provenance, without_provenance_mut,
+};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -44,12 +46,66 @@ const WM_APP_UPDATE: u32 = 0x8001;
 
 const TRANSPARENT_BK: i32 = 1;
 const DT_CALCRECT: u32 = 0x400;
-const DT_LEFT_VCENTER_SINGLE_NOPREFIX: u32 = 0x0000_0824;
+const DT_LEFT_SINGLE_NOPREFIX: u32 = 0x0000_0820;
 const FW_NORMAL: i32 = 400;
 const FW_BOLD: i32 = 700;
 const DEFAULT_CHARSET: u32 = 1;
 const ANTIALIASED_QUALITY: u32 = 4;
 const FIXED_PITCH_MODERN: u32 = 0x31;
+
+const MEM_COMMIT: u32 = 0x1000;
+const PAGE_NOACCESS: u32 = 0x01;
+const PAGE_READONLY: u32 = 0x02;
+const PAGE_READWRITE: u32 = 0x04;
+const PAGE_WRITECOPY: u32 = 0x08;
+const PAGE_EXECUTE_READ: u32 = 0x20;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
+const PAGE_GUARD: u32 = 0x100;
+
+// Offsets verified against Shipping.exe UWidget/SWidget/FGeometry disassembly.
+const MIN_USER_ADDR: usize = 0x1_0000;
+const UWIDGET_CACHED_WIDGET_OFFSET: usize = 0x118;
+const UWIDGET_SHARED_CTRL_OFFSET: usize = 0x120;
+const SHARED_CTRL_STRONG_COUNT_OFFSET: usize = 0x08;
+const SWIDGET_FLAGS_OFFSET: usize = 0x31;
+const SWIDGET_RENDERED_MASK: u8 = 0x19;
+const SWIDGET_OPACITY_OFFSET: usize = 0x1a4;
+const SWIDGET_GEOMETRY_OFFSET: usize = 0xC8;
+const FGEOM_TRANSFORM_OFFSET: usize = 0x1c;
+
+#[repr(C)]
+struct MemoryBasicInformation {
+    base_address: *mut c_void,
+    allocation_base: *mut c_void,
+    allocation_protect: u32,
+    partition_id: u16,
+    _pad0: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    mem_type: u32,
+    _pad1: u32,
+}
+
+const _: () = assert!(size_of::<MemoryBasicInformation>() == 48);
+
+impl Default for MemoryBasicInformation {
+    fn default() -> Self {
+        Self {
+            base_address: null_mut(),
+            allocation_base: null_mut(),
+            allocation_protect: 0,
+            partition_id: 0,
+            _pad0: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            mem_type: 0,
+            _pad1: 0,
+        }
+    }
+}
 
 type Hmodule = *mut c_void;
 type Hwnd = *mut c_void;
@@ -135,6 +191,11 @@ unsafe extern "system" {
     fn GetModuleHandleW(module_name: *const u16) -> Hmodule;
     fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn VirtualQuery(
+        address: *const c_void,
+        buffer: *mut MemoryBasicInformation,
+        length: usize,
+    ) -> usize;
 }
 
 #[link(name = "user32")]
@@ -237,8 +298,28 @@ unsafe extern "system" {
 
 static OVERLAY_MODEL: Mutex<Option<OverlayModel>> = Mutex::new(None);
 static OVERLAY_HWND: AtomicUsize = AtomicUsize::new(0);
-
 static OVERLAY_REV: AtomicU64 = AtomicU64::new(0);
+static MOD_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static RESOLVER_STATE: Mutex<WidgetResolveCache> = Mutex::new(WidgetResolveCache::new());
+
+#[derive(Default)]
+struct WidgetResolveCache {
+    last_req_seq: u64,
+    last_req_bytes: Vec<u8>,
+    req: Option<ScreenRequest>,
+    last_out_json: String,
+}
+
+impl WidgetResolveCache {
+    const fn new() -> Self {
+        Self {
+            last_req_seq: 0,
+            last_req_bytes: Vec::new(),
+            req: None,
+            last_out_json: String::new(),
+        }
+    }
+}
 thread_local! {
 static LAST_RENDERED_REV:Cell<u64>=const{Cell::new(0)};
 static LAST_POS:Cell<Option<Rect>>=const{Cell::new(None)};
@@ -321,6 +402,168 @@ fn current_mod_root() -> Option<PathBuf> {
     // Expected layout: <mod_root>/Scripts/pukey_helper.dll -> mod_root = parent.parent().
     let mod_root = path.parent()?.parent()?.to_path_buf();
     Some(mod_root)
+}
+
+fn resolved_mod_root() -> Option<PathBuf> {
+    if let Some(root) = MOD_ROOT.get() {
+        return Some(root.clone());
+    }
+    let root = current_mod_root()?;
+    let _ = MOD_ROOT.set(root.clone());
+    Some(root)
+}
+
+fn is_readable_range(addr: usize, len: usize) -> bool {
+    if len == 0 || addr < MIN_USER_ADDR {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let readable_mask = PAGE_READONLY
+        | PAGE_READWRITE
+        | PAGE_WRITECOPY
+        | PAGE_EXECUTE_READ
+        | PAGE_EXECUTE_READWRITE
+        | PAGE_EXECUTE_WRITECOPY;
+    let mut cur = addr;
+    while cur < end {
+        let mut mbi = MemoryBasicInformation::default();
+        let queried = unsafe {
+            VirtualQuery(
+                without_provenance::<c_void>(cur),
+                &mut mbi,
+                size_of::<MemoryBasicInformation>(),
+            )
+        };
+        if queried < size_of::<MemoryBasicInformation>()
+            || mbi.state != MEM_COMMIT
+            || (mbi.protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+            || (mbi.protect & readable_mask) == 0
+        {
+            return false;
+        }
+        let base = mbi.base_address as usize;
+        let Some(region_end) = base.checked_add(mbi.region_size) else {
+            return false;
+        };
+        if cur < base || region_end <= cur {
+            return false;
+        }
+        cur = region_end;
+    }
+    true
+}
+
+fn read_checked_u8(addr: usize) -> Option<u8> {
+    is_readable_range(addr, size_of::<u8>())
+        .then(|| unsafe { with_exposed_provenance::<u8>(addr).read_volatile() })
+}
+
+fn read_checked_i32(addr: usize) -> Option<i32> {
+    (addr.is_multiple_of(4) && is_readable_range(addr, size_of::<i32>()))
+        .then(|| unsafe { with_exposed_provenance::<i32>(addr).read_volatile() })
+}
+
+fn read_checked_f32(addr: usize) -> Option<f32> {
+    (addr.is_multiple_of(4) && is_readable_range(addr, size_of::<f32>()))
+        .then(|| unsafe { with_exposed_provenance::<f32>(addr).read_volatile() })
+}
+
+fn read_checked_usize(addr: usize) -> Option<usize> {
+    (addr.is_multiple_of(size_of::<usize>()) && is_readable_range(addr, size_of::<usize>()))
+        .then(|| unsafe { with_exposed_provenance::<usize>(addr).read_volatile() })
+}
+
+fn read_checked_f32_array<const N: usize>(addr: usize) -> Option<[f32; N]> {
+    (addr.is_multiple_of(4) && is_readable_range(addr, size_of::<[f32; N]>()))
+        .then(|| unsafe { with_exposed_provenance::<[f32; N]>(addr).read_volatile() })
+}
+
+fn resolve_uwidget_rect(
+    uwidget_addr: u64,
+    client_rc: Rect,
+    vp_w: i32,
+    vp_h: i32,
+) -> Option<ScreenRect> {
+    let uw = usize::try_from(uwidget_addr).ok()?;
+    if uw < MIN_USER_ADDR || !uw.is_multiple_of(size_of::<usize>()) {
+        return None;
+    }
+    let sw = read_checked_usize(uw.checked_add(UWIDGET_CACHED_WIDGET_OFFSET)?)?;
+    let ref_ctrl = read_checked_usize(uw.checked_add(UWIDGET_SHARED_CTRL_OFFSET)?)?;
+    if sw < MIN_USER_ADDR
+        || !sw.is_multiple_of(size_of::<usize>())
+        || ref_ctrl < MIN_USER_ADDR
+        || !ref_ctrl.is_multiple_of(size_of::<usize>())
+    {
+        return None;
+    }
+    if read_checked_i32(ref_ctrl.checked_add(SHARED_CTRL_STRONG_COUNT_OFFSET)?)? <= 0 {
+        return None;
+    }
+    if (read_checked_u8(sw.checked_add(SWIDGET_FLAGS_OFFSET)?)? & SWIDGET_RENDERED_MASK) == 0 {
+        return None;
+    }
+    let render_alpha = read_checked_f32(sw.checked_add(SWIDGET_OPACITY_OFFSET)?)?;
+    if !render_alpha.is_finite() || render_alpha <= 0.0 {
+        return None;
+    }
+    let geom = sw.checked_add(SWIDGET_GEOMETRY_OFFSET)?;
+    let size = read_checked_f32_array::<2>(geom)?;
+    let (sx, sy) = (size[0], size[1]);
+    if !sx.is_finite() || !sy.is_finite() || sx <= 1.0 || sy <= 1.0 {
+        return None;
+    }
+    let xf = read_checked_f32_array::<6>(geom.checked_add(FGEOM_TRANSFORM_OFFSET)?)?;
+    if !xf.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let client_w = (client_rc.right - client_rc.left) as f32;
+    let client_h = (client_rc.bottom - client_rc.top) as f32;
+    let scale_x = if vp_w > 0 && client_w > 0.0 {
+        vp_w as f32 / client_w
+    } else {
+        1.0
+    };
+    let scale_y = if vp_h > 0 && client_h > 0.0 {
+        vp_h as f32 / client_h
+    } else {
+        1.0
+    };
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (lx, ly) in [(0.0f32, 0.0f32), (sx, 0.0), (0.0, sy), (sx, sy)] {
+        let abs_x = lx * xf[0] + ly * xf[2] + xf[4];
+        let abs_y = lx * xf[1] + ly * xf[3] + xf[5];
+        let cx = (abs_x - client_rc.left as f32) * scale_x;
+        let cy = (abs_y - client_rc.top as f32) * scale_y;
+        min_x = min_x.min(cx);
+        min_y = min_y.min(cy);
+        max_x = max_x.max(cx);
+        max_y = max_y.max(cy);
+    }
+    let q2 = |v: f32| (v * 0.5).round() * 2.0;
+    let rect = ScreenRect {
+        x0: q2(min_x),
+        y0: q2(min_y),
+        x1: q2(max_x),
+        y1: q2(max_y),
+    };
+    if !rect.is_valid() || rect.x1 - rect.x0 <= 2.0 || rect.y1 - rect.y0 <= 2.0 {
+        return None;
+    }
+    let bound_w = if vp_w > 0 { vp_w as f32 } else { client_w };
+    let bound_h = if vp_h > 0 { vp_h as f32 } else { client_h };
+    if bound_w > 0.0 && (rect.x1 <= 0.0 || rect.x0 >= bound_w) {
+        return None;
+    }
+    if bound_h > 0.0 && (rect.y1 <= 0.0 || rect.y0 >= bound_h) {
+        return None;
+    }
+    Some(rect)
 }
 
 struct EnumSearch {
@@ -517,16 +760,19 @@ fn run_overlay_thread(log_path: PathBuf) {
 pub extern "C" fn pukey_start(_lua_state: *mut c_void) -> i32 {
     static STARTED: OnceLock<()> = OnceLock::new();
     let _ = std::panic::catch_unwind(|| {
+        {
+            let mut cache = RESOLVER_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *cache = WidgetResolveCache::new();
+            if let Some(mod_root) = resolved_mod_root() {
+                crate::worker::reset_worker_session(&mod_root.join("runtime"));
+            }
+        }
         STARTED.get_or_init(|| {
-            let Some(mod_root) = current_mod_root() else {
+            let Some(mod_root) = resolved_mod_root() else {
                 return;
             };
             let runtime_dir = mod_root.join("runtime");
             let _ = fs::create_dir_all(&runtime_dir);
-            let _ = fs::remove_file(runtime_dir.join("state.json"));
-            let _ = fs::remove_file(runtime_dir.join("state.tmp"));
-            let _ = fs::remove_file(runtime_dir.join("screen.json"));
-            let _ = fs::remove_file(runtime_dir.join("screen.tmp"));
             let log_path = runtime_dir.join("engine.log");
 
             let overlay_log = log_path.clone();
@@ -550,6 +796,112 @@ pub extern "C" fn pukey_start(_lua_state: *mut c_void) -> i32 {
                 let _ = writeln!(f, "Failed to spawn pukey-advisor thread: {err}");
             }
         });
+    });
+    0
+}
+
+/// GameThread-synchronous helper resolving `UWidget*` pointers from `runtime/screen_req.json`
+/// into client-space coordinates and atomically publishing `runtime/screen.json`.
+///
+/// Safety contract: Lua gathers and validates live `UWidget*` handles and invokes this function
+/// synchronously on the UE GameThread within the same tick before GC or Slate teardown can run.
+/// Stale, regressed (`req_seq < last_req_seq`), or unreadable request snapshots clear the cache.
+#[unsafe(no_mangle)]
+pub extern "C" fn pukey_resolve_widgets(_lua_state: *mut c_void) -> i32 {
+    let _ = std::panic::catch_unwind(|| {
+        let Some(mod_root) = resolved_mod_root() else {
+            return;
+        };
+        let runtime_dir = mod_root.join("runtime");
+        let req_path = runtime_dir.join("screen_req.json");
+        let Ok(mut cache) = RESOLVER_STATE.lock() else {
+            return;
+        };
+        let Ok(raw) = fs::read(&req_path) else {
+            cache.req = None;
+            cache.last_req_bytes.clear();
+            return;
+        };
+        if raw != cache.last_req_bytes {
+            let Ok(parsed) = serde_json::from_slice::<ScreenRequest>(&raw) else {
+                cache.req = None;
+                cache.last_req_bytes.clear();
+                return;
+            };
+            if parsed.req_seq < cache.last_req_seq {
+                cache.req = None;
+                cache.last_req_bytes.clear();
+                return;
+            }
+            cache.last_req_seq = parsed.req_seq;
+            cache.req = Some(parsed);
+            cache.last_req_bytes = raw;
+        }
+        let Some(req) = cache.req.as_ref() else {
+            return;
+        };
+        let ptrs = &req.widget_ptrs;
+        let has_ptrs = ptrs.choice_left.is_some()
+            || ptrs.choice_right.is_some()
+            || ptrs.right_button.is_some()
+            || ptrs.shop_confirm_yes.is_some()
+            || ptrs.shop_confirm_no.is_some()
+            || !ptrs.hand_cards.is_empty();
+        let mut layout = req.layout.clone();
+        layout.hand_cards.clear();
+        if has_ptrs {
+            let overlay_hwnd =
+                without_provenance_mut::<c_void>(OVERLAY_HWND.load(Ordering::Acquire));
+            let client_rc = find_game_window_rect(overlay_hwnd)
+                .map(|(rc, _)| rc)
+                .unwrap_or(Rect {
+                    left: 0,
+                    top: 0,
+                    right: layout.viewport_w,
+                    bottom: layout.viewport_h,
+                });
+            let (vp_w, vp_h) = (layout.viewport_w, layout.viewport_h);
+            if let Some(addr) = ptrs.choice_left {
+                layout.choice_left = resolve_uwidget_rect(addr, client_rc, vp_w, vp_h);
+            }
+            if let Some(addr) = ptrs.choice_right {
+                layout.choice_right = resolve_uwidget_rect(addr, client_rc, vp_w, vp_h);
+            }
+            if let Some(addr) = ptrs.right_button {
+                layout.right_button = resolve_uwidget_rect(addr, client_rc, vp_w, vp_h);
+            }
+            if let Some(addr) = ptrs.shop_confirm_yes {
+                layout.shop_confirm_yes = resolve_uwidget_rect(addr, client_rc, vp_w, vp_h);
+            }
+            if let Some(addr) = ptrs.shop_confirm_no {
+                layout.shop_confirm_no = resolve_uwidget_rect(addr, client_rc, vp_w, vp_h);
+            }
+            for card in &ptrs.hand_cards {
+                if let Some(rect) = resolve_uwidget_rect(card.addr, client_rc, vp_w, vp_h) {
+                    layout.hand_cards.push(ScreenHandCard {
+                        slot: card.slot,
+                        skill_id: card.skill_id,
+                        sealed: card.sealed,
+                        selected: card.selected,
+                        rect,
+                    });
+                }
+            }
+            layout.hand_cards.sort_by_key(|c| c.slot);
+        }
+        let Ok(out_json) = serde_json::to_string(&layout) else {
+            return;
+        };
+        if out_json != cache.last_out_json {
+            let screen_tmp = runtime_dir.join("screen.tmp");
+            let screen_path = runtime_dir.join("screen.json");
+            if fs::write(&screen_tmp, out_json.as_bytes()).is_ok()
+                && replace_file_atomic(&screen_tmp, &screen_path).is_ok()
+            {
+                cache.last_out_json = out_json;
+                crate::worker::wake_worker();
+            }
+        }
     });
     0
 }
@@ -726,7 +1078,7 @@ impl Painter<'_> {
                 wide.as_ptr(),
                 wide.len() as i32,
                 &mut rc,
-                DT_LEFT_VCENTER_SINGLE_NOPREFIX | DT_CALCRECT,
+                DT_LEFT_SINGLE_NOPREFIX | DT_CALCRECT,
             );
             SelectObject(mask.dc, old);
         }
@@ -751,8 +1103,8 @@ impl Painter<'_> {
             bounds: mut rc,
         } = run;
         let mask = &mut self.text.mask;
-        let w = rc.right.min(r - l);
-        let h = rc.bottom.min(b - t);
+        let w = (rc.right - rc.left).min(r - l);
+        let h = (rc.bottom - rc.top).min(b - t);
         if w <= 0 || h <= 0 {
             return;
         }
@@ -782,7 +1134,7 @@ impl Painter<'_> {
                 wide.as_ptr(),
                 wide.len() as i32,
                 &mut rc,
-                DT_LEFT_VCENTER_SINGLE_NOPREFIX,
+                DT_LEFT_SINGLE_NOPREFIX,
             );
             SelectObject(mask.dc, old);
             GdiFlush();
@@ -830,8 +1182,8 @@ impl Painter<'_> {
     ) -> Option<[i32; 4]> {
         let px = self.px;
         let run = self.measure(text, true, px)?;
-        let w = (run.bounds.right + px).min(self.w);
-        let h = px * 2;
+        let w = ((run.bounds.right - run.bounds.left).max(0) + px).min(self.w);
+        let h = ((run.bounds.bottom - run.bounds.top).max(0) + px / 2).max(px * 2);
         let l = x.saturating_sub(w / 2).clamp(0, (self.w - w).max(0));
         let t = y.saturating_sub(h / 2).clamp(0, (self.h - h).max(0));
         let area = [l, t, l + w, t + h];
@@ -844,8 +1196,8 @@ impl Painter<'_> {
         let Some(run) = self.measure(text, true, px) else {
             return;
         };
-        let w = (run.bounds.right + px).min(self.w);
-        let h = px * 2;
+        let w = ((run.bounds.right - run.bounds.left).max(0) + px).min(self.w);
+        let h = ((run.bounds.bottom - run.bounds.top).max(0) + px / 2).max(px * 2);
         let l = x.saturating_sub(w / 2).clamp(0, (self.w - w).max(0));
         let max_t = (self.h - h).max(0);
         let mut t = y.saturating_sub(h / 2).clamp(0, max_t);
@@ -868,7 +1220,12 @@ impl Painter<'_> {
         let metrics = OverlayMetrics::for_client_height(h);
         let px = self.px;
         let mut badge_rects = Vec::with_capacity(m.boxes.len());
-        for highlight in &m.boxes {
+        for highlight in m
+            .boxes
+            .iter()
+            .filter(|b| !b.emphasized)
+            .chain(m.boxes.iter().filter(|b| b.emphasized))
+        {
             let Some(r) = scale.rect(highlight.rect) else {
                 continue;
             };
@@ -910,46 +1267,44 @@ impl Painter<'_> {
                 );
             }
         }
-        for marker in &m.markers {
-            if let Some((x, y)) = scale.point(marker.x, marker.y) {
-                let _ = self.tag(
-                    x as i32,
-                    y as i32,
-                    &marker.text,
-                    marker.color,
-                    marker.color,
-                    marker.emphasized,
-                );
-            }
-        }
         let hud = &m.hud;
-        let (x, y, pw, ph) = hud.hud_rect(w, h);
+        let (_, y, mut pw, ph) = hud.hud_rect(w, h);
+        let max_text_w = std::iter::once((hud.title.as_str(), true))
+            .chain(hud.lines.iter().map(|l| (l.text.as_str(), l.bold)))
+            .chain(std::iter::once((hud.footer.as_str(), false)))
+            .filter_map(|(s, bold)| self.measure(s, bold, px))
+            .map(|run| (run.bounds.right - run.bounds.left).max(0))
+            .max()
+            .unwrap_or(0);
+        let gap = metrics.margin_x.min(w.min(h).max(0) / 3);
+        let needed_pw = max_text_w + 2 * (metrics.pad_x + metrics.border);
+        pw = pw.max(needed_pw).min((w - 2 * gap).max(1));
+        let x = (w - gap - pw).max(gap);
         let right = x + pw;
         let bottom = y + ph;
+        let header_top = y + metrics.border;
+        let header_bottom = (header_top + metrics.header_h).min(bottom - metrics.border);
         self.canvas
             .fill_rounded_rect([x, y, right, bottom], 8, color(CLR_BG, 221));
-        self.canvas.fill_rounded_rect(
-            [x, y, right, y + metrics.header_h],
-            8,
-            color(CLR_HEADER_BG, 240),
-        );
+        self.canvas
+            .fill_rounded_rect([x, y, right, header_bottom], 8, color(CLR_HEADER_BG, 240));
         self.canvas.stroke_rounded_rect(
             [x, y, right, bottom],
             8,
             metrics.border,
             color(CLR_CYAN, 200),
         );
-        let l = x + metrics.pad_x;
-        let r = right - metrics.pad_x;
+        let l = x + metrics.border + metrics.pad_x;
+        let r = right - metrics.border - metrics.pad_x;
         self.label(
             &hud.title,
-            [l, y, r, y + metrics.header_h],
+            [l, header_top, r, header_bottom],
             CLR_CYAN,
             true,
             false,
             px,
         );
-        let mut row = y + metrics.header_h + metrics.pad_y;
+        let mut row = header_bottom + metrics.pad_y;
         if let Some(bar) = hud.bar {
             self.canvas
                 .fill_rect([l, row, r, row + metrics.bar_h], color(CLR_BAR_BG, 255));
@@ -964,8 +1319,10 @@ impl Painter<'_> {
             );
             row += metrics.bar_advance;
         }
+        let footer_bottom = (bottom - metrics.border - metrics.pad_y).max(header_bottom);
+        let footer_top = (footer_bottom - metrics.footer_h).max(header_bottom);
         for line in &hud.lines {
-            if row + metrics.line_h > bottom - metrics.footer_h {
+            if row + metrics.line_h > footer_top - metrics.pad_y {
                 break;
             }
             self.label(
@@ -980,7 +1337,7 @@ impl Painter<'_> {
         }
         self.label(
             &hud.footer,
-            [l, bottom - metrics.footer_h, r, bottom],
+            [l, footer_top, r, footer_bottom],
             CLR_MUTED,
             false,
             false,
@@ -988,7 +1345,17 @@ impl Painter<'_> {
         );
         if let Some(banner) = &m.banner {
             let size = if banner.prominent { px * 4 / 3 } else { px };
-            let bw = (size * 30).min(w - 2 * y);
+            let head_w = self
+                .measure(&banner.headline, true, size)
+                .map_or(0, |run| (run.bounds.right - run.bounds.left).max(0));
+            let sub_w = banner
+                .subline
+                .as_deref()
+                .and_then(|sub| self.measure(sub, true, px))
+                .map_or(0, |run| (run.bounds.right - run.bounds.left).max(0));
+            let bw = (size * 30)
+                .max(head_w.max(sub_w) + 2 * (metrics.pad_x + metrics.border))
+                .min((w - 2 * y).max(1));
             let (bx, by) = if x >= bw + 2 * y {
                 (((w - bw) / 2).min(x - bw - y), y)
             } else {

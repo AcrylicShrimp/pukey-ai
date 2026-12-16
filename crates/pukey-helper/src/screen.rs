@@ -1,17 +1,12 @@
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
+
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub struct ScreenRect {
     pub x0: f32,
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
-pub struct ScreenPoint {
-    pub x: f32,
-    pub y: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -35,8 +30,7 @@ pub struct ScreenGlass {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct ScreenShopSpot {
     pub point_id: i32,
-    pub x: f32,
-    pub y: f32,
+    pub rect: ScreenRect,
     #[serde(default)]
     pub inspected: bool,
     #[serde(default)]
@@ -66,9 +60,44 @@ pub struct ScreenLayout {
     pub hoh_coinflip_open: bool,
     #[serde(default)]
     pub shop_spots: Vec<ScreenShopSpot>,
-    pub shop_exit: Option<ScreenPoint>,
+    pub shop_exit: Option<ScreenRect>,
+    pub shop_popup_open: bool,
     pub shop_confirm_yes: Option<ScreenRect>,
     pub shop_confirm_no: Option<ScreenRect>,
+    pub shop_interacting_point_id: Option<i32>,
+    pub shop_interacting_soul_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct WidgetCardPtr {
+    pub slot: usize,
+    pub skill_id: i32,
+    #[serde(default)]
+    pub sealed: bool,
+    #[serde(default)]
+    pub selected: bool,
+    pub addr: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WidgetPtrs {
+    pub choice_left: Option<u64>,
+    pub choice_right: Option<u64>,
+    pub right_button: Option<u64>,
+    pub shop_confirm_yes: Option<u64>,
+    pub shop_confirm_no: Option<u64>,
+    #[serde(default)]
+    pub hand_cards: Vec<WidgetCardPtr>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ScreenRequest {
+    pub req_seq: u64,
+    pub layout: ScreenLayout,
+    #[serde(default)]
+    pub widget_ptrs: WidgetPtrs,
 }
 
 impl ScreenRect {
@@ -105,8 +134,33 @@ fn defaults_and_scaling() {
     let empty = serde_json::from_str::<ScreenLayout>("{}").unwrap();
     assert_eq!(empty, ScreenLayout::default());
     assert_eq!(empty.state_seq, 0);
-    let with_seq = serde_json::from_str::<ScreenLayout>(r#"{"state_seq":7}"#).unwrap();
+    let with_seq = serde_json::from_str::<ScreenLayout>(
+        r#"{"state_seq":7,"shop_exit":{"x0":10,"y0":20,"x1":50,"y1":80},"shop_popup_open":true,"shop_interacting_point_id":8,"shop_interacting_soul_id":"SOULS_UNIQUE_GREED01"}"#,
+    )
+    .unwrap();
     assert_eq!(with_seq.state_seq, 7);
+    assert!(with_seq.shop_popup_open);
+    assert_eq!(
+        with_seq.shop_exit,
+        Some(ScreenRect {
+            x0: 10.,
+            y0: 20.,
+            x1: 50.,
+            y1: 80.
+        })
+    );
+    assert_eq!(with_seq.shop_interacting_point_id, Some(8));
+    assert_eq!(
+        with_seq.shop_interacting_soul_id.as_deref(),
+        Some("SOULS_UNIQUE_GREED01")
+    );
+    let req = serde_json::from_str::<ScreenRequest>(
+        r#"{"req_seq":4,"layout":{"state_seq":7},"widget_ptrs":{"choice_left":12345,"hand_cards":[{"slot":0,"skill_id":2,"addr":67890}]}}"#,
+    )
+    .unwrap();
+    assert_eq!(req.req_seq, 4);
+    assert_eq!(req.widget_ptrs.choice_left, Some(12345));
+    assert_eq!(req.widget_ptrs.hand_cards.len(), 1);
     let scale = ClientScale::new((100, 0), (200, 300));
     assert_eq!(scale.point(3., 4.), Some((6., 4.)));
     assert!(scale.point(f32::NAN, 2.).is_none());

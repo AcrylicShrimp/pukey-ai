@@ -26,7 +26,8 @@ local TRACE_MAX_BYTES = 10 * 1024 * 1024
 local STATE_PATH = RUNTIME_DIR .. "state.json"
 local STATE_TMP_PATH = RUNTIME_DIR .. "state.tmp"
 local SCREEN_PATH = RUNTIME_DIR .. "screen.json"
-local SCREEN_TMP_PATH = RUNTIME_DIR .. "screen.tmp"
+local SCREEN_REQ_PATH = RUNTIME_DIR .. "screen_req.json"
+local SCREEN_REQ_TMP_PATH = RUNTIME_DIR .. "screen_req.tmp"
 local ADVICE_PATH = RUNTIME_DIR .. "advice.json"
 local DIAG_PATH = RUNTIME_DIR .. "lua_diag.log"
 local DIAG_FALLBACK_PATH = MOD_ROOT .. "lua_diag.log"
@@ -42,6 +43,20 @@ local function log_diag(msg)
             f:close()
         end
     end)
+end
+
+local function finite(v)
+    return type(v) == "number" and v == v and math.abs(v) < 1e7
+end
+
+local function valid_ptr_addr(v)
+    if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then
+        return false
+    end
+    if math.type and math.type(v) == "integer" then
+        return v >= 0x10000
+    end
+    return v >= 0x10000 and v <= 9007199254740992 and math.floor(v) == v
 end
 
 -- Runtime state tracked strictly from player-observable events.
@@ -64,6 +79,8 @@ local tracker = {
     hoh_window_active = false,
     turn_rerolls_used = 0,
     last_turn = -1,
+    last_dealt_round = 0,
+    last_dealt_turn = -1,
     fam_change_count = 0,
     fam_suggest_turn = -1,
     hook_events = {},
@@ -90,7 +107,8 @@ local tracker = {
     shop_bought_by_point = {},  -- [point_id] = true once cleared from SearchAssignments
     last_round = 0,
     last_state_json = nil,
-    last_screen_json = nil,
+    last_screen_req_body = nil,
+    screen_req_seq = 0,
     write_fail_streak = 0,
     hooks_installed = {},
     hook_results = {},
@@ -100,14 +118,20 @@ local tracker = {
 
 -- Load and start the pure-Rust advisor + native Win32 overlay thread cleanly.
 -- LoadLibraryExA(..., LOAD_WITH_ALTERED_SEARCH_PATH) requires backslashes on Windows.
+local resolve_widgets_fn = nil
 do
     local ok, err = pcall(function()
         local dll_path = (SCRIPTS_DIR .. "pukey_helper.dll"):gsub("/", "\\")
         local init_fn, load_err = package.loadlib(dll_path, "pukey_start")
-        if not init_fn then
-            error("package.loadlib failed for " .. dll_path .. ": " .. tostring(load_err))
+        if type(init_fn) ~= "function" then
+            error("package.loadlib failed for pukey_start in " .. dll_path .. ": " .. tostring(load_err))
+        end
+        local rw_fn, rw_err = package.loadlib(dll_path, "pukey_resolve_widgets")
+        if type(rw_fn) ~= "function" then
+            error("package.loadlib failed for pukey_resolve_widgets in " .. dll_path .. ": " .. tostring(rw_err))
         end
         init_fn()
+        resolve_widgets_fn = rw_fn
     end)
     tracker.dll_ok = ok
     tracker.dll_err = ok and nil or tostring(err)
@@ -483,6 +507,8 @@ local function reset_round_state(is_fresh_run, preserve_board_reroll)
     if not (preserve_board_reroll and tracker.phase == "BoardReroll") then
         tracker.turn_rerolls_used = 0
         tracker.last_turn = -1
+        tracker.last_dealt_round = 0
+        tracker.last_dealt_turn = -1
         tracker.phase = "Resolving"
         reset_board_state(is_fresh_run)
     end
@@ -508,6 +534,8 @@ local function on_new_shop_room(is_lose, assignments_ready)
     tracker.shop_bought_by_point = {}
     tracker.cool_off_uses = 0
     tracker.last_turn = -1
+    tracker.last_dealt_round = 0
+    tracker.last_dealt_turn = -1
     tracker.turn_rerolls_used = 0
     tracker.reroll_in_progress_round = nil
     tracker.reroll_in_progress_turn = nil
@@ -652,10 +680,14 @@ local function install_native_hooks()
             if resumed_same_turn_reroll then
                 tracker.turn_rerolls_used = 1
                 tracker.last_turn = cur_turn
+                tracker.last_dealt_round = cur_round
+                tracker.last_dealt_turn = cur_turn
                 clear_turn_trick_flags()
-            elseif cur_turn ~= tracker.last_turn or tracker.phase ~= "BoardReroll" then
+            elseif cur_round ~= tracker.last_dealt_round or cur_turn ~= tracker.last_dealt_turn then
                 tracker.turn_rerolls_used = 0
                 tracker.last_turn = cur_turn
+                tracker.last_dealt_round = cur_round
+                tracker.last_dealt_turn = cur_turn
                 clear_turn_trick_flags()
             else
                 tracker.turn_rerolls_used = tracker.turn_rerolls_used + 1
@@ -1039,8 +1071,15 @@ local bp_hook_specs = {
                 if tracker.phase == "Idle" and not tracker.is_shuffled then
                     -- On reload, the UI confirms the phase but cannot prove the deck is pre-pour.
                     tracker.phase = "BoardReroll"
-                    tracker.last_turn = tracker.board_ability_turn
                     tracker.board_pouring = true
+                    local ab_r = safe_get(ability, "RerollCount")
+                    if finite(ab_r) and ab_r > 0 then
+                        local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
+                        tracker.turn_rerolls_used = math.floor(ab_r)
+                        tracker.last_dealt_round = math.max(1, math.min(99, read_win_count(prog_sub) + 1))
+                        tracker.last_dealt_turn = tracker.board_ability_turn
+                        tracker.last_turn = tracker.board_ability_turn
+                    end
                 end
             end
         end,
@@ -1396,10 +1435,6 @@ local function inspect_player_drinker_effects(p_status)
     return pukey_kiss_from_status, pukey_kiss_keep_checks, pending_draw_checks
 end
 
-local function finite(v)
-    return type(v) == "number" and v == v and math.abs(v) < 1e7
-end
-
 local function find_active_board_ability()
     local ok, abilities = pcall(FindAllOf, "GA_MainGameState_PlayDrinkToBoard_C")
     if not ok or type(abilities) ~= "table" then return end
@@ -1524,6 +1559,8 @@ local function build_live_snapshot()
         if not (in_combat and tracker.phase == "BoardReroll") then
             tracker.turn_rerolls_used = 0
             tracker.last_turn = -1
+            tracker.last_dealt_round = 0
+            tracker.last_dealt_turn = -1
             tracker.reroll_in_progress_round = nil
             tracker.reroll_in_progress_turn = nil
             tracker.board_ability = nil
@@ -1531,6 +1568,8 @@ local function build_live_snapshot()
         end
     elseif in_combat and tracker.last_turn >= 1 and turn_in_round < tracker.last_turn then
         tracker.turn_rerolls_used = 0
+        tracker.last_dealt_round = 0
+        tracker.last_dealt_turn = -1
         tracker.reroll_in_progress_round = nil
         tracker.reroll_in_progress_turn = nil
         tracker.board_ability = nil
@@ -1578,9 +1617,15 @@ local function build_live_snapshot()
             and not tracker.board_pouring
             and tracker.pre_shuffle_drinks == nil)
         capture_pre_shuffle_drinks(main_sub, allow_deck_poll)
-        if tracker.phase == "Idle" and tracker.pre_shuffle_drinks ~= nil then
-            tracker.phase = "BoardReroll"
-            tracker.last_turn = turn_in_round
+        if tracker.pre_shuffle_drinks ~= nil then
+            if tracker.phase == "Idle" then
+                tracker.phase = "BoardReroll"
+            end
+            if tracker.last_dealt_round ~= round or tracker.last_dealt_turn ~= turn_in_round then
+                tracker.last_turn = turn_in_round
+                tracker.last_dealt_round = round
+                tracker.last_dealt_turn = turn_in_round
+            end
         end
     end
 
@@ -1780,18 +1825,36 @@ local function build_live_snapshot()
         tracker.board_ability = find_active_board_ability()
         if tracker.board_ability then tracker.board_ability_turn = turn_in_round end
     end
-    -- `GetRerollCost` returns > 0 iff all `1 + bonus_free` free changes this turn are already spent.
+    -- `RerollCount` is exposed directly on PlayDrinkToBoard ability; reconcile against coherent `ui_cost`.
     if effective_phase == "BoardReroll"
         and is_valid_uobj(tracker.board_ability)
         and tracker.board_ability_turn == turn_in_round
     then
-        ui_cost = safe_get(tracker.board_ability, "RerollCost")
-        if type(ui_cost) == "number" and ui_cost > 0 then
-            local base_step = (round <= 10 and 50 or 60) * (has_active_triple and 3 or (has_active_double and 2 or 1))
-            -- Native GetRerollCost = base_step * (paid rerolls already used + 1).
-            if base_step > 0 and ui_cost % base_step == 0 then
-                local paid_step = ui_cost / base_step
-                tracker.turn_rerolls_used = math.max(tracker.turn_rerolls_used, total_free + paid_step - 1)
+        local ab_rerolls = safe_get(tracker.board_ability, "RerollCount")
+        local has_ab_rerolls = finite(ab_rerolls) and ab_rerolls >= 0
+        if has_ab_rerolls then
+            tracker.turn_rerolls_used = math.floor(ab_rerolls)
+            if tracker.pre_shuffle_drinks ~= nil or tracker.turn_rerolls_used > 0 then
+                tracker.last_dealt_round = round
+                tracker.last_dealt_turn = turn_in_round
+                tracker.last_turn = turn_in_round
+            end
+        end
+        local raw_cost = safe_get(tracker.board_ability, "RerollCost")
+        if finite(raw_cost) and raw_cost >= 0 then
+            ui_cost = raw_cost
+            if ui_cost > 0 then
+                local base_step = (round <= 10 and 50 or 60) * (has_active_triple and 3 or (has_active_double and 2 or 1))
+                -- Native GetRerollCost = base_step * (paid rerolls already used + 1).
+                if base_step > 0 and ui_cost % base_step == 0 then
+                    local paid_step = ui_cost / base_step
+                    tracker.turn_rerolls_used = math.max(tracker.turn_rerolls_used, total_free + paid_step - 1)
+                end
+                tracker.last_dealt_round = round
+                tracker.last_dealt_turn = turn_in_round
+                tracker.last_turn = turn_in_round
+            elseif not has_ab_rerolls then
+                tracker.turn_rerolls_used = math.min(tracker.turn_rerolls_used, math.max(0, total_free - 1))
             end
         end
     end
@@ -1828,7 +1891,7 @@ local function build_live_snapshot()
         fam_rule_gauge = in_combat and math.max(0, math.floor(safe_get(main_sub, "FamRuleGauge") or 0)) or 0,
         reroll_count = paid_rerolls,
         free_changes_left = free_changes_left,
-        ui_reroll_cost = (type(ui_cost) == "number" and ui_cost >= 0) and math.floor(ui_cost) or json.null,
+        ui_reroll_cost = (finite(ui_cost) and ui_cost >= 0) and math.floor(ui_cost) or json.null,
         cool_off_uses = math.min(255, math.max(0, math.floor(tracker.cool_off_uses))),
         double_fist_remaining = double_fist_rem,
         double_fist_proc_pct = 0,
@@ -1903,7 +1966,7 @@ local function write_state_if_changed()
     snap.hook_events = {}
     local body_key = json.encode(snap)
     if body_key == tracker.last_state_json then
-        return snap.phase, tracker.seq
+        return snap.phase, tracker.seq, snap.shop_is_lose == true, true
     end
 
     local next_seq = tracker.seq + 1
@@ -1930,7 +1993,7 @@ local function write_state_if_changed()
             log_diag("write state.json failed (x5): " .. tostring(err))
         end
     end
-    return snap.phase, tracker.seq
+    return snap.phase, tracker.seq, snap.shop_is_lose == true, ok
 end
 
 local function q(v)
@@ -1949,6 +2012,12 @@ local function xy(v)
     if ok and finite(x) and finite(y) then return { X = x, Y = y } end
 end
 
+local function xyz(v)
+    if not v then return end
+    local ok, x, y, z = pcall(function() return v.X, v.Y, v.Z end)
+    if ok and finite(x) and finite(y) and finite(z) then return { X = x, Y = y, Z = z } end
+end
+
 -- UE4SS may fill output arguments in place or return them after the function result.
 local function viewport_size(pc)
     if not is_valid_uobj(pc) then return 0, 0 end
@@ -1965,47 +2034,91 @@ local function viewport_size(pc)
     return 0, 0
 end
 
-local function local_pixel(pc, sbl, g, pos)
-    local px, vp = {}, {}
-    local ok, a, b = pcall(function() return sbl:LocalToViewport(pc, g, pos, px, vp) end)
-    if ok then return xy(px) or xy(a) or xy(b) end
-end
-
-local function widget_screen_rect(pc, sbl, w)
-    if not is_valid_uobj(w) or safe_call(w, "IsVisible") == false or safe_call(w, "IsRendered") == false then
-        return
-    end
-    local g = safe_call(w, "GetCachedGeometry")
-    if not g then return end
-    local sz = xy(safe_call(sbl, "GetLocalSize", g))
-    if not sz or sz.X <= 1 or sz.Y <= 1 then return end
-    local p0 = local_pixel(pc, sbl, g, { X = 0, Y = 0 })
-    local p1 = local_pixel(pc, sbl, g, sz)
-    if p0 and p1 then return rect(p0.X, p0.Y, p1.X, p1.Y) end
-end
-
 local function project_world(pc, loc, vp_w, vp_h)
-    if not xy(loc) then return end
-    local valid, z = pcall(function() return loc.Z end)
-    if not valid or not finite(z) then return end
+    if not xyz(loc) then return end
     local out = {}
     local ok, projected, result = pcall(function() return pc:ProjectWorldLocationToScreen(loc, out, true) end)
     if not ok or projected ~= true then return end
     local pt = xy(out) or xy(result)
     if not pt then return end
     if vp_w > 0 and vp_h > 0
-        and (pt.X < -100 or pt.X > vp_w + 100 or pt.Y < -100 or pt.Y > vp_h + 100)
+        and (pt.X < -400 or pt.X > vp_w + 400 or pt.Y < -400 or pt.Y > vp_h + 400)
     then return end
     return pt
 end
 
 local function raised(loc, dz)
-    local pt = xy(loc)
+    local pt = xyz(loc)
     if not pt then return end
-    local ok, z = pcall(function() return loc.Z end)
-    if ok and finite(z) then
-        pt.Z = z + dz
-        return pt
+    pt.Z = pt.Z + dz
+    return pt
+end
+
+local function project_aabb_rect(orig, ext, project, vp_w, vp_h)
+    if not orig or not ext then return end
+    local ex, ey, ez = math.abs(ext.X), math.abs(ext.Y), math.abs(ext.Z)
+    if ex < 0.01 and ey < 0.01 and ez < 0.01 then return end
+    local min_x, min_y = math.huge, math.huge
+    local max_x, max_y = -math.huge, -math.huge
+    local hits = 0
+    for _, sx in ipairs({ -1, 1 }) do
+        for _, sy in ipairs({ -1, 1 }) do
+            for _, sz in ipairs({ -1, 1 }) do
+                local pt = project({ X = orig.X + sx * ex, Y = orig.Y + sy * ey, Z = orig.Z + sz * ez })
+                if pt then
+                    hits = hits + 1
+                    if pt.X < min_x then min_x = pt.X end
+                    if pt.Y < min_y then min_y = pt.Y end
+                    if pt.X > max_x then max_x = pt.X end
+                    if pt.Y > max_y then max_y = pt.Y end
+                end
+            end
+        end
+    end
+    if hits < 2 then return end
+    if vp_w > 0 and vp_h > 0 then
+        min_x = math.max(0, min_x)
+        min_y = math.max(0, min_y)
+        max_x = math.min(vp_w, max_x)
+        max_y = math.min(vp_h, max_y)
+    end
+    if max_x - min_x < 12 or max_y - min_y < 12 then return end
+    return rect(min_x, min_y, max_x, max_y)
+end
+
+local kismet_sys
+local function get_kismet_sys()
+    if not is_valid_uobj(kismet_sys) and StaticFindObject then
+        local ok, obj = pcall(StaticFindObject, "/Script/Engine.Default__KismetSystemLibrary")
+        if ok then kismet_sys = obj end
+    end
+    return kismet_sys
+end
+
+local function component_bounds_rect(comp, project, vp_w, vp_h)
+    local sys = get_kismet_sys()
+    if not is_valid_uobj(sys) or not is_valid_uobj(comp) then return end
+    local orig, ext, rad = {}, {}, {}
+    local ok, a, b = pcall(function() return sys:GetComponentBounds(comp, orig, ext, rad) end)
+    if not ok then return end
+    return project_aabb_rect(xyz(orig) or xyz(a), xyz(ext) or xyz(b), project, vp_w, vp_h)
+end
+
+local function actor_bounds_rect(actor, project, vp_w, vp_h)
+    if not is_valid_uobj(actor) then return end
+    local orig, ext = {}, {}
+    local ok, a, b = pcall(function() return actor:GetActorBounds(false, orig, ext) end)
+    if not ok then return end
+    return project_aabb_rect(xyz(orig) or xyz(a), xyz(ext) or xyz(b), project, vp_w, vp_h)
+end
+
+local function widget_ptr(w)
+    if not is_valid_uobj(w) or safe_call(w, "IsVisible") == false then
+        return nil
+    end
+    local addr = safe_call(w, "GetAddress")
+    if valid_ptr_addr(addr) then
+        return (math.type and math.type(addr) == "integer") and addr or math.floor(addr)
     end
 end
 
@@ -2065,11 +2178,14 @@ local function find_child_widget(widget, name)
     end
 end
 
-local function measure_hand(screen, pc, sbl, main_sub)
+local function button_ptr(button)
+    return widget_ptr(safe_get(button, "NavButton")) or widget_ptr(button)
+end
+
+local function measure_hand(screen, widget_ptrs, main_sub)
     local hand = safe_get(safe_get(main_sub, "MainGameDirector"), "HandCardsWidget")
     local right = find_child_widget(hand, "WB_ChoiseHandItem_Right")
-    screen.right_button = widget_screen_rect(pc, sbl, find_child_widget(right, "NavButton"))
-        or widget_screen_rect(pc, sbl, right) or json.null
+    widget_ptrs.right_button = button_ptr(right)
     screen.discard_mode = safe_get(hand, "bDiscardMode") == true
     local sel = safe_get(hand, "DiscardSelection")
     if is_valid_uobj(sel) then
@@ -2091,59 +2207,119 @@ local function measure_hand(screen, pc, sbl, main_sub)
     end)
     for i = 0, count - 1 do
         local widget = safe_call(panel, "GetChildAt", i)
-        local addr = safe_call(safe_get(widget, "SkillData"), "GetAddress")
+        local skill_uobj = safe_get(widget, "SkillData") or safe_get(widget, "SkillItemData")
+        local addr = safe_call(skill_uobj, "GetAddress")
         local entry = by_address[addr]
-        local bounds = entry and widget_screen_rect(pc, sbl, widget)
-        if bounds then
-            screen.hand_cards[#screen.hand_cards + 1] = json.object({
-                slot = entry.slot, skill_id = entry.skill_id, sealed = entry.sealed, rect = bounds,
+        local ptr = entry and widget_ptr(widget)
+        if ptr then
+            widget_ptrs.hand_cards[#widget_ptrs.hand_cards + 1] = json.object({
+                slot = entry.slot, skill_id = entry.skill_id, sealed = entry.sealed,
                 selected = screen.discard_mode and safe_call(sel, "IsSelected", entry.uobj) == true,
+                addr = ptr,
             })
         end
     end
-    table.sort(screen.hand_cards, function(a, b) return a.slot < b.slot end)
+    table.sort(widget_ptrs.hand_cards, function(a, b) return a.slot < b.slot end)
 end
 
-local function measure_glass(g, project)
-    local loc = safe_call(g, "K2_GetActorLocation")
-    local bot = project(loc)
-    if not bot then return end
-    -- The actor exposes its base but no screen bounds. Estimate the silhouette
-    -- from an 18-unit height, using a fixed pixel height if the top clips.
-    local top = project(raised(loc, 18))
-    local h = top and math.max(40, math.abs(bot.Y - top.Y)) or 110
-    local half = math.floor(math.floor(h * 0.75) / 2)
-    local y0 = math.min(top and top.Y or bot.Y - h, bot.Y) - math.floor(h * 0.15)
-    local y1 = math.max(top and top.Y or bot.Y, bot.Y) + math.floor(h * 0.10)
-    local bounds = rect(bot.X - half, y0, bot.X + half, y1)
+local function measure_glass(g, project, vp_w, vp_h)
+    local flip = safe_get(g, "PaperFlipbook_Glass")
+    local bounds = component_bounds_rect(flip, project, vp_w, vp_h)
+    if not bounds then
+        local flip_loc = (is_valid_uobj(flip) and xyz(safe_call(flip, "K2_GetComponentLocation")))
+            or raised(safe_call(g, "K2_GetActorLocation"), -10)
+        if not flip_loc then return end
+        local bot = project(raised(flip_loc, -10))
+        local top = project(raised(flip_loc, 10))
+        local mid = project(flip_loc) or bot or top
+        if not mid then return end
+        local h = (bot and top) and math.max(40, math.abs(bot.Y - top.Y)) or 110
+        local half = math.floor(math.floor(h * 0.75) / 2)
+        local y0 = (top and top.Y or (mid.Y - math.floor(h / 2))) - math.floor(h * 0.12)
+        local y1 = (bot and bot.Y or (mid.Y + math.floor(h / 2))) + math.floor(h * 0.12)
+        bounds = rect(mid.X - half, y0, mid.X + half, y1)
+    end
     if not bounds then return end
-    local label = project(safe_call(safe_get(g, "LabelWidget"), "K2_GetComponentLocation")) or top or bot
-    return json.object({ rect = bounds, label_x = q(label.X), label_y = q(math.min(label.Y, y0 - 36)) })
+    return json.object({ rect = bounds, label_x = q((bounds.x0 + bounds.x1) / 2), label_y = q(bounds.y0 - 20) })
 end
 
-local function measure_shop(screen, project)
+local function has_line_of_sight(pc, actor)
+    if not is_valid_uobj(pc) or not is_valid_uobj(actor) then return false end
+    return safe_call(pc, "LineOfSightTo", actor, { X = 0, Y = 0, Z = 0 }, false) == true
+        or safe_call(pc, "LineOfSightTo", actor) == true
+end
+
+local function is_shop_actor_visible(pc, outline, obj)
+    if is_valid_uobj(outline) then
+        return safe_call(outline, "WasRecentlyRendered", 0.05) == true
+    end
+    return safe_call(obj, "WasRecentlyRendered", 0.05) == true or has_line_of_sight(pc, obj)
+end
+
+local function shop_actor_bounds_rect(obj, outline, project, vp_w, vp_h)
+    local bounds = actor_bounds_rect(outline, project, vp_w, vp_h)
+    if bounds then return bounds end
+    local box = safe_get(obj, "Box")
+    if is_valid_uobj(box) then
+        local orig = xyz(safe_call(box, "K2_GetComponentLocation"))
+        local ext = xyz(safe_call(box, "GetScaledBoxExtent"))
+        bounds = project_aabb_rect(orig, ext, project, vp_w, vp_h)
+        if bounds then return bounds end
+    end
+    return actor_bounds_rect(obj, project, vp_w, vp_h)
+end
+
+local function measure_shop(screen, pc, main_sub, search, current, project, vp_w, vp_h, shop_is_lose)
     local soul = find_subsystem("BCS_SoulSubsystem")
-    local search = find_subsystem("BCS_SearchModeSubsystem")
     local active = {}
     -- Only point IDs are public. Never unwrap assignment values for geometry.
     foreach_tmap(safe_get(soul, "SearchAssignments"), function(k)
         active[k] = true
     end, function() return false end)
-    local current = safe_get(search, "CurrentInteractingObject")
+
+    if not shop_is_lose then
+        local bartender = is_valid_uobj(main_sub) and safe_get(main_sub, "Bartender") or nil
+        if is_valid_uobj(bartender) then
+            local flip = safe_get(bartender, "PaperFlipbook_Front")
+            local visible
+            if is_valid_uobj(flip) then
+                visible = safe_call(flip, "WasRecentlyRendered", 0.05) == true
+            else
+                visible = safe_call(bartender, "WasRecentlyRendered", 0.05) == true
+            end
+            if visible then
+                local bounds = component_bounds_rect(flip, project, vp_w, vp_h)
+                    or actor_bounds_rect(bartender, project, vp_w, vp_h)
+                if bounds then
+                    screen.shop_exit = bounds
+                end
+            end
+        end
+    end
+
     foreach_tarray(safe_get(search, "InteractObjects"), function(_, obj)
-        if not is_valid_uobj(obj) then return end
+        if not is_valid_uobj(obj) or safe_get(obj, "bCanInteract") == false then return end
         local pid = safe_get(obj, "InteractPointID")
         if not finite(pid) then return end
-        -- Anchor above the interaction origin to clear the floor.
-        local pt = project(raised(safe_call(obj, "K2_GetActorLocation"), 35))
-        if not pt then return end
-        if pid == 15 or (pid == 1 and screen.shop_exit == json.null) then
-            screen.shop_exit = json.object({ x = q(pt.X), y = q(pt.Y) })
+        pid = math.floor(pid)
+        if pid == 1 then return end
+        local outline = safe_get(obj, "OutlineActor")
+        if not is_shop_actor_visible(pc, outline, obj) then return end
+
+        local is_win_exit = (not shop_is_lose) and pid == 13 and screen.shop_exit == json.null
+        local is_lose_exit = shop_is_lose and pid == 15
+        local is_spot = active[pid] and not tracker.shop_bought_by_point[pid]
+        if not (is_win_exit or is_lose_exit or is_spot) then return end
+
+        local bounds = shop_actor_bounds_rect(obj, outline, project, vp_w, vp_h)
+        if not bounds then return end
+        if is_win_exit or is_lose_exit then
+            screen.shop_exit = bounds
         end
-        if active[pid] and not tracker.shop_bought_by_point[pid] then
+        if is_spot then
             local id = tracker.shop_scanned_by_point[pid]
             screen.shop_spots[#screen.shop_spots + 1] = json.object({
-                point_id = pid, x = q(pt.X), y = q(pt.Y), inspected = id ~= nil,
+                point_id = pid, rect = bounds, inspected = id ~= nil,
                 soul_id = id or json.null, is_interacting = same_uobj(obj, current),
             })
         end
@@ -2177,8 +2353,7 @@ local function has_visible_coinflip()
     return false
 end
 
-local slate
-local function build_screen_layout(effective_phase, state_seq)
+local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
     local pc = find_subsystem("BP_PlayerController_MainGame_C") or find_subsystem("PlayerController")
     local w, h = viewport_size(pc)
     local screen = json.object({
@@ -2189,19 +2364,45 @@ local function build_screen_layout(effective_phase, state_seq)
         discard_required_count = 0, discard_can_confirm = false,
         glasses = { json.null, json.null, json.null }, waiting_glass_select = false,
         hoh_coinflip_open = false, shop_spots = {}, shop_exit = json.null,
-        shop_confirm_yes = json.null, shop_confirm_no = json.null,
+        shop_popup_open = false, shop_confirm_yes = json.null, shop_confirm_no = json.null,
+        shop_interacting_point_id = json.null, shop_interacting_soul_id = json.null,
     })
-    if not pc then return screen end
-    if not is_valid_uobj(slate) then
-        local ok, obj = pcall(StaticFindObject, "/Script/UMG.Default__SlateBlueprintLibrary")
-        if ok then slate = obj end
+    local widget_ptrs = json.object({
+        choice_left = json.null, choice_right = json.null, right_button = json.null,
+        shop_confirm_yes = json.null, shop_confirm_no = json.null, hand_cards = {},
+    })
+    local search_sub, current
+    if effective_phase == "SoulShop" then
+        search_sub = find_subsystem("BCS_SearchModeSubsystem")
+        current = is_valid_uobj(search_sub) and safe_get(search_sub, "CurrentInteractingObject") or nil
+        if is_valid_uobj(current) then
+            local cur_pid = safe_get(current, "InteractPointID")
+            if finite(cur_pid) then
+                cur_pid = math.floor(cur_pid)
+                screen.shop_interacting_point_id = cur_pid
+            else
+                cur_pid = nil
+            end
+            local cur_sid = (cur_pid and tracker.shop_scanned_by_point[cur_pid])
+                or safe_fname_str(safe_get(safe_get(current, "Soul DataAsset"), "SoulID"))
+            if type(cur_sid) == "string" and cur_sid ~= "" then
+                screen.shop_interacting_soul_id = cur_sid
+            end
+            local cur_wb = safe_get(current, "WB Choise")
+            if is_valid_uobj(cur_wb) and safe_call(cur_wb, "IsVisible") ~= false then
+                local btn_cnt = 0
+                foreach_tarray(safe_get(cur_wb, "ChoiceButtons"), function()
+                    btn_cnt = btn_cnt + 1
+                end)
+                if btn_cnt >= 2 then
+                    screen.shop_popup_open = true
+                end
+            end
+        end
     end
+    if not pc then return screen, widget_ptrs end
     local function project(loc)
         return project_world(pc, loc, w, h)
-    end
-    local function button_rect(button)
-        return widget_screen_rect(pc, slate, safe_get(button, "NavButton"))
-            or widget_screen_rect(pc, slate, button)
     end
     local nav = safe_get(pc, "UINavPC")
     local active = safe_call(nav, "GetActiveWidget")
@@ -2214,21 +2415,66 @@ local function build_screen_layout(effective_phase, state_seq)
             if coinflip and safe_call(widget, "IsVisible") ~= false then
                 screen.hoh_coinflip_open = true
             end
-            if effective_phase == "BoardReroll" or effective_phase == "FamRuleSuggest" then
-                if screen.choice_left == json.null then
-                    screen.choice_left = button_rect(safe_get(widget, "NavButtonLeft")) or json.null
+        end
+    end
+    if effective_phase == "BoardReroll" or effective_phase == "FamRuleSuggest" then
+        local roots = { active or false, sub or false }
+        if is_valid_uobj(tracker.board_ability) then
+            local wb_a = safe_get(tracker.board_ability, "WB Choise")
+            local wb_b = safe_get(tracker.board_ability, "WB_Choise")
+            if is_valid_uobj(wb_a) then roots[#roots + 1] = wb_a end
+            if is_valid_uobj(wb_b) then roots[#roots + 1] = wb_b end
+        end
+        if FindAllOf then
+            local ok, list = pcall(FindAllOf, "WB_Choise_C")
+            if ok and type(list) == "table" then
+                for _, cand in ipairs(list) do
+                    if is_valid_uobj(cand) then
+                        local nm = safe_call(cand, "GetFullName")
+                        if type(nm) ~= "string" or not nm:find("Default__", 1, true) then
+                            roots[#roots + 1] = cand
+                        end
+                    end
                 end
-                if screen.choice_right == json.null then
-                    screen.choice_right = button_rect(safe_get(widget, "NavButtonRight")) or json.null
+            end
+        end
+        for _, widget in ipairs(roots) do
+            if is_valid_uobj(widget) and safe_call(widget, "IsVisible") ~= false then
+                if widget_ptrs.choice_left == json.null then
+                    widget_ptrs.choice_left = button_ptr(find_child_widget(widget, "NavButtonLeft")) or json.null
                 end
-            elseif effective_phase == "SoulShop" and screen.shop_confirm_yes == json.null then
+                if widget_ptrs.choice_right == json.null then
+                    widget_ptrs.choice_right = button_ptr(find_child_widget(widget, "NavButtonRight")) or json.null
+                end
+            end
+        end
+    elseif effective_phase == "SoulShop" then
+        local roots = { active or false, sub or false }
+        if is_valid_uobj(current) then
+            local cur_wb = safe_get(current, "WB Choise")
+            if is_valid_uobj(cur_wb) then
+                roots[#roots + 1] = cur_wb
+            end
+        end
+        for _, widget in ipairs(roots) do
+            if is_valid_uobj(widget) and safe_call(widget, "IsVisible") ~= false then
                 local buttons = {}
                 foreach_tarray(safe_get(widget, "ChoiceButtons"), function(_, button)
                     buttons[#buttons + 1] = button
                 end)
                 if #buttons >= 2 then
-                    screen.shop_confirm_yes = button_rect(buttons[1]) or json.null
-                    screen.shop_confirm_no = button_rect(buttons[2]) or json.null
+                    screen.shop_popup_open = true
+                    if widget_ptrs.shop_confirm_yes == json.null then
+                        widget_ptrs.shop_confirm_yes = button_ptr(buttons[1]) or json.null
+                    end
+                    if widget_ptrs.shop_confirm_no == json.null then
+                        widget_ptrs.shop_confirm_no = button_ptr(buttons[2]) or json.null
+                    end
+                    if widget_ptrs.shop_confirm_yes ~= json.null
+                        and widget_ptrs.shop_confirm_no ~= json.null
+                    then
+                        break
+                    end
                 end
             end
         end
@@ -2238,12 +2484,12 @@ local function build_screen_layout(effective_phase, state_seq)
     then
         screen.hoh_coinflip_open = has_visible_coinflip()
     end
+    local main = find_subsystem("BCS_MainGameSubsystem")
     if effective_phase == "SoulShop" then
-        measure_shop(screen, project)
+        measure_shop(screen, pc, main, search_sub, current, project, w, h, shop_is_lose == true)
     elseif effective_phase ~= "Idle" then
-        local main = find_subsystem("BCS_MainGameSubsystem")
         if effective_phase == "TrickPhase" or effective_phase == "DiscardExcess" then
-            measure_hand(screen, pc, slate, main)
+            measure_hand(screen, widget_ptrs, main)
         end
         local player = safe_get(main, "Player")
         local glasses = read_visual_glasses(main)
@@ -2253,29 +2499,66 @@ local function build_screen_layout(effective_phase, state_seq)
                 if safe_get(glass, "WaitSelectForSkill") == true then screen.waiting_glass_select = true end
                 local owner = safe_get(glass, "SelectedBy")
                 if not is_valid_uobj(owner) or same_uobj(owner, player) then
-                    screen.glasses[i] = measure_glass(glass, project) or json.null
+                    screen.glasses[i] = measure_glass(glass, project, w, h) or json.null
                 end
             end
         end
     end
-    return screen
+    return screen, widget_ptrs
 end
 
-local function write_screen_if_changed(phase, state_seq)
-    local encoded = json.encode(build_screen_layout(phase, state_seq))
-    if encoded == tracker.last_screen_json then return end
-    local ok, err = pcall(write_file_atomic, SCREEN_TMP_PATH, SCREEN_PATH, encoded)
-    if ok then
-        tracker.last_screen_json = encoded
-    elseif not tracker.screen_write_failed then
-        log_diag("write screen.json failed: " .. tostring(err))
+local function has_any_widget_ptr(ptrs)
+    return ptrs.choice_left ~= json.null
+        or ptrs.choice_right ~= json.null
+        or ptrs.right_button ~= json.null
+        or ptrs.shop_confirm_yes ~= json.null
+        or ptrs.shop_confirm_no ~= json.null
+        or #ptrs.hand_cards > 0
+end
+
+local function write_screen_if_changed(phase, state_seq, shop_is_lose)
+    local screen, widget_ptrs = build_screen_layout(phase, state_seq, shop_is_lose)
+    local body = json.encode(json.object({ layout = screen, widget_ptrs = widget_ptrs }))
+    local changed = body ~= tracker.last_screen_req_body
+    local write_ok = true
+    if changed then
+        local next_seq = tracker.screen_req_seq + 1
+        local encoded = json.encode(json.object({
+            req_seq = next_seq,
+            layout = screen,
+            widget_ptrs = widget_ptrs,
+        }))
+        local ok, err = pcall(write_file_atomic, SCREEN_REQ_TMP_PATH, SCREEN_REQ_PATH, encoded)
+        if ok then
+            tracker.screen_req_seq = next_seq
+            tracker.last_screen_req_body = body
+            tracker.screen_write_failed = false
+        else
+            write_ok = false
+            tracker.last_screen_req_body = nil
+            if not tracker.screen_write_failed then
+                log_diag("write screen_req.json failed: " .. tostring(err))
+            end
+            tracker.screen_write_failed = true
+        end
     end
-    tracker.screen_write_failed = not ok
+    if resolve_widgets_fn
+        and write_ok
+        and not tracker.screen_write_failed
+        and (changed or has_any_widget_ptr(widget_ptrs))
+    then
+        pcall(resolve_widgets_fn)
+    end
 end
 
 local function update_live_files()
-    local phase, state_seq = write_state_if_changed()
-    write_screen_if_changed(phase, state_seq)
+    if not tracker.dll_ok then
+        return false
+    end
+    local phase, state_seq, shop_is_lose, state_ok = write_state_if_changed()
+    if state_ok then
+        write_screen_if_changed(phase, state_seq, shop_is_lose)
+    end
     return false
 end
 
@@ -2351,18 +2634,46 @@ pcall(function()
                 log_diag("Hook failures: " .. table.concat(bad_hooks, "; "))
             end
             pcall(function()
-                local af = io.open(ADVICE_PATH, "rb")
-                if af then
-                    local raw = af:read("*a")
-                    af:close()
-                    if raw and raw ~= "" then
-                        log_diag("Current advice.json: " .. raw)
+                for label, path in pairs({ advice = ADVICE_PATH, screen = SCREEN_PATH }) do
+                    local f = io.open(path, "rb")
+                    if f then
+                        local raw = f:read("*a")
+                        f:close()
+                        if raw and raw ~= "" then
+                            log_diag("Current " .. label .. ".json: " .. raw)
+                        end
                     end
                 end
             end)
             local snap = build_live_snapshot()
             log_diag("Live snapshot: " .. json.encode(snap))
-            log_diag("Live screen: " .. json.encode(build_screen_layout(snap.phase, snap.seq)))
+            local diag_screen, diag_ptrs = build_screen_layout(snap.phase, snap.seq, snap.shop_is_lose == true)
+            log_diag("Live screen: " .. json.encode(diag_screen) .. " ptrs=" .. json.encode(diag_ptrs))
+            local ab_rerolls = is_valid_uobj(tracker.board_ability) and safe_get(tracker.board_ability, "RerollCount") or nil
+            local pc_diag = find_subsystem("BP_PlayerController_MainGame_C") or find_subsystem("PlayerController")
+            local nav_diag = safe_get(pc_diag, "UINavPC")
+            local act_w = safe_call(nav_diag, "GetActiveWidget")
+            local sub_w = safe_call(nav_diag, "GetActiveSubWidget")
+            local diag_extra = string.format(
+                "Diag extra: resolve_fn=%s ab_rerolls=%s ui_cost=%s free_left=%s active_w=%s sub_w=%s",
+                tostring(resolve_widgets_fn ~= nil),
+                tostring(ab_rerolls),
+                tostring(snap.ui_reroll_cost),
+                tostring(snap.free_changes_left),
+                tostring(safe_call(act_w, "GetFullName")),
+                tostring(safe_call(sub_w, "GetFullName"))
+            )
+            if snap.phase == "SoulShop" then
+                local bartender = is_valid_uobj(main_sub) and safe_get(main_sub, "Bartender") or nil
+                local cur_obj = is_valid_uobj(search_sub) and safe_get(search_sub, "CurrentInteractingObject") or nil
+                diag_extra = diag_extra .. string.format(
+                    " bartender=%s cur_pid=%s cur_wb=%s",
+                    tostring(is_valid_uobj(bartender)),
+                    tostring(is_valid_uobj(cur_obj) and safe_get(cur_obj, "InteractPointID") or nil),
+                    tostring(is_valid_uobj(cur_obj) and is_valid_uobj(safe_get(cur_obj, "WB Choise")) or false)
+                )
+            end
+            log_diag(diag_extra)
             print("[PukeyHelper] Wrote diagnostics to " .. DIAG_PATH)
         end)
     end)

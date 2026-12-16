@@ -848,7 +848,6 @@ impl AdvisorSession {
         let recs: Vec<ActionRecommendation> = advice
             .candidates
             .iter()
-            .take(5)
             .map(|c| {
                 let act_enum = Action::from_index(c.action);
                 ActionRecommendation {

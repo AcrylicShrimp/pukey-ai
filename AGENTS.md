@@ -2,7 +2,7 @@
 
 ## Workspace & Language
 
-- Configure the repository root as a virtual Cargo workspace (`resolver = "3"`, `edition = "2024"`, `rust-version = "1.95"`).
+- Configure the repository root as a virtual Cargo workspace (`resolver = "3"`, `edition = "2024"`, always targeting the latest Rust `stable` toolchain with no pinned MSRV).
 - Place all first-party crates under `crates/pukey-*`.
 - Declare shared dependency versions centrally under `[workspace.dependencies]` in the root `Cargo.toml` and inherit them with `workspace = true` in member crates.
 - Enforce `[workspace.lints.rust]` `unsafe_code = "forbid"` across the workspace (isolated C/FFI bridge crates such as `crates/pukey-blas` for Accelerate/OpenBLAS CBLAS or a future LibTorch/Metal bridge must confine FFI to a single bridge module and use `unsafe_code = "deny"` only in that crate).

@@ -77,7 +77,7 @@ pukey-ai/
 
 ### Setup
 
-Requires Rust `1.95+` (edition `2024`) and [`uv`](https://docs.astral.sh/uv/). On Linux, also install `libopenblas-dev` and the CUDA toolkit (`nvcc`).
+Requires the latest stable Rust (edition `2024`) and [`uv`](https://docs.astral.sh/uv/). On Linux, also install `libopenblas-dev` and the CUDA toolkit (`nvcc`).
 
 ```sh
 uv venv --python 3.12 .venv

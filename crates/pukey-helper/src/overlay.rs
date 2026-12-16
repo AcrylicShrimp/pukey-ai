@@ -48,17 +48,22 @@ impl OverlayMetrics {
     pub fn for_client_height(client_h: i32) -> Self {
         let scale = (client_h.max(480) as f32 / 1080.0).clamp(0.85, 1.50);
         let sc = |base: i32| ((base as f32) * scale).round() as i32;
+        let font_px = sc(15).max(12);
+        let border = sc(2).max(1);
+        let pad_x = sc(12);
+        let pad_y = sc(6);
+        let cell_w = ((font_px as f32) * 0.56).ceil() as i32;
         Self {
-            width: sc(500),
-            font_px: sc(15).max(12),
-            border: sc(2).max(1),
-            pad_x: sc(12),
-            pad_y: sc(6),
-            header_h: sc(30),
-            line_h: sc(21),
+            width: 64 * cell_w + 2 * pad_x + 2 * border,
+            font_px,
+            border,
+            pad_x,
+            pad_y,
+            header_h: (font_px * 2).max(sc(30)),
+            line_h: ((font_px as f32) * 1.45).ceil() as i32,
             bar_h: sc(8).max(4),
             bar_advance: sc(14),
-            footer_h: sc(24),
+            footer_h: ((font_px as f32) * 1.50).ceil() as i32,
             margin_x: sc(18),
         }
     }
@@ -69,6 +74,7 @@ impl OverlayMetrics {
             + self.pad_y
             + if has_bar { self.bar_advance } else { 0 }
             + (line_count as i32) * self.line_h
+            + self.pad_y
             + self.footer_h
             + self.pad_y
     }
@@ -325,15 +331,6 @@ pub struct OverlayPill {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct OverlayMarker {
-    pub x: f32,
-    pub y: f32,
-    pub text: String,
-    pub color: u32,
-    pub emphasized: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct OverlayBanner {
     pub headline: String,
     pub subline: Option<String>,
@@ -349,7 +346,6 @@ pub struct OverlayModel {
     pub hud: HudPanel,
     pub boxes: Vec<OverlayBox>,
     pub pills: Vec<OverlayPill>,
-    pub markers: Vec<OverlayMarker>,
     pub banner: Option<OverlayBanner>,
 }
 
@@ -387,6 +383,27 @@ fn skill(action: Action) -> Option<i32> {
     Some(idx as i32 + 1)
 }
 
+fn action_prob(a: &AdviceOutput, action: Action) -> f32 {
+    let idx = action.to_index();
+    a.best_action
+        .iter()
+        .chain(&a.recommendations)
+        .find(|r| r.action == idx)
+        .map_or(0.0, |r| r.prob)
+}
+
+fn hand_card_kind(skill_id: i32) -> Option<CardKind> {
+    if (1..=10).contains(&skill_id) {
+        Some(CardKind::Active((skill_id - 1) as u8))
+    } else if (101..=104).contains(&skill_id) {
+        Some(CardKind::DemonsLiver((skill_id - 100) as u8))
+    } else if (201..=204).contains(&skill_id) {
+        Some(CardKind::BadBuzz)
+    } else {
+        None
+    }
+}
+
 impl OverlayModel {
     fn announce(&mut self, headline: String, color: u32, prominent: bool) {
         self.banner = Some(OverlayBanner {
@@ -402,7 +419,7 @@ impl OverlayModel {
             self.boxes.push(OverlayBox {
                 rect,
                 color,
-                fill_alpha: 40,
+                fill_alpha: 46,
                 badge: Some(badge),
                 badge_color: color,
                 emphasized: true,
@@ -410,6 +427,27 @@ impl OverlayModel {
         } else {
             self.announce(badge, color, false)
         }
+    }
+
+    fn push_choice_box(
+        &mut self,
+        rect: Option<ScreenRect>,
+        is_best: bool,
+        color: u32,
+        badge: String,
+    ) -> bool {
+        let Some(rect) = rect.filter(|r| r.is_valid()) else {
+            return false;
+        };
+        self.boxes.push(OverlayBox {
+            rect,
+            color: if is_best { color } else { CLR_MUTED },
+            fill_alpha: if is_best { 46 } else { 20 },
+            badge: Some(badge),
+            badge_color: if is_best { color } else { CLR_WHITE },
+            emphasized: is_best,
+        });
+        true
     }
 
     fn show_target(&mut self, screen: &ScreenLayout, action: Action) {
@@ -424,7 +462,11 @@ impl OverlayModel {
             self.highlight(
                 screen.glasses[slot].map(|g| g.rect),
                 CLR_CYAN,
-                "TARGET".into(),
+                if screen.waiting_glass_select {
+                    "BEST TARGET".into()
+                } else {
+                    "TARGET".into()
+                },
             )
         }
         let click = if !stop && screen.waiting_glass_select {
@@ -455,57 +497,141 @@ impl OverlayModel {
     fn shop(&mut self, a: &AdviceOutput, s: &ScreenLayout, best: Option<Action>) {
         let Some(shop) = &a.shop else { return };
         let leave = best == Some(Action::LeaveSoulShop);
-        if leave {
-            self.announce("SHOP DONE -> EXIT TO BAR".into(), CLR_GREEN, true);
-            if let Some(p) = s.shop_exit {
-                self.markers.push(OverlayMarker {
-                    x: p.x,
-                    y: p.y,
-                    text: "EXIT".into(),
-                    color: CLR_GREEN,
-                    emphasized: true,
-                })
+        let best_slot = match best {
+            Some(Action::BuySoulOffer(slot)) => Some(slot),
+            _ => None,
+        };
+        let best_offer = best_slot.and_then(|slot| shop.offers.iter().find(|o| o.slot == slot));
+        let interacting_soul_id = s.shop_interacting_soul_id.as_deref().or_else(|| {
+            s.shop_spots
+                .iter()
+                .find(|sp| sp.is_interacting)
+                .and_then(|sp| sp.soul_id.as_deref())
+        });
+        let interacting = s.shop_interacting_point_id.is_some()
+            || interacting_soul_id.is_some()
+            || s.shop_spots.iter().any(|sp| sp.is_interacting);
+        let has_any_confirm = s.shop_confirm_yes.is_some_and(ScreenRect::is_valid)
+            || s.shop_confirm_no.is_some_and(ScreenRect::is_valid);
+        let popup_open = s.shop_popup_open || (interacting && has_any_confirm);
+
+        let find_offer =
+            |soul_id: Option<&str>| -> Option<&pukey_engine::advisor::ShopOfferSummary> {
+                let sid = soul_id?;
+                best_offer
+                    .filter(|o| o.soul_id == sid)
+                    .or_else(|| shop.offers.iter().find(|o| o.soul_id == sid))
+            };
+
+        if popup_open {
+            if a.status != "ok" {
+                self.push_choice_box(
+                    s.shop_confirm_no,
+                    true,
+                    CLR_GREEN,
+                    "BEST CANCEL 100%".into(),
+                );
+                self.push_choice_box(s.shop_confirm_yes, false, CLR_MUTED, "SCAN FIRST 0%".into());
+                self.announce(
+                    format!(
+                        "SCAN ({}/{}) -> CANCEL & SCAN NEXT",
+                        shop.scanned, shop.total
+                    ),
+                    CLR_GOLD,
+                    true,
+                );
+            } else {
+                let offer = find_offer(interacting_soul_id);
+                let buy_action = offer.map(|o| Action::BuySoulOffer(o.slot));
+                let p_this = buy_action.map_or(0.0, |act| action_prob(a, act) * 100.0);
+                let p_cancel = (100.0_f32 - p_this).clamp(0.0, 100.0);
+                let is_best_buy = !leave && buy_action.is_some() && best == buy_action;
+                if is_best_buy {
+                    let o = offer.expect("is_best_buy guarantees Some(offer)");
+                    self.push_choice_box(
+                        s.shop_confirm_yes,
+                        true,
+                        CLR_GREEN,
+                        format!("BEST BUY {p_this:.0}%"),
+                    );
+                    self.push_choice_box(
+                        s.shop_confirm_no,
+                        false,
+                        CLR_MUTED,
+                        format!("CANCEL {p_cancel:.0}%"),
+                    );
+                    self.announce(format!("BUY {} ({p_this:.0}%)", o.name), CLR_GREEN, true);
+                } else {
+                    self.push_choice_box(
+                        s.shop_confirm_no,
+                        true,
+                        CLR_GREEN,
+                        format!("BEST CANCEL {p_cancel:.0}%"),
+                    );
+                    self.push_choice_box(
+                        s.shop_confirm_yes,
+                        false,
+                        CLR_MUTED,
+                        format!("BUY {p_this:.0}%"),
+                    );
+                    self.announce(
+                        if leave {
+                            "SHOP DONE -> CANCEL & EXIT".into()
+                        } else {
+                            "SKIP OFFER -> CANCEL".into()
+                        },
+                        CLR_GOLD,
+                        true,
+                    );
+                }
             }
-        } else if let Some(o) = shop.offers.iter().find(|o| o.buy_recommended) {
-            self.announce(format!("BUY {}", o.name), CLR_GREEN, true)
+            return;
+        }
+
+        if a.status == "ok" && leave {
+            self.announce("SHOP DONE -> EXIT TO BAR".into(), CLR_GREEN, true);
+        } else if a.status == "ok"
+            && let Some(o) = best_offer
+        {
+            let p_buy = action_prob(a, Action::BuySoulOffer(o.slot)) * 100.0;
+            self.announce(format!("BUY {} ({p_buy:.0}%)", o.name), CLR_GREEN, true);
         } else {
             self.announce(
                 format!("INSPECT SPOTS ({}/{})", shop.scanned, shop.total),
                 CLR_GOLD,
                 true,
-            )
+            );
         }
+
+        if a.status == "ok" && s.shop_exit.is_some() {
+            let p_leave = action_prob(a, Action::LeaveSoulShop) * 100.0;
+            let badge = if leave {
+                format!("BEST LEAVE {p_leave:.0}%")
+            } else {
+                format!("LEAVE {p_leave:.0}%")
+            };
+            self.push_choice_box(s.shop_exit, leave, CLR_GREEN, badge);
+        }
+
         for spot in &s.shop_spots {
-            let buy = shop
-                .offers
-                .iter()
-                .find(|o| Some(&o.soul_id) == spot.soul_id.as_ref() && o.buy_recommended);
-            if !leave {
-                let (text, color, emphasized) = if buy.is_some() {
-                    ("BUY", CLR_GREEN, true)
-                } else if !spot.inspected {
-                    ("INSPECT", CLR_GOLD, true)
-                } else if a.status != "ok" {
-                    ("SCANNED", CLR_CYAN, false)
+            if a.status != "ok" {
+                let (is_best, color, badge) = if !spot.inspected {
+                    (true, CLR_GOLD, "INSPECT".to_string())
                 } else {
-                    ("SKIP", CLR_MUTED, false)
+                    (false, CLR_MUTED, "SCANNED".to_string())
                 };
-                self.markers.push(OverlayMarker {
-                    x: spot.x,
-                    y: spot.y,
-                    text: text.into(),
-                    color,
-                    emphasized,
-                });
-            }
-            if spot.is_interacting && s.shop_confirm_yes.is_some() && s.shop_confirm_no.is_some() {
-                if !leave && let Some(o) = buy {
-                    self.highlight(s.shop_confirm_yes, CLR_GREEN, "BUY".into());
-                    self.announce(format!("BUY {}", o.name), CLR_GREEN, true)
-                } else if a.status == "ok" {
-                    self.highlight(s.shop_confirm_no, CLR_GOLD, "SKIP".into());
-                    self.announce("SKIP OFFER".into(), CLR_GOLD, true)
-                }
+                self.push_choice_box(Some(spot.rect), is_best, color, badge);
+            } else {
+                let offer = find_offer(spot.soul_id.as_deref());
+                let buy_act = offer.map(|o| Action::BuySoulOffer(o.slot));
+                let p_buy = buy_act.map_or(0.0, |act| action_prob(a, act) * 100.0);
+                let is_best_buy = !leave && buy_act.is_some() && best == buy_act;
+                let badge = if is_best_buy {
+                    format!("BEST BUY {p_buy:.0}%")
+                } else {
+                    format!("BUY {p_buy:.0}%")
+                };
+                self.push_choice_box(Some(spot.rect), is_best_buy, CLR_GREEN, badge);
             }
         }
     }
@@ -523,12 +649,10 @@ pub fn build_overlay_model(visible: bool, ctx: &OverlayContext<'_>) -> OverlayMo
         hud: hud(a),
         boxes: vec![],
         pills: vec![],
-        markers: vec![],
         banner: None,
     };
     let rec = a.best_action.as_ref();
     let best = rec.and_then(|r| Action::from_index(r.action));
-    let p = rec.map_or(0., |r| r.prob * 100.);
     let phase = a.phase.as_str();
     if s.hoh_coinflip_open {
         if let Some(action) = [ctx.latched_targeted, best]
@@ -547,25 +671,12 @@ pub fn build_overlay_model(visible: bool, ctx: &OverlayContext<'_>) -> OverlayMo
         }
         return m;
     }
-    if matches!(phase, "SelectGlass" | "TrickPhase" | "Resolving") {
+    if matches!(phase, "TrickPhase" | "Resolving") {
         for sl in &a.slots {
             let Some(Some(g)) = s.glasses.get(sl.slot) else {
                 continue;
             };
-            let pick = SelectGlass(sl.slot);
-            let mut text = String::new();
-            if phase == "SelectGlass"
-                && let Some(r) = rec
-                    .into_iter()
-                    .chain(&a.recommendations)
-                    .find(|r| r.action == pick.to_index())
-            {
-                if best == Some(pick) {
-                    text.push_str("PICK ")
-                }
-                text.push_str(&format!("{:.0}% | ", r.prob * 100.))
-            }
-            text.push_str(&format!("BUST {:.0}%", sl.p_player_bust * 100.));
+            let mut text = format!("BUST {:.0}%", sl.p_player_bust * 100.);
             if sl.p_fam_kill >= 0.01 {
                 text.push_str(&format!(" | KILL {:.0}%", sl.p_fam_kill * 100.))
             }
@@ -574,11 +685,7 @@ pub fn build_overlay_model(visible: bool, ctx: &OverlayContext<'_>) -> OverlayMo
                 anchor_y: g.label_y,
                 text,
                 text_color: CLR_WHITE,
-                border_color: if best == Some(pick) {
-                    CLR_GREEN
-                } else {
-                    CLR_CYAN
-                },
+                border_color: CLR_CYAN,
             })
         }
     }
@@ -588,73 +695,216 @@ pub fn build_overlay_model(visible: bool, ctx: &OverlayContext<'_>) -> OverlayMo
         }
         return m;
     }
-    match (phase, best) {
-        ("BoardReroll", Some(AcceptBoard)) | ("FamRuleSuggest", Some(AcceptFamRule)) => {
-            m.highlight(s.choice_right, CLR_GREEN, format!("ACCEPT {p:.0}%"))
+    match phase {
+        "BoardReroll" => {
+            let p_acc = action_prob(a, AcceptBoard) * 100.;
+            let p_rer = action_prob(a, RerollBoard) * 100.;
+            let best_acc = best == Some(AcceptBoard);
+            let best_rer = best == Some(RerollBoard);
+            let rer_drawn = m.push_choice_box(
+                s.choice_left,
+                best_rer,
+                CLR_GREEN,
+                if best_rer {
+                    format!("BEST REROLL {p_rer:.0}%")
+                } else {
+                    format!("REROLL {p_rer:.0}%")
+                },
+            );
+            let acc_drawn = m.push_choice_box(
+                s.choice_right,
+                best_acc,
+                CLR_GREEN,
+                if best_acc {
+                    format!("BEST ACCEPT {p_acc:.0}%")
+                } else {
+                    format!("ACCEPT {p_acc:.0}%")
+                },
+            );
+            if best_acc && !acc_drawn {
+                m.announce(format!("ACCEPT {p_acc:.0}%"), CLR_GREEN, false);
+            } else if best_rer && !rer_drawn {
+                m.announce(format!("REROLL {p_rer:.0}%"), CLR_GREEN, false);
+            }
         }
-        ("BoardReroll", Some(RerollBoard)) => {
-            m.highlight(s.choice_left, CLR_GOLD, format!("REROLL {p:.0}%"))
+        "FamRuleSuggest" => {
+            let p_acc = action_prob(a, AcceptFamRule) * 100.;
+            let p_chg = action_prob(a, ChangeFamRule) * 100.;
+            let best_acc = best == Some(AcceptFamRule);
+            let best_chg = best == Some(ChangeFamRule);
+            let chg_drawn = m.push_choice_box(
+                s.choice_left,
+                best_chg,
+                CLR_GREEN,
+                if best_chg {
+                    format!("BEST CHANGE {p_chg:.0}%")
+                } else {
+                    format!("CHANGE {p_chg:.0}%")
+                },
+            );
+            let acc_drawn = m.push_choice_box(
+                s.choice_right,
+                best_acc,
+                CLR_GREEN,
+                if best_acc {
+                    format!("BEST ACCEPT {p_acc:.0}%")
+                } else {
+                    format!("ACCEPT {p_acc:.0}%")
+                },
+            );
+            if best_acc && !acc_drawn {
+                m.announce(format!("ACCEPT {p_acc:.0}%"), CLR_GREEN, false);
+            } else if best_chg && !chg_drawn {
+                m.announce(format!("CHANGE {p_chg:.0}%"), CLR_GREEN, false);
+            }
         }
-        ("FamRuleSuggest", Some(ChangeFamRule)) => {
-            m.highlight(s.choice_left, CLR_GOLD, format!("CHANGE {p:.0}%"))
-        }
-        ("TrickPhase", Some(EndTrickPhase)) => {
-            m.highlight(s.right_button, CLR_GREEN, format!("PASS / DRINK {p:.0}%"))
-        }
-        ("TrickPhase", Some(act)) => {
-            if let Some(id) = skill(act) {
-                let card = s.hand_cards.iter().find(|c| !c.sealed && c.skill_id == id);
-                if let Some(c) = card {
-                    m.highlight(Some(c.rect), CLR_GOLD, "USE".into())
-                } else if let Some(r) = rec {
-                    m.announce(r.label.clone(), CLR_GOLD, false)
+        "TrickPhase" => {
+            let card_prob = |skill_id: i32| -> f32 {
+                let mut sum = 0.0f32;
+                let mut seen = Vec::new();
+                for r in a.best_action.iter().chain(&a.recommendations) {
+                    if seen.contains(&r.action) {
+                        continue;
+                    }
+                    seen.push(r.action);
+                    if Action::from_index(r.action).and_then(skill) == Some(skill_id) {
+                        sum += r.prob;
+                    }
                 }
-                m.show_target(s, act)
-            }
-        }
-        ("SelectGlass", Some(SelectGlass(i))) => {
-            let safe = a
-                .slots
-                .iter()
-                .any(|sl| sl.slot == i && sl.p_player_bust <= 0.15);
-            if let Some(g) = s.glasses[i] {
-                m.highlight(
-                    Some(g.rect),
-                    if safe { CLR_GREEN } else { CLR_GOLD },
-                    format!("PICK {p:.0}%"),
-                )
-            } else {
-                m.announce(format!("PICK GLASS {} {p:.0}%", i + 1), CLR_GOLD, false)
-            }
-        }
-        ("DiscardExcess", _) if s.discard_can_confirm => {
-            m.highlight(s.right_button, CLR_GREEN, "CONFIRM DISCARD".into())
-        }
-        ("DiscardExcess", _) => {
-            let card = a.recommendations.iter().find_map(|r| {
-                let DiscardCardType(kind) = Action::from_index(r.action)? else {
-                    return None;
+                sum.clamp(0.0, 1.0)
+            };
+            let best_skill_id = best.and_then(skill);
+            let best_is_pass = best == Some(EndTrickPhase);
+            let mut marked_best_card = false;
+            for c in &s.hand_cards {
+                if c.sealed {
+                    continue;
+                }
+                let p_card = card_prob(c.skill_id) * 100.;
+                let is_best_card = !marked_best_card && best_skill_id == Some(c.skill_id);
+                if is_best_card {
+                    marked_best_card = true;
+                }
+                let badge = if is_best_card {
+                    if let Some((_, tslot, _)) = best.and_then(target) {
+                        format!("BEST USE {p_card:.0}% -> G{}", tslot + 1)
+                    } else {
+                        format!("BEST USE {p_card:.0}%")
+                    }
+                } else {
+                    format!("{p_card:.0}%")
                 };
-                s.hand_cards.iter().find(|c| {
-                    !c.selected
-                        && match kind {
-                            CardKind::Active(i) => c.skill_id == i as i32 + 1,
-                            CardKind::DemonsLiver(l) => c.skill_id == 100 + l as i32,
-                            CardKind::BadBuzz => (201..=204).contains(&c.skill_id),
-                        }
-                })
-            });
-            if let Some(c) = card {
-                m.highlight(Some(c.rect), CLR_RED, "DISCARD".into())
-            } else {
+                m.push_choice_box(Some(c.rect), is_best_card, CLR_GREEN, badge);
+            }
+            if best_skill_id.is_some()
+                && !marked_best_card
+                && let Some(r) = rec
+            {
+                m.announce(r.label.clone(), CLR_GOLD, false);
+            }
+            let p_pass = action_prob(a, EndTrickPhase) * 100.;
+            let pass_drawn = m.push_choice_box(
+                s.right_button,
+                best_is_pass,
+                CLR_GREEN,
+                if best_is_pass {
+                    format!("BEST PASS {p_pass:.0}%")
+                } else {
+                    format!("PASS {p_pass:.0}%")
+                },
+            );
+            if best_is_pass && !pass_drawn {
+                m.announce(format!("PASS / DRINK {p_pass:.0}%"), CLR_GREEN, false);
+            }
+            if let Some(act) = best
+                && target(act).is_some()
+            {
+                m.show_target(s, act);
+            }
+        }
+        "SelectGlass" => {
+            let best_slot = match best {
+                Some(SelectGlass(i)) => Some(i),
+                _ => None,
+            };
+            let mut best_drawn = false;
+            for sl in &a.slots {
+                if !sl.intact {
+                    continue;
+                }
+                let is_best = best_slot == Some(sl.slot);
+                let prob = action_prob(a, SelectGlass(sl.slot)) * 100.;
+                let mut badge = if is_best {
+                    format!("BEST {prob:.0}% | BUST {:.0}%", sl.p_player_bust * 100.)
+                } else {
+                    format!("{prob:.0}% | BUST {:.0}%", sl.p_player_bust * 100.)
+                };
+                if sl.p_fam_kill >= 0.01 {
+                    badge.push_str(&format!(" | KILL {:.0}%", sl.p_fam_kill * 100.));
+                }
+                let color = if sl.p_player_bust <= 0.15 {
+                    CLR_GREEN
+                } else {
+                    CLR_GOLD
+                };
+                let drawn = m.push_choice_box(
+                    s.glasses.get(sl.slot).copied().flatten().map(|g| g.rect),
+                    is_best,
+                    color,
+                    badge,
+                );
+                if is_best {
+                    best_drawn = drawn;
+                }
+            }
+            if let Some(i) = best_slot
+                && !best_drawn
+            {
+                let p = action_prob(a, SelectGlass(i)) * 100.;
+                m.announce(format!("BEST GLASS {} ({p:.0}%)", i + 1), CLR_GOLD, false);
+            }
+        }
+        "DiscardExcess" if s.discard_can_confirm => {
+            if !m.push_choice_box(s.right_button, true, CLR_GREEN, "BEST CONFIRM".into()) {
+                m.announce("CONFIRM DISCARD".into(), CLR_GREEN, false);
+            }
+        }
+        "DiscardExcess" => {
+            let best_kind = a
+                .best_action
+                .iter()
+                .chain(&a.recommendations)
+                .find_map(|r| match Action::from_index(r.action)? {
+                    DiscardCardType(kind) => Some(kind),
+                    _ => None,
+                });
+            let mut marked_best = false;
+            for c in &s.hand_cards {
+                if c.selected {
+                    continue;
+                }
+                let kind = hand_card_kind(c.skill_id);
+                let p = kind.map_or(0.0, |k| action_prob(a, DiscardCardType(k)) * 100.);
+                let is_best = !marked_best && kind.is_some() && kind == best_kind;
+                if is_best {
+                    marked_best = true;
+                }
+                let badge = if is_best {
+                    format!("BEST DISCARD {p:.0}%")
+                } else {
+                    format!("DISCARD {p:.0}%")
+                };
+                m.push_choice_box(Some(c.rect), is_best, CLR_RED, badge);
+            }
+            if !marked_best {
                 m.announce(
                     rec.map_or_else(|| "DISCARD".into(), |r| r.label.clone()),
                     CLR_RED,
                     false,
-                )
+                );
             }
         }
-        ("SoulShop", _) => m.shop(a, s, best),
+        "SoulShop" => m.shop(a, s, best),
         _ => {}
     }
     m
@@ -794,8 +1044,17 @@ mod tests {
         ] {
             assert!(model.hud.lines.iter().any(|l| l.text.contains(text)))
         }
-        assert_eq!(model.pills[1].text, "PICK 90% | BUST 0% | KILL 50%");
-        assert_eq!(model.boxes[0].color, CLR_GREEN);
+        assert!(model.pills.is_empty());
+        assert_eq!(model.boxes.len(), 2);
+        let best_box = model.boxes.iter().find(|b| b.emphasized).unwrap();
+        assert_eq!(best_box.color, CLR_GREEN);
+        assert_eq!(
+            best_box.badge.as_deref(),
+            Some("BEST 90% | BUST 0% | KILL 50%")
+        );
+        let other_box = model.boxes.iter().find(|b| !b.emphasized).unwrap();
+        assert_eq!(other_box.color, CLR_MUTED);
+        assert_eq!(other_box.badge.as_deref(), Some("0% | BUST 0%"));
         assert!(
             !build_overlay_model(
                 false,
@@ -828,13 +1087,25 @@ mod tests {
                     .headline
                     .starts_with(badge)
             );
+            let model = build(&advice, &screen, None);
+            let best_badge_prefix = if badge == "PASS / DRINK" {
+                "BEST PASS"
+            } else {
+                match badge {
+                    "ACCEPT" => "BEST ACCEPT",
+                    "REROLL" => "BEST REROLL",
+                    _ => "BEST CHANGE",
+                }
+            };
+            let best_box = model.boxes.iter().find(|b| b.emphasized).unwrap();
             assert!(
-                build(&advice, &screen, None).boxes[0]
+                best_box
                     .badge
                     .as_ref()
                     .unwrap()
-                    .starts_with(badge)
+                    .starts_with(best_badge_prefix)
             );
+            assert!(model.boxes.len() >= 2 || phase == "TrickPhase");
         }
     }
 
@@ -844,8 +1115,9 @@ mod tests {
         advice.phase = "TrickPhase".into();
         advice.best_action.as_mut().unwrap().action = 18;
         let model = build(&advice, &screen, None);
-        assert_eq!(model.boxes.len(), 2);
+        assert_eq!(model.boxes.len(), 3);
         assert_eq!(model.boxes[0].rect, rect);
+        assert!(model.boxes[0].emphasized);
         assert_eq!(model.pills[1].text, "BUST 0% | KILL 50%");
         advice.phase = "Resolving".into();
         screen.waiting_glass_select = true;
@@ -871,53 +1143,251 @@ mod tests {
 
         advice.phase = "DiscardExcess".into();
         advice.recommendations[0].action = 34;
-        assert_eq!(build(&advice, &screen, None).boxes[0].rect, rect);
+        let model = build(&advice, &screen, None);
+        assert_eq!(model.boxes[0].rect, rect);
+        assert!(
+            model.boxes[0]
+                .badge
+                .as_deref()
+                .unwrap()
+                .starts_with("BEST DISCARD")
+        );
         screen.discard_can_confirm = true;
         assert_eq!(
             build(&advice, &screen, None).boxes[0].badge.as_deref(),
-            Some("CONFIRM DISCARD")
+            Some("BEST CONFIRM")
         );
     }
 
     #[test]
-    fn shop_markers_and_confirmation_follow_offer_identity() {
+    fn shop_boxes_and_confirmation_follow_offer_identity() {
         let (mut advice, mut screen, rect) = fixture();
         advice.phase = "SoulShop".into();
         screen.shop_spots = serde_json::from_str(
             r#"[
-                {"point_id":1,"x":1,"y":3,"soul_id":"SOULS_COMMON_BLESSED01","inspected":true,"is_interacting":true},
-                {"point_id":2,"x":2,"y":3,"soul_id":null,"inspected":false,"is_interacting":false}
+                {"point_id":7,"rect":{"x0":10,"y0":20,"x1":50,"y1":80},"soul_id":"SOULS_COMMON_BLESSED01","inspected":true,"is_interacting":true},
+                {"point_id":8,"rect":{"x0":60,"y0":20,"x1":100,"y1":80},"soul_id":null,"inspected":false,"is_interacting":false}
             ]"#,
         )
         .unwrap();
+        screen.shop_exit = Some(ScreenRect {
+            x0: 200.,
+            y0: 20.,
+            x1: 260.,
+            y1: 120.,
+        });
+        advice.status = "scanning".into();
+        advice.shop.as_mut().unwrap().offers[0].buy_recommended = false;
+        let scanning_3d = build(&advice, &screen, None);
+        assert_eq!(scanning_3d.boxes.len(), 2);
+        assert_eq!(scanning_3d.boxes[0].badge.as_deref(), Some("SCANNED"));
+        assert_eq!(scanning_3d.boxes[1].badge.as_deref(), Some("INSPECT"));
+
+        // Opening the popup while scanning highlights CANCEL ("마시지 않는다").
         screen.shop_confirm_yes = Some(rect);
         screen.shop_confirm_no = Some(ScreenRect { x0: 0., ..rect });
-        advice.status = "waiting".into();
-        advice.shop.as_mut().unwrap().offers[0].buy_recommended = false;
-        let scanning = build(&advice, &screen, None);
-        assert_eq!(scanning.markers[0].text, "SCANNED");
-        assert_eq!(scanning.markers[1].text, "INSPECT");
-        assert!(scanning.boxes.is_empty());
-
-        advice.status = "ok".into();
-        advice.shop.as_mut().unwrap().offers[0].buy_recommended = true;
-        let model = build(&advice, &screen, None);
-        assert_eq!(model.markers[0].text, "BUY");
-        assert_eq!(model.boxes[0].badge.as_deref(), Some("BUY"));
-
-        advice.shop.as_mut().unwrap().offers[0].buy_recommended = false;
+        screen.shop_interacting_point_id = Some(7);
+        screen.shop_interacting_soul_id = Some("SOULS_COMMON_BLESSED01".into());
+        let scanning_popup = build(&advice, &screen, None);
+        assert_eq!(scanning_popup.boxes.len(), 2);
+        assert!(scanning_popup.boxes[0].emphasized);
         assert_eq!(
-            build(&advice, &screen, None).boxes[0].badge.as_deref(),
-            Some("SKIP")
+            scanning_popup.boxes[0].badge.as_deref(),
+            Some("BEST CANCEL 100%")
+        );
+        assert_eq!(
+            scanning_popup.boxes[1].badge.as_deref(),
+            Some("SCAN FIRST 0%")
         );
 
+        // Once 3/3 are scanned (even while still inside the 3rd inspection popup),
+        // recommending BuySoul(0) highlights "Drink/Buy" in place.
+        advice.status = "ok".into();
+        advice.best_action.as_mut().unwrap().action = Action::BuySoulOffer(0).to_index();
+        advice.best_action.as_mut().unwrap().prob = 0.88;
+        advice.recommendations[0] = advice.best_action.clone().unwrap();
+        advice.shop.as_mut().unwrap().offers[0].buy_recommended = true;
+        let buy_popup = build(&advice, &screen, None);
+        assert!(buy_popup.boxes[0].emphasized);
+        assert_eq!(buy_popup.boxes[0].badge.as_deref(), Some("BEST BUY 88%"));
+        assert_eq!(buy_popup.boxes[1].badge.as_deref(), Some("CANCEL 12%"));
+
+        // Recommending a different offer or Leave emphasizes CANCEL inside the popup.
+        advice.best_action.as_mut().unwrap().action = Action::LeaveSoulShop.to_index();
+        advice.shop.as_mut().unwrap().offers[0].buy_recommended = false;
+        let skip_popup = build(&advice, &screen, None);
+        assert!(skip_popup.boxes[0].emphasized);
+        assert!(
+            skip_popup.boxes[0]
+                .badge
+                .as_deref()
+                .unwrap()
+                .starts_with("BEST CANCEL")
+        );
+
+        // Closing the popup in 3D view with LeaveSoulShop best shows BEST LEAVE on exit AND BUY 0% on spot.
         screen.shop_spots[0].is_interacting = false;
-        screen.shop_exit = Some(crate::screen::ScreenPoint { x: 0., y: 1. });
-        advice.best_action.as_mut().unwrap().action = 47;
-        let leave = build(&advice, &screen, None);
-        assert_eq!(leave.markers.len(), 1);
-        assert_eq!(leave.markers[0].text, "EXIT");
-        assert!(!leave.markers.iter().any(|m| m.text == "INSPECT"));
+        screen.shop_confirm_yes = None;
+        screen.shop_confirm_no = None;
+        screen.shop_interacting_point_id = None;
+        screen.shop_interacting_soul_id = None;
+        let leave_3d = build(&advice, &screen, None);
+        assert!(
+            leave_3d
+                .boxes
+                .iter()
+                .any(|b| b.emphasized && b.badge.as_deref().unwrap().starts_with("BEST LEAVE"))
+        );
+        assert!(
+            leave_3d
+                .boxes
+                .iter()
+                .any(|b| b.badge.as_deref() == Some("BUY 0%"))
+        );
+
+        // Multi-buy bundle `{0, 2}` where both have `buy_recommended = true` and `best = BuySoulOffer(2)`:
+        // immediate instructions (banner, 3D best box, and popup BUY vs CANCEL) must follow `best`, not slot 0.
+        let mut bundle_advice = advice.clone();
+        let make_rec = |slot: usize, name: &str, prob: f32| ActionRecommendation {
+            action: Action::BuySoulOffer(slot).to_index(),
+            label: format!("BUY {name} (50c)"),
+            slot: Some(slot),
+            prob,
+            utility: 1.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.9,
+            p_nd: 0.7,
+            v_round: 0.95,
+            bust: 0.0,
+        };
+        bundle_advice.best_action = Some(make_rec(2, "Offer Two", 0.75));
+        bundle_advice.recommendations = vec![
+            make_rec(2, "Offer Two", 0.75),
+            make_rec(0, "Offer Zero", 0.25),
+        ];
+        bundle_advice.shop = Some(ShopSummary {
+            scanned: 3,
+            total: 3,
+            searches_left: 0,
+            headline: "BUY Offer Zero + Offer Two".into(),
+            offers: vec![
+                ShopOfferSummary {
+                    slot: 0,
+                    soul_id: "SOULS_COMMON_BLESSED01".into(),
+                    name: "Offer Zero".into(),
+                    category: "Common".into(),
+                    cost: 50,
+                    buy_recommended: true,
+                },
+                ShopOfferSummary {
+                    slot: 2,
+                    soul_id: "SOULS_COMMON_DRUNKARD01".into(),
+                    name: "Offer Two".into(),
+                    category: "Common".into(),
+                    cost: 50,
+                    buy_recommended: true,
+                },
+            ],
+        });
+        let mut bundle_screen = screen.clone();
+        bundle_screen.shop_spots = serde_json::from_str(
+            r#"[
+                {"point_id":7,"rect":{"x0":10,"y0":20,"x1":50,"y1":80},"soul_id":"SOULS_COMMON_BLESSED01","inspected":true,"is_interacting":false},
+                {"point_id":9,"rect":{"x0":120,"y0":20,"x1":160,"y1":80},"soul_id":"SOULS_COMMON_DRUNKARD01","inspected":true,"is_interacting":false}
+            ]"#,
+        )
+        .unwrap();
+        let bundle_3d = build(&bundle_advice, &bundle_screen, None);
+        assert_eq!(bundle_3d.banner.unwrap().headline, "BUY Offer Two (75%)");
+        assert!(
+            bundle_3d
+                .boxes
+                .iter()
+                .any(|b| b.emphasized && b.badge.as_deref() == Some("BEST BUY 75%"))
+        );
+        assert!(
+            bundle_3d
+                .boxes
+                .iter()
+                .any(|b| !b.emphasized && b.badge.as_deref() == Some("BUY 25%"))
+        );
+
+        bundle_screen.shop_confirm_yes = Some(rect);
+        bundle_screen.shop_confirm_no = Some(ScreenRect { x0: 0., ..rect });
+        bundle_screen.shop_popup_open = true;
+        bundle_screen.shop_interacting_point_id = Some(7);
+        bundle_screen.shop_interacting_soul_id = Some("SOULS_COMMON_BLESSED01".into());
+        let popup_on_0 = build(&bundle_advice, &bundle_screen, None);
+        assert_eq!(popup_on_0.banner.unwrap().headline, "SKIP OFFER -> CANCEL");
+        assert!(
+            popup_on_0
+                .boxes
+                .iter()
+                .any(|b| b.emphasized && b.badge.as_deref() == Some("BEST CANCEL 75%"))
+        );
+
+        bundle_screen.shop_interacting_point_id = Some(9);
+        bundle_screen.shop_interacting_soul_id = Some("SOULS_COMMON_DRUNKARD01".into());
+        let popup_on_2 = build(&bundle_advice, &bundle_screen, None);
+        assert_eq!(popup_on_2.banner.unwrap().headline, "BUY Offer Two (75%)");
+        assert!(
+            popup_on_2
+                .boxes
+                .iter()
+                .any(|b| b.emphasized && b.badge.as_deref() == Some("BEST BUY 75%"))
+        );
+
+        // Popup with missing confirm rects must retain popup banner and suppress world boxes/exit.
+        for (yes, no) in [
+            (None, Some(ScreenRect { x0: 0., ..rect })),
+            (Some(rect), None),
+            (None, None),
+        ] {
+            bundle_screen.shop_confirm_yes = yes;
+            bundle_screen.shop_confirm_no = no;
+            bundle_screen.shop_popup_open = true;
+            bundle_advice.status = "scanning".into();
+            let scan_missing = build(&bundle_advice, &bundle_screen, None);
+            assert!(
+                scan_missing
+                    .banner
+                    .as_ref()
+                    .unwrap()
+                    .headline
+                    .contains("CANCEL & SCAN NEXT")
+            );
+            assert!(
+                !scan_missing
+                    .boxes
+                    .iter()
+                    .any(|b| matches!(b.badge.as_deref(), Some("INSPECT" | "SCANNED")))
+            );
+
+            bundle_advice.status = "ok".into();
+            let ok_missing = build(&bundle_advice, &bundle_screen, None);
+            assert_eq!(ok_missing.banner.unwrap().headline, "BUY Offer Two (75%)");
+            assert!(
+                !ok_missing
+                    .boxes
+                    .iter()
+                    .any(|b| b.badge.as_deref().is_some_and(|t| t.contains("LEAVE")))
+            );
+        }
+
+        // Explicit `shop_popup_open = true` stays in popup mode even when identity metadata is unavailable.
+        bundle_screen.shop_confirm_yes = None;
+        bundle_screen.shop_confirm_no = None;
+        bundle_screen.shop_interacting_point_id = None;
+        bundle_screen.shop_interacting_soul_id = None;
+        bundle_screen.shop_popup_open = true;
+        bundle_advice.status = "ok".into();
+        bundle_advice.best_action.as_mut().unwrap().action = Action::LeaveSoulShop.to_index();
+        let unknown_id_popup = build(&bundle_advice, &bundle_screen, None);
+        assert_eq!(
+            unknown_id_popup.banner.unwrap().headline,
+            "SHOP DONE -> CANCEL & EXIT"
+        );
+        assert!(unknown_id_popup.boxes.is_empty());
     }
 
     fn build(
@@ -945,6 +1415,7 @@ mod tests {
         };
         for (w, h) in [
             (3840, 2160),
+            (2560, 1440),
             (1920, 1080),
             (640, 480),
             (320, 240),
@@ -954,7 +1425,11 @@ mod tests {
             assert_eq!(x + pw, w - y);
             assert!(x >= y && y + ph <= h);
         }
-        assert_eq!(OverlayMetrics::for_client_height(2160).width, 750);
+        let m4k = OverlayMetrics::for_client_height(2160);
+        assert_eq!(m4k.font_px, 23);
+        assert_eq!(m4k.width, 874);
+        assert_eq!(m4k.line_h, 34);
+        assert_eq!(m4k.footer_h, 35);
     }
 
     #[test]
