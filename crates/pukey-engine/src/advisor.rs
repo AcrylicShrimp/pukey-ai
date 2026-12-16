@@ -731,7 +731,7 @@ impl AdvisorSession {
             .unwrap_or_else(|| infer_fam_base_cost(data, &st, &pending));
 
         st.hand = HandBuf::new();
-        if !(phase == Phase::SoulShop && !snap.shop_is_lose) {
+        if phase != Phase::SoulShop || snap.shop_is_lose {
             for hc in &snap.hand {
                 if let Some(kind) = card_kind_from_skill_id(data, hc.skill_id) {
                     st.hand.push(HandCard {
@@ -1283,7 +1283,7 @@ pub fn snapshot_from_challenge_state(
 
     let mut glasses: [LiveGlass; 3] = Default::default();
     if st.is_board_phase() {
-        for s in 0..3 {
+        for (s, slot) in glasses.iter_mut().enumerate() {
             let ovr = st.belief.overridden[s].map(|d| data.drinks[d as usize].id);
             let known = if ovr.is_none() && st.belief.is_slot_certain(s) && st.glass_opened[s] {
                 let dist = st.belief.slot_drink_distribution(s);
@@ -1294,7 +1294,7 @@ pub fn snapshot_from_challenge_state(
             } else {
                 None
             };
-            glasses[s] = LiveGlass {
+            *slot = LiveGlass {
                 intact: st.glass_intact[s],
                 opened: st.glass_opened[s],
                 mult: st.glass_mult[s],
