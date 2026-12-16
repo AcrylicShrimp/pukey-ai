@@ -2084,6 +2084,33 @@ local function measure_shop(screen, project)
     end)
 end
 
+local function has_visible_coinflip()
+    if FindAllOf then
+        local ok, list = pcall(FindAllOf, "WB_CoinFlip_C")
+        if ok and type(list) == "table" then
+            for _, w in ipairs(list) do
+                if is_valid_uobj(w) then
+                    local name = safe_call(w, "GetFullName")
+                    if (type(name) ~= "string" or not name:find("Default__", 1, true))
+                        and safe_call(w, "IsVisible") == true
+                        and safe_call(w, "IsInViewport") ~= false
+                    then
+                        return true
+                    end
+                end
+            end
+            return false
+        end
+    end
+    if FindFirstOf then
+        local ok, coin = pcall(FindFirstOf, "WB_CoinFlip_C")
+        return ok and is_valid_uobj(coin)
+            and safe_call(coin, "IsVisible") == true
+            and safe_call(coin, "IsInViewport") ~= false
+    end
+    return false
+end
+
 local slate
 local function build_screen_layout(effective_phase)
     local pc = find_subsystem("BP_PlayerController_MainGame_C") or find_subsystem("PlayerController")
@@ -2139,9 +2166,10 @@ local function build_screen_layout(effective_phase)
             end
         end
     end
-    if not screen.hoh_coinflip_open then
-        local coin = find_subsystem("WB_CoinFlip_C")
-        screen.hoh_coinflip_open = safe_call(coin, "IsVisible") == true and safe_call(coin, "IsInViewport") ~= false
+    if not screen.hoh_coinflip_open
+        and (effective_phase == "TrickPhase" or effective_phase == "Resolving")
+    then
+        screen.hoh_coinflip_open = has_visible_coinflip()
     end
     if effective_phase == "SoulShop" then
         measure_shop(screen, project)
