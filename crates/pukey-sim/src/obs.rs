@@ -2,7 +2,7 @@ use crate::action::CardKind;
 use crate::data::{GameData, NUM_ACTIVE_TRICKS, NUM_DRINKS, NUM_FAM_SKILLS, SoulCategory};
 use crate::state::{
     ChallengeState, FAM_FEMMES_BLESSING, FEMME_BLESSING_MAX_PENALTY, Phase, TRICK_BREAKTHROUGH,
-    TRICK_DEMONS_BLESSING, TRICK_DOPING, TRICK_HEAVEN_OR_HELL, TRICK_RESETTING_SHOT,
+    TRICK_DEMONS_BLESSING, TRICK_HEAVEN_OR_HELL, TRICK_RESETTING_SHOT,
 };
 
 pub const GLOBAL_DIM: usize = 182;
@@ -100,9 +100,7 @@ impl ChallengeState {
                 + self.persistent_alcohol_max_bonus
                 + self.next_round_alc_bonus)
                 .clamp(1, data.max_alcohol_max);
-            let nxt_fmax = data.challenge.rounds[self.round.min(data.challenge.rounds.len() - 1)]
-                .fam_alcohol_max
-                .max(1);
+            let nxt_fmax = data.challenge_fam_alcohol_max(self.round + 1);
             (0, nxt_pmax, 0, nxt_fmax)
         } else {
             (
@@ -145,10 +143,11 @@ impl ChallengeState {
         out[i + 9] = (self.base_player_alcohol_max as f32) / 99.0;
         out[i + 10] = player_headroom / 99.0;
         out[i + 11] = (eff_fam_alc as f32 / fam_max).clamp(0.0, 2.0);
-        out[i + 12] = fam_max / 258.0;
-        out[i + 13] = fam_needed / 258.0;
+        let r99_fam_max = data.challenge_fam_alcohol_max(data.challenge.rounds.len()) as f32;
+        out[i + 12] = fam_max / r99_fam_max;
+        out[i + 13] = fam_needed / r99_fam_max;
         out[i + 14] = (fam_needed / 30.0).clamp(0.0, 2.0);
-        out[i + 15] = overkill_needed / 258.0;
+        out[i + 15] = overkill_needed / r99_fam_max;
         out[i + 16] = (self.lp as f32) / 3.0;
         out[i + 17] = (self.max_lp as f32) / 3.0;
         out[i + 18] = if self.lp == 0 { 1.0 } else { 0.0 };
@@ -197,12 +196,19 @@ impl ChallengeState {
             out[i + 5] = (self.cool_off_uses as f32) / (data.self_destruct_use_count.max(1) as f32);
             out[i + 8] = (self.round_req_alcohol_offset as f32) / -6.0;
             out[i + 9] = self.round_coin_multiplier / 2.0;
-            out[i + 11] = (self.player_drinks_drunk_round as f32 / 10.0).clamp(0.0, 3.0);
+            out[i + 11] = (self
+                .pending_doping_casts
+                .iter()
+                .map(|&c| c as i32)
+                .sum::<i32>() as f32
+                / 3.0)
+                .clamp(0.0, 2.0);
         } else {
             out[i + 9] = 0.5;
+            out[i + 11] = 0.0;
         }
         out[i + 10] = (unlocked_sp as f32) / 7.0;
-        out[i + 12] = if self.fam_triple_forced_next {
+        out[i + 12] = if self.fam_rule_gauge >= data.fam_rule_gauge_max {
             1.0
         } else {
             0.0
@@ -242,7 +248,6 @@ impl ChallengeState {
                 && self.locked_trick_type.is_none_or(|l| l as usize == idx)
                 && self.coins >= eff_coin_cost
                 && self.player_alcohol >= self.effective_threshold(data, idx, 0)
-                && (idx != TRICK_DOPING || self.player_drinks_drunk_round > 0)
                 && (idx != TRICK_RESETTING_SHOT || total_active_count > 1)
                 && (!def.requires_unopened_glass || any_unopened)
                 && (!matches!(

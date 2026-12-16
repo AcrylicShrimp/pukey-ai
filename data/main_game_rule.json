@@ -40,6 +40,7 @@
     ],
     "FamRuleGaugeMax": 3,
     "HandDiscardCoinPerCard": 20,
+    "HardFamAlcoholMaxMultiplier": 1.5,
     "InitialAlcoholMax": 14,
     "InitialUnlockedDrinkIDs": [
       10,

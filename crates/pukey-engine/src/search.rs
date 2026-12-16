@@ -792,7 +792,7 @@ fn terminal_or_outcome_node(
 #[inline]
 fn should_expand_second_turn(state: &ChallengeState) -> bool {
     state.lp == 0
-        || state.pending_doping_livers != [0; 4]
+        || state.pending_doping_casts != [0; 4]
         || state.player_alcohol + 6 >= state.player_alcohol_max
         || state.fam_alcohol + 15 >= state.fam_alcohol_max
         || (state.player_alcohol * 2 >= state.player_alcohol_max
@@ -1888,8 +1888,7 @@ fn search_discard_excess<B: SearchBackend>(
             .iter()
             .map(|c| c.kind.alcohol_offset().max(0))
             .sum();
-        let fam_rule_pending =
-            state.fam_triple_forced_next || state.fam_rule_gauge >= data.fam_rule_gauge_max;
+        let fam_rule_pending = state.fam_rule_gauge >= data.fam_rule_gauge_max;
         let frontier_lookahead = fam_rule_pending
             || state.player_alcohol + max_drink + bad_buzz_offset >= state.player_alcohol_max;
 
@@ -2778,7 +2777,6 @@ mod tests {
         st.player_alcohol_max = 30;
         st.fam_alcohol = 10;
         st.fam_alcohol_max = 100;
-        st.player_drinks_drunk_round = 2;
         st.hand_limit = 5;
         st.glass_drinks = [mouth, mouth, mouth];
         st.glass_opened = [true; 3];
@@ -2791,7 +2789,7 @@ mod tests {
         }]);
         assert!(should_expand_second_turn(&st));
 
-        // Expanding UseDoping -> EndTrickPhase -> SelectGlass queues Turn t+1 boards with 2 Demon's Livers!
+        // Expanding UseDoping -> EndTrickPhase -> SelectGlass queues Turn t+1 boards with one Demon's Liver.
         let ctx = RootCtx::from_state(&st);
         let mut bufs = SearchTreeBufs::default();
         let (_, mut doping_st) = st
@@ -2812,8 +2810,8 @@ mod tests {
                 .iter()
                 .filter(|c| matches!(c.kind, CardKind::DemonsLiver(_)))
                 .count()
-                == 2),
-            "Turn t+1 states must contain Doping's 2 freshly spawned Demon's Liver cards"
+                == 1),
+            "Doping grants one Demon's Liver for one drink"
         );
     }
 

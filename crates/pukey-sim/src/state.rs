@@ -21,6 +21,7 @@ pub const FAM_DOUBLE: usize = 0;
 pub const FAM_TRIPLE: usize = 1;
 pub const FAM_WATER_CHASER: usize = 2;
 pub const FAM_HELLSPIRYTUS: usize = 3;
+const FAM_INFERNO_SEVEN: usize = 4;
 pub const FAM_ASTAQUILA: usize = 5;
 pub const FAM_CHAOS_TRICK: usize = 6;
 pub const FAM_SUDDEN_DEATH: usize = 7;
@@ -30,9 +31,48 @@ pub const FAM_LIMIT: usize = 11;
 pub const FAM_DEMONS_DECREE: usize = 12;
 pub const FAM_LAST_CALL: usize = 13;
 pub const FAM_HANGOVER: usize = 14;
+const FAM_BLIND_SHUFFLE: usize = 15;
 pub const FAM_FEMMES_BLESSING: usize = 16;
 pub const FAM_PROHIBITION: usize = 17;
 pub const FAM_TRICK_TAX: usize = 18;
+
+#[inline]
+pub fn fam_rule_conflict_mask(rule_idx: usize) -> u8 {
+    match rule_idx {
+        FAM_WATER_CHASER | FAM_HELLSPIRYTUS | FAM_INFERNO_SEVEN | FAM_ASTAQUILA
+        | FAM_SUDDEN_DEATH | FAM_ARMAGEDDON => 1,
+        FAM_BRAIN_FOG | FAM_TRICK_TAX => 1 << 1,
+        FAM_DOUBLE | FAM_TRIPLE => 1 << 2,
+        FAM_LIMIT | FAM_PROHIBITION => 1 << 3,
+        FAM_BLIND_SHUFFLE => 1 << 4,
+        FAM_CHAOS_TRICK | FAM_HANGOVER => 1 << 5,
+        _ => 0,
+    }
+}
+
+#[inline]
+pub fn fam_rules_compatible(a: usize, b: usize) -> bool {
+    a != b && fam_rule_conflict_mask(a) & fam_rule_conflict_mask(b) == 0
+}
+
+fn sample_fam_pair(
+    rng: &mut Rng,
+    singles: &[(usize, i32, f32)],
+    pct: i32,
+) -> Option<([usize; 2], i32)> {
+    if singles.len() < 2 {
+        return None;
+    }
+    for _ in 0..32 {
+        let mut draw = || singles[rng.weighted_index(singles.len(), |i| singles[i].2)];
+        let (a, ca, _) = draw();
+        let (b, cb, _) = draw();
+        if fam_rules_compatible(a, b) {
+            return Some(([a, b], (ca + cb) * pct / 100));
+        }
+    }
+    None
+}
 
 pub const TRICK_CHECK: usize = 0;
 pub const TRICK_DOUBLE_FIST: usize = 1;
@@ -325,13 +365,11 @@ pub struct ChallengeState {
     pub fam_alcohol: i32,
     pub fam_rule_gauge: i32,
     pub active_fam_rules: u32,
-    pub fam_triple_forced_next: bool,
 
     // Hand and turn state
     pub hand: HandBuf,
     pub reroll_count: i32,
     pub free_changes_left: i32,
-    pub player_drinks_drunk_round: i32,
     pub cool_off_uses: u8,
 
     // Board & belief state
@@ -351,7 +389,7 @@ pub struct ChallengeState {
     pub pukey_kiss_active: bool,
     pub pukey_kiss_keep_checks: i32,
     pub pending_draw_checks: i32,
-    pub pending_doping_livers: [u8; 4],
+    pub pending_doping_casts: [u8; 4],
     pub locked_trick_type: Option<u8>,
     pub req_alcohol_addition: i32,
     pub trick_coin_cost: i32,
@@ -413,15 +451,13 @@ impl ChallengeState {
             round_req_alcohol_offset: 0,
             round_coin_multiplier: 1.0,
             round_drink_boosts: [1.0; NUM_DRINKS],
-            fam_alcohol_max: 6,
+            fam_alcohol_max: data.challenge_fam_alcohol_max(1),
             fam_alcohol: 0,
             fam_rule_gauge: 0,
             active_fam_rules: 0,
-            fam_triple_forced_next: false,
             hand: HandBuf::new(),
             reroll_count: 0,
             free_changes_left: 0,
-            player_drinks_drunk_round: 0,
             cool_off_uses: 0,
             glass_drinks: [0; 3],
             glass_intact: [true; 3],
@@ -437,7 +473,7 @@ impl ChallengeState {
             pukey_kiss_active: false,
             pukey_kiss_keep_checks: 0,
             pending_draw_checks: 0,
-            pending_doping_livers: [0; 4],
+            pending_doping_casts: [0; 4],
             locked_trick_type: None,
             req_alcohol_addition: 0,
             trick_coin_cost: 0,
@@ -680,9 +716,7 @@ impl ChallengeState {
         if self.player_alcohol < self.effective_threshold(data, trick_idx, 0) {
             return false;
         }
-        if trick_idx == TRICK_DOPING && self.player_drinks_drunk_round <= 0 {
-            return false;
-        }
+
         let target_kind = CardKind::Active(trick_idx as u8);
         let has_unsealed = self.hand.iter().any(|c| c.kind == target_kind && !c.sealed);
         if !has_unsealed {
@@ -894,7 +928,7 @@ impl ChallengeState {
         self.pukey_kiss_active = false;
         self.pukey_kiss_keep_checks = 0;
         self.pending_draw_checks = 0;
-        self.pending_doping_livers = [0; 4];
+        self.pending_doping_casts = [0; 4];
         self.locked_trick_type = None;
         self.req_alcohol_addition = 0;
         self.trick_coin_cost = 0;
@@ -903,12 +937,11 @@ impl ChallengeState {
     fn start_new_round(&mut self, data: &GameData, round: usize) {
         self.round = round;
         self.turn_in_round = 0;
-        let round_def = &data.challenge.rounds[round - 1];
-        self.fam_alcohol_max = round_def.fam_alcohol_max.max(1);
+        self.fam_alcohol_max = data.challenge_fam_alcohol_max(round);
+
         self.fam_alcohol = 0;
         self.fam_rule_gauge = 0;
         self.clear_active_fam_rules();
-        self.fam_triple_forced_next = false;
 
         self.player_alcohol = 0;
         self.round_alc_bonus = self.next_round_alc_bonus;
@@ -930,7 +963,6 @@ impl ChallengeState {
 
         self.recompute_player_alcohol_max(data);
         self.reroll_count = 0;
-        self.player_drinks_drunk_round = 0;
         self.cool_off_uses = 0;
         self.hand.clear();
 
@@ -966,9 +998,19 @@ impl ChallengeState {
 
     fn setup_turn_board(&mut self, data: &GameData) {
         self.turn_in_round += 1;
+        let lock = self
+            .locked_trick_type
+            .filter(|_| self.has_active_fam_rule(FAM_LIMIT));
         self.clear_turn_local_state();
+        self.locked_trick_type = lock;
+        self.compute_turn_trick_restrictions();
         self.reroll_count = 0;
-        self.free_changes_left = self.passive_free_change_bonus + self.round_free_change_bonus;
+        self.free_changes_left = 1 + self.passive_free_change_bonus + self.round_free_change_bonus;
+        self.deal_board(data);
+        self.phase = Phase::BoardReroll;
+    }
+
+    fn compute_turn_trick_restrictions(&mut self) {
         self.req_alcohol_addition = if self.has_active_fam_rule(FAM_BRAIN_FOG) {
             20
         } else {
@@ -979,9 +1021,6 @@ impl ChallengeState {
         } else {
             0
         };
-
-        self.deal_board(data);
-        self.phase = Phase::BoardReroll;
     }
 
     fn deal_board(&mut self, data: &GameData) {
@@ -1049,18 +1088,25 @@ impl ChallengeState {
             };
         }
 
+        let water_chaser = self.has_active_fam_rule(FAM_WATER_CHASER);
         let mut base_candidates = [0u8; 4];
         let mut base_len = 0usize;
         let mut special_candidates = [(0u8, 0.0f32); 8];
         let mut special_len = 0usize;
         for (idx, d) in data.drinks.iter().enumerate() {
-            if !d.is_enabled || d.draw_only_by_transform || !self.is_drink_unlocked(idx) {
+            if !d.is_enabled {
                 continue;
             }
-            if sudden_death && d.alcohol < 5 {
+            let temp_drawable = (sudden_death && idx == data.hellspirytus_idx)
+                || (water_chaser && idx == data.water_idx);
+            if !temp_drawable && (d.draw_only_by_transform || !self.is_drink_unlocked(idx)) {
                 continue;
             }
-            if d.is_strong() != is_strong {
+            if sudden_death {
+                if !matches!(d.alcohol, 5 | 9) {
+                    continue;
+                }
+            } else if d.is_strong() != is_strong {
                 continue;
             }
             if d.is_special {
@@ -1129,10 +1175,7 @@ impl ChallengeState {
         {
             return data.hellspirytus_idx as u8;
         }
-        if self.has_active_fam_rule(FAM_WATER_CHASER)
-            && !d.is_strong()
-            && self.rng.chance_percent(30)
-        {
+        if self.has_active_fam_rule(FAM_WATER_CHASER) && self.rng.chance_percent(30) {
             return data.water_idx as u8;
         }
 
@@ -1242,9 +1285,36 @@ impl ChallengeState {
         }
     }
 
+    fn scaled_coin_gain(&self, base: i32) -> i32 {
+        let mult = self.round_coin_multiplier as f64 * self.coin_cost_rule_mult() as f64;
+        (base.max(0) as f64 * mult).floor() as i32
+    }
+
+    /// Computes the CalcDrinkDeckBonus payout for accepting the board.
+    pub fn calc_board_accept_bonus(&self, data: &GameData) -> i32 {
+        let rule_mult = self.glass_alcohol_rule_mult();
+        let mut subtotal = 0;
+        let [a, b, c] = self.glass_drinks.map(|idx| {
+            let d = data.drink(idx as usize);
+            let alc = self.preview_fam_drink_delta(d, rule_mult, 1);
+            subtotal += alc + 5 * i32::from(d.is_special);
+            alc
+        });
+        let matched = if a == b && b == c {
+            subtotal * 2
+        } else if a == b || b == c || a == c {
+            (subtotal as f64 * 1.5) as i32
+        } else {
+            subtotal
+        };
+        self.scaled_coin_gain(matched)
+    }
+
     fn apply_action(&mut self, data: &GameData, action: Action) {
         match (self.phase, action) {
             (Phase::BoardReroll, Action::AcceptBoard) => {
+                self.coins =
+                    (self.coins + self.calc_board_accept_bonus(data)).clamp(0, data.max_coins);
                 self.phase = Phase::TrickPhase;
             }
             (Phase::BoardReroll, Action::RerollBoard) => {
@@ -1278,7 +1348,8 @@ impl ChallengeState {
             (Phase::DiscardExcess, Action::DiscardCardType(kind)) => {
                 if let Some(pos) = self.hand.iter().position(|c| c.kind == kind) {
                     self.hand.remove(pos);
-                    self.coins = (self.coins + data.hand_discard_coin_per_card).min(data.max_coins);
+                    let gain = self.scaled_coin_gain(data.hand_discard_coin_per_card);
+                    self.coins = (self.coins + gain).clamp(0, data.max_coins);
                 }
                 if self.hand.len() <= self.hand_limit as usize {
                     self.after_draw_card_phase(data);
@@ -1316,9 +1387,7 @@ impl ChallengeState {
 
     fn consume_active_card(&mut self, trick_idx: usize) {
         self.coins = (self.coins - self.trick_coin_cost).max(0);
-        if self.has_active_fam_rule(FAM_LIMIT) && self.locked_trick_type.is_none() {
-            self.locked_trick_type = Some(trick_idx as u8);
-        }
+
         let target = CardKind::Active(trick_idx as u8);
         if let Some(pos) = self.hand.iter().position(|c| c.kind == target && !c.sealed) {
             self.hand.remove(pos);
@@ -1408,9 +1477,8 @@ impl ChallengeState {
             }
             Action::UseDoping => {
                 let lvl_idx = eff_rank.min(3);
-                let count = self.player_drinks_drunk_round.clamp(0, u8::MAX as i32) as u8;
-                self.pending_doping_livers[lvl_idx] =
-                    self.pending_doping_livers[lvl_idx].saturating_add(count);
+                self.pending_doping_casts[lvl_idx] =
+                    self.pending_doping_casts[lvl_idx].saturating_add(1);
             }
             Action::UseHeavenOrHell { slot, want_hell } => {
                 let hit = self.rng.chance_f32(data.hoh_hit_prob[eff_rank]);
@@ -1430,13 +1498,16 @@ impl ChallengeState {
                 self.phase = Phase::SelectGlass;
             }
             Action::UseResettingShot => {
+                let lock = self
+                    .locked_trick_type
+                    .filter(|_| self.has_active_fam_rule(FAM_LIMIT));
                 for i in 0..self.hand.len() {
                     if matches!(self.hand[i].kind, CardKind::Active(_)) {
                         let new_sk = self.draw_random_active_from_pool(data);
                         self.hand[i] = HandCard {
                             kind: CardKind::Active(new_sk as u8),
                             remain_turns: -1,
-                            sealed: false,
+                            sealed: lock.is_some_and(|l| l as usize != new_sk),
                         };
                     }
                 }
@@ -1447,7 +1518,7 @@ impl ChallengeState {
                         self.hand.push(HandCard {
                             kind: CardKind::Active(TRICK_CHECK as u8),
                             remain_turns: -1,
-                            sealed: false,
+                            sealed: lock.is_some_and(|l| l as usize != TRICK_CHECK),
                         });
                     }
                 }
@@ -1513,15 +1584,7 @@ impl ChallengeState {
                 self.preview_fam_drink_effective_delta(data, self.fam_alcohol, fam_turn_raw);
             let next_fam = (self.fam_alcohol + eff_delta).max(0);
             self.fam_alcohol = next_fam;
-            let gauge_mult = if self.has_active_fam_rule(FAM_DOUBLE) {
-                2
-            } else {
-                1
-            };
-            self.fam_rule_gauge += (fam_picks.len() as i32) * gauge_mult;
-            if self.has_active_fam_rule(FAM_TRIPLE) {
-                self.fam_rule_gauge = data.fam_rule_gauge_max;
-            }
+            self.fam_rule_gauge += fam_picks.len() as i32 * rule_mult;
             (eff_delta, next_fam >= self.fam_alcohol_max)
         } else {
             (0, false)
@@ -1543,7 +1606,6 @@ impl ChallengeState {
         let mut player_turn_alc_delta = 0i32;
         let mut player_busted = false;
         if !player_picks.is_empty() {
-            self.player_drinks_drunk_round += player_picks.len() as i32;
             let buff_offset = self.hand_alcohol_offset();
             let mut delta = player_turn_raw + buff_offset;
             if double_fist_halve && delta > 0 {
@@ -1607,7 +1669,7 @@ impl ChallengeState {
             }
         });
 
-        // Pukey Kiss clears hand leaving only 0/1/2/3 Checks after draw.
+        // Pukey Kiss replaces the ordinary draw with Checks before Doping resolves.
         if self.pukey_kiss_active {
             self.hand.clear();
             for _ in 0..self.pukey_kiss_keep_checks.max(0) {
@@ -1652,24 +1714,24 @@ impl ChallengeState {
                     sealed: false,
                 });
             }
-            for (lvl_idx, &count) in self.pending_doping_livers.iter().enumerate() {
-                let lvl = (lvl_idx as u8) + 1;
-                for _ in 0..count {
-                    self.hand.push(HandCard {
-                        kind: CardKind::DemonsLiver(lvl),
-                        remain_turns: 2,
-                        sealed: false,
-                    });
-                }
+        }
+        let drank_count = player_drank_drinks.len() as u8;
+        for (lvl_idx, &casts) in self.pending_doping_casts.iter().enumerate() {
+            let lvl = (lvl_idx as u8) + 1;
+            for _ in 0..casts.saturating_mul(drank_count) {
+                self.hand.push(HandCard {
+                    kind: CardKind::DemonsLiver(lvl),
+                    remain_turns: 2,
+                    sealed: false,
+                });
             }
         }
 
-        // Previous turn's Fam rules and turn-local modifiers end at DrawCard entry.
-        self.fam_triple_forced_next = self.has_active_fam_rule(FAM_TRIPLE);
-        self.clear_active_fam_rules();
         self.clear_turn_local_state();
 
         if self.hand.len() > self.hand_limit as usize {
+            // Keep only the coin modifiers until the final discard pays out.
+            self.active_fam_rules &= (1 << FAM_DOUBLE) | (1 << FAM_TRIPLE);
             self.phase = Phase::DiscardExcess;
         } else {
             self.after_draw_card_phase(data);
@@ -1677,13 +1739,14 @@ impl ChallengeState {
     }
 
     fn after_draw_card_phase(&mut self, data: &GameData) {
+        self.clear_active_fam_rules();
         if self.turn_in_round >= MAX_TURNS_PER_ROUND {
             self.handle_player_bust(data);
             return;
         }
-        if self.fam_triple_forced_next || self.fam_rule_gauge >= data.fam_rule_gauge_max {
-            self.fam_rule_gauge = (self.fam_rule_gauge - data.fam_rule_gauge_max).max(0);
-            self.fam_triple_forced_next = false;
+        if self.fam_rule_gauge >= data.fam_rule_gauge_max {
+            self.fam_rule_gauge -= data.fam_rule_gauge_max;
+
             self.fam_change_count = 0;
             self.roll_fam_suggestion(data);
             if self.pending_fam_rules_len > 0 {
@@ -1721,14 +1784,16 @@ impl ChallengeState {
         let p_combo = table.combo_base_chance.clamp(0.0, 1.0)
             * (fam_alc as f32 / fam_max.max(1) as f32).clamp(0.0, 1.0);
 
-        let mut singles = [0usize; 32];
-        let mut n_singles = 0usize;
-        for (i, s) in table.skills.iter().enumerate() {
-            if self.fam_rule_eligible(data, s.skill_idx) && n_singles < singles.len() {
-                singles[n_singles] = i;
-                n_singles += 1;
+        let mut pool = [(0usize, 0i32, 0f32); 32];
+        let mut n = 0;
+        for s in &table.skills {
+            let w = eval_fam_weight(fam_alc, fam_max, s.weight, s.scaling);
+            if n < pool.len() && w > 0.0 && self.fam_rule_eligible(data, s.skill_idx) {
+                pool[n] = (s.skill_idx, s.change_cost, w);
+                n += 1;
             }
         }
+        let singles = &pool[..n];
 
         if !table.combos.is_empty() && self.rng.chance_f32(p_combo) {
             let mut valid_combos = [(0usize, 0.0f32); 32];
@@ -1737,23 +1802,23 @@ impl ChallengeState {
                 if n_combos >= valid_combos.len() {
                     break;
                 }
-                if c.random_pair {
-                    if n_singles >= 2 {
-                        let w = eval_fam_weight(fam_alc, fam_max, c.weight, c.scaling);
-                        if w > 0.0 {
-                            valid_combos[n_combos] = (c_idx, w);
-                            n_combos += 1;
-                        }
-                    }
-                } else if let (Some(a), Some(b)) = (c.skill_a, c.skill_b)
-                    && self.fam_rule_eligible(data, a)
-                    && self.fam_rule_eligible(data, b)
-                {
-                    let w = eval_fam_weight(fam_alc, fam_max, c.weight, c.scaling);
-                    if w > 0.0 {
-                        valid_combos[n_combos] = (c_idx, w);
-                        n_combos += 1;
-                    }
+                let valid = if c.random_pair {
+                    singles.iter().enumerate().any(|(i, a)| {
+                        singles[i + 1..]
+                            .iter()
+                            .any(|b| fam_rules_compatible(a.0, b.0))
+                    })
+                } else if let (Some(a), Some(b)) = (c.skill_a, c.skill_b) {
+                    fam_rules_compatible(a, b)
+                        && self.fam_rule_eligible(data, a)
+                        && self.fam_rule_eligible(data, b)
+                } else {
+                    false
+                };
+                let w = eval_fam_weight(fam_alc, fam_max, c.weight, c.scaling);
+                if valid && w > 0.0 {
+                    valid_combos[n_combos] = (c_idx, w);
+                    n_combos += 1;
                 }
             }
             if n_combos > 0 {
@@ -1764,39 +1829,20 @@ impl ChallengeState {
                     self.pending_fam_base_cost = c.change_cost;
                     return;
                 }
-                let i1 = self.rng.weighted_index(n_singles, |i| {
-                    let e = &table.skills[singles[i]];
-                    eval_fam_weight(fam_alc, fam_max, e.weight, e.scaling)
-                });
-                let s1 = &table.skills[singles[i1]];
-                let mut rem = [0usize; 32];
-                let mut n_rem = 0usize;
-                for &idx in &singles[..n_singles] {
-                    if table.skills[idx].skill_idx != s1.skill_idx {
-                        rem[n_rem] = idx;
-                        n_rem += 1;
-                    }
+                if let Some((pair, cost)) =
+                    sample_fam_pair(&mut self.rng, singles, table.random_pair_cost_pct)
+                {
+                    self.set_pending_fam_rules(&pair);
+                    self.pending_fam_base_cost = cost;
+                    return;
                 }
-                let i2 = self.rng.weighted_index(n_rem, |i| {
-                    let e = &table.skills[rem[i]];
-                    eval_fam_weight(fam_alc, fam_max, e.weight, e.scaling)
-                });
-                let s2 = &table.skills[rem[i2]];
-                self.set_pending_fam_rules(&[s1.skill_idx, s2.skill_idx]);
-                self.pending_fam_base_cost =
-                    ((s1.change_cost + s2.change_cost) * table.random_pair_cost_pct) / 100;
-                return;
             }
         }
 
-        if n_singles > 0 {
-            let pick = self.rng.weighted_index(n_singles, |i| {
-                let e = &table.skills[singles[i]];
-                eval_fam_weight(fam_alc, fam_max, e.weight, e.scaling)
-            });
-            let chosen = &table.skills[singles[pick]];
-            self.set_pending_fam_rules(&[chosen.skill_idx]);
-            self.pending_fam_base_cost = chosen.change_cost;
+        if n > 0 {
+            let (id, cost, _) = singles[self.rng.weighted_index(n, |i| singles[i].2)];
+            self.set_pending_fam_rules(&[id]);
+            self.pending_fam_base_cost = cost;
         }
     }
 
@@ -1805,10 +1851,12 @@ impl ChallengeState {
         let len = self.pending_fam_rules_len as usize;
         let rules = self.pending_fam_rules;
         self.clear_pending_fam_rules();
-        for &r_u8 in &rules[..len] {
-            let r = r_u8 as usize;
-            self.add_active_fam_rule(r);
-            match r {
+        for &r in &rules[..len] {
+            self.add_active_fam_rule(r as usize);
+        }
+        self.compute_turn_trick_restrictions();
+        for &r in &rules[..len] {
+            match r as usize {
                 FAM_ASTAQUILA => {
                     self.fam_alcohol /= 2;
                 }
@@ -1833,19 +1881,67 @@ impl ChallengeState {
                         sealed: false,
                     };
                 }
-                FAM_PROHIBITION => {
-                    for card in &mut self.hand {
-                        let p = match card.kind {
-                            CardKind::Active(idx) if idx as usize == TRICK_CHECK => 0.25,
-                            CardKind::Active(_) => 1.0 / 3.0,
-                            _ => 0.0,
-                        };
-                        if p > 0.0 && self.rng.chance_f32(p) {
-                            card.sealed = true;
-                        }
+                _ => {}
+            }
+        }
+        if self.has_active_fam_rule(FAM_LIMIT) {
+            self.locked_trick_type = None;
+            let total_active = self
+                .hand
+                .iter()
+                .filter(|c| matches!(c.kind, CardKind::Active(_)))
+                .count();
+            let mut candidates = [0; NUM_ACTIVE_TRICKS];
+            let mut n = 0;
+            for card in &self.hand {
+                let CardKind::Active(sk) = card.kind else {
+                    continue;
+                };
+                let idx = sk as usize;
+                if !card.sealed
+                    && data.active_tricks[idx].is_enabled
+                    && self.coins >= self.trick_coin_cost
+                    && self.player_alcohol >= self.effective_threshold(data, idx, 0)
+                    && (idx != TRICK_RESETTING_SHOT || total_active > 1)
+                    && !candidates[..n].contains(&idx)
+                {
+                    candidates[n] = idx;
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                let mut pick = self.rng.gen_range(n);
+                if candidates[pick] == TRICK_CHECK && n > 1 && self.rng.chance_f32(1.0 / 3.0) {
+                    pick = self.rng.gen_range(n);
+                }
+                let chosen = candidates[pick] as u8;
+                self.locked_trick_type = Some(chosen);
+                for card in &mut self.hand {
+                    if matches!(card.kind,CardKind::Active(sk) if sk!=chosen) {
+                        card.sealed = true;
                     }
                 }
-                _ => {}
+            }
+        }
+        if self.has_active_fam_rule(FAM_PROHIBITION) {
+            let mut eligible = Vec::new();
+            let mut any = false;
+            for (i, card) in self.hand.iter_mut().enumerate() {
+                if let CardKind::Active(sk) = card.kind
+                    && !card.sealed
+                {
+                    eligible.push(i);
+                    let p = if sk as usize == TRICK_CHECK {
+                        0.25
+                    } else {
+                        1.0 / 3.0
+                    };
+                    card.sealed = self.rng.chance_f32(p);
+                    any |= card.sealed;
+                }
+            }
+            if !any && !eligible.is_empty() {
+                self.hand[eligible[self.rng.gen_range(eligible.len())]].sealed = true;
             }
         }
     }
@@ -1890,7 +1986,6 @@ impl ChallengeState {
 
         // Clear finished-round combat/rule/hand debris before entering Win SoulShop.
         self.clear_active_fam_rules();
-        self.fam_triple_forced_next = false;
         self.clear_pending_fam_rules();
         self.pending_fam_base_cost = 0;
         self.fam_change_count = 0;
@@ -1905,7 +2000,6 @@ impl ChallengeState {
         self.round_req_alcohol_offset = 0;
         self.round_coin_multiplier = 1.0;
         self.recompute_player_alcohol_max(data);
-        self.player_drinks_drunk_round = 0;
         self.cool_off_uses = 0;
 
         let searches = (1 + self.player_alcohol / data.search_count_denom.max(1))
@@ -1937,13 +2031,11 @@ impl ChallengeState {
         }
         self.fam_rule_gauge = 0;
         self.clear_active_fam_rules();
-        self.fam_triple_forced_next = false;
         self.clear_pending_fam_rules();
         self.pending_fam_base_cost = 0;
         self.fam_change_count = 0;
         self.clear_turn_local_state();
         self.cool_off_uses = 0;
-        self.player_drinks_drunk_round = 0;
         self.reroll_count = 0;
         self.turn_in_round = 0;
 
@@ -1969,18 +2061,13 @@ impl ChallengeState {
         }
         self.fam_rule_gauge = 0;
         self.clear_active_fam_rules();
-        self.fam_triple_forced_next = false;
         self.clear_pending_fam_rules();
         self.pending_fam_base_cost = 0;
         self.fam_change_count = 0;
         self.clear_turn_local_state();
         self.cool_off_uses = 0;
-        self.player_drinks_drunk_round = 0;
-        self.reroll_count = 0;
-        if self.turn_in_round >= MAX_TURNS_PER_ROUND {
-            self.handle_player_bust(data);
-            return;
-        }
+        self.turn_in_round = 0;
+
         self.setup_turn_board(data);
     }
 
@@ -2005,7 +2092,7 @@ impl ChallengeState {
                 return false;
             }
         }
-        self.unlocked_special_drink_count(data) >= s.required_unlocked_special_count
+        true
     }
 
     fn roll_shop_offers(&mut self, data: &GameData, is_lose: bool) {
@@ -2441,7 +2528,7 @@ impl ChallengeState {
     }
 
     /// Re-deals the board of a `Phase::BoardReroll` state across all active `data.deck_patterns`,
-    /// using uniform weights under `FAM_SUDDEN_DEATH` and analytical pattern weights otherwise.
+    /// using the configured pattern weights for every rule.
     pub fn deal_stratified_next_boards(
         &self,
         data: &GameData,
@@ -2460,8 +2547,6 @@ impl ChallengeState {
         if total_w <= 0.0 || active_count == 0 {
             return vec![(1.0, self.clone())];
         }
-        let sudden_death = self.has_active_fam_rule(FAM_SUDDEN_DEATH);
-        let uniform_w = 1.0 / (active_count as f32);
 
         let mut out = Vec::with_capacity(active_count);
         for (pat_idx, pat) in data.deck_patterns.iter().enumerate() {
@@ -2473,11 +2558,8 @@ impl ChallengeState {
                 root_crn ^ salt ^ ((pat_idx as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
             );
             st.deal_board_for_pattern(data, pat_idx);
-            let w = if sudden_death {
-                uniform_w
-            } else {
-                (pat.weight as f32) / total_w
-            };
+            let w = pat.weight as f32 / total_w;
+
             out.push((w, st));
         }
         out
@@ -2520,7 +2602,7 @@ impl ChallengeState {
     }
 
     /// Accepts `pending_fam_rules` (analytically over unique slots for `FAM_HANGOVER` and via
-    /// deduplicated `K = 3` CRN samples for `FAM_PROHIBITION`/`FAM_CHAOS_TRICK`), then expands
+    /// deduplicated `K = 3` CRN samples for `FAM_PROHIBITION`/`FAM_CHAOS_TRICK`/`FAM_LIMIT`), then expands
     /// into pattern-stratified next-turn boards via [`Self::deal_stratified_next_boards`].
     pub fn belief_fam_accept_branches(
         &self,
@@ -2538,7 +2620,8 @@ impl ChallengeState {
             .iter()
             .any(|c| matches!(c.kind, CardKind::Active(_)));
         let has_rng_hand = has_active
-            && (pending.contains(&(FAM_PROHIBITION as u8))
+            && (pending.contains(&(FAM_LIMIT as u8))
+                || pending.contains(&(FAM_PROHIBITION as u8))
                 || pending.contains(&(FAM_CHAOS_TRICK as u8)));
 
         let rule_outcomes: Vec<(f32, ChallengeState)> = if has_hangover && !has_rng_hand {
@@ -2577,7 +2660,7 @@ impl ChallengeState {
                 .collect()
         } else if has_rng_hand {
             const K: usize = 3;
-            type HandSig = (i32, u32, Vec<(usize, i8, bool)>);
+            type HandSig = (i32, u32, Option<u8>, Vec<(usize, i8, bool)>);
             let canonical_sig = |st: &ChallengeState| -> HandSig {
                 let mut cards: Vec<(usize, i8, bool)> = st
                     .hand
@@ -2585,7 +2668,12 @@ impl ChallengeState {
                     .map(|c| (c.kind.type_index(), c.remain_turns, c.sealed))
                     .collect();
                 cards.sort_unstable();
-                (st.fam_alcohol, st.active_fam_rules, cards)
+                (
+                    st.fam_alcohol,
+                    st.active_fam_rules,
+                    st.locked_trick_type,
+                    cards,
+                )
             };
             let mut dedup: Vec<(f32, HandSig, ChallengeState)> = Vec::with_capacity(K);
             for k in 0..K {
@@ -2670,25 +2758,16 @@ impl ChallengeState {
                     continue;
                 }
                 if c.random_pair {
-                    if singles.len() >= 2 {
-                        let mut prng =
-                            Rng::new(root_crn ^ ((c_idx as u64 + 1).wrapping_mul(0x7777_1234)));
-                        let i1 = prng.weighted_index(singles.len(), |i| singles[i].2);
-                        let (s1_idx, s1_cost, _) = singles[i1];
-                        let rem: Vec<(usize, i32, f32)> = singles
-                            .iter()
-                            .copied()
-                            .filter(|&(idx, _, _)| idx != s1_idx)
-                            .collect();
-                        if !rem.is_empty() {
-                            let i2 = prng.weighted_index(rem.len(), |i| rem[i].2);
-                            let (s2_idx, s2_cost, _) = rem[i2];
-                            let cc = ((s1_cost + s2_cost) * table.random_pair_cost_pct) / 100;
-                            combos.push(([s1_idx, s2_idx], cc, w));
-                            sum_combos += w;
-                        }
+                    let mut prng =
+                        Rng::new(root_crn ^ ((c_idx as u64 + 1).wrapping_mul(0x7777_1234)));
+                    if let Some((pair, cost)) =
+                        sample_fam_pair(&mut prng, &singles, table.random_pair_cost_pct)
+                    {
+                        combos.push((pair, cost, w));
+                        sum_combos += w;
                     }
                 } else if let (Some(a), Some(b)) = (c.skill_a, c.skill_b)
+                    && fam_rules_compatible(a, b)
                     && self.fam_rule_eligible(data, a)
                     && self.fam_rule_eligible(data, b)
                 {
@@ -3175,7 +3254,7 @@ mod tests {
     }
 
     #[test]
-    fn breakthrough_exact_draw_branch_and_sudden_death_uniform_weights() {
+    fn breakthrough_exact_draw_branch_and_sudden_death_pattern_weights() {
         let data = GameData::load_default().unwrap();
         let mut st = ChallengeState::new(&data, 999);
         st.round = 30;
@@ -3208,7 +3287,7 @@ mod tests {
             assert_ne!(br[0].1.hand.len(), br[1].1.hand.len());
         }
 
-        // Sudden Death uses exact uniform weights across active deck patterns, while root_crn_seed
+        // Sudden Death preserves deck pattern weights, while root_crn_seed
         // is invariant to coins and varies across sequential rerolls.
         st.phase = Phase::BoardReroll;
         st.add_active_fam_rule(FAM_SUDDEN_DEATH);
@@ -3219,8 +3298,8 @@ mod tests {
         assert_ne!(crn1, st.root_crn_seed());
         let sd_br = st.deal_stratified_next_boards(&data, crn1, 0x1111);
         assert_eq!(sd_br.len(), 4);
-        for (w, _) in &sd_br {
-            assert!((*w - 0.25).abs() < 1e-6);
+        for ((w, _), expected) in sd_br.iter().zip([0.45, 0.45, 0.05, 0.05]) {
+            assert!((*w - expected).abs() < 1e-6);
         }
     }
 
@@ -3762,7 +3841,6 @@ mod tests {
         st.player_level = 6; // row alcohol_max = 20
         st.persistent_alcohol_max_bonus = -3;
         st.round_femme_penalty = 10;
-        st.player_drinks_drunk_round = 4;
         st.player_alcohol_max = 1;
         st.hand = HandBuf::from_slice(&[HandCard {
             kind: CardKind::Active(TRICK_CHECK as u8),
@@ -3773,7 +3851,6 @@ mod tests {
         assert_eq!(st.lp, 0);
         assert_eq!(st.base_player_alcohol_max, 17);
         assert_eq!(st.player_alcohol_max, 7);
-        assert_eq!(st.player_drinks_drunk_round, 0);
         assert!(!st.hand[0].sealed);
     }
 
@@ -3931,8 +4008,8 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let mut st = ChallengeState::new(&data, 101);
         st.coins = 999;
-        st.passive_free_change_bonus = 1;
-        st.setup_turn_board(&data);
+        assert_eq!(st.turn_in_round, 1);
+
         assert_eq!(st.free_changes_left, 1);
         assert_eq!(st.reroll_count, 0);
         assert_eq!(st.current_board_reroll_cost(&data), 0);
@@ -3981,7 +4058,7 @@ mod tests {
         assert_eq!(st_lose.phase, Phase::BoardReroll);
         assert_eq!(
             st_lose.free_changes_left,
-            data.souls[cursed_idx].passive_free_change_bonus
+            1 + data.souls[cursed_idx].passive_free_change_bonus
         );
     }
 
@@ -4123,7 +4200,7 @@ mod tests {
         st_draw.apply_cheer_outcomes(&data, &[1], &[0], false);
         assert_eq!(st_draw.phase, Phase::BoardReroll);
         assert_eq!(st_draw.round, 10);
-        assert_eq!(st_draw.turn_in_round, 4);
+        assert_eq!(st_draw.turn_in_round, 1);
         assert_eq!(st_draw.lp, 1);
         assert_eq!(st_draw.total_busts, 0);
         assert_eq!(st_draw.player_alcohol, 0);
@@ -4174,7 +4251,6 @@ mod tests {
         st.phase = Phase::TrickPhase;
         st.player_alcohol = 5;
         st.player_alcohol_max = 15;
-        st.player_drinks_drunk_round = 2;
         st.hand_limit = 5;
         st.hand = HandBuf::from_slice(&[HandCard {
             kind: CardKind::Active(TRICK_DOPING as u8),
@@ -4183,13 +4259,14 @@ mod tests {
         }]);
         st.glass_drinks = [mouth, mouth, mouth];
 
+        assert!(st.has_usable_active_trick(&data, TRICK_DOPING));
         st.apply_action(&data, Action::UseDoping);
         // Must NOT insert Demon's Liver immediately or change current-turn hand offset.
         assert!(st.hand.is_empty());
         assert_eq!(st.hand_alcohol_offset(), 0);
-        assert_eq!(st.pending_doping_livers[0], 2);
+        assert_eq!(st.pending_doping_casts[0], 1);
 
-        // Resolve Cheer (+1 -> 6) -> DrawCard spawns 2x Demon's Liver Lv.1 with remain_turns=2.
+        // Resolve Cheer (+1 -> 6) -> DrawCard spawns one Demon's Liver Lv.1 with remain_turns=2.
         st.apply_action(&data, Action::EndTrickPhase);
         st.apply_action(&data, Action::SelectGlass(0));
         let livers: Vec<HandCard> = st
@@ -4198,9 +4275,9 @@ mod tests {
             .copied()
             .filter(|c| matches!(c.kind, CardKind::DemonsLiver(1)))
             .collect();
-        assert_eq!(livers.len(), 2);
+        assert_eq!(livers.len(), 1);
         assert!(livers.iter().all(|c| c.remain_turns == 2));
-        assert_eq!(st.pending_doping_livers, [0; 4]);
+        assert_eq!(st.pending_doping_casts, [0; 4]);
     }
 
     #[test]
@@ -4309,7 +4386,7 @@ mod tests {
         assert!(!st.shop_is_lose);
         st.next_round_alc_bonus = 6;
 
-        let r2_fam_max = data.challenge.rounds[1].fam_alcohol_max;
+        let r2_fam_max = data.challenge_fam_alcohol_max(2);
         assert_ne!(r2_fam_max, 6);
         let mut obs = [0.0f32; OBS_DIM];
         st.write_obs(&data, &mut obs);
@@ -4317,8 +4394,8 @@ mod tests {
         assert_eq!(obs[6 + 6], 0.0);
         assert!((obs[6 + 8] - 21.0 / 99.0).abs() < 1e-6);
         assert_eq!(obs[6 + 11], 0.0);
-        assert!((obs[6 + 12] - (r2_fam_max as f32) / 258.0).abs() < 1e-6);
-        assert!((obs[6 + 13] - (r2_fam_max as f32) / 258.0).abs() < 1e-6);
+        assert!((obs[6 + 12] - (r2_fam_max as f32) / 387.0).abs() < 1e-6);
+        assert!((obs[6 + 13] - (r2_fam_max as f32) / 387.0).abs() < 1e-6);
     }
 
     #[test]
@@ -4370,5 +4447,255 @@ mod tests {
         let br_p = st_p.belief_fam_accept_branches(&data, 5678, 0x3333);
         let sum_p: f32 = br_p.iter().map(|b| b.0).sum();
         assert!((sum_p - 1.0).abs() < 1e-4);
+    }
+
+    fn active(idx: usize) -> HandCard {
+        HandCard {
+            kind: CardKind::Active(idx as u8),
+            remain_turns: -1,
+            sealed: false,
+        }
+    }
+
+    #[test]
+    fn challenge_limits_and_strong_boundary() {
+        let data = GameData::load_default().unwrap();
+        for (round, expected) in [(1, 9), (2, 10), (9, 34), (10, 36), (99, 387)] {
+            assert_eq!(data.challenge_fam_alcohol_max(round), expected);
+        }
+        let mut drink = data.drink(0).clone();
+        drink.alcohol = 3;
+        assert!(!drink.is_strong());
+        drink.alcohol = 4;
+        assert!(drink.is_strong());
+    }
+
+    #[test]
+    fn board_bonus_matches_live_alcohol_before_coin_scaling() {
+        let data = GameData::load_default().unwrap();
+        for (drinks, expected) in [([1, 1, 1], 30), ([1, 1, 4], 80)] {
+            let mut st = ChallengeState::new(&data, 1);
+            st.glass_drinks = drinks;
+            if drinks[2] == 4 {
+                st.add_active_fam_rule(FAM_DOUBLE);
+            }
+            let before = st.coins;
+            st.apply_action(&data, Action::AcceptBoard);
+            assert_eq!(st.coins - before, expected);
+        }
+    }
+
+    #[test]
+    fn discard_uses_round_and_rule_multipliers() {
+        let data = GameData::load_default().unwrap();
+        for (rule, mult, expected) in [
+            (FAM_DOUBLE, 1.0, 40),
+            (FAM_TRIPLE, 1.0, 60),
+            (FAM_TRIPLE, 2.0, 120),
+        ] {
+            let mut st = ChallengeState::new(&data, 1);
+            st.add_active_fam_rule(rule);
+            st.round_coin_multiplier = mult;
+            st.hand_limit = 3;
+            st.hand = HandBuf::from_slice(&[active(TRICK_CHECK); 4]);
+            st.resolve_draw_card(&data, &[]);
+            assert_eq!(st.phase, Phase::DiscardExcess);
+            let before = st.coins;
+            st.apply_action(&data, Action::DiscardCardType(active(TRICK_CHECK).kind));
+            assert_eq!(st.active_fam_rules, 0);
+            assert_eq!(st.coins - before, expected);
+        }
+    }
+
+    #[test]
+    fn doping_counts_double_fist_and_kiss_but_skips_breakthrough() {
+        let data = GameData::load_default().unwrap();
+        for (trick, action, count) in [
+            (TRICK_DOUBLE_FIST, Action::UseDoubleFist, 2),
+            (TRICK_BREAKTHROUGH, Action::UseBreakthrough(0), 0),
+            (TRICK_PUKEY_KISS, Action::UsePukeyKiss, 1),
+        ] {
+            let mut st = ChallengeState::new(&data, 3);
+            st.phase = Phase::TrickPhase;
+            st.player_alcohol = 5;
+            st.glass_drinks = [0; 3];
+            st.hand = HandBuf::from_slice(&[active(TRICK_DOPING), active(trick)]);
+            st.apply_action(&data, Action::UseDoping);
+            st.apply_action(&data, action);
+            for i in 0..count {
+                st.apply_action(&data, Action::SelectGlass(i));
+            }
+            assert_eq!(
+                st.hand
+                    .iter()
+                    .filter(|c| c.kind == CardKind::DemonsLiver(1))
+                    .count(),
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn envy_is_available_without_special_drinks_and_retry_has_free_reroll() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 2);
+        let envy = data
+            .souls
+            .iter()
+            .position(|s| s.soul_id == "SOULS_UNIQUE_ENVY01")
+            .unwrap();
+        assert_eq!(st.unlocked_special_drink_count(&data), 0);
+        assert!(st.soul_eligible(&data, envy, false));
+        st.lp = 1;
+        st.handle_player_bust(&data);
+        st.finish_shop_phase(&data);
+        assert_eq!(st.free_changes_left, 1);
+    }
+
+    #[test]
+    fn limit_rerolls_check_and_seals_before_board_setup() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 1);
+        st.phase = Phase::FamRuleSuggest;
+        st.player_alcohol = 5;
+        st.hand = HandBuf::from_slice(&[
+            active(TRICK_CHECK),
+            active(TRICK_CHECK),
+            active(TRICK_DOPING),
+        ]);
+        st.set_pending_fam_rules(&[FAM_LIMIT]);
+        st.rng = (0..1000)
+            .map(Rng::new)
+            .find(|&initial| {
+                let mut r = initial;
+                r.gen_range(2) == 0 && r.chance_f32(1.0 / 3.0) && r.gen_range(2) == 1
+            })
+            .unwrap();
+        st.apply_action(&data, Action::AcceptFamRule);
+        assert_eq!(st.locked_trick_type, Some(TRICK_DOPING as u8));
+        assert!(st.hand[0].sealed && st.hand[1].sealed && !st.hand[2].sealed);
+        assert!(!st.has_usable_active_trick(&data, TRICK_CHECK));
+        assert!(st.has_usable_active_trick(&data, TRICK_DOPING));
+    }
+
+    #[test]
+    fn limit_filters_before_selection_and_seals_resetting_shot_draws() {
+        let data = GameData::load_default().unwrap();
+        for rule in [FAM_BRAIN_FOG, FAM_TRICK_TAX] {
+            let mut st = ChallengeState::new(&data, 2);
+            st.player_alcohol = 5;
+            st.coins = 99;
+            st.hand = HandBuf::from_slice(&[active(TRICK_DOPING)]);
+            st.set_pending_fam_rules(&[FAM_LIMIT, rule]);
+            st.activate_pending_fam_rules(&data);
+            assert_eq!(st.locked_trick_type, None);
+        }
+        let mut st = ChallengeState::new(&data, 5);
+        st.phase = Phase::FamRuleSuggest;
+        st.player_alcohol = 40;
+        st.skill_ranks[TRICK_RESETTING_SHOT] = 3;
+        st.hand = HandBuf::from_slice(&[active(TRICK_RESETTING_SHOT); 2]);
+        st.set_pending_fam_rules(&[FAM_LIMIT]);
+        st.apply_action(&data, Action::AcceptFamRule);
+        st.apply_action(&data, Action::AcceptBoard);
+        st.apply_action(&data, Action::UseResettingShot);
+        assert!(st.hand.len() >= 2);
+        assert!(st.hand.iter().all(|c| c.sealed));
+    }
+
+    #[test]
+    fn prohibition_always_seals_a_lone_check() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 10);
+        for _ in 0..16 {
+            st.hand = HandBuf::from_slice(&[active(TRICK_CHECK)]);
+            st.set_pending_fam_rules(&[FAM_PROHIBITION]);
+            st.activate_pending_fam_rules(&data);
+            assert!(st.hand[0].sealed);
+        }
+    }
+
+    #[test]
+    fn temporary_drinks_and_water_chaser_strong_transform() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 4);
+        st.add_active_fam_rule(FAM_WATER_CHASER);
+        assert!((0..64).any(
+            |_| st.sample_single_drink(&data, false, false, false) as usize == data.water_idx
+        ));
+        for seed in 0..128 {
+            st.rng = Rng::new(seed);
+            let expected = Rng::new(seed).chance_percent(30);
+            assert_eq!(
+                st.apply_drink_transforms(&data, 1) as usize == data.water_idx,
+                expected
+            );
+        }
+        st.clear_active_fam_rules();
+        st.add_active_fam_rule(FAM_SUDDEN_DEATH);
+        let draws: Vec<_> = (0..64)
+            .map(|_| st.sample_single_drink(&data, true, true, false) as usize)
+            .collect();
+        assert!(draws.contains(&1) && draws.contains(&data.hellspirytus_idx));
+        assert!(
+            draws
+                .iter()
+                .all(|&i| matches!(data.drink(i).alcohol, 5 | 9))
+        );
+    }
+
+    #[test]
+    fn triple_preserves_gauge_for_next_suggestion() {
+        let data = GameData::load_default().unwrap();
+        for n in 1..=2 {
+            let mut st = ChallengeState::new(&data, 9);
+            st.add_active_fam_rule(FAM_TRIPLE);
+            st.glass_drinks = [0; 3];
+            st.hand = HandBuf::from_slice(&[]);
+            st.apply_cheer_outcomes(&data, &[0, 1][..n], &[], false);
+            assert_eq!(st.phase, Phase::FamRuleSuggest);
+            assert_eq!(st.fam_rule_gauge, 3 * n as i32 - 3);
+            if n == 2 {
+                st.set_pending_fam_rules(&[FAM_LIMIT]);
+                st.apply_action(&data, Action::AcceptFamRule);
+                st.apply_cheer_outcomes(&data, &[], &[], false);
+                assert_eq!(st.phase, Phase::FamRuleSuggest);
+                assert_eq!(st.fam_rule_gauge, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn random_pairs_draw_independently_and_reject_conflicts() {
+        for (a, b) in [
+            (FAM_DOUBLE, FAM_TRIPLE),
+            (FAM_SUDDEN_DEATH, FAM_ARMAGEDDON),
+            (FAM_LIMIT, FAM_PROHIBITION),
+            (FAM_CHAOS_TRICK, FAM_HANGOVER),
+            (FAM_BRAIN_FOG, FAM_TRICK_TAX),
+        ] {
+            assert!(!fam_rules_compatible(a, b));
+            assert_eq!(
+                sample_fam_pair(&mut Rng::new(1), &[(a, 1, 1.0), (b, 1, 1.0)], 100),
+                None
+            );
+        }
+        let singles = [
+            (FAM_DOUBLE, 10, 3.0),
+            (FAM_TRIPLE, 20, 2.0),
+            (FAM_LIMIT, 30, 1.0),
+        ];
+        for seed in 0..64 {
+            let mut rng = Rng::new(seed);
+            let mut expected = rng;
+            let pair = (0..32).find_map(|_| {
+                let mut draw = || singles[expected.weighted_index(3, |i| singles[i].2)].0;
+                let a = draw();
+                let b = draw();
+                ((a == FAM_LIMIT) != (b == FAM_LIMIT)).then_some([a, b])
+            });
+            assert_eq!(sample_fam_pair(&mut rng, &singles, 100).map(|v| v.0), pair);
+            assert_eq!(rng, expected);
+        }
     }
 }

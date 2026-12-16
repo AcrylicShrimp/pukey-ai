@@ -35,7 +35,7 @@ pub struct DrinkDef {
 impl DrinkDef {
     #[inline]
     pub fn is_strong(&self) -> bool {
-        self.alcohol >= 5
+        self.alcohol >= 4
     }
 }
 
@@ -223,6 +223,7 @@ pub struct GameData {
     pub base_drink_min_rate: i32,
     pub challenge_initial_coins: i32,
     pub fam_rule_gauge_max: i32,
+    pub hard_fam_alcohol_max_multiplier: f32,
     pub hand_discard_coin_per_card: i32,
     pub max_alcohol_max: i32,
     pub max_coins: i32,
@@ -244,6 +245,18 @@ pub struct GameData {
 }
 
 impl GameData {
+    /// Effective Challenge Mode FamAlcoholMax, matching native 0x144df0ee0.
+    #[inline]
+    pub fn challenge_fam_alcohol_max(&self, round: usize) -> i32 {
+        let idx = round
+            .saturating_sub(1)
+            .min(self.challenge.rounds.len().saturating_sub(1));
+        let raw = self.challenge.rounds[idx].fam_alcohol_max;
+        (raw as f64 * self.hard_fam_alcohol_max_multiplier as f64)
+            .floor()
+            .max(1.0) as i32
+    }
+
     pub fn load_default() -> Result<Self> {
         let local = PathBuf::from("data");
         if local.join("main_game_rule.json").exists() {
@@ -658,6 +671,7 @@ impl GameData {
             base_drink_min_rate: mgr.base_drink_min_rate,
             challenge_initial_coins: mgr.challenge_initial_coins,
             fam_rule_gauge_max: mgr.fam_rule_gauge_max,
+            hard_fam_alcohol_max_multiplier: mgr.hard_fam_alcohol_max_multiplier,
             hand_discard_coin_per_card: mgr.hand_discard_coin_per_card,
             max_alcohol_max: mgr.max_alcohol_max,
             max_coins: mgr.max_coins,
@@ -765,6 +779,8 @@ struct MainGameRuleFile {
 
 #[derive(Deserialize)]
 struct CleanMainGameRule {
+    #[serde(rename = "HardFamAlcoholMaxMultiplier")]
+    hard_fam_alcohol_max_multiplier: f32,
     #[serde(rename = "BaseDrinkMinRate")]
     base_drink_min_rate: i32,
     #[serde(rename = "ChallengeInitialCoins")]

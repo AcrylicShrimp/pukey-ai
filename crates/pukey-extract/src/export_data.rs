@@ -340,6 +340,7 @@ struct CleanMainGameRule {
     DrinkTransformRules: Vec<CleanDrinkTransformRule>,
     FamRuleGaugeMax: i32,
     HandDiscardCoinPerCard: i32,
+    HardFamAlcoholMaxMultiplier: f32,
     InitialAlcoholMax: i32,
     InitialUnlockedDrinkIDs: Vec<i32>,
     MaxAlcoholMax: i32,
@@ -437,6 +438,10 @@ fn write_main_game_rule(decoded: &BTreeMap<String, Value>, out: &Path) -> Result
         DrinkDeckPatterns: deck_patterns,
         DrinkTransformRules: transform_rules,
         FamRuleGaugeMax: opt_i32(mgr, "FamRuleGaugeMax", 3),
+        HardFamAlcoholMaxMultiplier: mgr
+            .get("HardModifiers")
+            .and_then(Value::as_object)
+            .map_or(1.0, |m| opt_f32(m, "FamAlcoholMaxMultiplier", 1.0)),
         HandDiscardCoinPerCard: opt_i32(mgr, "HandDiscardCoinPerCard", 20),
         InitialAlcoholMax: opt_i32(mgr, "InitialAlcoholMax", 10),
         InitialUnlockedDrinkIDs: parse_id_list(mgr, "InitialUnlockedDrinks")?,

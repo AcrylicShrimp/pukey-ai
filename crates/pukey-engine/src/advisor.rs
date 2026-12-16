@@ -107,8 +107,12 @@ pub struct LiveStateSnapshot {
     #[serde(default)]
     pub fam_alcohol_max: Option<i32>,
     pub lp: i32,
-    #[serde(default = "default_max_lp")]
-    pub max_lp: i32,
+    #[serde(default)]
+    pub max_lp: Option<i32>,
+    #[serde(default)]
+    pub ui_reroll_cost: Option<i32>,
+    #[serde(default)]
+    pub hook_events: Vec<String>,
     #[serde(default)]
     pub total_busts: Option<u16>,
     pub coins: i32,
@@ -120,8 +124,6 @@ pub struct LiveStateSnapshot {
     pub reroll_count: i32,
     #[serde(default)]
     pub free_changes_left: i32,
-    #[serde(default)]
-    pub player_drinks_drunk_round: i32,
     #[serde(default)]
     pub cool_off_uses: u8,
     #[serde(default)]
@@ -143,15 +145,13 @@ pub struct LiveStateSnapshot {
     #[serde(default)]
     pub pending_draw_checks: i32,
     #[serde(default)]
-    pub pending_doping_livers: [u8; 4],
+    pub pending_doping_casts: [u8; 4],
     #[serde(default)]
     pub locked_trick_skill_id: Option<i32>,
     #[serde(default)]
     pub req_alcohol_addition: i32,
     #[serde(default)]
     pub trick_coin_cost: i32,
-    #[serde(default)]
-    pub fam_triple_forced_next: bool,
     #[serde(default)]
     pub fam_change_count: u8,
     #[serde(default)]
@@ -204,10 +204,6 @@ fn default_true() -> bool {
 
 fn default_one_usize() -> usize {
     1
-}
-
-fn default_max_lp() -> i32 {
-    3
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -569,9 +565,12 @@ impl AdvisorSession {
         st.fam_alcohol = snap.fam_alcohol.max(0);
         st.fam_alcohol_max = snap
             .fam_alcohol_max
-            .unwrap_or_else(|| data.challenge.rounds[st.round - 1].fam_alcohol_max)
+            .unwrap_or_else(|| data.challenge_fam_alcohol_max(st.round))
             .max(1);
-        st.max_lp = snap.max_lp.clamp(0, 5);
+        st.max_lp = snap
+            .max_lp
+            .unwrap_or_else(|| data.player_level(st.player_level).lp)
+            .clamp(0, 5);
         st.lp = snap.lp.clamp(0, st.max_lp);
         st.total_busts = snap
             .total_busts
@@ -707,7 +706,6 @@ impl AdvisorSession {
         st.fam_rule_gauge = snap.fam_rule_gauge.max(0);
         st.reroll_count = snap.reroll_count.max(0);
         st.free_changes_left = snap.free_changes_left.max(0);
-        st.player_drinks_drunk_round = snap.player_drinks_drunk_round.max(0);
         st.cool_off_uses = snap.cool_off_uses;
 
         st.clear_active_fam_rules();
@@ -724,7 +722,6 @@ impl AdvisorSession {
             }
         }
         st.set_pending_fam_rules(&pending);
-        st.fam_triple_forced_next = snap.fam_triple_forced_next;
         st.fam_change_count = snap.fam_change_count;
         st.pending_fam_base_cost = snap
             .pending_fam_base_cost
@@ -779,7 +776,7 @@ impl AdvisorSession {
             snap.pukey_kiss_keep_checks
         };
         st.pending_draw_checks = snap.pending_draw_checks;
-        st.pending_doping_livers = snap.pending_doping_livers;
+        st.pending_doping_casts = snap.pending_doping_casts;
 
         if matches!(
             phase,
@@ -1344,14 +1341,15 @@ pub fn snapshot_from_challenge_state(
         fam_alcohol: st.fam_alcohol,
         fam_alcohol_max: Some(st.fam_alcohol_max),
         lp: st.lp,
-        max_lp: st.max_lp,
+        max_lp: Some(st.max_lp),
+        ui_reroll_cost: Some(st.current_board_reroll_cost(data)),
+        hook_events: Vec::new(),
         total_busts: Some(st.total_busts),
         coins: st.coins,
         hand_limit: Some(st.hand_limit),
         fam_rule_gauge: st.fam_rule_gauge,
         reroll_count: st.reroll_count,
         free_changes_left: st.free_changes_left,
-        player_drinks_drunk_round: st.player_drinks_drunk_round,
         cool_off_uses: st.cool_off_uses,
         double_fist_remaining: st.double_fist_remaining,
         double_fist_proc_pct: st.double_fist_proc_pct,
@@ -1362,13 +1360,12 @@ pub fn snapshot_from_challenge_state(
         pukey_kiss_active: st.pukey_kiss_active,
         pukey_kiss_keep_checks: st.pukey_kiss_keep_checks,
         pending_draw_checks: st.pending_draw_checks,
-        pending_doping_livers: st.pending_doping_livers,
+        pending_doping_casts: st.pending_doping_casts,
         locked_trick_skill_id: st
             .locked_trick_type
             .map(|idx| data.active_tricks[idx as usize].id),
         req_alcohol_addition: st.req_alcohol_addition,
         trick_coin_cost: st.trick_coin_cost,
-        fam_triple_forced_next: st.fam_triple_forced_next,
         fam_change_count: st.fam_change_count,
         pending_fam_base_cost: Some(st.pending_fam_base_cost),
         round_femme_penalty: Some(st.round_femme_penalty),
@@ -1446,14 +1443,15 @@ mod tests {
             fam_alcohol: 0,
             fam_alcohol_max: Some(25),
             lp: 1,
-            max_lp: 1,
+            max_lp: Some(1),
+            ui_reroll_cost: None,
+            hook_events: Vec::new(),
             total_busts: Some(0),
             coins: 100,
             hand_limit: Some(4),
             fam_rule_gauge: 0,
             reroll_count: 0,
             free_changes_left: 0,
-            player_drinks_drunk_round: 0,
             cool_off_uses: 0,
             double_fist_remaining: 0,
             double_fist_proc_pct: 0,
@@ -1464,11 +1462,10 @@ mod tests {
             pukey_kiss_active: false,
             pukey_kiss_keep_checks: 0,
             pending_draw_checks: 0,
-            pending_doping_livers: [0; 4],
+            pending_doping_casts: [0; 4],
             locked_trick_skill_id: None,
             req_alcohol_addition: 0,
             trick_coin_cost: 0,
-            fam_triple_forced_next: false,
             fam_change_count: 0,
             pending_fam_base_cost: None,
             round_femme_penalty: None,
@@ -2076,5 +2073,25 @@ mod tests {
         assert_eq!(doubled_fam.current_fam_change_cost(), 280);
         doubled_fam.legal_action_mask(&data, &mut mask);
         assert!(!mask[Action::ChangeFamRule.to_index()]);
+    }
+
+    #[test]
+    fn snapshot_infers_missing_limits_and_respects_live_values() {
+        let data = GameData::load_default().unwrap();
+        let session = AdvisorSession::new();
+        let st = ChallengeState::new(&data, 1);
+        let mut snap = snapshot_from_challenge_state(&data, &st, 1, 1);
+        assert_eq!(snap.ui_reroll_cost, Some(0));
+        assert!(snap.hook_events.is_empty());
+        assert_eq!(snap.max_lp, Some(0));
+        snap.max_lp = None;
+        snap.fam_alcohol_max = Some(9);
+        let restored = session.reconstruct_state(&data, &snap, st.phase).unwrap();
+        assert_eq!((restored.max_lp, restored.fam_alcohol_max), (0, 9));
+        snap.round = 2;
+        snap.fam_alcohol_max = None;
+        snap.max_lp = Some(2);
+        let restored = session.reconstruct_state(&data, &snap, st.phase).unwrap();
+        assert_eq!((restored.max_lp, restored.fam_alcohol_max), (2, 10));
     }
 }
