@@ -1403,16 +1403,26 @@ end
 local function find_active_board_ability()
     local ok, abilities = pcall(FindAllOf, "GA_MainGameState_PlayDrinkToBoard_C")
     if not ok or type(abilities) ~= "table" then return end
+    local fallback, fallback_count = nil, 0
     for _, ab in ipairs(abilities) do
-        local name = safe_call(ab, "GetFullName")
-        if type(name) == "string" and not name:find("Default__", 1, true) then
-            local active = safe_call(ab, "IsActive")
-            if active == true then return ab end
-            if active == nil then
-                local cost = safe_get(ab, "RerollCost")
-                if finite(cost) and cost >= 0 then return ab end
+        if is_valid_uobj(ab) then
+            local name = safe_call(ab, "GetFullName")
+            if type(name) ~= "string" or not name:find("Default__", 1, true) then
+                local active = safe_call(ab, "IsActive")
+                if active == true then
+                    return ab
+                elseif active == nil then
+                    local cost = safe_get(ab, "RerollCost")
+                    if finite(cost) and cost >= 0 then
+                        fallback = ab
+                        fallback_count = fallback_count + 1
+                    end
+                end
             end
         end
+    end
+    if fallback_count == 1 then
+        return fallback
     end
 end
 
@@ -1893,7 +1903,7 @@ local function write_state_if_changed()
     snap.hook_events = {}
     local body_key = json.encode(snap)
     if body_key == tracker.last_state_json then
-        return snap.phase
+        return snap.phase, tracker.seq
     end
 
     local next_seq = tracker.seq + 1
@@ -1920,7 +1930,7 @@ local function write_state_if_changed()
             log_diag("write state.json failed (x5): " .. tostring(err))
         end
     end
-    return snap.phase
+    return snap.phase, tracker.seq
 end
 
 local function q(v)
@@ -1999,10 +2009,51 @@ local function raised(loc, dz)
     end
 end
 
+local function find_child_widget(widget, name)
+    if not is_valid_uobj(widget) or type(name) ~= "string" then return end
+    local direct = safe_get(widget, name)
+    if is_valid_uobj(direct) then return direct end
+    local tree = safe_get(widget, "WidgetTree")
+    local root = widget
+    if is_valid_uobj(tree) then
+        local found = nil
+        foreach_tarray(safe_get(tree, "AllWidgets"), function(_, child)
+            if not found and is_valid_uobj(child) and safe_fname_str(safe_call(child, "GetFName")) == name then
+                found = child
+            end
+        end)
+        if found then return found end
+        local tree_root = safe_get(tree, "RootWidget")
+        if is_valid_uobj(tree_root) then
+            root = tree_root
+        end
+    end
+    local queue, head, visited = { root }, 1, 0
+    while head <= #queue and visited < 256 do
+        local cur = queue[head]
+        head = head + 1
+        if is_valid_uobj(cur) then
+            visited = visited + 1
+            if cur ~= widget and safe_fname_str(safe_call(cur, "GetFName")) == name then
+                return cur
+            end
+            local count = safe_call(cur, "GetChildrenCount")
+            if finite(count) and count > 0 then
+                for i = 0, math.min(63, math.floor(count) - 1) do
+                    local child = safe_call(cur, "GetChildAt", i)
+                    if is_valid_uobj(child) then
+                        queue[#queue + 1] = child
+                    end
+                end
+            end
+        end
+    end
+end
+
 local function measure_hand(screen, pc, sbl, main_sub)
     local hand = safe_get(safe_get(main_sub, "MainGameDirector"), "HandCardsWidget")
-    local right = safe_call(hand, "GetWidgetFromName", "WB_ChoiseHandItem_Right")
-    screen.right_button = widget_screen_rect(pc, sbl, safe_call(right, "GetWidgetFromName", "NavButton"))
+    local right = find_child_widget(hand, "WB_ChoiseHandItem_Right")
+    screen.right_button = widget_screen_rect(pc, sbl, find_child_widget(right, "NavButton"))
         or widget_screen_rect(pc, sbl, right) or json.null
     screen.discard_mode = safe_get(hand, "bDiscardMode") == true
     local sel = safe_get(hand, "DiscardSelection")
@@ -2014,7 +2065,7 @@ local function measure_hand(screen, pc, sbl, main_sub)
         screen.discard_can_confirm = safe_call(sel, "CanConfirm") == true
     end
 
-    local switcher = safe_call(hand, "GetWidgetFromName", "WidgetSwitcher")
+    local switcher = find_child_widget(hand, "WidgetSwitcher")
     local panel = safe_call(switcher, "GetActiveWidget")
     local count = safe_call(panel, "GetChildrenCount")
     if not finite(count) or count <= 0 then return end
@@ -2052,7 +2103,7 @@ local function measure_glass(g, project)
     local bounds = rect(bot.X - half, y0, bot.X + half, y1)
     if not bounds then return end
     local label = project(safe_call(safe_get(g, "LabelWidget"), "K2_GetComponentLocation")) or top or bot
-    return json.object({ rect = bounds, label_x = q(label.X), label_y = q(math.min(label.Y, y0 - 12)) })
+    return json.object({ rect = bounds, label_x = q(label.X), label_y = q(math.min(label.Y, y0 - 36)) })
 end
 
 local function measure_shop(screen, project)
@@ -2112,10 +2163,11 @@ local function has_visible_coinflip()
 end
 
 local slate
-local function build_screen_layout(effective_phase)
+local function build_screen_layout(effective_phase, state_seq)
     local pc = find_subsystem("BP_PlayerController_MainGame_C") or find_subsystem("PlayerController")
     local w, h = viewport_size(pc)
     local screen = json.object({
+        state_seq = math.floor(state_seq or 0),
         viewport_w = w, viewport_h = h,
         choice_left = json.null, choice_right = json.null, right_button = json.null,
         hand_cards = {}, discard_mode = false, discard_selected_count = 0,
@@ -2194,8 +2246,8 @@ local function build_screen_layout(effective_phase)
     return screen
 end
 
-local function write_screen_if_changed(phase)
-    local encoded = json.encode(build_screen_layout(phase))
+local function write_screen_if_changed(phase, state_seq)
+    local encoded = json.encode(build_screen_layout(phase, state_seq))
     if encoded == tracker.last_screen_json then return end
     local ok, err = pcall(write_file_atomic, SCREEN_TMP_PATH, SCREEN_PATH, encoded)
     if ok then
@@ -2207,7 +2259,8 @@ local function write_screen_if_changed(phase)
 end
 
 local function update_live_files()
-    write_screen_if_changed(write_state_if_changed())
+    local phase, state_seq = write_state_if_changed()
+    write_screen_if_changed(phase, state_seq)
     return false
 end
 
@@ -2294,7 +2347,7 @@ pcall(function()
             end)
             local snap = build_live_snapshot()
             log_diag("Live snapshot: " .. json.encode(snap))
-            log_diag("Live screen: " .. json.encode(build_screen_layout(snap.phase)))
+            log_diag("Live screen: " .. json.encode(build_screen_layout(snap.phase, snap.seq)))
             print("[PukeyHelper] Wrote diagnostics to " .. DIAG_PATH)
         end)
     end)

@@ -480,22 +480,26 @@ impl OverlayModel {
                 .offers
                 .iter()
                 .find(|o| Some(&o.soul_id) == spot.soul_id.as_ref() && o.buy_recommended);
-            let (text, color) = if buy.is_some() {
-                ("BUY", CLR_GREEN)
-            } else if !spot.inspected || a.status != "ok" {
-                ("INSPECT", CLR_GOLD)
-            } else {
-                ("SKIP", CLR_MUTED)
-            };
-            self.markers.push(OverlayMarker {
-                x: spot.x,
-                y: spot.y,
-                text: text.into(),
-                color,
-                emphasized: text != "SKIP",
-            });
+            if !leave {
+                let (text, color, emphasized) = if buy.is_some() {
+                    ("BUY", CLR_GREEN, true)
+                } else if !spot.inspected {
+                    ("INSPECT", CLR_GOLD, true)
+                } else if a.status != "ok" {
+                    ("SCANNED", CLR_CYAN, false)
+                } else {
+                    ("SKIP", CLR_MUTED, false)
+                };
+                self.markers.push(OverlayMarker {
+                    x: spot.x,
+                    y: spot.y,
+                    text: text.into(),
+                    color,
+                    emphasized,
+                });
+            }
             if spot.is_interacting && s.shop_confirm_yes.is_some() && s.shop_confirm_no.is_some() {
-                if let Some(o) = buy {
+                if !leave && let Some(o) = buy {
                     self.highlight(s.shop_confirm_yes, CLR_GREEN, "BUY".into());
                     self.announce(format!("BUY {}", o.name), CLR_GREEN, true)
                 } else if a.status == "ok" {
@@ -879,28 +883,41 @@ mod tests {
     fn shop_markers_and_confirmation_follow_offer_identity() {
         let (mut advice, mut screen, rect) = fixture();
         advice.phase = "SoulShop".into();
-        screen.shop_spots=serde_json::from_str(r#"[{"point_id":1,"x":1,"y":3,"soul_id":"SOULS_COMMON_BLESSED01","inspected":true,"is_interacting":true}]"#).unwrap();
+        screen.shop_spots = serde_json::from_str(
+            r#"[
+                {"point_id":1,"x":1,"y":3,"soul_id":"SOULS_COMMON_BLESSED01","inspected":true,"is_interacting":true},
+                {"point_id":2,"x":2,"y":3,"soul_id":null,"inspected":false,"is_interacting":false}
+            ]"#,
+        )
+        .unwrap();
         screen.shop_confirm_yes = Some(rect);
         screen.shop_confirm_no = Some(ScreenRect { x0: 0., ..rect });
         advice.status = "waiting".into();
         advice.shop.as_mut().unwrap().offers[0].buy_recommended = false;
         let scanning = build(&advice, &screen, None);
-        assert_eq!(scanning.markers[0].text, "INSPECT");
+        assert_eq!(scanning.markers[0].text, "SCANNED");
+        assert_eq!(scanning.markers[1].text, "INSPECT");
         assert!(scanning.boxes.is_empty());
+
         advice.status = "ok".into();
         advice.shop.as_mut().unwrap().offers[0].buy_recommended = true;
         let model = build(&advice, &screen, None);
         assert_eq!(model.markers[0].text, "BUY");
         assert_eq!(model.boxes[0].badge.as_deref(), Some("BUY"));
+
         advice.shop.as_mut().unwrap().offers[0].buy_recommended = false;
         assert_eq!(
             build(&advice, &screen, None).boxes[0].badge.as_deref(),
             Some("SKIP")
         );
+
         screen.shop_spots[0].is_interacting = false;
         screen.shop_exit = Some(crate::screen::ScreenPoint { x: 0., y: 1. });
         advice.best_action.as_mut().unwrap().action = 47;
-        assert_eq!(build(&advice, &screen, None).markers[0].text, "EXIT");
+        let leave = build(&advice, &screen, None);
+        assert_eq!(leave.markers.len(), 1);
+        assert_eq!(leave.markers[0].text, "EXIT");
+        assert!(!leave.markers.iter().any(|m| m.text == "INSPECT"));
     }
 
     fn build(

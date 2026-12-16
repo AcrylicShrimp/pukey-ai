@@ -826,6 +826,8 @@ impl Painter<'_> {
         let scale = ClientScale::new((m.viewport_w, m.viewport_h), (w, h));
         let metrics = OverlayMetrics::for_client_height(h);
         let px = self.px;
+        let tag_h = px * 2;
+        let mut badge_boxes = Vec::with_capacity(m.boxes.len());
         for highlight in &m.boxes {
             let Some(r) = scale.rect(highlight.rect) else {
                 continue;
@@ -844,6 +846,7 @@ impl Painter<'_> {
                 color(highlight.color, 255),
             );
             if let Some(badge) = &highlight.badge {
+                badge_boxes.push([l, t, right]);
                 self.tag(
                     l.midpoint(right),
                     t,
@@ -855,15 +858,16 @@ impl Painter<'_> {
             }
         }
         for pill in &m.pills {
-            if let Some((x, y)) = scale.point(pill.anchor_x, pill.anchor_y) {
-                self.tag(
-                    x as i32,
-                    y as i32,
-                    &pill.text,
-                    pill.text_color,
-                    pill.border_color,
-                    false,
-                )
+            if let Some((px_x, px_y)) = scale.point(pill.anchor_x, pill.anchor_y) {
+                let x = px_x.round() as i32;
+                let mut y = px_y.round() as i32;
+                for &[l, t, right] in &badge_boxes {
+                    if x >= l - px * 4 && x <= right + px * 4 && y > t - tag_h - 4 && y <= t + tag_h
+                    {
+                        y = (t - tag_h - 4).max(tag_h / 2);
+                    }
+                }
+                self.tag(x, y, &pill.text, pill.text_color, pill.border_color, false)
             }
         }
         for marker in &m.markers {

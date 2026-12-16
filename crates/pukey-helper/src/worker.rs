@@ -159,6 +159,7 @@ fn update_latch(
     ok: bool,
     best: Option<Action>,
     flight: bool,
+    screen_synced: bool,
 ) {
     if latch.is_some_and(|(gen_id, _)| gen_id != board) {
         *latch = None
@@ -167,14 +168,40 @@ fn update_latch(
         *latch = None;
         return;
     }
-    // A new recommendation can arrive while the previous card is still targeting.
-    if !ok || flight && latch.is_some() {
+    // Hold any active target latch until screen geometry reflects `advice.seq` and flight ends.
+    if !ok || (latch.is_some() && (flight || !screen_synced)) {
         return;
     }
     if let Some(act) = best.filter(|&act| target(act).is_some()) {
         *latch = Some((board, act))
     } else if phase == "TrickPhase" {
         *latch = None
+    }
+}
+
+fn ingest_screen_raw(
+    raw: &str,
+    last_screen: &mut String,
+    screen_errors: &mut JsonErrTracker,
+    screen: &mut Option<ScreenLayout>,
+    log_path: &Path,
+) -> bool {
+    match serde_json::from_str::<ScreenLayout>(raw) {
+        Ok(layout) => {
+            *screen = Some(layout);
+            last_screen.clear();
+            last_screen.push_str(raw);
+            screen_errors.reset();
+            true
+        }
+        Err(err) if screen_errors.record_error(raw) => {
+            append_log(log_path, &format!("Malformed screen.json: {err}"));
+            last_screen.clear();
+            last_screen.push_str(raw);
+            screen_errors.reset();
+            screen.take().is_some()
+        }
+        Err(_) => false,
     }
 }
 
@@ -320,21 +347,15 @@ pub fn run_worker_loop(mod_root: PathBuf) {
         let mut dirty = false;
         if let Ok(raw) = fs::read_to_string(&screen_path)
             && raw != last_screen
+            && ingest_screen_raw(
+                &raw,
+                &mut last_screen,
+                &mut screen_errors,
+                &mut screen,
+                &log_path,
+            )
         {
-            match serde_json::from_str::<ScreenLayout>(&raw) {
-                Ok(layout) => {
-                    screen = Some(layout);
-                    last_screen = raw;
-                    screen_errors.reset();
-                    dirty = true
-                }
-                Err(err) if screen_errors.record_error(&raw) => {
-                    append_log(&log_path, &format!("Malformed screen.json: {err}"));
-                    last_screen = raw;
-                    screen_errors.reset()
-                }
-                Err(_) => {}
-            }
+            dirty = true;
         }
         if let Ok(raw) = fs::read_to_string(&state_path)
             && !raw.is_empty()
@@ -379,6 +400,7 @@ pub fn run_worker_loop(mod_root: PathBuf) {
             let flight = screen
                 .as_ref()
                 .is_some_and(|s| s.waiting_glass_select || s.hoh_coinflip_open);
+            let screen_synced = screen.as_ref().is_some_and(|s| s.state_seq >= advice.seq);
             update_latch(
                 &mut latch,
                 board,
@@ -389,6 +411,7 @@ pub fn run_worker_loop(mod_root: PathBuf) {
                     .as_ref()
                     .and_then(|r| Action::from_index(r.action)),
                 flight,
+                screen_synced,
             );
             render(
                 visible,
@@ -479,15 +502,20 @@ mod tests {
 #[test]
 fn latch_tracks_board_and_pending_selection() {
     let act = Action::UseCheck(1);
+    let hoh = Action::UseHeavenOrHell {
+        slot: 0,
+        want_hell: false,
+    };
     let mut l = None;
-    update_latch(&mut l, 1, "TrickPhase", true, Some(act), false);
-    update_latch(&mut l, 1, "Resolving", false, None, true);
+    update_latch(&mut l, 1, "TrickPhase", true, Some(act), false, true);
+    update_latch(&mut l, 1, "Resolving", false, None, true, true);
     update_latch(
         &mut l,
         1,
         "TrickPhase",
         true,
         Some(Action::EndTrickPhase),
+        true,
         true,
     );
     assert_eq!(l, Some((1, act)));
@@ -498,12 +526,97 @@ fn latch_tracks_board_and_pending_selection() {
         true,
         Some(Action::EndTrickPhase),
         false,
+        true,
     );
     assert_eq!(l, None);
+
+    // State-first and screen-first poll order must both keep a latched HoH until `screen_synced`
+    // matches `advice.seq` and clears flight.
+    l = Some((1, hoh));
+    update_latch(
+        &mut l,
+        1,
+        "TrickPhase",
+        true,
+        Some(Action::EndTrickPhase),
+        false,
+        false,
+    );
+    assert_eq!(l, Some((1, hoh)));
+    update_latch(&mut l, 1, "TrickPhase", true, Some(act), false, false);
+    assert_eq!(l, Some((1, hoh)));
+    update_latch(
+        &mut l,
+        1,
+        "TrickPhase",
+        true,
+        Some(Action::EndTrickPhase),
+        true,
+        true,
+    );
+    assert_eq!(l, Some((1, hoh)));
+    update_latch(
+        &mut l,
+        1,
+        "TrickPhase",
+        true,
+        Some(Action::EndTrickPhase),
+        false,
+        true,
+    );
+    assert_eq!(l, None);
+
     l = Some((1, act));
-    update_latch(&mut l, 2, "Resolving", false, None, true);
+    update_latch(&mut l, 2, "Resolving", false, None, true, false);
     assert_eq!(l, None);
     l = Some((1, act));
-    update_latch(&mut l, 1, "SelectGlass", true, None, false);
+    update_latch(&mut l, 1, "SelectGlass", true, None, false, false);
     assert_eq!(l, None);
+}
+
+#[test]
+fn malformed_screen_invalidates_stale_coinflip_layout() {
+    let dir = std::env::temp_dir().join("pukey_helper_bad_screen_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let log_path = dir.join("engine.log");
+
+    let mut last_screen = String::new();
+    let mut screen_errors = JsonErrTracker::default();
+    let mut screen = Some(ScreenLayout {
+        hoh_coinflip_open: true,
+        ..Default::default()
+    });
+
+    assert!(!ingest_screen_raw(
+        "{bad",
+        &mut last_screen,
+        &mut screen_errors,
+        &mut screen,
+        &log_path,
+    ));
+    assert!(screen.as_ref().is_some_and(|s| s.hoh_coinflip_open));
+    assert!(!ingest_screen_raw(
+        "{bad",
+        &mut last_screen,
+        &mut screen_errors,
+        &mut screen,
+        &log_path,
+    ));
+    assert!(screen.as_ref().is_some_and(|s| s.hoh_coinflip_open));
+    assert!(ingest_screen_raw(
+        "{bad",
+        &mut last_screen,
+        &mut screen_errors,
+        &mut screen,
+        &log_path,
+    ));
+    assert!(screen.is_none());
+    assert!(
+        fs::read_to_string(&log_path)
+            .unwrap()
+            .contains("Malformed screen.json")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

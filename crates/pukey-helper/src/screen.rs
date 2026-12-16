@@ -48,6 +48,7 @@ pub struct ScreenShopSpot {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ScreenLayout {
+    pub state_seq: u64,
     pub viewport_w: i32,
     pub viewport_h: i32,
     pub choice_left: Option<ScreenRect>,
@@ -101,10 +102,11 @@ impl ClientScale {
 
 #[test]
 fn defaults_and_scaling() {
-    assert_eq!(
-        serde_json::from_str::<ScreenLayout>("{}").unwrap(),
-        ScreenLayout::default()
-    );
+    let empty = serde_json::from_str::<ScreenLayout>("{}").unwrap();
+    assert_eq!(empty, ScreenLayout::default());
+    assert_eq!(empty.state_seq, 0);
+    let with_seq = serde_json::from_str::<ScreenLayout>(r#"{"state_seq":7}"#).unwrap();
+    assert_eq!(with_seq.state_seq, 7);
     let scale = ClientScale::new((100, 0), (200, 300));
     assert_eq!(scale.point(3., 4.), Some((6., 4.)));
     assert!(scale.point(f32::NAN, 2.).is_none());
