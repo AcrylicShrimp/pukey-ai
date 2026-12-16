@@ -1459,6 +1459,13 @@ impl ChallengeState {
             Action::UseDemonsBlessing(slot) => {
                 let mult = def.primary_value[eff_rank].max(2);
                 self.glass_mult[slot] = (self.glass_mult[slot] * mult).min(125);
+                if !self.glass_opened[slot] {
+                    self.glass_opened[slot] = true;
+                    if self.belief.overridden[slot].is_none() {
+                        self.belief
+                            .observe_original_slot(slot, self.glass_drinks[slot]);
+                    }
+                }
             }
             Action::UseBellOfConfusion => {
                 self.bell_of_confusion_active = true;
@@ -2306,12 +2313,44 @@ impl ChallengeState {
             | Action::UseCoolOff
             | Action::UseBellOfConfusion
             | Action::UseDoping
-            | Action::UseDemonsBlessing(_)
             | Action::UsePukeyKiss => {
                 let mut st = self.clone();
                 st.rng = Rng::new(root_crn);
                 st.apply_action(data, action);
                 vec![(1.0, st)]
+            }
+            Action::UseDemonsBlessing(slot) => {
+                if self.glass_opened[slot] || self.belief.overridden[slot].is_some() {
+                    let mut st = self.clone();
+                    st.rng = Rng::new(root_crn);
+                    st.apply_action(data, action);
+                    return vec![(1.0, st)];
+                }
+                let worlds = self.belief.consistent_worlds();
+                if worlds.is_empty() {
+                    return Vec::new();
+                }
+                let eff_rank = self.effective_rank(data, TRICK_DEMONS_BLESSING) as usize;
+                let mult = data.active_tricks[TRICK_DEMONS_BLESSING].primary_value[eff_rank].max(2);
+                let mut dedup: Vec<(f32, ChallengeState)> = Vec::with_capacity(6);
+                for &(drinks, world_p) in worlds.as_slice() {
+                    let mut st = self.clone();
+                    st.consume_active_card(TRICK_DEMONS_BLESSING);
+                    st.glass_drinks = drinks;
+                    st.glass_mult[slot] = (st.glass_mult[slot] * mult).min(125);
+                    st.glass_opened[slot] = true;
+                    st.belief.observe_original_slot(slot, drinks[slot]);
+                    if let Some(pos) = dedup.iter().position(|(_, x)| {
+                        x.glass_opened == st.glass_opened
+                            && x.belief == st.belief
+                            && x.glass_mult == st.glass_mult
+                    }) {
+                        dedup[pos].0 += world_p;
+                    } else {
+                        dedup.push((world_p, st));
+                    }
+                }
+                dedup
             }
             Action::UseHeavenOrHell { slot, want_hell } => {
                 let eff_rank = self.effective_rank(data, TRICK_HEAVEN_OR_HELL) as usize;
@@ -4710,5 +4749,96 @@ mod tests {
             assert_eq!(sample_fam_pair(&mut rng, &singles, 100).map(|v| v.0), pair);
             assert_eq!(rng, expected);
         }
+    }
+
+    #[test]
+    fn demons_blessing_reveals_hidden_glass_and_branches_belief() {
+        let data = GameData::load_default().unwrap();
+        let make_state = |drinks: [u8; 3], opened: [bool; 3], overridden: Option<(usize, u8)>| {
+            let mut st = ChallengeState::new(&data, 77);
+            st.phase = Phase::TrickPhase;
+            st.skill_ranks[TRICK_DEMONS_BLESSING] = 1;
+            st.skill_ranks[TRICK_CHECK] = 1;
+            st.glass_drinks = drinks;
+            st.glass_intact = [true; 3];
+            st.glass_opened = opened;
+            st.glass_mult = [1; 3];
+            st.belief = BoardBelief::from_dealt(drinks);
+            if let Some((slot, ov_drink)) = overridden {
+                st.glass_drinks[slot] = ov_drink;
+                st.glass_opened[slot] = true;
+                st.belief.set_override(slot, ov_drink);
+            }
+            st.hand = HandBuf::from_slice(&[
+                HandCard {
+                    kind: CardKind::Active(TRICK_DEMONS_BLESSING as u8),
+                    remain_turns: -1,
+                    sealed: false,
+                },
+                HandCard {
+                    kind: CardKind::Active(TRICK_CHECK as u8),
+                    remain_turns: -1,
+                    sealed: false,
+                },
+            ]);
+            st
+        };
+
+        // 1. Three distinct hidden drinks: reveals slot and branches equally into 3 worlds.
+        let mut st_distinct = make_state([0, 1, 2], [false; 3], None);
+        let expected_mult = data.active_tricks[TRICK_DEMONS_BLESSING].primary_value[0].max(2);
+        let branches = st_distinct.belief_trick_branches(
+            &data,
+            Action::UseDemonsBlessing(0).to_index(),
+            1234,
+            1,
+        );
+        assert_eq!(branches.len(), 3);
+        let prob_sum: f32 = branches.iter().map(|(p, _)| *p).sum();
+        assert!((prob_sum - 1.0).abs() < 1e-5);
+        for &(p, ref br) in &branches {
+            assert!((p - 1.0 / 3.0).abs() < 1e-5);
+            assert_eq!(br.glass_opened, [true, false, false]);
+            assert_eq!(br.glass_mult[0], expected_mult);
+            let mut mask = [false; NUM_ACTIONS];
+            br.legal_action_mask(&data, &mut mask);
+            assert!(!mask[Action::UseCheck(0).to_index()]);
+            assert_eq!(br.belief.valid_mask.count_ones(), 2);
+        }
+        st_distinct.apply_action(&data, Action::UseDemonsBlessing(0));
+        assert_eq!(st_distinct.glass_opened, [true, false, false]);
+        assert_eq!(st_distinct.glass_mult[0], expected_mult);
+        assert_eq!(st_distinct.belief.valid_mask.count_ones(), 2);
+
+        // 2. Duplicate hidden drinks [A, A, B]: deduplicates into 2/3 and 1/3 branches.
+        let st_dup = make_state([0, 0, 1], [false; 3], None);
+        let dup_branches =
+            st_dup.belief_trick_branches(&data, Action::UseDemonsBlessing(0).to_index(), 1234, 1);
+        assert_eq!(dup_branches.len(), 2);
+        let mut probs: Vec<f32> = dup_branches.iter().map(|(p, _)| *p).collect();
+        probs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!((probs[0] - 1.0 / 3.0).abs() < 1e-5);
+        assert!((probs[1] - 2.0 / 3.0).abs() < 1e-5);
+
+        // 3. Already-opened slot: 1 deterministic branch with updated mult and unchanged belief.
+        let mut st_open = make_state([0, 1, 2], [true, false, false], None);
+        st_open.belief.observe_original_slot(0, 0);
+        let orig_mask = st_open.belief.valid_mask;
+        let open_branches =
+            st_open.belief_trick_branches(&data, Action::UseDemonsBlessing(0).to_index(), 1234, 1);
+        assert_eq!(open_branches.len(), 1);
+        assert!((open_branches[0].0 - 1.0).abs() < 1e-6);
+        assert_eq!(open_branches[0].1.glass_mult[0], expected_mult);
+        assert_eq!(open_branches[0].1.belief.valid_mask, orig_mask);
+
+        // 4. Heaven or Hell overridden slot: preserves override and original remaining-slot mask.
+        let st_ov = make_state([0, 1, 2], [false; 3], Some((1, 2)));
+        let ov_branches =
+            st_ov.belief_trick_branches(&data, Action::UseDemonsBlessing(1).to_index(), 1234, 1);
+        assert_eq!(ov_branches.len(), 1);
+        assert!((ov_branches[0].0 - 1.0).abs() < 1e-6);
+        assert_eq!(ov_branches[0].1.glass_mult[1], expected_mult);
+        assert_eq!(ov_branches[0].1.belief.overridden, [None, Some(2), None]);
+        assert_eq!(ov_branches[0].1.belief.valid_mask, 0b0011_1111);
     }
 }

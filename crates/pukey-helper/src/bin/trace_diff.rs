@@ -99,9 +99,10 @@ impl TraceSnapshot {
         let m = self
             .round_mods
             .coin_multiplier
-            .filter(|m| *m >= 0.)
-            .unwrap_or(1.);
-        (base as f32 * m * self.mult() as f32).floor().max(0.) as i32
+            .filter(|m| *m >= 0.0)
+            .unwrap_or(1.0);
+        let mult = f64::from(m) * f64::from(self.mult());
+        (f64::from(base.max(0)) * mult).floor() as i32
     }
 
     fn paid_base(&self, data: &GameData) -> i32 {
@@ -158,9 +159,6 @@ impl TraceSnapshot {
                 .hook_events
                 .iter()
                 .any(|e| matches!(e.as_str(), "BP:Cheer" | "BP:BustBartender"))
-            || self
-                .fam_alcohol_max
-                .is_some_and(|limit| self.fam_alcohol >= limit)
         {
             return (current, current);
         }
@@ -221,7 +219,7 @@ impl TraceSnapshot {
         if picks == 2 && min > 0 {
             min /= 2;
         }
-        if self.phase == "Resolving" && low.len() > 1 {
+        if self.phase == "Resolving" {
             // The last poll may have already included the player's drink.
             min = min.min(0);
             max = max.max(0);
@@ -245,7 +243,10 @@ struct Stats {
     mismatches: usize,
     reports: Vec<String>,
     max_reports: usize,
-    saw_femme: bool,
+    femme_active_turn: Option<u32>,
+    femme_counted_turn: Option<u32>,
+    femme_resolutions: i32,
+    round_started_mid_round: bool,
 }
 
 impl Stats {
@@ -271,7 +272,6 @@ impl Stats {
 
     fn invariants(&mut self, data: &GameData, s: &TraceSnapshot) {
         let mut checks = 0;
-        self.saw_femme |= s.active_fam_rule_ids.contains(&17);
         if let Some(v) = s.fam_alcohol_max {
             self.check(
                 s,
@@ -308,13 +308,15 @@ impl Stats {
                 + s.round_mods.alcohol_max_bonus)
                 .clamp(1, data.max_alcohol_max);
             let delta = base - s.player_alcohol_max;
-            let applies = self.saw_femme
-                && delta >= 0
+            let step_ok = s.player_alcohol_max >= 1
                 && (s.player_alcohol_max == 1 || delta % FEMME_BLESSING_MAX_PENALTY == 0);
-            if !applies || s.player_alcohol_max < 1 {
-                self.check(s, "player_alcohol_max", s.player_alcohol_max, base);
+            if !(self.round_started_mid_round && delta > 0 && step_ok) {
+                let max_penalty = self.femme_resolutions * FEMME_BLESSING_MAX_PENALTY;
+                if !(delta >= 0 && delta <= max_penalty && step_ok) {
+                    self.check(s, "player_alcohol_max", s.player_alcohol_max, base);
+                }
+                checks += 1;
             }
-            checks += 1;
         }
         if matches!(
             s.phase.as_str(),
@@ -345,7 +347,13 @@ impl Stats {
         self.invariant_checks += checks;
     }
 
-    fn transition(&mut self, data: &GameData, p: &TraceSnapshot, s: &TraceSnapshot) {
+    fn transition(
+        &mut self,
+        data: &GameData,
+        p: &TraceSnapshot,
+        s: &TraceSnapshot,
+        pre_resolving: Option<&TraceSnapshot>,
+    ) {
         let same_turn = p.turn_in_round == s.turn_in_round;
         let credited = |gain| p.coins.saturating_add(gain).clamp(0, data.max_coins);
         match (p.phase.as_str(), s.phase.as_str()) {
@@ -389,12 +397,18 @@ impl Stats {
             (phase, "SoulShop") if phase != "SoulShop" => {
                 if s.shop_is_lose {
                     self.check(s, "LoseShop.shop_searches_left", s.shop_searches_left, 1);
-                    self.check(s, "lp", s.lp, p.lp - 1);
-                    if s.fam_alcohol > 0
-                        && (p.phase == "Resolving"
-                            || p.hook_events
-                                .iter()
-                                .any(|e| matches!(e.as_str(), "BP:Cheer" | "BP:BustPlayer")))
+                    if p.phase != "Resolving" {
+                        self.check(s, "lp", s.lp, p.lp - 1);
+                    } else if let Some(pre) = pre_resolving {
+                        self.check(s, "lp", s.lp, pre.lp - 1);
+                    } else {
+                        self.range(s, "lp", s.lp, p.lp - 1, p.lp);
+                    }
+                    self.transition_checks += 2;
+                    if p.hook_events
+                        .iter()
+                        .any(|e| matches!(e.as_str(), "BP:Cheer" | "BP:BustPlayer"))
+                        || (p.phase == "Resolving" && p.fam_alcohol > 0)
                     {
                         self.check(s, "LoseShop.fam_alcohol", s.fam_alcohol, p.fam_alcohol / 10);
                         self.transition_checks += 1;
@@ -415,8 +429,8 @@ impl Stats {
                         p.total_battle_xp,
                         i32::MAX,
                     );
+                    self.transition_checks += 2;
                 }
-                self.transition_checks += 2;
             }
             ("DiscardExcess", phase)
                 if same_turn
@@ -432,7 +446,7 @@ impl Stats {
                     s,
                     "DiscardExcess.coins",
                     s.coins,
-                    credited(p.gain(data.hand_discard_coin_per_card * k)),
+                    credited(p.gain(data.hand_discard_coin_per_card) * k),
                 );
                 self.transition_checks += 1;
             }
@@ -448,6 +462,7 @@ fn verify(data: &GameData, reader: impl BufRead, max_reports: usize) -> Result<S
     };
     let mut prev: Option<TraceSnapshot> = None;
     let mut board_entry: Option<TraceSnapshot> = None;
+    let mut pre_resolving: Option<TraceSnapshot> = None;
     for (i, line) in reader.lines().enumerate() {
         let line = line?;
         if line.trim().is_empty() {
@@ -459,6 +474,7 @@ fn verify(data: &GameData, reader: impl BufRead, max_reports: usize) -> Result<S
         if s.phase == "Idle" {
             prev = None;
             board_entry = None;
+            pre_resolving = None;
             continue;
         }
         ensure!(
@@ -477,22 +493,43 @@ fn verify(data: &GameData, reader: impl BufRead, max_reports: usize) -> Result<S
         });
         if same_run {
             let p = prev.as_ref().unwrap();
-            stats.transition(data, p, &s);
-            if matches!(s.phase.as_str(), "Resolving" | "TrickPhase" | "SelectGlass")
+            stats.transition(data, p, &s, pre_resolving.as_ref());
+            if matches!(s.phase.as_str(), "TrickPhase" | "SelectGlass")
                 && let Some(entry) = board_entry.take()
                 && entry.round == s.round
                 && entry.turn_in_round == s.turn_in_round
                 && entry.board_gen == s.board_gen
+                && (s.trick_coin_cost == 0 || s.hand.len() == entry.hand.len())
                 && let Some(gain) = entry.calc_accept_bonus(data)
             {
                 let expected = entry.coins.saturating_add(gain).clamp(0, data.max_coins);
                 stats.check(&s, "AcceptBoard.coins", s.coins, expected);
                 stats.transition_checks += 1;
             }
+            if stats.femme_active_turn == Some(p.turn_in_round)
+                && stats.femme_counted_turn != Some(p.turn_in_round)
+                && (s.turn_in_round > p.turn_in_round
+                    || matches!(s.phase.as_str(), "Resolving" | "DiscardExcess" | "SoulShop"))
+            {
+                stats.femme_resolutions += 1;
+                stats.femme_counted_turn = Some(p.turn_in_round);
+            }
         } else {
             stats.rounds += 1;
-            stats.saw_femme = false;
+            stats.femme_active_turn = None;
+            stats.femme_counted_turn = None;
+            stats.femme_resolutions = 0;
+            stats.round_started_mid_round = s.turn_in_round > 1;
             board_entry = None;
+            pre_resolving = None;
+        }
+        if s.active_fam_rule_ids.contains(&17)
+            && matches!(
+                s.phase.as_str(),
+                "BoardReroll" | "TrickPhase" | "SelectGlass" | "Resolving"
+            )
+        {
+            stats.femme_active_turn = Some(s.turn_in_round);
         }
         if s.phase == "BoardReroll"
             && s.dealt_drink_ids.len() == 3
@@ -506,10 +543,18 @@ fn verify(data: &GameData, reader: impl BufRead, max_reports: usize) -> Result<S
             if !same_deal {
                 board_entry = Some(s.clone());
             }
-        } else if s.phase != "BoardReroll" {
+        } else if !matches!(s.phase.as_str(), "BoardReroll" | "Resolving") {
             board_entry = None;
         }
         stats.invariants(data, &s);
+        if matches!(
+            s.phase.as_str(),
+            "BoardReroll" | "TrickPhase" | "SelectGlass"
+        ) {
+            pre_resolving = Some(s.clone());
+        } else if s.phase == "SoulShop" {
+            pre_resolving = None;
+        }
         prev = Some(s);
     }
     Ok(stats)
@@ -666,7 +711,23 @@ mod tests {
                 "phase": phase, "coins": coins
             })
         };
-        let ok = run(
+        let settled_after_resolving = run(
+            &data,
+            &[
+                mk(1, "BoardReroll", 200),
+                mk(2, "Resolving", 200),
+                mk(3, "TrickPhase", 280),
+            ],
+            50,
+        );
+        assert_eq!(
+            settled_after_resolving.mismatches, 0,
+            "{:?}",
+            settled_after_resolving.reports
+        );
+        assert_eq!(settled_after_resolving.transition_checks, 1);
+
+        let settled_before_resolving = run(
             &data,
             &[
                 mk(1, "BoardReroll", 200),
@@ -676,20 +737,150 @@ mod tests {
             ],
             50,
         );
-        assert_eq!(ok.mismatches, 0, "{:?}", ok.reports);
-        assert_eq!(ok.transition_checks, 1);
+        assert_eq!(
+            settled_before_resolving.mismatches, 0,
+            "{:?}",
+            settled_before_resolving.reports
+        );
+        assert_eq!(settled_before_resolving.transition_checks, 1);
 
         let bad = run(
             &data,
             &[
                 mk(1, "BoardReroll", 200),
-                mk(2, "Resolving", 279),
+                mk(2, "Resolving", 280),
                 mk(3, "TrickPhase", 279),
             ],
             50,
         );
         assert_eq!(bad.mismatches, 1);
         assert!(bad.reports[0].contains("AcceptBoard.coins"));
+    }
+
+    #[test]
+    fn lose_and_win_shop_handle_resolving_frames_and_fam_cap() {
+        let data = GameData::load_default().unwrap();
+        let fam_max = data.challenge_fam_alcohol_max(2);
+        let xp3 = data.challenge_xp_bounds(3).0;
+        let max_lp3 = data.player_level(3).lp;
+
+        // LoseShop: LP already debited in Resolving (`1 -> 1`), using pre-resolving `lp=2` passes.
+        let lose_ok = run(
+            &data,
+            &[
+                json!({
+                    "seq": 1, "round": 2, "turn_in_round": 1, "player_level": 3,
+                    "total_battle_xp": xp3, "max_lp": max_lp3, "lp": 2,
+                    "fam_alcohol": 23, "fam_alcohol_max": fam_max, "phase": "SelectGlass"
+                }),
+                json!({
+                    "seq": 2, "round": 2, "turn_in_round": 1, "player_level": 3,
+                    "total_battle_xp": xp3, "max_lp": max_lp3, "lp": 1,
+                    "fam_alcohol": 23, "fam_alcohol_max": fam_max, "phase": "Resolving"
+                }),
+                json!({
+                    "seq": 3, "round": 2, "turn_in_round": 1, "player_level": 3,
+                    "total_battle_xp": xp3, "max_lp": max_lp3, "lp": 1,
+                    "fam_alcohol": 2, "fam_alcohol_max": fam_max,
+                    "phase": "SoulShop", "shop_is_lose": true, "shop_searches_left": 1
+                }),
+            ],
+            50,
+        );
+        assert_eq!(lose_ok.mismatches, 0, "{:?}", lose_ok.reports);
+
+        // LoseShop: wrong `fam_alcohol = 0` when `p.fam_alcohol = 23` is caught.
+        let lose_bad = run(
+            &data,
+            &[
+                json!({
+                    "seq": 1, "round": 2, "turn_in_round": 1, "player_level": 3,
+                    "total_battle_xp": xp3, "max_lp": max_lp3, "lp": 2,
+                    "fam_alcohol": 23, "fam_alcohol_max": fam_max, "phase": "SelectGlass"
+                }),
+                json!({
+                    "seq": 2, "round": 2, "turn_in_round": 1, "player_level": 3,
+                    "total_battle_xp": xp3, "max_lp": max_lp3, "lp": 1,
+                    "fam_alcohol": 23, "fam_alcohol_max": fam_max, "phase": "Resolving"
+                }),
+                json!({
+                    "seq": 3, "round": 2, "turn_in_round": 1, "player_level": 3,
+                    "total_battle_xp": xp3, "max_lp": max_lp3, "lp": 1,
+                    "fam_alcohol": 0, "fam_alcohol_max": fam_max,
+                    "phase": "SoulShop", "shop_is_lose": true, "shop_searches_left": 1
+                }),
+            ],
+            50,
+        );
+        assert_eq!(lose_bad.mismatches, 1);
+        assert!(lose_bad.reports[0].contains("LoseShop.fam_alcohol"));
+
+        // WinShop from Resolving with 1 intact glass already-settled alcohol (0 delta allowed)
+        // and Fam already over cap still admits player drink searches.
+        let win_res_one_glass: TraceSnapshot = serde_json::from_value(json!({
+            "phase": "Resolving",
+            "player_alcohol": 6,
+            "fam_alcohol": fam_max,
+            "fam_alcohol_max": fam_max,
+            "glasses": [{"intact": true, "overridden_drink_id": 20, "mult": 1}]
+        }))
+        .unwrap();
+        // Alcohol=6 already gives 2 searches; +4 if not settled gives 3 searches; 0 delta keeps 2.
+        assert_eq!(win_res_one_glass.searches(&data), (2, 3));
+
+        // Fam already >= fam_alcohol_max before player drinks still includes player's drink range.
+        let win_fam_cap: TraceSnapshot = serde_json::from_value(json!({
+            "phase": "SelectGlass",
+            "player_alcohol": 4,
+            "fam_alcohol": fam_max,
+            "fam_alcohol_max": fam_max,
+            "glasses": [{"intact": true, "known_drink_id": 20, "mult": 1}]
+        }))
+        .unwrap();
+        assert_eq!(win_fam_cap.searches(&data), (2, 2));
+    }
+
+    #[test]
+    fn femmes_blessing_bounds_penalties_by_resolutions() {
+        let data = GameData::load_default().unwrap();
+        let base_max = data.player_level(1).alcohol_max;
+        let fam_max = data.challenge_fam_alcohol_max(1);
+        let mk = |seq: u64, turn: u32, phase: &str, rules: &[i32], alc_max: i32| {
+            json!({
+                "seq": seq, "round": 1, "turn_in_round": turn, "player_level": 1,
+                "passive_totals": {}, "player_alcohol_max": alc_max,
+                "fam_alcohol_max": fam_max, "active_fam_rule_ids": rules,
+                "phase": phase
+            })
+        };
+
+        // Impossible -10 penalty before any Femme resolution fails.
+        let before_res = run(&data, &[mk(1, 1, "BoardReroll", &[17], base_max - 10)], 50);
+        assert_eq!(before_res.mismatches, 1);
+        assert!(before_res.reports[0].contains("player_alcohol_max"));
+
+        // -10 after 1 resolution passes.
+        let one_ok = run(
+            &data,
+            &[
+                mk(1, 1, "BoardReroll", &[17], base_max),
+                mk(2, 1, "Resolving", &[17], base_max - 10),
+            ],
+            50,
+        );
+        assert_eq!(one_ok.mismatches, 0, "{:?}", one_ok.reports);
+
+        // -20 after only 1 resolution fails.
+        let over_penalty = run(
+            &data,
+            &[
+                mk(1, 1, "BoardReroll", &[17], base_max),
+                mk(2, 1, "Resolving", &[17], base_max - 20),
+            ],
+            50,
+        );
+        assert_eq!(over_penalty.mismatches, 1);
+        assert!(over_penalty.reports[0].contains("player_alcohol_max"));
     }
 
     #[test]
