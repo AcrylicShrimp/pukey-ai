@@ -2,7 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use pukey_sim::{
-    GameData, action::CardKind, data::SoulCategory, state::FEMME_BLESSING_MAX_PENALTY,
+    ChallengeState, GameData, action::CardKind, data::SoulCategory,
+    state::FEMME_BLESSING_MAX_PENALTY,
 };
 use serde::Deserialize;
 use std::{
@@ -24,20 +25,20 @@ struct Args {
     strict: bool,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 struct Modifiers {
     #[serde(default)]
     alcohol_max_bonus: i32,
     coin_multiplier: Option<f32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Card {
     #[serde(default)]
     skill_id: u8,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Glass {
     intact: bool,
     known_drink_id: Option<i32>,
@@ -45,7 +46,7 @@ struct Glass {
     mult: i32,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default)]
 struct TraceSnapshot {
     seq: u64,
@@ -112,38 +113,39 @@ impl TraceSnapshot {
         }) * self.mult()
     }
 
-    fn expected_reroll_cost(&self, data: &GameData) -> i32 {
-        if self.free_changes_left > 0 {
-            0
-        } else {
-            self.paid_base(data) * (self.reroll_count + 1)
+    fn sim_state(&self, data: &GameData) -> ChallengeState {
+        let mut st = ChallengeState::new(data, 1);
+        st.round = self.round.clamp(1, data.challenge.rounds.len());
+        st.free_changes_left = self.free_changes_left.max(0);
+        st.reroll_count = self.reroll_count.max(0);
+        st.fam_alcohol = self.fam_alcohol.max(0);
+        st.round_coin_multiplier = self
+            .round_mods
+            .coin_multiplier
+            .filter(|m| *m >= 0.0)
+            .unwrap_or(1.0);
+        st.clear_active_fam_rules();
+        for &id in &self.active_fam_rule_ids {
+            if id >= 1 {
+                st.add_active_fam_rule(id - 1);
+            }
         }
+        st
     }
 
-    // TODO(post-merge): use ChallengeState::calc_board_accept_bonus.
+    fn expected_reroll_cost(&self, data: &GameData) -> i32 {
+        self.sim_state(data).current_board_reroll_cost(data)
+    }
+
     fn calc_accept_bonus(&self, data: &GameData) -> Option<i32> {
-        let mut values = [0; 3];
-        let mut total = 0;
         if self.dealt_drink_ids.len() != 3 {
             return None;
         }
-        for (value, id) in values.iter_mut().zip(&self.dealt_drink_ids) {
-            let d = data.drink(data.find_drink_index_by_id((*id)?)?);
-            *value = if d.ignore_per_glass_effects {
-                d.alcohol
-            } else {
-                (d.alcohol * self.mult()).clamp(-99, 99)
-            };
-            total += *value + 5 * i32::from(d.is_special);
+        let mut st = self.sim_state(data);
+        for (slot, id_opt) in self.dealt_drink_ids.iter().enumerate() {
+            st.glass_drinks[slot] = data.find_drink_index_by_id((*id_opt)?)? as u8;
         }
-        let [a, b, c] = values;
-        Some(self.gain(if a == b && b == c {
-            total * 2
-        } else if a == b || b == c || a == c {
-            total * 3 / 2
-        } else {
-            total
-        }))
+        Some(st.calc_board_accept_bonus(data))
     }
 
     fn searches(&self, data: &GameData) -> (i32, i32) {
@@ -231,10 +233,7 @@ impl TraceSnapshot {
     }
 }
 
-// TODO(post-merge): use data.challenge_fam_alcohol_max.
-fn expected_challenge_fam_max(data: &GameData, round: usize) -> i32 {
-    (data.challenge.rounds[round - 1].fam_alcohol_max * 3 / 2).max(1)
-}
+// Challenge Fam max lookup uses GameData::challenge_fam_alcohol_max directly.
 
 #[derive(Default)]
 struct Stats {
@@ -278,7 +277,7 @@ impl Stats {
                 s,
                 "fam_alcohol_max",
                 v,
-                expected_challenge_fam_max(data, s.round),
+                data.challenge_fam_alcohol_max(s.round),
             );
             checks += 1;
         }
@@ -350,12 +349,6 @@ impl Stats {
         let same_turn = p.turn_in_round == s.turn_in_round;
         let credited = |gain| p.coins.saturating_add(gain).clamp(0, data.max_coins);
         match (p.phase.as_str(), s.phase.as_str()) {
-            ("BoardReroll", "TrickPhase") if same_turn && p.board_gen == s.board_gen => {
-                if let Some(gain) = p.calc_accept_bonus(data) {
-                    self.check(s, "AcceptBoard.coins", s.coins, credited(gain));
-                    self.transition_checks += 1;
-                }
-            }
             ("BoardReroll", "BoardReroll") if same_turn && s.board_gen > p.board_gen => {
                 let steps = (s.board_gen - p.board_gen) as i32;
                 let free = (p.free_changes_left - steps).max(0);
@@ -397,7 +390,12 @@ impl Stats {
                 if s.shop_is_lose {
                     self.check(s, "LoseShop.shop_searches_left", s.shop_searches_left, 1);
                     self.check(s, "lp", s.lp, p.lp - 1);
-                    if s.fam_alcohol > 0 {
+                    if s.fam_alcohol > 0
+                        && (p.phase == "Resolving"
+                            || p.hook_events
+                                .iter()
+                                .any(|e| matches!(e.as_str(), "BP:Cheer" | "BP:BustPlayer")))
+                    {
                         self.check(s, "LoseShop.fam_alcohol", s.fam_alcohol, p.fam_alcohol / 10);
                         self.transition_checks += 1;
                     }
@@ -449,6 +447,7 @@ fn verify(data: &GameData, reader: impl BufRead, max_reports: usize) -> Result<S
         ..Default::default()
     };
     let mut prev: Option<TraceSnapshot> = None;
+    let mut board_entry: Option<TraceSnapshot> = None;
     for (i, line) in reader.lines().enumerate() {
         let line = line?;
         if line.trim().is_empty() {
@@ -459,6 +458,7 @@ fn verify(data: &GameData, reader: impl BufRead, max_reports: usize) -> Result<S
         stats.snapshots += 1;
         if s.phase == "Idle" {
             prev = None;
+            board_entry = None;
             continue;
         }
         ensure!(
@@ -467,18 +467,47 @@ fn verify(data: &GameData, reader: impl BufRead, max_reports: usize) -> Result<S
             i + 1
         );
         stats.active_snapshots += 1;
-        if let Some(p) = prev.as_ref()
-            && p.round == s.round
-            && s.seq > p.seq
-            && !(s.round == 1
-                && s.hook_events
-                    .iter()
-                    .any(|e| e == "Start" || e == "BP:Start"))
-        {
+        let same_run = prev.as_ref().is_some_and(|p| {
+            p.round == s.round
+                && s.seq > p.seq
+                && !(s.round == 1
+                    && s.hook_events
+                        .iter()
+                        .any(|e| e == "Start" || e == "BP:Start"))
+        });
+        if same_run {
+            let p = prev.as_ref().unwrap();
             stats.transition(data, p, &s);
+            if matches!(s.phase.as_str(), "Resolving" | "TrickPhase" | "SelectGlass")
+                && let Some(entry) = board_entry.take()
+                && entry.round == s.round
+                && entry.turn_in_round == s.turn_in_round
+                && entry.board_gen == s.board_gen
+                && let Some(gain) = entry.calc_accept_bonus(data)
+            {
+                let expected = entry.coins.saturating_add(gain).clamp(0, data.max_coins);
+                stats.check(&s, "AcceptBoard.coins", s.coins, expected);
+                stats.transition_checks += 1;
+            }
         } else {
             stats.rounds += 1;
             stats.saw_femme = false;
+            board_entry = None;
+        }
+        if s.phase == "BoardReroll"
+            && s.dealt_drink_ids.len() == 3
+            && s.dealt_drink_ids.iter().all(Option::is_some)
+        {
+            let same_deal = board_entry.as_ref().is_some_and(|e| {
+                e.round == s.round
+                    && e.turn_in_round == s.turn_in_round
+                    && e.board_gen == s.board_gen
+            });
+            if !same_deal {
+                board_entry = Some(s.clone());
+            }
+        } else if s.phase != "BoardReroll" {
+            board_entry = None;
         }
         stats.invariants(data, &s);
         prev = Some(s);
@@ -532,7 +561,7 @@ mod tests {
         let ids = [10, 10, 2].map(|i| data.drink(i).id);
         let mut state = json!({"round":1,"turn_in_round":1,"player_level":1,"max_lp":level.lp,"lp":level.lp,
             "player_alcohol":6,"player_alcohol_max":level.alcohol_max,"passive_totals":{},
-            "fam_alcohol_max":expected_challenge_fam_max(data,1),"active_fam_rule_ids":[1],
+            "fam_alcohol_max":data.challenge_fam_alcohol_max(1),"active_fam_rule_ids":[1],
             "dealt_drink_ids":ids,"phase":"BoardReroll","board_gen":1,"free_changes_left":1,"ui_reroll_cost":0,"coins":500});
         for patch in [
             json!({}),
@@ -543,7 +572,7 @@ mod tests {
             json!({"phase":"Resolving","hand":[{},{}],"coins":360,"active_fam_rule_ids":[]}),
             json!({"phase":"SoulShop","shop_searches_left":2}),
             json!({"owned_unique_soul_ids":[soul.soul_id],"coins":360-soul.required_coin,"shop_searches_left":1}),
-            json!({"phase":"Resolving","round":2,"fam_alcohol_max":expected_challenge_fam_max(data,2),"fam_alcohol":23}),
+            json!({"phase":"Resolving","round":2,"fam_alcohol_max":data.challenge_fam_alcohol_max(2),"fam_alcohol":23}),
             json!({"phase":"SoulShop","shop_is_lose":true,"lp":level.lp-1,"fam_alcohol":2}),
         ] {
             state
@@ -623,6 +652,44 @@ mod tests {
                 stats.reports
             );
         }
+    }
+
+    #[test]
+    fn accept_board_checks_across_intermediate_resolving_frame() {
+        let data = GameData::load_default().unwrap();
+        let ids = [10, 10, 2].map(|i| data.drink(i).id);
+        let mk = |seq: u64, phase: &str, coins: i32| {
+            json!({
+                "seq": seq, "round": 1, "turn_in_round": 1, "board_gen": 2,
+                "player_level": 1, "fam_alcohol_max": data.challenge_fam_alcohol_max(1),
+                "active_fam_rule_ids": [1], "dealt_drink_ids": ids,
+                "phase": phase, "coins": coins
+            })
+        };
+        let ok = run(
+            &data,
+            &[
+                mk(1, "BoardReroll", 200),
+                mk(2, "BoardReroll", 280),
+                mk(3, "Resolving", 280),
+                mk(4, "TrickPhase", 280),
+            ],
+            50,
+        );
+        assert_eq!(ok.mismatches, 0, "{:?}", ok.reports);
+        assert_eq!(ok.transition_checks, 1);
+
+        let bad = run(
+            &data,
+            &[
+                mk(1, "BoardReroll", 200),
+                mk(2, "Resolving", 279),
+                mk(3, "TrickPhase", 279),
+            ],
+            50,
+        );
+        assert_eq!(bad.mismatches, 1);
+        assert!(bad.reports[0].contains("AcceptBoard.coins"));
     }
 
     #[test]

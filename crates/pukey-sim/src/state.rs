@@ -1729,9 +1729,8 @@ impl ChallengeState {
 
         self.clear_turn_local_state();
 
+        self.clear_active_fam_rules();
         if self.hand.len() > self.hand_limit as usize {
-            // Keep only the coin modifiers until the final discard pays out.
-            self.active_fam_rules &= (1 << FAM_DOUBLE) | (1 << FAM_TRIPLE);
             self.phase = Phase::DiscardExcess;
         } else {
             self.after_draw_card_phase(data);
@@ -4488,18 +4487,32 @@ mod tests {
     #[test]
     fn discard_uses_round_and_rule_multipliers() {
         let data = GameData::load_default().unwrap();
+
+        // Normal DrawCard clears Fam rules on entry (`bEndsFamSkillOnBegin = true`) before DiscardExcess.
+        let mut st_draw = ChallengeState::new(&data, 1);
+        st_draw.add_active_fam_rule(FAM_DOUBLE);
+        st_draw.round_coin_multiplier = 2.0;
+        st_draw.hand_limit = 3;
+        st_draw.hand = HandBuf::from_slice(&[active(TRICK_CHECK); 4]);
+        st_draw.resolve_draw_card(&data, &[]);
+        assert_eq!(st_draw.phase, Phase::DiscardExcess);
+        assert_eq!(st_draw.active_fam_rules, 0);
+        let before_draw = st_draw.coins;
+        st_draw.apply_action(&data, Action::DiscardCardType(active(TRICK_CHECK).kind));
+        assert_eq!(st_draw.coins - before_draw, 40);
+
+        // If Double/Triple is active during DiscardExcess, scaled_coin_gain applies both multipliers.
         for (rule, mult, expected) in [
             (FAM_DOUBLE, 1.0, 40),
             (FAM_TRIPLE, 1.0, 60),
             (FAM_TRIPLE, 2.0, 120),
         ] {
             let mut st = ChallengeState::new(&data, 1);
+            st.phase = Phase::DiscardExcess;
             st.add_active_fam_rule(rule);
             st.round_coin_multiplier = mult;
             st.hand_limit = 3;
             st.hand = HandBuf::from_slice(&[active(TRICK_CHECK); 4]);
-            st.resolve_draw_card(&data, &[]);
-            assert_eq!(st.phase, Phase::DiscardExcess);
             let before = st.coins;
             st.apply_action(&data, Action::DiscardCardType(active(TRICK_CHECK).kind));
             assert_eq!(st.active_fam_rules, 0);
