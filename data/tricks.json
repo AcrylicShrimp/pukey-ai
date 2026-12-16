@@ -1,0 +1,354 @@
+{
+  "tricks": [
+    {
+      "SkillItemID": 1,
+      "Name": "Check",
+      "bIsEnabled": true,
+      "bIsSpecial": false,
+      "bRequiresUnopenedGlass": true,
+      "HandCountDrawDecay": 1.0,
+      "RandomDrawRate": 70,
+      "RankRequiredAlcoholMode": "Fixed",
+      "RankRequiredAlcohol": [
+        1,
+        13,
+        25,
+        37
+      ],
+      "ForceMoveToSelectGlass": false,
+      "ProcPercent": [
+        0,
+        30,
+        60,
+        90
+      ],
+      "PrimaryValue": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "SecondaryValue": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "SkillItemID": 2,
+      "Name": "Double-Fist",
+      "bIsEnabled": true,
+      "bIsSpecial": false,
+      "bRequiresUnopenedGlass": false,
+      "HandCountDrawDecay": 0.7,
+      "RandomDrawRate": 20,
+      "RankRequiredAlcoholMode": "Fixed",
+      "RankRequiredAlcohol": [
+        2,
+        14,
+        26,
+        38
+      ],
+      "ForceMoveToSelectGlass": true,
+      "ProcPercent": [
+        0,
+        10,
+        25,
+        50
+      ],
+      "PrimaryValue": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "SecondaryValue": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "SkillItemID": 3,
+      "Name": "Cool Off",
+      "bIsEnabled": true,
+      "bIsSpecial": false,
+      "bRequiresUnopenedGlass": false,
+      "HandCountDrawDecay": 0.7,
+      "RandomDrawRate": 10,
+      "RankRequiredAlcoholMode": "Fixed",
+      "RankRequiredAlcohol": [
+        2,
+        14,
+        26,
+        38
+      ],
+      "ForceMoveToSelectGlass": false,
+      "ProcPercent": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "PrimaryValue": [
+        -8,
+        -8,
+        -8,
+        -10
+      ],
+      "SecondaryValue": [
+        -3,
+        -2,
+        -1,
+        -1
+      ]
+    },
+    {
+      "SkillItemID": 4,
+      "Name": "Demon's Blessing",
+      "bIsEnabled": true,
+      "bIsSpecial": true,
+      "bRequiresUnopenedGlass": false,
+      "HandCountDrawDecay": 1.0,
+      "RandomDrawRate": 0,
+      "RankRequiredAlcoholMode": "Fixed",
+      "RankRequiredAlcohol": [
+        10,
+        22,
+        34,
+        46
+      ],
+      "ForceMoveToSelectGlass": false,
+      "ProcPercent": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "PrimaryValue": [
+        2,
+        3,
+        4,
+        5
+      ],
+      "SecondaryValue": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "SkillItemID": 5,
+      "Name": "Bell of Confusion",
+      "bIsEnabled": true,
+      "bIsSpecial": true,
+      "bRequiresUnopenedGlass": false,
+      "HandCountDrawDecay": 1.0,
+      "RandomDrawRate": 0,
+      "RankRequiredAlcoholMode": "Fixed",
+      "RankRequiredAlcohol": [
+        10,
+        22,
+        34,
+        46
+      ],
+      "ForceMoveToSelectGlass": true,
+      "ProcPercent": [
+        50,
+        70,
+        90,
+        100
+      ],
+      "PrimaryValue": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "SecondaryValue": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "SkillItemID": 6,
+      "Name": "Breakthrough",
+      "bIsEnabled": true,
+      "bIsSpecial": true,
+      "bRequiresUnopenedGlass": false,
+      "HandCountDrawDecay": 1.0,
+      "RandomDrawRate": 0,
+      "RankRequiredAlcoholMode": "Fixed",
+      "RankRequiredAlcohol": [
+        2,
+        14,
+        26,
+        38
+      ],
+      "ForceMoveToSelectGlass": true,
+      "ProcPercent": [
+        0,
+        50,
+        100,
+        100
+      ],
+      "PrimaryValue": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "SecondaryValue": [
+        0,
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "SkillItemID": 7,
+      "Name": "Doping",
+      "bIsEnabled": true,
+      "bIsSpecial": true,
+      "bRequiresUnopenedGlass": false,
+      "HandCountDrawDecay": 1.0,
+      "RandomDrawRate": 0,
+      "RankRequiredAlcoholMode": "Fixed",
+      "RankRequiredAlcohol": [
+        1,
+        13,
+        25,
+        37
+      ],
+      "ForceMoveToSelectGlass": false,
+      "ProcPercent": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "PrimaryValue": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "SecondaryValue": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "SkillItemID": 8,
+      "Name": "Heaven or Hell",
+      "bIsEnabled": true,
+      "bIsSpecial": true,
+      "bRequiresUnopenedGlass": false,
+      "HandCountDrawDecay": 1.0,
+      "RandomDrawRate": 0,
+      "RankRequiredAlcoholMode": "Fixed",
+      "RankRequiredAlcohol": [
+        2,
+        14,
+        26,
+        38
+      ],
+      "ForceMoveToSelectGlass": false,
+      "ProcPercent": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "PrimaryValue": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "SecondaryValue": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "SkillItemID": 9,
+      "Name": "Pukey Kiss",
+      "bIsEnabled": true,
+      "bIsSpecial": true,
+      "bRequiresUnopenedGlass": false,
+      "HandCountDrawDecay": 1.0,
+      "RandomDrawRate": 0,
+      "RankRequiredAlcoholMode": "OffsetFromAlcoholMax",
+      "RankRequiredAlcohol": [
+        -4,
+        -3,
+        -2,
+        -1
+      ],
+      "ForceMoveToSelectGlass": true,
+      "ProcPercent": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "PrimaryValue": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "SecondaryValue": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "SkillItemID": 10,
+      "Name": "Resetting Shot",
+      "bIsEnabled": true,
+      "bIsSpecial": true,
+      "bRequiresUnopenedGlass": false,
+      "HandCountDrawDecay": 1.0,
+      "RandomDrawRate": 0,
+      "RankRequiredAlcoholMode": "Fixed",
+      "RankRequiredAlcohol": [
+        2,
+        14,
+        26,
+        38
+      ],
+      "ForceMoveToSelectGlass": false,
+      "ProcPercent": [
+        0,
+        25,
+        50,
+        100
+      ],
+      "PrimaryValue": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "SecondaryValue": [
+        0,
+        1,
+        1,
+        1
+      ]
+    }
+  ]
+}

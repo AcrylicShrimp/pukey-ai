@@ -309,7 +309,6 @@ impl ZenPackage {
         let _rep_cond = self.take::<1>(pos, 1, end)?[0];
 
         let mut target = None;
-        let mut meta_class = None;
         let mut inner = None;
         let mut key = None;
 
@@ -368,14 +367,10 @@ impl ZenPackage {
             }
             "ClassProperty" | "SoftClassProperty" => {
                 let cls_ref = read_i32(&self.data, pos)?;
-                let meta_ref = read_i32(&self.data, pos)?;
+                let _meta_ref = read_i32(&self.data, pos)?;
                 if cls_ref != 0 {
                     let s = self.resolve_signed_ref(cls_ref, globals);
                     target = Some(s.rsplit('.').next().unwrap_or(&s).to_string());
-                }
-                if meta_ref != 0 {
-                    let s = self.resolve_signed_ref(meta_ref, globals);
-                    meta_class = Some(s.rsplit('.').next().unwrap_or(&s).to_string());
                 }
                 if type_name == "SoftClassProperty" {
                     PropKind::SoftClass
@@ -445,13 +440,9 @@ impl ZenPackage {
         Ok(PropSchema {
             name,
             kind,
-            offset: 0,
             array_dim: array_dim.max(1),
-            property_flags,
             is_editor_only: (property_flags & 0x0000_0008_0000_0000) != 0,
-            is_transient: (property_flags & 0x0000_0000_0000_2000) != 0,
             target,
-            meta_class,
             inner,
             key,
         })

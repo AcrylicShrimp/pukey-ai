@@ -4,17 +4,16 @@ mod pe_reflection;
 mod zen;
 
 use crate::iostore::{GlobalScriptObjects, IoStoreArchive};
-use crate::pe_reflection::ReflectionSchema;
 use crate::zen::{BlueprintCache, ZenPackage};
 use anyhow::Result;
 use clap::Parser;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "pukey-extract")]
-#[command(about = "Extract UE5.8 game data tables from bin/ into data/")]
+#[command(about = "Extract clean numeric game balance tables from bin/ into data/")]
 struct Cli {
     #[arg(
         long,
@@ -28,36 +27,46 @@ struct Cli {
     exe: PathBuf,
     #[arg(long, default_value = "data")]
     data_dir: PathBuf,
-    /// Optional directory to dump raw decoded assets and schema_bacchus.json for inspection.
-    #[arg(long)]
-    decoded_dir: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    export_all_data(
-        &cli.paks_dir,
-        &cli.exe,
-        &cli.data_dir,
-        cli.decoded_dir.as_deref(),
-    )
+    export_all_data(&cli.paks_dir, &cli.exe, &cli.data_dir)
 }
 
-fn export_all_data(
-    paks_dir: &Path,
-    exe: &Path,
-    data_dir: &Path,
-    decoded_dir: Option<&Path>,
-) -> Result<()> {
-    let schema = pe_reflection::extract_schema(exe)?;
-    if let Some(dir) = decoded_dir {
-        std::fs::create_dir_all(dir)?;
-        std::fs::write(
-            dir.join("schema_bacchus.json"),
-            serde_json::to_vec_pretty(&filter_bacchus_schema(&schema))?,
-        )?;
+fn is_target_asset(rel: &str) -> bool {
+    if !rel.ends_with(".uasset") {
+        return false;
     }
+    if matches!(
+        rel,
+        "Bacchus/Gameplay/MainGame/DA_MainGameRule.uasset"
+            | "Bacchus/Gameplay/MainGame/DT_PlayerLevelStatus.uasset"
+            | "Bacchus/Text/DA_LocalizeTextData_Drink.uasset"
+            | "Bacchus/Text/DA_LocalizeTextData_FamRule.uasset"
+            | "Bacchus/Text/DA_LocalizeTextData_SoulsSkill.uasset"
+            | "Bacchus/Text/DA_LocalizeTextData_Trick.uasset"
+    ) {
+        return true;
+    }
+    if rel.starts_with("Bacchus/Gameplay/MainGame/Drink/DA_Drink_")
+        || rel.starts_with("Bacchus/Gameplay/MainGame/Level/DA_GameLevel_")
+        || rel.starts_with("Bacchus/Gameplay/MainGame/SkillItem/FamSkill/DA_FamSkillItem_0")
+        || rel.starts_with("Bacchus/Gameplay/MainGame/Soul/DA_Soul_")
+    {
+        return true;
+    }
+    if let Some(stem) = rel
+        .strip_prefix("Bacchus/Gameplay/MainGame/SkillItem/DA_SkillItemV2_")
+        .and_then(|s| s.strip_suffix(".uasset"))
+    {
+        return stem.parse::<i32>().is_ok_and(|id| (1..=10).contains(&id));
+    }
+    false
+}
 
+fn export_all_data(paks_dir: &Path, exe: &Path, data_dir: &Path) -> Result<()> {
+    let schema = pe_reflection::extract_schema(exe)?;
     let globals = GlobalScriptObjects::load(&paks_dir.join("global.ucas"))?;
     let mut archive = IoStoreArchive::open(
         &paks_dir.join("PUKEY_GODDESS_SHOT_TRICK-Windows.utoc"),
@@ -65,80 +74,36 @@ fn export_all_data(
     )?;
 
     let mut decoded_by_path: BTreeMap<String, Value> = BTreeMap::new();
-    let targets: Vec<String> = archive
+    let targets: Vec<(String, String)> = archive
         .files
         .keys()
-        .filter(|p| {
-            p.ends_with(".uasset")
-                && (p.contains("Bacchus/Gameplay/")
-                    || p.contains("Bacchus/Text/")
-                    || p.contains("Bacchus/EventScript/Battle/")
-                    || p.contains("Bacchus/EventScript/Trick/"))
+        .filter_map(|p| {
+            let rel = p.strip_prefix("PUKEY_GODDESS_SHOT_TRICK/Content/")?;
+            is_target_asset(rel).then(|| (p.clone(), rel.to_string()))
         })
-        .cloned()
         .collect();
 
     let mut bp_cache = BlueprintCache::new();
-    for path in &targets {
+    for (path, rel) in &targets {
         let raw = archive.read_asset(path)?;
         let pkg = ZenPackage::parse(raw)?;
         let decoded = pkg.decode_package(&schema, &globals, &mut bp_cache, &mut archive)?;
-        let rel = path
-            .strip_prefix("PUKEY_GODDESS_SHOT_TRICK/Content/")
-            .unwrap_or(path);
-        if let Some(dir) = decoded_dir {
-            let dest = dir.join(rel).with_extension("json");
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&dest, serde_json::to_vec_pretty(&decoded)?)?;
-        }
-        decoded_by_path.insert(rel.to_string(), decoded);
+        decoded_by_path.insert(rel.clone(), decoded);
     }
 
     export_data::write_game_data(&decoded_by_path, data_dir)?;
-    match decoded_dir {
-        Some(dir) => println!(
-            "Exported {} packages -> {} (decoded -> {})",
-            targets.len(),
-            data_dir.display(),
-            dir.display()
-        ),
-        None => println!(
-            "Exported {} packages -> {}",
-            targets.len(),
-            data_dir.display()
-        ),
-    }
+    println!(
+        "Exported {} packages -> {}",
+        targets.len(),
+        data_dir.display()
+    );
     Ok(())
-}
-
-fn filter_bacchus_schema(schema: &ReflectionSchema) -> Value {
-    let classes: BTreeMap<_, _> = schema
-        .classes
-        .iter()
-        .filter(|(_, c)| c.package == "/Script/Bacchus")
-        .collect();
-    let structs: BTreeMap<_, _> = schema
-        .structs
-        .iter()
-        .filter(|(_, s)| s.package == "/Script/Bacchus")
-        .collect();
-    let enums: BTreeMap<_, _> = schema
-        .enums
-        .iter()
-        .filter(|(_, e)| e.package == "/Script/Bacchus")
-        .collect();
-    let mut m = Map::new();
-    m.insert("classes".into(), json!(classes));
-    m.insert("structs".into(), json!(structs));
-    m.insert("enums".into(), json!(enums));
-    Value::Object(m)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn repo_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -152,37 +117,6 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
     }
 
-    fn assert_no_unresolved_exports_and_valid_locs(value: &Value, ctx: &str) {
-        match value {
-            Value::String(s) => {
-                assert!(
-                    !s.starts_with("export:"),
-                    "unresolved export reference at {ctx}: {s}"
-                );
-            }
-            Value::Array(arr) => {
-                for (i, v) in arr.iter().enumerate() {
-                    assert_no_unresolved_exports_and_valid_locs(v, &format!("{ctx}[{i}]"));
-                }
-            }
-            Value::Object(map) => {
-                if map.contains_key("ja") || map.contains_key("en") || map.contains_key("ko") {
-                    for lang in ["ja", "en", "ko"] {
-                        let txt = map
-                            .get(lang)
-                            .and_then(Value::as_str)
-                            .unwrap_or_else(|| panic!("missing {lang} localization at {ctx}"));
-                        assert!(!txt.is_empty(), "empty {lang} localization at {ctx}");
-                    }
-                }
-                for (k, v) in map {
-                    assert_no_unresolved_exports_and_valid_locs(v, &format!("{ctx}.{k}"));
-                }
-            }
-            _ => {}
-        }
-    }
-
     #[test]
     fn data_json_tables_are_valid() {
         let root = repo_root();
@@ -190,12 +124,15 @@ mod tests {
 
         let drinks = read_json(&data.join("drinks.json"));
         assert_eq!(drinks["drinks"].as_array().map(Vec::len), Some(12));
-        assert_no_unresolved_exports_and_valid_locs(&drinks, "drinks.json");
+        export_data::validate_clean_json(&drinks, "drinks.json").expect("clean drinks.json");
 
         let decks = read_json(&data.join("decks.json"));
-        assert_eq!(decks["deck_templates"].as_array().map(Vec::len), Some(4));
-        assert_eq!(decks["game_levels"].as_array().map(Vec::len), Some(5));
-        assert_no_unresolved_exports_and_valid_locs(&decks, "decks.json");
+        assert!(decks.get("deck_templates").is_none());
+        let levels = decks["game_levels"].as_array().expect("game_levels array");
+        assert_eq!(levels.len(), 5);
+        assert_eq!(levels[4]["LevelIndex"], json!(5));
+        assert_eq!(levels[4]["Rounds"].as_array().map(Vec::len), Some(99));
+        export_data::validate_clean_json(&decks, "decks.json").expect("clean decks.json");
 
         let rule = read_json(&data.join("main_game_rule.json"));
         assert_eq!(
@@ -203,37 +140,41 @@ mod tests {
             Some(20)
         );
         assert_eq!(rule["main_game_rule"]["InitialAlcoholMax"], json!(14));
-        assert_no_unresolved_exports_and_valid_locs(&rule, "main_game_rule.json");
+        export_data::validate_clean_json(&rule, "main_game_rule.json")
+            .expect("clean main_game_rule.json");
 
         let tricks = read_json(&data.join("tricks.json"));
-        assert_eq!(tricks["tricks"].as_array().map(Vec::len), Some(18));
-        assert_no_unresolved_exports_and_valid_locs(&tricks, "tricks.json");
+        let tricks_arr = tricks["tricks"].as_array().expect("tricks array");
+        assert_eq!(tricks_arr.len(), 10);
+        let trick_ids: Vec<i64> = tricks_arr
+            .iter()
+            .map(|t| t["SkillItemID"].as_i64().unwrap())
+            .collect();
+        assert_eq!(trick_ids, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        export_data::validate_clean_json(&tricks, "tricks.json").expect("clean tricks.json");
 
         let fam = read_json(&data.join("fam_ai.json"));
+        assert!(fam.get("select_glass_algorithm").is_none());
         assert_eq!(fam["fam_skills"].as_array().map(Vec::len), Some(19));
-        assert_eq!(
-            fam["select_glass_algorithm"].as_object().map(|o| o.len()),
-            Some(6)
-        );
-        assert_no_unresolved_exports_and_valid_locs(&fam, "fam_ai.json");
+        export_data::validate_clean_json(&fam, "fam_ai.json").expect("clean fam_ai.json");
 
         let souls = read_json(&data.join("souls.json"));
         let souls_arr = souls["souls"].as_array().expect("souls array");
         assert_eq!(souls_arr.len(), 54);
         let common_count = souls_arr
             .iter()
-            .filter(|s| s["Category"].as_str() == Some("EBCS_SoulCategory::Common"))
+            .filter(|s| s["Category"].as_str() == Some("Common"))
             .count();
         let special_count = souls_arr
             .iter()
-            .filter(|s| s["Category"].as_str() == Some("EBCS_SoulCategory::Special"))
+            .filter(|s| s["Category"].as_str() == Some("Special"))
             .count();
         let unique_count = souls_arr
             .iter()
-            .filter(|s| s["Category"].as_str() == Some("EBCS_SoulCategory::Unique"))
+            .filter(|s| s["Category"].as_str() == Some("Unique"))
             .count();
         assert_eq!((common_count, special_count, unique_count), (11, 2, 41));
-        assert_no_unresolved_exports_and_valid_locs(&souls, "souls.json");
+        export_data::validate_clean_json(&souls, "souls.json").expect("clean souls.json");
     }
 
     #[test]

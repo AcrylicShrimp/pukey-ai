@@ -1,0 +1,282 @@
+{
+  "main_game_rule": {
+    "BaseDrinkMinRate": 60,
+    "ChallengeInitialCoins": 300,
+    "DrinkDeckPatterns": [
+      {
+        "StrongDrinkCount": 1,
+        "WeakDrinkCount": 2,
+        "Weight": 45
+      },
+      {
+        "StrongDrinkCount": 2,
+        "WeakDrinkCount": 1,
+        "Weight": 45
+      },
+      {
+        "StrongDrinkCount": 0,
+        "WeakDrinkCount": 3,
+        "Weight": 5
+      },
+      {
+        "StrongDrinkCount": 3,
+        "WeakDrinkCount": 0,
+        "Weight": 5
+      }
+    ],
+    "DrinkTransformRules": [
+      {
+        "Rate": 30,
+        "SourceDrinkID": 10,
+        "TargetDrinkID": 30,
+        "bRequireTargetUnlocked": true
+      },
+      {
+        "Rate": 100,
+        "SourceDrinkID": 10,
+        "TargetDrinkID": 40,
+        "bRequireTargetUnlocked": true
+      }
+    ],
+    "FamRuleGaugeMax": 3,
+    "HandDiscardCoinPerCard": 20,
+    "InitialAlcoholMax": 14,
+    "InitialUnlockedDrinkIDs": [
+      10,
+      20
+    ],
+    "MaxAlcoholMax": 99,
+    "MaxCoins": 999,
+    "MaxSearchAvailableCount": 4,
+    "OverkillAlcoholMargin": 10,
+    "OverkillCoinPerAlcohol": 5,
+    "SearchAvailableCountDenominator": 5,
+    "SelfDestructTrickID": 3,
+    "SelfDestructUseCount": 3,
+    "SpecialDrinkRatePerKind": 10,
+    "StrongSpecialDrinkWeight": 50,
+    "WeakSpecialDrinkWeight": 50
+  },
+  "player_level_status": [
+    {
+      "Level": 1,
+      "AlcoholMax": 15,
+      "HandLimit": 2,
+      "LP": 0,
+      "SoulCapacity": 3,
+      "SoulVariety": 7,
+      "TrickCount": 0,
+      "XPToThisLevel": 0,
+      "XPToThisLevelHard": 0
+    },
+    {
+      "Level": 2,
+      "AlcoholMax": 16,
+      "HandLimit": 3,
+      "LP": 0,
+      "SoulCapacity": 3,
+      "SoulVariety": 7,
+      "TrickCount": 0,
+      "XPToThisLevel": 30,
+      "XPToThisLevelHard": 33
+    },
+    {
+      "Level": 3,
+      "AlcoholMax": 17,
+      "HandLimit": 3,
+      "LP": 1,
+      "SoulCapacity": 3,
+      "SoulVariety": 7,
+      "TrickCount": 0,
+      "XPToThisLevel": 33,
+      "XPToThisLevelHard": 38
+    },
+    {
+      "Level": 4,
+      "AlcoholMax": 18,
+      "HandLimit": 3,
+      "LP": 1,
+      "SoulCapacity": 3,
+      "SoulVariety": 7,
+      "TrickCount": 0,
+      "XPToThisLevel": 37,
+      "XPToThisLevelHard": 44
+    },
+    {
+      "Level": 5,
+      "AlcoholMax": 19,
+      "HandLimit": 3,
+      "LP": 1,
+      "SoulCapacity": 4,
+      "SoulVariety": 7,
+      "TrickCount": 0,
+      "XPToThisLevel": 41,
+      "XPToThisLevelHard": 50
+    },
+    {
+      "Level": 6,
+      "AlcoholMax": 20,
+      "HandLimit": 4,
+      "LP": 2,
+      "SoulCapacity": 4,
+      "SoulVariety": 7,
+      "TrickCount": 1,
+      "XPToThisLevel": 45,
+      "XPToThisLevelHard": 57
+    },
+    {
+      "Level": 7,
+      "AlcoholMax": 21,
+      "HandLimit": 4,
+      "LP": 2,
+      "SoulCapacity": 4,
+      "SoulVariety": 7,
+      "TrickCount": 1,
+      "XPToThisLevel": 50,
+      "XPToThisLevelHard": 64
+    },
+    {
+      "Level": 8,
+      "AlcoholMax": 22,
+      "HandLimit": 4,
+      "LP": 2,
+      "SoulCapacity": 4,
+      "SoulVariety": 10,
+      "TrickCount": 1,
+      "XPToThisLevel": 54,
+      "XPToThisLevelHard": 71
+    },
+    {
+      "Level": 9,
+      "AlcoholMax": 23,
+      "HandLimit": 4,
+      "LP": 2,
+      "SoulCapacity": 4,
+      "SoulVariety": 10,
+      "TrickCount": 1,
+      "XPToThisLevel": 59,
+      "XPToThisLevelHard": 79
+    },
+    {
+      "Level": 10,
+      "AlcoholMax": 24,
+      "HandLimit": 4,
+      "LP": 3,
+      "SoulCapacity": 5,
+      "SoulVariety": 10,
+      "TrickCount": 1,
+      "XPToThisLevel": 64,
+      "XPToThisLevelHard": 87
+    },
+    {
+      "Level": 11,
+      "AlcoholMax": 25,
+      "HandLimit": 5,
+      "LP": 3,
+      "SoulCapacity": 5,
+      "SoulVariety": 10,
+      "TrickCount": 1,
+      "XPToThisLevel": 69,
+      "XPToThisLevelHard": 96
+    },
+    {
+      "Level": 12,
+      "AlcoholMax": 26,
+      "HandLimit": 5,
+      "LP": 3,
+      "SoulCapacity": 5,
+      "SoulVariety": 10,
+      "TrickCount": 1,
+      "XPToThisLevel": 75,
+      "XPToThisLevelHard": 105
+    },
+    {
+      "Level": 13,
+      "AlcoholMax": 27,
+      "HandLimit": 5,
+      "LP": 3,
+      "SoulCapacity": 5,
+      "SoulVariety": 10,
+      "TrickCount": 1,
+      "XPToThisLevel": 80,
+      "XPToThisLevelHard": 114
+    },
+    {
+      "Level": 14,
+      "AlcoholMax": 28,
+      "HandLimit": 5,
+      "LP": 3,
+      "SoulCapacity": 5,
+      "SoulVariety": 10,
+      "TrickCount": 1,
+      "XPToThisLevel": 86,
+      "XPToThisLevelHard": 124
+    },
+    {
+      "Level": 15,
+      "AlcoholMax": 29,
+      "HandLimit": 5,
+      "LP": 3,
+      "SoulCapacity": 6,
+      "SoulVariety": 13,
+      "TrickCount": 2,
+      "XPToThisLevel": 92,
+      "XPToThisLevelHard": 134
+    },
+    {
+      "Level": 16,
+      "AlcoholMax": 30,
+      "HandLimit": 6,
+      "LP": 3,
+      "SoulCapacity": 6,
+      "SoulVariety": 13,
+      "TrickCount": 2,
+      "XPToThisLevel": 98,
+      "XPToThisLevelHard": 145
+    },
+    {
+      "Level": 17,
+      "AlcoholMax": 31,
+      "HandLimit": 6,
+      "LP": 3,
+      "SoulCapacity": 6,
+      "SoulVariety": 13,
+      "TrickCount": 2,
+      "XPToThisLevel": 105,
+      "XPToThisLevelHard": 156
+    },
+    {
+      "Level": 18,
+      "AlcoholMax": 32,
+      "HandLimit": 6,
+      "LP": 3,
+      "SoulCapacity": 6,
+      "SoulVariety": 13,
+      "TrickCount": 2,
+      "XPToThisLevel": 111,
+      "XPToThisLevelHard": 167
+    },
+    {
+      "Level": 19,
+      "AlcoholMax": 33,
+      "HandLimit": 6,
+      "LP": 3,
+      "SoulCapacity": 6,
+      "SoulVariety": 13,
+      "TrickCount": 2,
+      "XPToThisLevel": 118,
+      "XPToThisLevelHard": 179
+    },
+    {
+      "Level": 20,
+      "AlcoholMax": 34,
+      "HandLimit": 7,
+      "LP": 3,
+      "SoulCapacity": 7,
+      "SoulVariety": 13,
+      "TrickCount": 2,
+      "XPToThisLevel": 125,
+      "XPToThisLevelHard": 191
+    }
+  ]
+}

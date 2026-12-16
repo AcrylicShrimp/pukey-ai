@@ -253,24 +253,44 @@ impl GameData {
         if manifest_data.join("main_game_rule.json").exists() {
             return Self::load(&manifest_data);
         }
-        bail!(
-            "Missing game data directory 'data/': data/*.json tables are not distributed in this repository and must be supplied locally under data/"
+        Self::load_embedded()
+    }
+
+    pub fn load_embedded() -> Result<Self> {
+        Self::load_from_strs(
+            include_str!("../../../data/main_game_rule.json"),
+            include_str!("../../../data/drinks.json"),
+            include_str!("../../../data/tricks.json"),
+            include_str!("../../../data/fam_ai.json"),
+            include_str!("../../../data/decks.json"),
+            include_str!("../../../data/souls.json"),
         )
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
-        let rule_raw: RawMainGameRuleFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("main_game_rule.json"))?)?;
-        let drinks_raw: RawDrinksFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("drinks.json"))?)?;
-        let tricks_raw: RawTricksFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("tricks.json"))?)?;
-        let fam_raw: RawFamAiFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("fam_ai.json"))?)?;
-        let decks_raw: RawDecksFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("decks.json"))?)?;
-        let souls_raw: RawSoulsFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("souls.json"))?)?;
+        let rule = fs::read_to_string(dir.join("main_game_rule.json"))?;
+        let drinks = fs::read_to_string(dir.join("drinks.json"))?;
+        let tricks = fs::read_to_string(dir.join("tricks.json"))?;
+        let fam = fs::read_to_string(dir.join("fam_ai.json"))?;
+        let decks = fs::read_to_string(dir.join("decks.json"))?;
+        let souls = fs::read_to_string(dir.join("souls.json"))?;
+        Self::load_from_strs(&rule, &drinks, &tricks, &fam, &decks, &souls)
+    }
+
+    fn load_from_strs(
+        rule_str: &str,
+        drinks_str: &str,
+        tricks_str: &str,
+        fam_str: &str,
+        decks_str: &str,
+        souls_str: &str,
+    ) -> Result<Self> {
+        let rule_raw: MainGameRuleFile = serde_json::from_str(rule_str)?;
+        let drinks_raw: DrinksFile = serde_json::from_str(drinks_str)?;
+        let tricks_raw: TricksFile = serde_json::from_str(tricks_str)?;
+        let fam_raw: FamAiFile = serde_json::from_str(fam_str)?;
+        let decks_raw: DecksFile = serde_json::from_str(decks_str)?;
+        let souls_raw: SoulsFile = serde_json::from_str(souls_str)?;
 
         let mut drink_by_id = HashMap::new();
         let mut drinks_vec: Vec<DrinkDef> = Vec::with_capacity(NUM_DRINKS);
@@ -285,27 +305,20 @@ impl GameData {
                 .additional_skills
                 .into_iter()
                 .map(|w| {
-                    let sid = parse_trailing_int(&w.skill)?;
-                    if !(1..=10).contains(&sid) {
-                        bail!("Unexpected additional skill ID {sid}");
-                    }
-                    Ok(((sid - 1) as usize, w.weight))
+                    Ok((
+                        resolve_skill_idx(w.skill_id, NUM_ACTIVE_TRICKS as i32, "drink skill")?,
+                        w.weight,
+                    ))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let additional_special_skill = match rd.additional_special_skill {
-                Some(p) => {
-                    let sid = parse_trailing_int(&p)?;
-                    if !(1..=10).contains(&sid) {
-                        bail!("Unexpected special skill ID {sid}");
-                    }
-                    Some((sid - 1) as usize)
-                }
-                None => None,
-            };
+            let additional_special_skill = rd
+                .additional_special_skill_id
+                .map(|sid| resolve_skill_idx(sid, NUM_ACTIVE_TRICKS as i32, "special skill"))
+                .transpose()?;
             drinks_vec.push(DrinkDef {
                 id: rd.drink_id,
                 index: idx,
-                name: rd.drink_name.en,
+                name: rd.name,
                 alcohol: rd.alcohol,
                 tp: rd.tp,
                 is_special: rd.is_special,
@@ -320,19 +333,14 @@ impl GameData {
         let drinks: [DrinkDef; NUM_DRINKS] = drinks_vec
             .try_into()
             .map_err(|_| anyhow::anyhow!("Failed to pack drinks array"))?;
-        let water_idx = *drink_by_id.get(&WATER_DRINK_ID).context("Missing Water")?;
-        let hellspirytus_idx = *drink_by_id
-            .get(&HELLSPIRYTUS_DRINK_ID)
-            .context("Missing Hellspirytus")?;
-        let astaquila_idx = *drink_by_id
-            .get(&ASTAQUILA_DRINK_ID)
-            .context("Missing Astaquila")?;
+        let water_idx = resolve_drink_id(&drink_by_id, WATER_DRINK_ID)?;
+        let hellspirytus_idx = resolve_drink_id(&drink_by_id, HELLSPIRYTUS_DRINK_ID)?;
+        let astaquila_idx = resolve_drink_id(&drink_by_id, ASTAQUILA_DRINK_ID)?;
 
-        let mut active_tricks_vec: Vec<TrickDef> = Vec::with_capacity(NUM_ACTIVE_TRICKS);
         let mut raw_active_tricks: Vec<_> = tricks_raw
             .tricks
             .into_iter()
-            .filter(|t| (1..=10).contains(&t.skill_item_id))
+            .filter(|t| (1..=NUM_ACTIVE_TRICKS as i32).contains(&t.skill_item_id))
             .collect();
         raw_active_tricks.sort_by_key(|t| t.skill_item_id);
         if raw_active_tricks.len() != NUM_ACTIVE_TRICKS {
@@ -341,9 +349,33 @@ impl GameData {
                 raw_active_tricks.len()
             );
         }
-        for (idx, rt) in raw_active_tricks.into_iter().enumerate() {
-            active_tricks_vec.push(parse_trick_def(idx, rt)?);
-        }
+        let active_tricks_vec = raw_active_tricks
+            .into_iter()
+            .enumerate()
+            .map(|(idx, rt)| {
+                let rank_mode = match rt.rank_required_alcohol_mode.as_str() {
+                    "Fixed" => RankReqMode::Fixed,
+                    "OffsetFromAlcoholMax" => RankReqMode::OffsetFromAlcoholMax,
+                    other => bail!("Unknown RankRequiredAlcoholMode: {other}"),
+                };
+                Ok(TrickDef {
+                    id: rt.skill_item_id,
+                    index: idx,
+                    name: rt.name,
+                    is_enabled: rt.is_enabled,
+                    is_special: rt.is_special,
+                    requires_unopened_glass: rt.requires_unopened_glass,
+                    hand_count_draw_decay: rt.hand_count_draw_decay,
+                    random_draw_rate: rt.random_draw_rate,
+                    rank_mode,
+                    rank_required_alcohol: rt.rank_required_alcohol,
+                    force_move_to_select_glass: rt.force_move_to_select_glass,
+                    proc_percent: rt.proc_percent,
+                    primary_value: rt.primary_value,
+                    secondary_value: rt.secondary_value,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let active_tricks: [TrickDef; NUM_ACTIVE_TRICKS] = active_tricks_vec
             .try_into()
             .map_err(|_| anyhow::anyhow!("Failed to pack active_tricks array"))?;
@@ -356,22 +388,24 @@ impl GameData {
                 raw_fam.len()
             );
         }
-        let mut fam_skills_vec = Vec::with_capacity(NUM_FAM_SKILLS);
-        for rf in raw_fam {
-            let req_drinks = rf
-                .required_unlocked_drinks
-                .into_iter()
-                .map(|p| resolve_drink_path(&drink_by_id, &p))
-                .collect::<Result<Vec<_>>>()?;
-            fam_skills_vec.push(FamSkillDef {
-                id: rf.skill_item_id,
-                name: rf.item_name.en,
-                is_enabled: rf.is_enabled,
-                req_fam_alcohol_pct: rf.required_fam_alcohol_percent,
-                req_unlocked_special_count: rf.required_unlocked_special_drink_count,
-                req_unlocked_drinks: req_drinks,
-            });
-        }
+        let fam_skills_vec = raw_fam
+            .into_iter()
+            .map(|rf| {
+                let req_drinks = rf
+                    .required_unlocked_drink_ids
+                    .into_iter()
+                    .map(|id| resolve_drink_id(&drink_by_id, id))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(FamSkillDef {
+                    id: rf.skill_item_id,
+                    name: rf.name,
+                    is_enabled: rf.is_enabled,
+                    req_fam_alcohol_pct: rf.required_fam_alcohol_percent,
+                    req_unlocked_special_count: rf.required_unlocked_special_drink_count,
+                    req_unlocked_drinks: req_drinks,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let fam_skills: [FamSkillDef; NUM_FAM_SKILLS] = fam_skills_vec
             .try_into()
             .map_err(|_| anyhow::anyhow!("Failed to pack fam_skills array"))?;
@@ -386,11 +420,14 @@ impl GameData {
                     .fam_skill_items
                     .into_iter()
                     .map(|e| {
-                        let sid = parse_trailing_int(&e.skill_item)?;
                         Ok(FamTableEntry {
-                            skill_idx: (sid - 1) as usize,
+                            skill_idx: resolve_skill_idx(
+                                e.skill_id,
+                                NUM_FAM_SKILLS as i32,
+                                "fam table skill",
+                            )?,
                             weight: e.weight,
-                            scaling: parse_scaling(&e.weight_scaling),
+                            scaling: parse_scaling(&e.weight_scaling)?,
                             change_cost: e.change_cost,
                         })
                     })
@@ -400,23 +437,23 @@ impl GameData {
                     .into_iter()
                     .map(|c| {
                         let a = c
-                            .skill_item
-                            .as_deref()
-                            .map(parse_trailing_int)
-                            .transpose()?
-                            .map(|id| (id - 1) as usize);
+                            .skill_id
+                            .map(|id| {
+                                resolve_skill_idx(id, NUM_FAM_SKILLS as i32, "fam combo skill")
+                            })
+                            .transpose()?;
                         let b = c
-                            .partner_skill_item
-                            .as_deref()
-                            .map(parse_trailing_int)
-                            .transpose()?
-                            .map(|id| (id - 1) as usize);
+                            .partner_skill_id
+                            .map(|id| {
+                                resolve_skill_idx(id, NUM_FAM_SKILLS as i32, "fam combo partner")
+                            })
+                            .transpose()?;
                         Ok(FamComboEntry {
                             skill_a: a,
                             skill_b: b,
                             random_pair: c.random_pair,
                             weight: c.weight,
-                            scaling: parse_scaling(&c.weight_scaling),
+                            scaling: parse_scaling(&c.weight_scaling)?,
                             change_cost: c.change_cost,
                         })
                     })
@@ -460,19 +497,18 @@ impl GameData {
         let mut souls = Vec::with_capacity(souls_raw.souls.len());
         for (idx, rs) in souls_raw.souls.into_iter().enumerate() {
             let category = match rs.category.as_str() {
-                "EBCS_SoulCategory::Common" => SoulCategory::Common,
-                "EBCS_SoulCategory::Unique" => SoulCategory::Unique,
-                "EBCS_SoulCategory::Special" => SoulCategory::Special,
+                "Common" => SoulCategory::Common,
+                "Unique" => SoulCategory::Unique,
+                "Special" => SoulCategory::Special,
                 other => bail!("Unknown Soul category: {other}"),
             };
             let appear_on = match rs.appear_on.as_str() {
-                "EBCS_SoulSearchResult::Win" => SoulAppearOn::Win,
-                "EBCS_SoulSearchResult::Lose" => SoulAppearOn::Lose,
-                "EBCS_SoulSearchResult::Always" => SoulAppearOn::Always,
+                "Win" => SoulAppearOn::Win,
+                "Lose" => SoulAppearOn::Lose,
+                "Always" => SoulAppearOn::Always,
                 other => bail!("Unknown Soul appear_on: {other}"),
             };
-            let cond = rs.appear_condition.unwrap_or_default();
-            let required_souls = cond
+            let required_souls = rs
                 .required_soul_ids
                 .into_iter()
                 .map(|id| {
@@ -482,81 +518,71 @@ impl GameData {
                         .with_context(|| format!("Unknown required soul ID {id}"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-
-            let acq = rs.acquire_effect.unwrap_or_default();
-            let has_grant_key_items = !acq.grant_key_items.is_empty();
-            let unlock_drinks = acq
-                .unlock_drinks
+            let unlock_drinks = rs
+                .unlock_drink_ids
                 .into_iter()
-                .map(|p| resolve_drink_path(&drink_by_id, &p))
+                .map(|id| resolve_drink_id(&drink_by_id, id))
                 .collect::<Result<Vec<_>>>()?;
-            let rank_up_skills = acq
-                .rank_up_skill_items
+            let rank_up_skills = rs
+                .rank_up_skill_ids
                 .into_iter()
-                .map(|p| {
-                    let id = parse_trailing_int(&p)?;
-                    Ok((id - 1) as usize)
-                })
+                .map(|id| resolve_skill_idx(id, NUM_ACTIVE_TRICKS as i32, "soul rank-up skill"))
                 .collect::<Result<Vec<_>>>()?;
-
-            let pas = rs.passive_effect.unwrap_or_default();
-            let nxt = rs.next_round_effect.unwrap_or_default();
-            let next_draw_candidates = nxt
-                .draw_skill_item_candidates
+            let next_draw_candidates = rs
+                .next_draw_candidates
                 .into_iter()
                 .map(|w| {
-                    let id = parse_trailing_int(&w.skill_item)?;
-                    Ok(((id - 1) as usize, w.weight))
+                    Ok((
+                        resolve_skill_idx(w.skill_id, NUM_ACTIVE_TRICKS as i32, "soul draw skill")?,
+                        w.weight,
+                    ))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let next_drink_boosts = nxt
-                .special_drink_rate_boosts
+            let next_drink_boosts = rs
+                .next_drink_boosts
                 .into_iter()
                 .map(|b| {
-                    let d = resolve_drink_path(&drink_by_id, &b.drink)?;
-                    Ok((d, b.rate_multiplier))
+                    Ok((
+                        resolve_drink_id(&drink_by_id, b.drink_id)?,
+                        b.rate_multiplier,
+                    ))
                 })
                 .collect::<Result<Vec<_>>>()?;
 
-            let name = if rs.soul_name.en.is_empty() {
-                rs.soul_id.clone()
-            } else {
-                rs.soul_name.en
-            };
             souls.push(SoulDef {
                 index: idx,
                 soul_id: rs.soul_id,
-                name,
+                name: rs.name,
                 category,
                 appear_on,
                 draw_series_id: rs.draw_series_id,
                 draw_weight: rs.draw_weight,
                 required_coin: rs.required_coin,
                 is_enabled: rs.is_enabled,
-                has_grant_key_items,
+                has_grant_key_items: rs.has_grant_key_items,
                 required_souls,
-                required_unlocked_special_count: cond.required_unlocked_special_drink_count,
+                required_unlocked_special_count: rs.required_unlocked_special_drink_count,
                 unlock_drinks,
                 rank_up_skills,
-                rank_up_to: acq.rank_up_to.clamp(0, 3) as u8,
-                passive_alcohol_max_bonus: pas.alcohol_max_bonus,
-                passive_hand_limit_bonus: pas.hand_limit_bonus,
-                passive_free_change_bonus: pas.free_change_count_bonus,
+                rank_up_to: rs.rank_up_to.min(3),
+                passive_alcohol_max_bonus: rs.passive_alcohol_max_bonus,
+                passive_hand_limit_bonus: rs.passive_hand_limit_bonus,
+                passive_free_change_bonus: rs.passive_free_change_count_bonus,
                 next_draw_candidates,
-                next_draw_count: nxt.draw_skill_item_count,
-                next_req_alcohol_offset: nxt.required_alcohol_offset,
-                next_alcohol_max_bonus: nxt.alcohol_max_bonus,
-                next_coin_multiplier: nxt.coin_gained_multiplier.unwrap_or(1.0),
-                next_free_change_bonus: nxt.free_change_count_bonus,
+                next_draw_count: rs.next_draw_count,
+                next_req_alcohol_offset: rs.next_required_alcohol_offset,
+                next_alcohol_max_bonus: rs.next_alcohol_max_bonus,
+                next_coin_multiplier: rs.next_coin_multiplier,
+                next_free_change_bonus: rs.next_free_change_count_bonus,
                 next_drink_boosts,
             });
         }
 
         let mgr = rule_raw.main_game_rule;
         let initial_unlocked_drinks = mgr
-            .initial_unlocked_drinks
+            .initial_unlocked_drink_ids
             .into_iter()
-            .map(|p| resolve_drink_path(&drink_by_id, &p))
+            .map(|id| resolve_drink_id(&drink_by_id, id))
             .collect::<Result<Vec<_>>>()?;
         let deck_patterns = mgr
             .drink_deck_patterns
@@ -571,11 +597,11 @@ impl GameData {
             .drink_transform_rules
             .into_iter()
             .map(|r| {
-                let src = match r.source_drink {
-                    Some(p) => Some(resolve_drink_path(&drink_by_id, &p)?),
-                    None => None,
-                };
-                let dst = resolve_drink_path(&drink_by_id, &r.target_drink)?;
+                let src = r
+                    .source_drink_id
+                    .map(|id| resolve_drink_id(&drink_by_id, id))
+                    .transpose()?;
+                let dst = resolve_drink_id(&drink_by_id, r.target_drink_id)?;
                 Ok(DrinkTransformRule {
                     rate: r.rate,
                     source_drink_idx: src,
@@ -584,7 +610,11 @@ impl GameData {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let self_destruct_id = parse_trailing_int(&mgr.self_destruct_trick)?;
+        let self_destruct_trick_idx = resolve_skill_idx(
+            mgr.self_destruct_trick_id,
+            NUM_ACTIVE_TRICKS as i32,
+            "self-destruct trick",
+        )?;
         let mut player_levels = rule_raw.player_level_status;
         player_levels.sort_by_key(|p| p.level);
 
@@ -635,7 +665,7 @@ impl GameData {
             overkill_alcohol_margin: mgr.overkill_alcohol_margin,
             overkill_coin_per_alcohol: mgr.overkill_coin_per_alcohol,
             search_count_denom: mgr.search_available_count_denominator,
-            self_destruct_trick_idx: (self_destruct_id - 1) as usize,
+            self_destruct_trick_idx,
             self_destruct_use_count: mgr.self_destruct_use_count as u8,
             strong_special_drink_weight: mgr.strong_special_drink_weight,
             weak_special_drink_weight: mgr.weak_special_drink_weight,
@@ -705,175 +735,50 @@ fn challenge_row_xp(row: &PlayerLevelDef) -> i32 {
     req.max(0)
 }
 
-fn parse_trailing_int(path: &str) -> Result<i32> {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    let digits = base.rsplit('_').next().unwrap_or(base);
-    digits
-        .parse::<i32>()
-        .with_context(|| format!("Cannot parse trailing ID from '{path}'"))
-}
-
-fn resolve_drink_path(map: &HashMap<i32, usize>, path: &str) -> Result<usize> {
-    let id = parse_trailing_int(path)?;
+fn resolve_drink_id(map: &HashMap<i32, usize>, id: i32) -> Result<usize> {
     map.get(&id)
         .copied()
-        .with_context(|| format!("Unknown drink ID {id} from '{path}'"))
+        .with_context(|| format!("Unknown drink ID {id}"))
 }
 
-fn parse_scaling(raw: &str) -> WeightScaling {
+fn resolve_skill_idx(id: i32, max_id: i32, kind: &str) -> Result<usize> {
+    if !(1..=max_id).contains(&id) {
+        bail!("Unexpected {kind} ID {id} (expected 1..={max_id})");
+    }
+    Ok((id - 1) as usize)
+}
+
+fn parse_scaling(raw: &str) -> Result<WeightScaling> {
     match raw {
-        "EBCS_FamSkillWeightScaling::FamAlcoholRatio" => WeightScaling::FamAlcoholRatio,
-        "EBCS_FamSkillWeightScaling::FamAlcoholHalfDouble" => WeightScaling::FamAlcoholHalfDouble,
-        _ => WeightScaling::None,
+        "None" => Ok(WeightScaling::None),
+        "FamAlcoholRatio" => Ok(WeightScaling::FamAlcoholRatio),
+        "FamAlcoholHalfDouble" => Ok(WeightScaling::FamAlcoholHalfDouble),
+        other => bail!("Unknown WeightScaling: {other}"),
     }
-}
-
-fn parse_trick_def(index: usize, rt: RawTrick) -> Result<TrickDef> {
-    let rank_mode = match rt.rank_required_alcohol_mode.as_str() {
-        "EBCS_RankRequiredAlcoholMode::OffsetFromAlcoholMax" => RankReqMode::OffsetFromAlcoholMax,
-        _ => RankReqMode::Fixed,
-    };
-    let mut rank_req = [rt.required_alcohol; 4];
-    for (i, v) in rt.rank_required_alcohol.into_iter().take(4).enumerate() {
-        rank_req[i] = v;
-    }
-    let active_data = &rt
-        .skill_data_map
-        .first()
-        .context("Missing SkillDataMap entry")?
-        .value;
-
-    let mut proc_percent = [0i32; 4];
-    let mut primary_value = [0i32; 4];
-    let mut secondary_value = [0i32; 4];
-
-    for rank_entry in &active_data.rank_data_map {
-        let r = rank_entry.key as usize;
-        if r >= 4 {
-            continue;
-        }
-        for eff in &rank_entry.value.skill_effects {
-            let cls = eff.class.rsplit('/').next().unwrap_or(&eff.class);
-            let props = &eff.properties;
-            match (rt.skill_item_id, cls) {
-                (1, "BP_SkillEffect_SelectGlass_CheckGlassAlcohol") => {
-                    proc_percent[r] = props
-                        .get("RandomAdditionlalChance")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0) as i32;
-                }
-                (2, "BP_SkillEffect_ReduceAlcoholResultRandom") => {
-                    proc_percent[r] = props
-                        .get("RandomPercent")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0) as i32;
-                }
-                (3, "BP_SkillEffect_AddAlcoholToPlayer") => {
-                    primary_value[r] =
-                        props.get("Value").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                }
-                (3, "BP_SkillEffect_AddAlcoholMax") => {
-                    secondary_value[r] =
-                        props.get("Value").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                }
-                (4, "BP_SkillEffect_SelectGlass_MultiplyAlcohol") => {
-                    primary_value[r] =
-                        props.get("Multiply").and_then(|v| v.as_i64()).unwrap_or(2) as i32;
-                }
-                (5, "BP_SkillEffect_SelectGlassTwice_Fam") => {
-                    proc_percent[r] = props
-                        .get("RandomPercent")
-                        .and_then(|v| v.as_i64())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Missing RandomPercent for Bell of Confusion rank {r} in tricks.json"
-                            )
-                        })? as i32;
-                }
-                (6, "BP_SkillEffect_AddDrawCard") => {
-                    proc_percent[r] = props
-                        .get("RandomPercent")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0) as i32;
-                    secondary_value[r] = props
-                        .get("Additional Skill Item Data Assets")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len() as i32)
-                        .unwrap_or(0);
-                }
-                (9, "BP_SkillEffect_ClearCards") => {
-                    secondary_value[r] = props
-                        .get("ReplacementSkillItems")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len() as i32)
-                        .unwrap_or(0);
-                }
-                (10, "BP_SkillEffect_AddDrawCard") => {
-                    proc_percent[r] = props
-                        .get("RandomPercent")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0) as i32;
-                    secondary_value[r] = props
-                        .get("Additional Skill Item Data Assets")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len() as i32)
-                        .unwrap_or(0);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    Ok(TrickDef {
-        id: rt.skill_item_id,
-        index,
-        name: rt.item_name.en,
-        is_enabled: rt.is_enabled,
-        is_special: rt.is_special,
-        requires_unopened_glass: rt.requires_unopened_glass,
-        hand_count_draw_decay: rt.hand_count_draw_decay,
-        random_draw_rate: rt.random_draw_rate,
-        rank_mode,
-        rank_required_alcohol: rank_req,
-        force_move_to_select_glass: active_data.force_move_to_select_glass,
-        proc_percent,
-        primary_value,
-        secondary_value,
-    })
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_one_i32() -> i32 {
-    1
-}
-fn default_one_f32() -> f32 {
-    1.0
 }
 
 #[derive(Deserialize)]
-struct RawMainGameRuleFile {
-    main_game_rule: RawMainGameRule,
+struct MainGameRuleFile {
+    main_game_rule: CleanMainGameRule,
     player_level_status: Vec<PlayerLevelDef>,
 }
 
 #[derive(Deserialize)]
-struct RawMainGameRule {
+struct CleanMainGameRule {
     #[serde(rename = "BaseDrinkMinRate")]
     base_drink_min_rate: i32,
     #[serde(rename = "ChallengeInitialCoins")]
     challenge_initial_coins: i32,
     #[serde(rename = "DrinkDeckPatterns")]
-    drink_deck_patterns: Vec<RawDrinkDeckPattern>,
+    drink_deck_patterns: Vec<CleanDrinkDeckPattern>,
     #[serde(rename = "DrinkTransformRules")]
-    drink_transform_rules: Vec<RawDrinkTransformRule>,
+    drink_transform_rules: Vec<CleanDrinkTransformRule>,
     #[serde(rename = "FamRuleGaugeMax")]
     fam_rule_gauge_max: i32,
     #[serde(rename = "HandDiscardCoinPerCard")]
     hand_discard_coin_per_card: i32,
-    #[serde(rename = "InitialUnlockedDrinks")]
-    initial_unlocked_drinks: Vec<String>,
+    #[serde(rename = "InitialUnlockedDrinkIDs")]
+    initial_unlocked_drink_ids: Vec<i32>,
     #[serde(rename = "MaxAlcoholMax")]
     max_alcohol_max: i32,
     #[serde(rename = "MaxCoins")]
@@ -886,8 +791,8 @@ struct RawMainGameRule {
     overkill_coin_per_alcohol: i32,
     #[serde(rename = "SearchAvailableCountDenominator")]
     search_available_count_denominator: i32,
-    #[serde(rename = "SelfDestructTrick")]
-    self_destruct_trick: String,
+    #[serde(rename = "SelfDestructTrickID")]
+    self_destruct_trick_id: i32,
     #[serde(rename = "SelfDestructUseCount")]
     self_destruct_use_count: i32,
     #[serde(rename = "SpecialDrinkRatePerKind")]
@@ -899,7 +804,7 @@ struct RawMainGameRule {
 }
 
 #[derive(Deserialize)]
-struct RawDrinkDeckPattern {
+struct CleanDrinkDeckPattern {
     #[serde(rename = "StrongDrinkCount")]
     strong_drink_count: usize,
     #[serde(rename = "WeakDrinkCount")]
@@ -909,34 +814,28 @@ struct RawDrinkDeckPattern {
 }
 
 #[derive(Deserialize)]
-struct RawDrinkTransformRule {
+struct CleanDrinkTransformRule {
     #[serde(rename = "Rate")]
     rate: i32,
-    #[serde(rename = "SourceDrink")]
-    source_drink: Option<String>,
-    #[serde(rename = "TargetDrink")]
-    target_drink: String,
-    #[serde(rename = "bRequireTargetUnlocked", default)]
+    #[serde(rename = "SourceDrinkID")]
+    source_drink_id: Option<i32>,
+    #[serde(rename = "TargetDrinkID")]
+    target_drink_id: i32,
+    #[serde(rename = "bRequireTargetUnlocked")]
     require_target_unlocked: bool,
 }
 
 #[derive(Deserialize)]
-struct RawDrinksFile {
-    drinks: Vec<RawDrink>,
-}
-
-#[derive(Deserialize, Default)]
-struct RawLocalizedName {
-    #[serde(default)]
-    en: String,
+struct DrinksFile {
+    drinks: Vec<CleanDrink>,
 }
 
 #[derive(Deserialize)]
-struct RawDrink {
+struct CleanDrink {
     #[serde(rename = "DrinkID")]
     drink_id: i32,
-    #[serde(rename = "DrinkName", default)]
-    drink_name: RawLocalizedName,
+    #[serde(rename = "Name")]
+    name: String,
     #[serde(rename = "Alcohol")]
     alcohol: i32,
     #[serde(rename = "TP")]
@@ -949,268 +848,208 @@ struct RawDrink {
     ignore_per_glass_effects: bool,
     #[serde(rename = "bAlcoholFollowsBartender")]
     alcohol_follows_bartender: bool,
-    #[serde(rename = "bIsEnabled", default = "default_true")]
+    #[serde(rename = "bIsEnabled")]
     is_enabled: bool,
-    #[serde(rename = "AdditionalSkills", default)]
-    additional_skills: Vec<RawSkillWeight>,
-    #[serde(rename = "AdditionalSpecialSkill", default)]
-    additional_special_skill: Option<String>,
+    #[serde(rename = "AdditionalSkills")]
+    additional_skills: Vec<CleanSkillWeight>,
+    #[serde(rename = "AdditionalSpecialSkillID")]
+    additional_special_skill_id: Option<i32>,
 }
 
 #[derive(Deserialize)]
-struct RawSkillWeight {
-    #[serde(rename = "Skill")]
-    skill: String,
+struct CleanSkillWeight {
+    #[serde(rename = "SkillID")]
+    skill_id: i32,
     #[serde(rename = "Weight")]
     weight: i32,
 }
 
 #[derive(Deserialize)]
-struct RawTricksFile {
-    tricks: Vec<RawTrick>,
+struct TricksFile {
+    tricks: Vec<CleanTrick>,
 }
 
 #[derive(Deserialize)]
-struct RawTrick {
+struct CleanTrick {
     #[serde(rename = "SkillItemID")]
     skill_item_id: i32,
-    #[serde(rename = "ItemName", default)]
-    item_name: RawLocalizedName,
-    #[serde(rename = "bIsEnabled", default = "default_true")]
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "bIsEnabled")]
     is_enabled: bool,
-    #[serde(rename = "bIsSpecial", default)]
+    #[serde(rename = "bIsSpecial")]
     is_special: bool,
-    #[serde(rename = "bRequiresUnopenedGlass", default)]
+    #[serde(rename = "bRequiresUnopenedGlass")]
     requires_unopened_glass: bool,
-    #[serde(rename = "HandCountDrawDecay", default = "default_one_f32")]
+    #[serde(rename = "HandCountDrawDecay")]
     hand_count_draw_decay: f32,
-    #[serde(rename = "RandomDrawRate", default)]
+    #[serde(rename = "RandomDrawRate")]
     random_draw_rate: i32,
-    #[serde(rename = "RankRequiredAlcoholMode", default)]
+    #[serde(rename = "RankRequiredAlcoholMode")]
     rank_required_alcohol_mode: String,
-    #[serde(rename = "RankRequiredAlcohol", default)]
-    rank_required_alcohol: Vec<i32>,
-    #[serde(rename = "RequiredAlcohol", default)]
-    required_alcohol: i32,
-    #[serde(rename = "SkillDataMap", default)]
-    skill_data_map: Vec<RawSkillMapEntry>,
-}
-
-#[derive(Deserialize)]
-struct RawSkillMapEntry {
-    value: RawSkillData,
-}
-
-#[derive(Deserialize)]
-struct RawSkillData {
-    #[serde(rename = "bForceMoveToSelectGlass", default)]
+    #[serde(rename = "RankRequiredAlcohol")]
+    rank_required_alcohol: [i32; 4],
+    #[serde(rename = "ForceMoveToSelectGlass")]
     force_move_to_select_glass: bool,
-    #[serde(rename = "RankDataMap", default)]
-    rank_data_map: Vec<RawRankEntry>,
+    #[serde(rename = "ProcPercent")]
+    proc_percent: [i32; 4],
+    #[serde(rename = "PrimaryValue")]
+    primary_value: [i32; 4],
+    #[serde(rename = "SecondaryValue")]
+    secondary_value: [i32; 4],
 }
 
 #[derive(Deserialize)]
-struct RawRankEntry {
-    key: i32,
-    value: RawRankValue,
+struct FamAiFile {
+    fam_skills: Vec<CleanFamSkill>,
 }
 
 #[derive(Deserialize)]
-struct RawRankValue {
-    #[serde(rename = "SkillEffects", default)]
-    skill_effects: Vec<RawSkillEffect>,
-}
-
-#[derive(Deserialize)]
-struct RawSkillEffect {
-    class: String,
-    #[serde(default)]
-    properties: serde_json::Value,
-}
-
-#[derive(Deserialize)]
-struct RawFamAiFile {
-    fam_skills: Vec<RawFamSkill>,
-}
-
-#[derive(Deserialize)]
-struct RawFamSkill {
+struct CleanFamSkill {
     #[serde(rename = "SkillItemID")]
     skill_item_id: i32,
-    #[serde(rename = "ItemName", default)]
-    item_name: RawLocalizedName,
-    #[serde(rename = "bIsEnabled", default = "default_true")]
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "bIsEnabled")]
     is_enabled: bool,
-    #[serde(rename = "RequiredFamAlcoholPercent", default)]
+    #[serde(rename = "RequiredFamAlcoholPercent")]
     required_fam_alcohol_percent: i32,
-    #[serde(rename = "RequiredUnlockedSpecialDrinkCount", default)]
+    #[serde(rename = "RequiredUnlockedSpecialDrinkCount")]
     required_unlocked_special_drink_count: i32,
-    #[serde(rename = "RequiredUnlockedDrinks", default)]
-    required_unlocked_drinks: Vec<String>,
+    #[serde(rename = "RequiredUnlockedDrinkIDs")]
+    required_unlocked_drink_ids: Vec<i32>,
 }
 
 #[derive(Deserialize)]
-struct RawDecksFile {
-    game_levels: Vec<RawGameLevel>,
+struct DecksFile {
+    game_levels: Vec<CleanGameLevel>,
 }
 
 #[derive(Deserialize)]
-struct RawGameLevel {
+struct CleanGameLevel {
     #[serde(rename = "LevelIndex")]
     level_index: i32,
-    #[serde(rename = "FamSkillComboBaseChance", default)]
+    #[serde(rename = "FamSkillComboBaseChance")]
     fam_skill_combo_base_chance: f32,
-    #[serde(rename = "RandomFamSkillPairCostPercent", default)]
+    #[serde(rename = "RandomFamSkillPairCostPercent")]
     random_fam_skill_pair_cost_percent: i32,
-    #[serde(rename = "FamSkillItems", default)]
-    fam_skill_items: Vec<RawFamTableEntry>,
-    #[serde(rename = "FamSkillCombos", default)]
-    fam_skill_combos: Vec<RawFamComboEntry>,
-    #[serde(rename = "RerollCostBase", default)]
+    #[serde(rename = "FamSkillItems")]
+    fam_skill_items: Vec<CleanFamTableEntry>,
+    #[serde(rename = "FamSkillCombos")]
+    fam_skill_combos: Vec<CleanFamComboEntry>,
+    #[serde(rename = "RerollCostBase")]
     reroll_cost_base: i32,
-    #[serde(rename = "SoulDropCount", default)]
+    #[serde(rename = "SoulDropCount")]
     soul_drop_count: usize,
-    #[serde(rename = "UniqueSoulDrawRate", default)]
+    #[serde(rename = "UniqueSoulDrawRate")]
     unique_soul_draw_rate: i32,
-    #[serde(rename = "VictoryCoinMultiplier", default)]
+    #[serde(rename = "VictoryCoinMultiplier")]
     victory_coin_multiplier: i32,
-    #[serde(rename = "Rounds", default)]
-    rounds: Vec<RawChallengeRound>,
+    #[serde(rename = "Rounds")]
+    rounds: Vec<CleanChallengeRound>,
 }
 
 #[derive(Deserialize)]
-struct RawFamTableEntry {
-    #[serde(rename = "SkillItem")]
-    skill_item: String,
-    #[serde(rename = "Weight", default = "default_one_f32")]
+struct CleanFamTableEntry {
+    #[serde(rename = "SkillID")]
+    skill_id: i32,
+    #[serde(rename = "Weight")]
     weight: f32,
-    #[serde(rename = "WeightScaling", default)]
+    #[serde(rename = "WeightScaling")]
     weight_scaling: String,
-    #[serde(rename = "ChangeCost", default)]
+    #[serde(rename = "ChangeCost")]
     change_cost: i32,
 }
 
 #[derive(Deserialize)]
-struct RawFamComboEntry {
-    #[serde(rename = "SkillItem")]
-    skill_item: Option<String>,
-    #[serde(rename = "PartnerSkillItem")]
-    partner_skill_item: Option<String>,
-    #[serde(rename = "bRandomPair", default)]
+struct CleanFamComboEntry {
+    #[serde(rename = "SkillID")]
+    skill_id: Option<i32>,
+    #[serde(rename = "PartnerSkillID")]
+    partner_skill_id: Option<i32>,
+    #[serde(rename = "bRandomPair")]
     random_pair: bool,
-    #[serde(rename = "Weight", default = "default_one_f32")]
+    #[serde(rename = "Weight")]
     weight: f32,
-    #[serde(rename = "WeightScaling", default)]
+    #[serde(rename = "WeightScaling")]
     weight_scaling: String,
-    #[serde(rename = "ChangeCost", default)]
+    #[serde(rename = "ChangeCost")]
     change_cost: i32,
 }
 
 #[derive(Deserialize)]
-struct RawChallengeRound {
+struct CleanChallengeRound {
     #[serde(rename = "FamAlcoholMax")]
     fam_alcohol_max: i32,
     #[serde(rename = "FamTableLevel")]
     fam_table_level: i32,
     #[serde(rename = "InternalLevel")]
     internal_level: i32,
-    #[serde(rename = "RerollCostBaseOverride", default)]
+    #[serde(rename = "RerollCostBaseOverride")]
     reroll_cost_base_override: i32,
 }
 
 #[derive(Deserialize)]
-struct RawSoulsFile {
-    souls: Vec<RawSoul>,
+struct SoulsFile {
+    souls: Vec<CleanSoul>,
 }
 
 #[derive(Deserialize)]
-struct RawSoul {
+struct CleanSoul {
     #[serde(rename = "SoulID")]
     soul_id: String,
-    #[serde(rename = "SoulName", default)]
-    soul_name: RawLocalizedName,
+    #[serde(rename = "Name")]
+    name: String,
     #[serde(rename = "Category")]
     category: String,
     #[serde(rename = "AppearOn")]
     appear_on: String,
-    #[serde(rename = "DrawSeriesID", default)]
+    #[serde(rename = "DrawSeriesID")]
     draw_series_id: Option<String>,
-    #[serde(rename = "DrawWeight", default = "default_one_i32")]
+    #[serde(rename = "DrawWeight")]
     draw_weight: i32,
-    #[serde(rename = "RequiredCoin", default)]
+    #[serde(rename = "RequiredCoin")]
     required_coin: i32,
-    #[serde(rename = "bIsEnabled", default = "default_true")]
+    #[serde(rename = "bIsEnabled")]
     is_enabled: bool,
-    #[serde(rename = "AppearCondition")]
-    appear_condition: Option<RawAppearCondition>,
-    #[serde(rename = "AcquireEffect")]
-    acquire_effect: Option<RawAcquireEffect>,
-    #[serde(rename = "PassiveEffect")]
-    passive_effect: Option<RawPassiveEffect>,
-    #[serde(rename = "NextRoundEffect")]
-    next_round_effect: Option<RawNextRoundEffect>,
-}
-
-#[derive(Deserialize, Default)]
-struct RawAppearCondition {
-    #[serde(rename = "RequiredSoulIDs", default)]
+    #[serde(rename = "HasGrantKeyItems")]
+    has_grant_key_items: bool,
+    #[serde(rename = "RequiredSoulIDs")]
     required_soul_ids: Vec<String>,
-    #[serde(rename = "RequiredUnlockedSpecialDrinkCount", default)]
+    #[serde(rename = "RequiredUnlockedSpecialDrinkCount")]
     required_unlocked_special_drink_count: i32,
-}
-
-#[derive(Deserialize, Default)]
-struct RawAcquireEffect {
-    #[serde(rename = "GrantKeyItems", default)]
-    grant_key_items: Vec<String>,
-    #[serde(rename = "UnlockDrinks", default)]
-    unlock_drinks: Vec<String>,
-    #[serde(rename = "RankUpSkillItems", default)]
-    rank_up_skill_items: Vec<String>,
-    #[serde(rename = "RankUpTo", default)]
-    rank_up_to: i32,
-}
-
-#[derive(Deserialize, Default)]
-struct RawPassiveEffect {
-    #[serde(rename = "AlcoholMaxBonus", default)]
-    alcohol_max_bonus: i32,
-    #[serde(rename = "HandLimitBonus", default)]
-    hand_limit_bonus: i32,
-    #[serde(rename = "FreeChangeCountBonus", default)]
-    free_change_count_bonus: i32,
-}
-
-#[derive(Deserialize, Default)]
-struct RawNextRoundEffect {
-    #[serde(rename = "DrawSkillItemCandidates", default)]
-    draw_skill_item_candidates: Vec<RawSoulSkillCandidate>,
-    #[serde(rename = "DrawSkillItemCount", default)]
-    draw_skill_item_count: usize,
-    #[serde(rename = "RequiredAlcoholOffset", default)]
-    required_alcohol_offset: i32,
-    #[serde(rename = "AlcoholMaxBonus", default)]
-    alcohol_max_bonus: i32,
-    #[serde(rename = "CoinGainedMultiplier", default)]
-    coin_gained_multiplier: Option<f32>,
-    #[serde(rename = "FreeChangeCountBonus", default)]
-    free_change_count_bonus: i32,
-    #[serde(rename = "SpecialDrinkRateBoosts", default)]
-    special_drink_rate_boosts: Vec<RawDrinkBoost>,
+    #[serde(rename = "UnlockDrinkIDs")]
+    unlock_drink_ids: Vec<i32>,
+    #[serde(rename = "RankUpSkillIDs")]
+    rank_up_skill_ids: Vec<i32>,
+    #[serde(rename = "RankUpTo")]
+    rank_up_to: u8,
+    #[serde(rename = "PassiveAlcoholMaxBonus")]
+    passive_alcohol_max_bonus: i32,
+    #[serde(rename = "PassiveHandLimitBonus")]
+    passive_hand_limit_bonus: i32,
+    #[serde(rename = "PassiveFreeChangeCountBonus")]
+    passive_free_change_count_bonus: i32,
+    #[serde(rename = "NextDrawCandidates")]
+    next_draw_candidates: Vec<CleanSkillWeight>,
+    #[serde(rename = "NextDrawCount")]
+    next_draw_count: usize,
+    #[serde(rename = "NextRequiredAlcoholOffset")]
+    next_required_alcohol_offset: i32,
+    #[serde(rename = "NextAlcoholMaxBonus")]
+    next_alcohol_max_bonus: i32,
+    #[serde(rename = "NextCoinMultiplier")]
+    next_coin_multiplier: f32,
+    #[serde(rename = "NextFreeChangeCountBonus")]
+    next_free_change_count_bonus: i32,
+    #[serde(rename = "NextDrinkBoosts")]
+    next_drink_boosts: Vec<CleanDrinkBoost>,
 }
 
 #[derive(Deserialize)]
-struct RawSoulSkillCandidate {
-    #[serde(rename = "SkillItem")]
-    skill_item: String,
-    #[serde(rename = "Weight", default = "default_one_i32")]
-    weight: i32,
-}
-
-#[derive(Deserialize)]
-struct RawDrinkBoost {
-    #[serde(rename = "Drink")]
-    drink: String,
+struct CleanDrinkBoost {
+    #[serde(rename = "DrinkID")]
+    drink_id: i32,
     #[serde(rename = "RateMultiplier")]
     rate_multiplier: f32,
 }

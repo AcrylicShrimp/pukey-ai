@@ -2,7 +2,7 @@
 
 Reinforcement learning and Belief Expectimax Search AI for **PUKEY GODDESS SHOT TRICK** 99-Round Challenge Mode, written in Rust with `tch-rs` (LibTorch).
 
-> Unofficial fan research project for **PUKEY GODDESS SHOT TRICK**. Distributes no official game assets, text, or data tables, and uses non-generative reinforcement learning and Expectimax search only.
+> Unofficial fan research project for **PUKEY GODDESS SHOT TRICK**. Uses non-generative reinforcement learning and Expectimax search only; `data/*.json` contains clean numeric-only balance and rule tables with zero official dialogue, descriptions, localization, or game assets.
 
 Built on a pure-Rust simulator, decoupled 7-Token Entity-Attention + Shared/Soft MoE Actor/Critic networks, an Inner/Outer 4-head physical Critic trained with pure `1.0 / 0.0` round-clear rewards, custom CUDA kernels & CUDA Graphs, and AlphaZero-style Policy+Value Iteration (PVI).
 
@@ -41,7 +41,7 @@ See **[mods/ue4ss/PukeyHelper/INSTALL.md](mods/ue4ss/PukeyHelper/INSTALL.md)** f
 
 ## Overview
 
-- **Simulator (`pukey-sim`)**: Pure-Rust Challenge Mode simulator reading local `data/*.json` tables at runtime (local/gitignored; not distributed in this repository), paired with an exact analytical belief tracker over hidden drink configurations. See [docs/game-rules.md](docs/game-rules.md) for the complete ruleset.
+- **Simulator (`pukey-sim`)**: Pure-Rust Challenge Mode simulator using clean numeric-only balance tables (`data/*.json`), paired with an exact analytical belief tracker over hidden drink configurations. See [docs/game-rules.md](docs/game-rules.md) for the complete ruleset.
 - **Inference, Search & Advisor Engine (`pukey-engine`)**: LibTorch-free pure-Rust CPU inference, Belief Expectimax Search (`SearchBackend` unifying CPU & CUDA-Graph inference), `.pukey` weight codec, and stateful Fair-Play `AdvisorSession`.
 - **In-Game Helper DLL & Verifier (`pukey-helper`)**: Windows `cdylib` (`pukey_helper.dll`) loaded by RE-UE4SS Lua plus `pukey-helper-sim` verifying 100% Fair-Play action parity against direct search.
 - **Actor/Critic Network & Training (`pukey-ai`)**: Separate Actor and Critic backbones combining 7-token masked entity self-attention (global state, 3 glass slots, 3 Soul Shop offers) with DeepSeek-style Shared+Soft MoE residual blocks, trained via PPO + AlphaZero PVI over the 4-head Inner/Outer Critic.
@@ -63,7 +63,7 @@ pukey-ai/
 │   └── pukey-ai/        # Actor/Critic networks, GPU eval server, PPO, PVI & export
 ├── mods/
 │   └── ue4ss/PukeyHelper/ # RE-UE4SS (UE 5.8) Lua mod + HUD overlay & install guide
-├── data/                # Local game balance tables (gitignored; supplied locally)
+├── data/                # Clean numeric-only game balance & rule tables
 ├── docs/
 │   ├── game-rules.md    # Complete 99-Round Challenge Mode rules specification
 │   └── training-recipe.md # Reproducible training pipeline, diagnostics & ablations
@@ -77,7 +77,7 @@ pukey-ai/
 
 ### Setup
 
-Requires Rust `1.95+` (edition `2024`), local `data/*.json` balance tables (not distributed in this repository), and [`uv`](https://docs.astral.sh/uv/). On Linux, also install `libopenblas-dev` and the CUDA toolkit (`nvcc`).
+Requires Rust `1.95+` (edition `2024`) and [`uv`](https://docs.astral.sh/uv/). On Linux, also install `libopenblas-dev` and the CUDA toolkit (`nvcc`).
 
 ```sh
 uv venv --python 3.12 .venv

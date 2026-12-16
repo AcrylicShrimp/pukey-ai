@@ -1,0 +1,158 @@
+{
+  "fam_skills": [
+    {
+      "SkillItemID": 1,
+      "Name": "Double",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 2,
+      "Name": "Triple",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 3,
+      "Name": "Water Chaser",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 4,
+      "Name": "Hellspirytus",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 5,
+      "Name": "Inferno Seven",
+      "bIsEnabled": false,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 1,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 6,
+      "Name": "Astaquila",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 50,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": [
+        120
+      ]
+    },
+    {
+      "SkillItemID": 7,
+      "Name": "Chaos Trick",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 2,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 8,
+      "Name": "Sudden Death",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 9,
+      "Name": "Brain Fog",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 10,
+      "Name": "",
+      "bIsEnabled": false,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 11,
+      "Name": "Armageddon",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 12,
+      "Name": "Limit",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 13,
+      "Name": "Demon's Decree",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 14,
+      "Name": "Last Call",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 15,
+      "Name": "Hangover",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 16,
+      "Name": "Blind Shuffle",
+      "bIsEnabled": false,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 17,
+      "Name": "Femme's Blessing",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 18,
+      "Name": "Prohibition",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    },
+    {
+      "SkillItemID": 19,
+      "Name": "Trick Tax",
+      "bIsEnabled": true,
+      "RequiredFamAlcoholPercent": 0,
+      "RequiredUnlockedSpecialDrinkCount": 0,
+      "RequiredUnlockedDrinkIDs": []
+    }
+  ]
+}

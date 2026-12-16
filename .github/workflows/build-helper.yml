@@ -11,6 +11,7 @@ on:
       - "crates/pukey-engine/**"
       - "crates/pukey-helper/**"
       - "mods/ue4ss/PukeyHelper/**"
+      - "data/**"
       - ".github/workflows/build-helper.yml"
   release:
     types: [published]
@@ -29,11 +30,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Clippy and data-independent pure-Rust tests
+      - name: Clippy and tests (pure-Rust crates)
         run: |
           cargo clippy --locked -p pukey-blas -p pukey-sim -p pukey-engine -p pukey-helper --all-targets -- -D warnings
-          cargo test --locked --release -p pukey-blas
-          cargo test --locked --release -p pukey-engine cpu_infer::tests
+          cargo test --locked --release -p pukey-blas -p pukey-sim -p pukey-engine -p pukey-helper
 
       - name: Build pukey_helper.dll (release)
         run: cargo build --locked --release -p pukey-helper

@@ -1,0 +1,316 @@
+{
+  "drinks": [
+    {
+      "DrinkID": 10,
+      "Name": "Hellmouth",
+      "Alcohol": 1,
+      "TP": 1,
+      "bIsSpecial": false,
+      "bDrawOnlyByTransform": false,
+      "bIgnorePerGlassAlcoholEffects": false,
+      "bAlcoholFollowsBartender": false,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": null
+    },
+    {
+      "DrinkID": 20,
+      "Name": "Hellquila",
+      "Alcohol": 5,
+      "TP": 1,
+      "bIsSpecial": false,
+      "bDrawOnlyByTransform": false,
+      "bIgnorePerGlassAlcoholEffects": false,
+      "bAlcoholFollowsBartender": false,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": null
+    },
+    {
+      "DrinkID": 30,
+      "Name": "Water",
+      "Alcohol": -3,
+      "TP": 1,
+      "bIsSpecial": false,
+      "bDrawOnlyByTransform": true,
+      "bIgnorePerGlassAlcoholEffects": true,
+      "bAlcoholFollowsBartender": false,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": null
+    },
+    {
+      "DrinkID": 40,
+      "Name": "Hellspirytus",
+      "Alcohol": 9,
+      "TP": 2,
+      "bIsSpecial": false,
+      "bDrawOnlyByTransform": true,
+      "bIgnorePerGlassAlcoholEffects": false,
+      "bAlcoholFollowsBartender": false,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": null
+    },
+    {
+      "DrinkID": 50,
+      "Name": "Lucifabsinthe",
+      "Alcohol": 1,
+      "TP": 2,
+      "bIsSpecial": true,
+      "bDrawOnlyByTransform": false,
+      "bIgnorePerGlassAlcoholEffects": false,
+      "bAlcoholFollowsBartender": false,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": 8
+    },
+    {
+      "DrinkID": 60,
+      "Name": "Belphemead",
+      "Alcohol": 1,
+      "TP": 2,
+      "bIsSpecial": true,
+      "bDrawOnlyByTransform": false,
+      "bIgnorePerGlassAlcoholEffects": false,
+      "bAlcoholFollowsBartender": false,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": 5
+    },
+    {
+      "DrinkID": 70,
+      "Name": "Asmoretto",
+      "Alcohol": 1,
+      "TP": 3,
+      "bIsSpecial": true,
+      "bDrawOnlyByTransform": false,
+      "bIgnorePerGlassAlcoholEffects": false,
+      "bAlcoholFollowsBartender": false,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": 9
+    },
+    {
+      "DrinkID": 80,
+      "Name": "Satavodka",
+      "Alcohol": 5,
+      "TP": 0,
+      "bIsSpecial": true,
+      "bDrawOnlyByTransform": false,
+      "bIgnorePerGlassAlcoholEffects": false,
+      "bAlcoholFollowsBartender": false,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": 6
+    },
+    {
+      "DrinkID": 90,
+      "Name": "Mammotreau",
+      "Alcohol": 5,
+      "TP": 2,
+      "bIsSpecial": true,
+      "bDrawOnlyByTransform": false,
+      "bIgnorePerGlassAlcoholEffects": false,
+      "bAlcoholFollowsBartender": false,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": 4
+    },
+    {
+      "DrinkID": 100,
+      "Name": "Leviavit",
+      "Alcohol": 5,
+      "TP": 3,
+      "bIsSpecial": true,
+      "bDrawOnlyByTransform": false,
+      "bIgnorePerGlassAlcoholEffects": false,
+      "bAlcoholFollowsBartender": false,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": 10
+    },
+    {
+      "DrinkID": 110,
+      "Name": "Beelzebourbon",
+      "Alcohol": 5,
+      "TP": 3,
+      "bIsSpecial": true,
+      "bDrawOnlyByTransform": false,
+      "bIgnorePerGlassAlcoholEffects": false,
+      "bAlcoholFollowsBartender": false,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": 7
+    },
+    {
+      "DrinkID": 120,
+      "Name": "Astaquila",
+      "Alcohol": 1,
+      "TP": 3,
+      "bIsSpecial": true,
+      "bDrawOnlyByTransform": true,
+      "bIgnorePerGlassAlcoholEffects": false,
+      "bAlcoholFollowsBartender": true,
+      "bIsEnabled": true,
+      "AdditionalSkills": [
+        {
+          "SkillID": 1,
+          "Weight": 70
+        },
+        {
+          "SkillID": 2,
+          "Weight": 20
+        },
+        {
+          "SkillID": 3,
+          "Weight": 10
+        }
+      ],
+      "AdditionalSpecialSkillID": null
+    }
+  ]
+}

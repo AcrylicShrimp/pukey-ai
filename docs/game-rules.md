@@ -161,8 +161,7 @@ Given selected `Drinks` and per-glass float `Multipliers`:
     - `Leviavit` (`100`, Alc `5`, TP `3` -> `Resetting Shot`)
     - `Beelzebourbon` (`110`, Alc `5`, TP `3` -> `Doping`)
     - `Astaquila` (`120`, Alc `1` placeholder, TP `3`, `bAlcoholFollowsBartender = true`, `bDrawOnlyByTransform = true`).
-- **Decks & Levels (`4` templates, `5` game levels, `data/decks.json`)**:
-  - Deck templates (`StrongDrinkCount` / `WeakDrinkCount`): `(3,3)` rate `60`, `(4,2)` rate `40`, `(5,1)`, `(6,0)`.
+- **Levels (`5` game levels, `data/decks.json`)**:
   - Levels:
     - L1 (`FamAlcoholMax`: `6, 12, 18`), `RerollCostBase = 10`, `VicMult = 2`, `ComboBase = 0.0`, `5` Fam skills.
     - L2 (`36, 42, 48`), `RerollCostBase = 20`, `VicMult = 2`, `ComboBase = 0.4`, `7` Fam skills, `6` combos.
@@ -171,9 +170,9 @@ Given selected `Drinks` and per-glass float `Multipliers`:
     - L5 Challenge (`99` rounds, `6..258`), `RerollCostBase = 50` (override `60` from round 11+), `VicMult = 2`, `ComboBase = 0.0`, `14` Fam skills.
 - **Player Levels (`20` entries, `data/main_game_rule.json`)**:
   - `Level 1..20`: `AlcoholMax` scales `15..34`, `HandLimit` `2..7`, `LP` `0..3`, `SoulCapacity` `3..7`, `SoulVariety` `7..13`, `TrickCount` `0..2`, `XPToThisLevel` `0..125` (`XPToThisLevelHard` `0..191`).
-- **Tricks (`18` entries, `data/tricks.json`)**:
+- **Tricks (`10` active entries, `data/tricks.json`)**:
   - `10` active cards (IDs `1..10`, ranks `0..3`): `Check`, `Double-Fist`, `Cool Off`, `Demon's Blessing` (`x2..x5` glass ABV), `Bell of Confusion` (Fam drinks 2 glasses with `50/70/90/100%` success), `Breakthrough` (smash 1 glass + skip player pick + `0/50/100/2x100%` Check draw), `Doping` (gain 1 `Demon's Liver Lv.1..MAX` per glass drunk), `Heaven or Hell` (coinflip glass into Water/Hellspirytus at `100/50/25/10%` speed), `Pukey Kiss` (redirect turn intoxication to Fam + keep `0/1/2/3` Checks next draw), `Resetting Shot` (reroll hand + `0/25/50/100%` Check).
-  - `8` passive buff/debuff cards (`CanSelect = false`, auto-remove after `2` turns): `Demon's Liver` Lv.1..MAX (IDs `101..104`, `-1..-4` intoxication per drink) and `Bad Buzz` Lv.1..MAX (IDs `201..204`, `+1..+4` intoxication per drink).
+  - Passive buff/debuff cards (`CanSelect = false`, auto-remove after `2` turns) live internally in runtime state: `Demon's Liver` Lv.1..MAX (IDs `101..104`, `-1..-4` intoxication per drink) and `Bad Buzz` Lv.1..MAX (IDs `201..204`, `+1..+4` intoxication per drink).
 - **Fam Rules (`19` entries, `data/fam_ai.json`)**:
   - Appears when `IsAppearConditionMet` (`0x144dce480`) passes: `bIsEnabled`, `RequiredFamAlcoholPercent`, `RequiredUnlockedSpecialDrinkCount`, and `RequiredUnlockedDrinks`.
   - Active rules: `1 Double` (2x coin/ABV/gauge), `2 Triple` (3x coin/ABV + triggers next turn), `3 Water Chaser` (`+30%` weak/any -> Water), `4 Hellspirytus` (`100%` Hellmouth & `20%` strong -> Hellspirytus), `6 Astaquila` (`ReqFam%=50`, halves Fam's current intoxication on activation, `Hellquila -> Astaquila`), `7 Chaos Trick` (`ReqDrinks=2`, randomize non-buff/debuff hand), `8 Sudden Death` (restrict ABV to `{5, 9}`), `9 Brain Fog` (`+20` required alcohol), `11 Armageddon` (Strong->Hellspirytus, Weak->Water `100%`), `12 Limit` (lock trick ID after 1st use; `CheckRerollChance = 1/3`), `13 Demon's Decree` (`InvertAlcohol` on Fam), `14 Last Call` (`OverkillOnlyFinish`, `ResetBelowMax = 6`), `15 Hangover` (turn random card into `Bad Buzz Lv.1`), `17 Femme's Blessing` (`PlayerMaxDownUnlessStronger`, `-10` player max for the round if both drank and `PlayerTurnAlc <= FamTurnAlc`), `18 Prohibition` (`SealRandomTricks`: `SealChance = 1/3`, `CheckSealChance = 0.25`), `19 Trick Tax` (`100 * CoinCostMultiplier` coins per trick).
@@ -188,7 +187,7 @@ Given selected `Drinks` and per-glass float `Multipliers`:
 - **Runtime behavior (`GA_MainGameState_SelectGlassBartender`)**:
   - `Random Choice` calls `KismetMathLibrary::RandomIntegerInRange(0, GlassesOnBoard.len() - 1)` and selects uniformly at random among the remaining glasses on the board (corresponding to `GA_Fam_SelectGlass` `Array_Random`).
 - **Dead / uncalled C++ AI (`BCS_BartenderSelectGlassAlgorithmDataAsset::SelectGlass`, `0x144d9d270`)**:
-  - Although `data/fam_ai.json` exports the asset's `select_glass_algorithm` tuning fields (`AmarettoPickChance = 1.0`, `CenterGlassDegreeThreshold = 1`, `CenterGlassLowDegreePickChance = 0.5`, `FamLimitMargin = 5`, `FamLimitPercentThreshold = 0.2`, `PlayerIntoxicationThreshold = 3`), cross-referencing `.text` shows `SelectGlass` has **zero runtime callers** in the Shipping build. Fam's glass choice is purely uniform random.
+  - Cross-referencing `.text` shows `SelectGlass` (`AmarettoPickChance = 1.0`, `CenterGlassDegreeThreshold = 1`, etc.; omitted from clean `data/fam_ai.json`) has **zero runtime callers** in the Shipping build. Fam's glass choice is purely uniform random.
 
 ---
 
@@ -221,7 +220,7 @@ Given selected `Drinks` and per-glass float `Multipliers`:
   - Common souls may be purchased repeatedly across rounds (one-round buffs); Unique/Special souls can only be owned once.
 - **Challenge Mode 99-Round Loop (`DA_GameLevel_05`)**:
   - `ChallengeInitialCoins = 300`, `VictoryCoinMultiplier = 2`, `SoulDropCount = 3`, `UniqueSoulDrawRate = 80`, `RerollCostBase = 50` (`60` from Round 11 via `RerollCostOverrides`).
-  - **Challenge Skip Forbidden (`ChallengeSkipOptions`)**: Although `data/main_game_rule.json` defines tip-based round skips (`400` coins / `5` rounds, `800` coins / `10` rounds), skipping rounds is intentionally excluded from both the simulator and AI per project rules.
+  - **Challenge Skip Forbidden (`ChallengeSkipOptions`)**: Although `DA_GameLevel_05` defines tip-based round skips (`400` coins / `5` rounds, `800` coins / `10` rounds), skipping rounds is omitted from clean `data/*.json` and intentionally excluded from both the simulator and AI per project rules.
   - **Level-4 Milestone Bosses (`0x144e0ae40`, `0x144e0c330`, `0x144e06ac0`)**: `Rounds[round - 1].InternalLevel` increments at rounds `{9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99}` (`InternalLevel` `2..12`), toggling `IsChallengeLevel4Battle = true` so `GetFamTableGameLevel()` returns **Level 4** (`14` skills, `15` combos, `ComboBase = 1.0`). Non-milestone rounds use `Rounds[round - 1].FamTableLevel` (`1` in R1–26, `2` in R27–53, `3` in R54–98).
 - **Player Level Progression (`StartChallengeFromTitle`, `0x144e08b50`, `0x144e0ea9c`, `0x144e055e0`, `0x144e05ec0`)**:
   - Challenge runs initialize at **Level 1** (`AlcoholMax = 15`, `HandLimit = 2`, `LP = 0`, `TrickCount = 0`, `TotalBattleXP = 0`, `RunAlcoholConsumed = 0`) and set the Challenge hard-XP-table flag (`UseHardXPTable = true`, `0x144e0ab40`), evaluating cumulative `XPToThisLevelHard` thresholds (`0, 33, 71, 115, 165, 222, ..., 1934` for Lv.1–20; `HardModifiers.XPMultiplier = 1.0`).

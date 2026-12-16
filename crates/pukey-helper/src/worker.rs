@@ -132,19 +132,15 @@ pub fn run_worker_loop(mod_root: PathBuf) {
         return;
     }
 
-    let mut data =
-        match GameData::load(&mod_root.join("data")).or_else(|_| GameData::load_default()) {
-            Ok(d) => d,
-            Err(err) => {
-                let msg = format!(
-                    "Missing GameData under {} or ./data: {err:#}",
-                    mod_root.join("data").display()
-                );
-                append_log(&log_path, &msg);
-                let _ = write_json_atomic(&advice_path, &make_status_advice(0, "error", msg));
-                return;
-            }
-        };
+    let mut data = match GameData::load_embedded() {
+        Ok(d) => d,
+        Err(err) => {
+            let msg = format!("Failed to load embedded GameData: {err:#}");
+            append_log(&log_path, &msg);
+            let _ = write_json_atomic(&advice_path, &make_status_advice(0, "error", msg));
+            return;
+        }
+    };
     if let Some(hoh) = cfg.hoh_hit_prob {
         data.hoh_hit_prob = hoh;
     }

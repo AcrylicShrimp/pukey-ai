@@ -1,0 +1,1128 @@
+{
+  "game_levels": [
+    {
+      "LevelIndex": 1,
+      "FamSkillComboBaseChance": 0.0,
+      "RandomFamSkillPairCostPercent": 70,
+      "RerollCostBase": 10,
+      "SoulDropCount": 3,
+      "UniqueSoulDrawRate": 80,
+      "VictoryCoinMultiplier": 2,
+      "FamSkillItems": [
+        {
+          "SkillID": 1,
+          "Weight": 2.0,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        },
+        {
+          "SkillID": 3,
+          "Weight": 0.5,
+          "WeightScaling": "None",
+          "ChangeCost": 50
+        },
+        {
+          "SkillID": 4,
+          "Weight": 2.0,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        },
+        {
+          "SkillID": 5,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 50
+        },
+        {
+          "SkillID": 7,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        }
+      ],
+      "FamSkillCombos": [],
+      "Rounds": []
+    },
+    {
+      "LevelIndex": 2,
+      "FamSkillComboBaseChance": 0.4,
+      "RandomFamSkillPairCostPercent": 70,
+      "RerollCostBase": 20,
+      "SoulDropCount": 3,
+      "UniqueSoulDrawRate": 80,
+      "VictoryCoinMultiplier": 2,
+      "FamSkillItems": [
+        {
+          "SkillID": 1,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        },
+        {
+          "SkillID": 3,
+          "Weight": 0.5,
+          "WeightScaling": "None",
+          "ChangeCost": 50
+        },
+        {
+          "SkillID": 8,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        },
+        {
+          "SkillID": 19,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 9,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 5,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 50
+        },
+        {
+          "SkillID": 7,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        }
+      ],
+      "FamSkillCombos": [
+        {
+          "SkillID": 8,
+          "PartnerSkillID": 9,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 210
+        },
+        {
+          "SkillID": 1,
+          "PartnerSkillID": 19,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 210
+        },
+        {
+          "SkillID": 8,
+          "PartnerSkillID": 7,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 210
+        },
+        {
+          "SkillID": 8,
+          "PartnerSkillID": 1,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 140
+        },
+        {
+          "SkillID": 3,
+          "PartnerSkillID": 19,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 175
+        },
+        {
+          "SkillID": null,
+          "PartnerSkillID": null,
+          "bRandomPair": true,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 0
+        }
+      ],
+      "Rounds": []
+    },
+    {
+      "LevelIndex": 3,
+      "FamSkillComboBaseChance": 0.7,
+      "RandomFamSkillPairCostPercent": 70,
+      "RerollCostBase": 30,
+      "SoulDropCount": 3,
+      "UniqueSoulDrawRate": 80,
+      "VictoryCoinMultiplier": 2,
+      "FamSkillItems": [
+        {
+          "SkillID": 2,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        },
+        {
+          "SkillID": 8,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        },
+        {
+          "SkillID": 9,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 11,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 12,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 19,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 13,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 6,
+          "Weight": 2.0,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 14,
+          "Weight": 1.0,
+          "WeightScaling": "FamAlcoholHalfDouble",
+          "ChangeCost": 300
+        },
+        {
+          "SkillID": 5,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 50
+        },
+        {
+          "SkillID": 7,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        }
+      ],
+      "FamSkillCombos": [
+        {
+          "SkillID": 2,
+          "PartnerSkillID": 12,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 210
+        },
+        {
+          "SkillID": 19,
+          "PartnerSkillID": 11,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 280
+        },
+        {
+          "SkillID": 14,
+          "PartnerSkillID": 19,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "FamAlcoholHalfDouble",
+          "ChangeCost": 350
+        },
+        {
+          "SkillID": 14,
+          "PartnerSkillID": 12,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "FamAlcoholHalfDouble",
+          "ChangeCost": 350
+        },
+        {
+          "SkillID": 14,
+          "PartnerSkillID": 9,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "FamAlcoholHalfDouble",
+          "ChangeCost": 350
+        },
+        {
+          "SkillID": 13,
+          "PartnerSkillID": 11,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 280
+        },
+        {
+          "SkillID": 13,
+          "PartnerSkillID": 6,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 280
+        },
+        {
+          "SkillID": 13,
+          "PartnerSkillID": 2,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 210
+        },
+        {
+          "SkillID": null,
+          "PartnerSkillID": null,
+          "bRandomPair": true,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 0
+        }
+      ],
+      "Rounds": []
+    },
+    {
+      "LevelIndex": 4,
+      "FamSkillComboBaseChance": 1.0,
+      "RandomFamSkillPairCostPercent": 70,
+      "RerollCostBase": 40,
+      "SoulDropCount": 3,
+      "UniqueSoulDrawRate": 80,
+      "VictoryCoinMultiplier": 2,
+      "FamSkillItems": [
+        {
+          "SkillID": 2,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        },
+        {
+          "SkillID": 8,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        },
+        {
+          "SkillID": 9,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 11,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 12,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 19,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 13,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 14,
+          "Weight": 1.0,
+          "WeightScaling": "FamAlcoholHalfDouble",
+          "ChangeCost": 300
+        },
+        {
+          "SkillID": 15,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 16,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 6,
+          "Weight": 2.0,
+          "WeightScaling": "None",
+          "ChangeCost": 200
+        },
+        {
+          "SkillID": 17,
+          "Weight": 1.5,
+          "WeightScaling": "None",
+          "ChangeCost": 300
+        },
+        {
+          "SkillID": 5,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 50
+        },
+        {
+          "SkillID": 7,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 100
+        }
+      ],
+      "FamSkillCombos": [
+        {
+          "SkillID": 17,
+          "PartnerSkillID": 11,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 350
+        },
+        {
+          "SkillID": 17,
+          "PartnerSkillID": 6,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 350
+        },
+        {
+          "SkillID": 17,
+          "PartnerSkillID": 2,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 280
+        },
+        {
+          "SkillID": 15,
+          "PartnerSkillID": 19,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 280
+        },
+        {
+          "SkillID": 15,
+          "PartnerSkillID": 9,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 280
+        },
+        {
+          "SkillID": 15,
+          "PartnerSkillID": 2,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 210
+        },
+        {
+          "SkillID": 2,
+          "PartnerSkillID": 12,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 210
+        },
+        {
+          "SkillID": 19,
+          "PartnerSkillID": 11,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 280
+        },
+        {
+          "SkillID": 14,
+          "PartnerSkillID": 19,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "FamAlcoholHalfDouble",
+          "ChangeCost": 350
+        },
+        {
+          "SkillID": 14,
+          "PartnerSkillID": 12,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "FamAlcoholHalfDouble",
+          "ChangeCost": 350
+        },
+        {
+          "SkillID": 14,
+          "PartnerSkillID": 9,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "FamAlcoholHalfDouble",
+          "ChangeCost": 350
+        },
+        {
+          "SkillID": 13,
+          "PartnerSkillID": 11,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 280
+        },
+        {
+          "SkillID": 13,
+          "PartnerSkillID": 6,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 280
+        },
+        {
+          "SkillID": 13,
+          "PartnerSkillID": 2,
+          "bRandomPair": false,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 210
+        },
+        {
+          "SkillID": null,
+          "PartnerSkillID": null,
+          "bRandomPair": true,
+          "Weight": 1.0,
+          "WeightScaling": "None",
+          "ChangeCost": 0
+        }
+      ],
+      "Rounds": []
+    },
+    {
+      "LevelIndex": 5,
+      "FamSkillComboBaseChance": 0.0,
+      "RandomFamSkillPairCostPercent": 70,
+      "RerollCostBase": 50,
+      "SoulDropCount": 3,
+      "UniqueSoulDrawRate": 80,
+      "VictoryCoinMultiplier": 2,
+      "FamSkillItems": [],
+      "FamSkillCombos": [],
+      "Rounds": [
+        {
+          "FamAlcoholMax": 6,
+          "FamTableLevel": 1,
+          "InternalLevel": 1,
+          "RerollCostBaseOverride": 0
+        },
+        {
+          "FamAlcoholMax": 7,
+          "FamTableLevel": 1,
+          "InternalLevel": 1,
+          "RerollCostBaseOverride": 0
+        },
+        {
+          "FamAlcoholMax": 8,
+          "FamTableLevel": 1,
+          "InternalLevel": 1,
+          "RerollCostBaseOverride": 0
+        },
+        {
+          "FamAlcoholMax": 9,
+          "FamTableLevel": 1,
+          "InternalLevel": 1,
+          "RerollCostBaseOverride": 0
+        },
+        {
+          "FamAlcoholMax": 10,
+          "FamTableLevel": 1,
+          "InternalLevel": 1,
+          "RerollCostBaseOverride": 0
+        },
+        {
+          "FamAlcoholMax": 11,
+          "FamTableLevel": 1,
+          "InternalLevel": 1,
+          "RerollCostBaseOverride": 0
+        },
+        {
+          "FamAlcoholMax": 12,
+          "FamTableLevel": 1,
+          "InternalLevel": 1,
+          "RerollCostBaseOverride": 0
+        },
+        {
+          "FamAlcoholMax": 13,
+          "FamTableLevel": 1,
+          "InternalLevel": 1,
+          "RerollCostBaseOverride": 0
+        },
+        {
+          "FamAlcoholMax": 23,
+          "FamTableLevel": 1,
+          "InternalLevel": 2,
+          "RerollCostBaseOverride": 0
+        },
+        {
+          "FamAlcoholMax": 24,
+          "FamTableLevel": 1,
+          "InternalLevel": 2,
+          "RerollCostBaseOverride": 0
+        },
+        {
+          "FamAlcoholMax": 25,
+          "FamTableLevel": 1,
+          "InternalLevel": 2,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 26,
+          "FamTableLevel": 1,
+          "InternalLevel": 2,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 27,
+          "FamTableLevel": 1,
+          "InternalLevel": 2,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 28,
+          "FamTableLevel": 1,
+          "InternalLevel": 2,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 29,
+          "FamTableLevel": 1,
+          "InternalLevel": 2,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 30,
+          "FamTableLevel": 1,
+          "InternalLevel": 2,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 31,
+          "FamTableLevel": 1,
+          "InternalLevel": 2,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 42,
+          "FamTableLevel": 1,
+          "InternalLevel": 3,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 43,
+          "FamTableLevel": 1,
+          "InternalLevel": 3,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 44,
+          "FamTableLevel": 1,
+          "InternalLevel": 3,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 45,
+          "FamTableLevel": 1,
+          "InternalLevel": 3,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 46,
+          "FamTableLevel": 1,
+          "InternalLevel": 3,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 47,
+          "FamTableLevel": 1,
+          "InternalLevel": 3,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 48,
+          "FamTableLevel": 1,
+          "InternalLevel": 3,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 49,
+          "FamTableLevel": 1,
+          "InternalLevel": 3,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 50,
+          "FamTableLevel": 1,
+          "InternalLevel": 3,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 62,
+          "FamTableLevel": 2,
+          "InternalLevel": 4,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 63,
+          "FamTableLevel": 2,
+          "InternalLevel": 4,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 64,
+          "FamTableLevel": 2,
+          "InternalLevel": 4,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 65,
+          "FamTableLevel": 2,
+          "InternalLevel": 4,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 66,
+          "FamTableLevel": 2,
+          "InternalLevel": 4,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 67,
+          "FamTableLevel": 2,
+          "InternalLevel": 4,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 68,
+          "FamTableLevel": 2,
+          "InternalLevel": 4,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 69,
+          "FamTableLevel": 2,
+          "InternalLevel": 4,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 70,
+          "FamTableLevel": 2,
+          "InternalLevel": 4,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 83,
+          "FamTableLevel": 2,
+          "InternalLevel": 5,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 84,
+          "FamTableLevel": 2,
+          "InternalLevel": 5,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 85,
+          "FamTableLevel": 2,
+          "InternalLevel": 5,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 86,
+          "FamTableLevel": 2,
+          "InternalLevel": 5,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 87,
+          "FamTableLevel": 2,
+          "InternalLevel": 5,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 88,
+          "FamTableLevel": 2,
+          "InternalLevel": 5,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 89,
+          "FamTableLevel": 2,
+          "InternalLevel": 5,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 90,
+          "FamTableLevel": 2,
+          "InternalLevel": 5,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 91,
+          "FamTableLevel": 2,
+          "InternalLevel": 5,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 105,
+          "FamTableLevel": 2,
+          "InternalLevel": 6,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 106,
+          "FamTableLevel": 2,
+          "InternalLevel": 6,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 107,
+          "FamTableLevel": 2,
+          "InternalLevel": 6,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 108,
+          "FamTableLevel": 2,
+          "InternalLevel": 6,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 109,
+          "FamTableLevel": 2,
+          "InternalLevel": 6,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 110,
+          "FamTableLevel": 2,
+          "InternalLevel": 6,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 111,
+          "FamTableLevel": 2,
+          "InternalLevel": 6,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 112,
+          "FamTableLevel": 2,
+          "InternalLevel": 6,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 113,
+          "FamTableLevel": 2,
+          "InternalLevel": 6,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 128,
+          "FamTableLevel": 3,
+          "InternalLevel": 7,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 129,
+          "FamTableLevel": 3,
+          "InternalLevel": 7,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 130,
+          "FamTableLevel": 3,
+          "InternalLevel": 7,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 131,
+          "FamTableLevel": 3,
+          "InternalLevel": 7,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 132,
+          "FamTableLevel": 3,
+          "InternalLevel": 7,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 133,
+          "FamTableLevel": 3,
+          "InternalLevel": 7,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 134,
+          "FamTableLevel": 3,
+          "InternalLevel": 7,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 135,
+          "FamTableLevel": 3,
+          "InternalLevel": 7,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 136,
+          "FamTableLevel": 3,
+          "InternalLevel": 7,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 152,
+          "FamTableLevel": 3,
+          "InternalLevel": 8,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 153,
+          "FamTableLevel": 3,
+          "InternalLevel": 8,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 154,
+          "FamTableLevel": 3,
+          "InternalLevel": 8,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 155,
+          "FamTableLevel": 3,
+          "InternalLevel": 8,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 156,
+          "FamTableLevel": 3,
+          "InternalLevel": 8,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 157,
+          "FamTableLevel": 3,
+          "InternalLevel": 8,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 158,
+          "FamTableLevel": 3,
+          "InternalLevel": 8,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 159,
+          "FamTableLevel": 3,
+          "InternalLevel": 8,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 160,
+          "FamTableLevel": 3,
+          "InternalLevel": 8,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 177,
+          "FamTableLevel": 3,
+          "InternalLevel": 9,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 178,
+          "FamTableLevel": 3,
+          "InternalLevel": 9,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 179,
+          "FamTableLevel": 3,
+          "InternalLevel": 9,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 180,
+          "FamTableLevel": 3,
+          "InternalLevel": 9,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 181,
+          "FamTableLevel": 3,
+          "InternalLevel": 9,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 182,
+          "FamTableLevel": 3,
+          "InternalLevel": 9,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 183,
+          "FamTableLevel": 3,
+          "InternalLevel": 9,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 184,
+          "FamTableLevel": 3,
+          "InternalLevel": 9,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 185,
+          "FamTableLevel": 3,
+          "InternalLevel": 9,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 203,
+          "FamTableLevel": 3,
+          "InternalLevel": 10,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 204,
+          "FamTableLevel": 3,
+          "InternalLevel": 10,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 205,
+          "FamTableLevel": 3,
+          "InternalLevel": 10,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 206,
+          "FamTableLevel": 3,
+          "InternalLevel": 10,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 207,
+          "FamTableLevel": 3,
+          "InternalLevel": 10,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 208,
+          "FamTableLevel": 3,
+          "InternalLevel": 10,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 209,
+          "FamTableLevel": 3,
+          "InternalLevel": 10,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 210,
+          "FamTableLevel": 3,
+          "InternalLevel": 10,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 211,
+          "FamTableLevel": 3,
+          "InternalLevel": 10,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 230,
+          "FamTableLevel": 3,
+          "InternalLevel": 11,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 231,
+          "FamTableLevel": 3,
+          "InternalLevel": 11,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 232,
+          "FamTableLevel": 3,
+          "InternalLevel": 11,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 233,
+          "FamTableLevel": 3,
+          "InternalLevel": 11,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 234,
+          "FamTableLevel": 3,
+          "InternalLevel": 11,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 235,
+          "FamTableLevel": 3,
+          "InternalLevel": 11,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 236,
+          "FamTableLevel": 3,
+          "InternalLevel": 11,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 237,
+          "FamTableLevel": 3,
+          "InternalLevel": 11,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 238,
+          "FamTableLevel": 3,
+          "InternalLevel": 11,
+          "RerollCostBaseOverride": 60
+        },
+        {
+          "FamAlcoholMax": 258,
+          "FamTableLevel": 3,
+          "InternalLevel": 12,
+          "RerollCostBaseOverride": 60
+        }
+      ]
+    }
+  ]
+}
