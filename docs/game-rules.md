@@ -125,7 +125,7 @@ Given selected `Drinks` and per-glass float `Multipliers`:
   - `paid = max(0, reroll_count - free_change_count)` where `free_change_count = GetFreeChangeCountPerTurn()` (base + soul bonus).
   - Returns `RoundFloorClamp(paid * base_reroll, CoinCostMultiplier, HardModifiers.DrinkRerollCostMultiplier)`.
 - **`FamRuleChangeCost` (`0x144df14f0`)**:
-  - Determines rule pair/single base cost (`Combo.ChangeCost` if active combo, or `RandomFamSkillPairCostPercent` = `70%` scaled pair cost if `bRandomPair`, else single rule base cost), multiplies by `(change_count_this_turn + 1)`, and returns `RoundFloorClamp(val, CoinCostMultiplier, HardModifiers.FamRuleChangeCostMultiplier)`.
+  - Determines rule pair/single base cost (`Combo.ChangeCost` if active combo, or `RandomFamSkillPairCostPercent` = `70%` scaled pair cost if `bRandomPair`, else single rule `ChangeCost`). For table-defined rules (`ChangeCost != -1`, all Challenge Mode rules), uses that flat base cost (no `(change_count_this_turn + 1)` escalation; only the `ChangeCost == -1` fallback multiplies by `(change_count_this_turn + 1)`), and returns `RoundFloorClamp(val, CoinCostMultiplier, HardModifiers.FamRuleChangeCostMultiplier)`.
 - **`GetTrickUseCoinCost` (`0x144df1c60`)**:
   - Returns `0` unless `TrickUseCoinCost (+0x484) > 0` (set to `100` by `Trick Tax`); when active, returns `RoundFloorClamp(TrickUseCoinCost, CoinCostMultiplier, HardModifiers.TrickUseCoinCostMultiplier)`.
 - **Effective Trick Rank & Required Alcohol (`0x144dce980`, `0x144dcebf0`, `0x144dcffa0`, `0x144df1980`)**:

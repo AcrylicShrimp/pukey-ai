@@ -49,6 +49,14 @@ impl BoardBelief {
         }
     }
 
+    /// Returns true if conditioning `slot` to `drink_idx` matches at least one consistent world.
+    #[inline]
+    pub fn can_observe_original_slot(&self, slot: usize, drink_idx: u8) -> bool {
+        PERMS.iter().enumerate().any(|(p, perm)| {
+            (self.valid_mask & (1 << p)) != 0 && self.multiset_drinks[perm[slot]] == drink_idx
+        })
+    }
+
     /// Conditions the belief state on discovering the original pre-override drink at `slot`.
     pub fn observe_original_slot(&mut self, slot: usize, drink_idx: u8) {
         let mut next_mask = 0u8;

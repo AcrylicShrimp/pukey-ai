@@ -39,24 +39,28 @@ fn main() -> Result<()> {
 
         let mut seq = 0u64;
         let mut board_gen = 0u64;
+        let mut was_board_phase = false;
+        let mut prev_phase: Option<Phase> = None;
         let mut prev_action: Option<Action> = None;
         let mut prev_round_turn: Option<(usize, u16)> = None;
         let mut ep_decisions = 0usize;
 
         while !st.is_terminal() {
             seq += 1;
-            if st.is_board_phase() {
+            let is_board = st.is_board_phase();
+            if is_board {
                 let rt = (st.round, st.turn_in_round);
-                let new_deal = prev_round_turn != Some(rt)
-                    || matches!(
-                        prev_action,
-                        Some(Action::RerollBoard | Action::UseResettingShot)
-                    );
+                let new_deal = !was_board_phase
+                    || prev_round_turn != Some(rt)
+                    || matches!(prev_action, Some(Action::RerollBoard))
+                    || (st.phase == Phase::BoardReroll && prev_phase != Some(Phase::BoardReroll));
                 if new_deal {
                     board_gen += 1;
                     prev_round_turn = Some(rt);
                 }
             }
+            was_board_phase = is_board;
+            prev_phase = Some(st.phase);
 
             let snap = snapshot_from_challenge_state(&data, &st, seq, board_gen);
             let raw_json = serde_json::to_string(&snap)?;

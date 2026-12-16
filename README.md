@@ -33,7 +33,7 @@ Self-contained **RE-UE4SS (UE 5.8)** mod running the exact Belief Expectimax Sea
 
 - **LibTorch-Free Native Engine**: `pukey_helper.dll` runs pure-Rust inference + search on a background thread, loaded cleanly via RE-UE4SS Lua `package.loadlib` without system DLL proxying (`version.dll`, etc.) or unstable Lua C API calls.
 - **Strict Fair-Play**: Reads only public player state and the pre-shuffle drink multiset; never inspects hidden post-shuffle glasses or unvisited Soul Shop spots (`0/3 -> 3/3` scan gating, `F7` for partial override).
-- **In-Engine HUD Overlay**: Renders the 4-Head evaluation bar, Top-3 actions, per-glass Bayesian belief probabilities, and Soul Shop bundle recommendations via `AHUD:ReceiveDrawHUD` (`F8` toggle HUD, `F7` force shop advise, `F9` diagnostics log).
+- **Transparent HUD Overlay**: Renders the 4-Head evaluation bar, Top-3 actions, per-glass Bayesian belief probabilities, and Soul Shop bundle recommendations via a click-through layered Win32 window hosted directly inside `pukey_helper.dll` (`F8` toggle HUD, `F7` force shop advise, `F9` diagnostics log).
 
 See **[mods/ue4ss/PukeyHelper/INSTALL.md](mods/ue4ss/PukeyHelper/INSTALL.md)** for setup instructions.
 

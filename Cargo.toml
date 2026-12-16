@@ -36,3 +36,7 @@ unsafe_code = "forbid"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+
+[profile.helper-release]
+inherits = "release"
+panic = "unwind"

@@ -618,9 +618,8 @@ impl ChallengeState {
     }
 
     pub fn current_fam_change_cost(&self) -> i32 {
-        let base = self.pending_fam_base_cost * ((self.fam_change_count as i32) + 1);
         let mult = self.coin_cost_rule_mult();
-        ((base as f32 * mult).floor() as i32).max(0)
+        ((self.pending_fam_base_cost as f32 * mult).floor() as i32).max(0)
     }
 
     fn coin_cost_rule_mult(&self) -> f32 {

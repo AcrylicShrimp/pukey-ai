@@ -157,7 +157,7 @@ struct SearchTrace {
     shop_subsets: Vec<(u8, TreeEval)>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct TreeEval {
     pub bust: f32,
     pub v_round: f32,
@@ -589,11 +589,21 @@ pub fn advise_cached<B: SearchBackend>(
 
     let w_bust = w_bust_for_lp(state.lp);
     let shop_best_subset = if !trace.shop_subsets.is_empty() {
-        trace
-            .shop_subsets
-            .iter()
-            .max_by(|a, b| a.1.utility(w_bust).total_cmp(&b.1.utility(w_bust)))
-            .map(|(sub_mask, _)| (0..3).filter(|&s| (*sub_mask & (1 << s)) != 0).collect())
+        match Action::from_index(decision.action) {
+            Some(Action::LeaveSoulShop) => Some(Vec::new()),
+            Some(Action::BuySoulOffer(k)) => trace
+                .shop_subsets
+                .iter()
+                .filter(|&&(sub_mask, _)| (sub_mask & (1u8 << k)) != 0)
+                .max_by(|a, b| a.1.utility(w_bust).total_cmp(&b.1.utility(w_bust)))
+                .map(|(sub_mask, _)| (0..3).filter(|&s| (*sub_mask & (1 << s)) != 0).collect())
+                .or_else(|| Some(vec![k])),
+            _ => trace
+                .shop_subsets
+                .iter()
+                .max_by(|a, b| a.1.utility(w_bust).total_cmp(&b.1.utility(w_bust)))
+                .map(|(sub_mask, _)| (0..3).filter(|&s| (*sub_mask & (1 << s)) != 0).collect()),
+        }
     } else {
         None
     };
@@ -1047,7 +1057,11 @@ fn expand_glass_decision(
             bufs,
         ));
     }
-    SearchNode::Max(children)
+    if children.is_empty() {
+        push_leaf(ctx, &mut bufs.leaf_states, st.clone())
+    } else {
+        SearchNode::Max(children)
+    }
 }
 
 /// Routes a surviving same-round post-Cheer state (`SelectGlass` or `UseBreakthrough`)
@@ -1819,6 +1833,40 @@ fn search_discard_excess<B: SearchBackend>(
         for (&a, &v) in mandatory.iter().zip(lps.iter()) {
             pi[a] = (v - lse).exp();
         }
+        if let Some(t) = trace {
+            let w_bust = w_bust_for_lp(state.lp);
+            let mut next_states = Vec::with_capacity(mandatory.len());
+            for &act in &mandatory {
+                let mut ns = state.clone();
+                ns.rng = Rng::new(ctx.crn ^ ((act as u64) + 1));
+                ns.step(data, act);
+                next_states.push(ns);
+            }
+            let evals = eval_leaves_batch(data, backend, &next_states, cache);
+            for (idx, &act) in mandatory.iter().enumerate() {
+                let ev = TreeEval {
+                    bust: if next_states[idx].total_busts > ctx.busts {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    v_round: evals.v_round[idx],
+                    v_rounds: evals.v_rounds[idx],
+                    p_clear: evals.p_clear[idx],
+                    p_nd: evals.p_nd[idx],
+                };
+                t.candidates.push(ActionScore {
+                    action: act,
+                    utility: ev.utility(w_bust),
+                    prob: pi[act],
+                    bust: ev.bust,
+                    v_round: ev.v_round,
+                    v_rounds: ev.v_rounds,
+                    p_clear: ev.p_clear,
+                    p_nd: ev.p_nd,
+                });
+            }
+        }
         return (best_act, pi);
     }
 
@@ -2313,6 +2361,9 @@ fn eval_tree(
             }
         }
         SearchNode::Max(children) => {
+            if children.is_empty() {
+                return TreeEval::default();
+            }
             let mut best = eval_tree(&children[0], leaves, frontiers, w_bust);
             let mut best_u = best.utility(w_bust);
             for c in &children[1..] {

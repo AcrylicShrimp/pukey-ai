@@ -12,7 +12,10 @@ pub const OBS_DIM: usize = GLOBAL_DIM + 3 * SLOT_DIM + 3 * OFFER_DIM;
 
 pub const SLOT_INTACT_OFFSET: usize = 12;
 pub const SLOT_FIRST_PICK_OFFSET: usize = 14;
+pub const SLOT_CERTAIN_OFFSET: usize = 15;
+pub const SLOT_EXP_ALC_OFFSET: usize = 17;
 pub const SLOT_P_BUST_OFFSET: usize = 20;
+pub const SLOT_P_FAM_KILL_OFFSET: usize = 21;
 pub const OFFER_PRESENT_OFFSET: usize = 0;
 
 const LN_125: f32 = 4.828_314;
@@ -323,7 +326,7 @@ impl ChallengeState {
                 } else {
                     0.0
                 };
-                out[base + 15] = if self.belief.is_slot_certain(s) {
+                out[base + SLOT_CERTAIN_OFFSET] = if self.belief.is_slot_certain(s) {
                     1.0
                 } else {
                     0.0
@@ -336,7 +339,7 @@ impl ChallengeState {
                     intrinsic_slot_delta +=
                         w_prob * (self.preview_fam_drink_delta(d, rule_mult, gmult) as f32);
                 }
-                out[base + 17] = (intrinsic_slot_delta / 99.0).clamp(-1.0, 1.0);
+                out[base + SLOT_EXP_ALC_OFFSET] = (intrinsic_slot_delta / 99.0).clamp(-1.0, 1.0);
 
                 if self.first_player_pick == Some(s) {
                     continue;
@@ -517,7 +520,7 @@ impl ChallengeState {
                 out[base + 18] = (exp_player_delta / 99.0).clamp(-1.0, 1.0);
                 out[base + 19] = (exp_fam_net / 99.0).clamp(-1.0, 1.0);
                 out[base + SLOT_P_BUST_OFFSET] = p_player_bust.clamp(0.0, 1.0);
-                out[base + 21] = p_fam_kill.clamp(0.0, 1.0);
+                out[base + SLOT_P_FAM_KILL_OFFSET] = p_fam_kill.clamp(0.0, 1.0);
                 out[base + 22] = p_fam_overkill.clamp(0.0, 1.0);
                 out[base + 23] = p_femme_penalty.clamp(0.0, 1.0);
             }
