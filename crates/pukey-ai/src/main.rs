@@ -1,16 +1,14 @@
-mod cpu_infer;
 mod distill;
 mod eval;
 mod gpu_eval;
 mod mcts;
 mod model;
 mod optim;
-mod search;
 mod train;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use cpu_infer::CpuNet;
+use pukey_engine::cpu_infer::CpuNet;
 use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Rng};
 use rayon::prelude::*;
 use std::path::PathBuf;
@@ -19,7 +17,7 @@ use tch::{Device, Tensor};
 
 use crate::distill::{DistillConfig, run_distillation};
 use crate::eval::{AgentMode, diagnose_model, eval_agent};
-use crate::model::{PolicyValueNet, select_device};
+use crate::model::{PolicyValueNet, cpu_net_from_model, select_device};
 use crate::train::{TrainConfig, run_training};
 
 #[derive(Parser)]
@@ -132,6 +130,13 @@ enum Command {
         #[arg(long, default_value_t = 20_000)]
         seed: u64,
     },
+    /// Export a libtorch `.ot` checkpoint into a standalone pure-Rust `.pukey` weight file.
+    ExportWeights {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -196,7 +201,7 @@ fn main() -> Result<()> {
 
             {
                 let net = PolicyValueNet::new(Device::Cpu);
-                let cpu_net = CpuNet::from_net(&net);
+                let cpu_net = cpu_net_from_model(&net);
                 let mut lp_out = vec![0.0f32; batch * NUM_ACTIONS];
                 let mut v_out = vec![0.0f32; batch];
                 let mut pr_out = vec![0.0f32; batch];
@@ -502,6 +507,55 @@ fn main() -> Result<()> {
             net.load(&model)?;
             diagnose_model(&data, &net, episodes, search_episodes, seed);
         }
+        Command::ExportWeights { model, out } => {
+            let mut net = PolicyValueNet::new(Device::Cpu);
+            net.load(&model)?;
+            let cpu_net = cpu_net_from_model(&net);
+            if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            cpu_net.save_pukey(&out)?;
+            let reloaded = CpuNet::load_pukey(&out)?;
+
+            let st = ChallengeState::new(&data, 1);
+            let mut obs = vec![0.0f32; OBS_DIM];
+            let mut mask = vec![false; NUM_ACTIONS];
+            st.write_obs(&data, &mut obs);
+            st.legal_action_mask(&data, &mut mask);
+
+            let mut lp_orig = vec![0.0f32; NUM_ACTIONS];
+            let mut lp_reloaded = vec![0.0f32; NUM_ACTIONS];
+            cpu_net.infer_actor_one_tls(&obs, &mask, &mut lp_orig);
+            reloaded.infer_actor_one_tls(&obs, &mask, &mut lp_reloaded);
+
+            let (mut v0, mut r0, mut c0, mut n0) =
+                ([0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1]);
+            let (mut v1, mut r1, mut c1, mut n1) =
+                ([0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1]);
+            cpu_net.infer_batch_critic_seq(&obs, 1, &mut v0, &mut r0, &mut c0, &mut n0);
+            reloaded.infer_batch_critic_seq(&obs, 1, &mut v1, &mut r1, &mut c1, &mut n1);
+
+            let mut max_diff = 0.0f32;
+            for (a, b) in lp_orig.iter().zip(lp_reloaded.iter()) {
+                max_diff = max_diff.max((a - b).abs());
+            }
+            for (a, b) in [
+                (v0[0], v1[0]),
+                (r0[0], r1[0]),
+                (c0[0], c1[0]),
+                (n0[0], n1[0]),
+            ] {
+                max_diff = max_diff.max((a - b).abs());
+            }
+            if !max_diff.is_finite() || max_diff > 1e-6 {
+                bail!("Exported .pukey parity check failed: max_diff={max_diff}");
+            }
+            let bytes = std::fs::metadata(&out)?.len();
+            println!(
+                "Exported {} ({bytes} bytes), verified roundtrip parity max_diff={max_diff:.3e}",
+                out.display()
+            );
+        }
     }
     Ok(())
 }
@@ -509,6 +563,8 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pukey_engine::cpu_infer::CpuScratch;
+    use pukey_engine::search;
     use pukey_sim::action::{Action, CardKind};
     use pukey_sim::belief::BoardBelief;
     use pukey_sim::state::{
@@ -593,7 +649,7 @@ mod tests {
         tri_obs.extend_from_slice(&swapped_slot);
         tri_obs.extend_from_slice(&swapped_offer);
         let (tri_lp, tri_v, tri_r, tri_c, tri_nd) = net.infer_batch_full(&tri_obs, &all_legal, 3);
-        let cpu_net = CpuNet::from_net(&net);
+        let cpu_net = cpu_net_from_model(&net);
         let mut cpu_lp = vec![0.0f32; NUM_ACTIONS * 3];
         let mut cpu_v = [0.0f32; 3];
         let mut cpu_r = [0.0f32; 3];
@@ -664,7 +720,7 @@ mod tests {
     #[test]
     fn belief_search_picks_lethal_guaranteed_glass() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
 
         // Round 99 (final round, lp = 0): Slot 0 is guaranteed suicide -> P_clear = 0.0.
         // Slot 1 (Water) or Slot 2 (Hellmouth) gives Fam 50% chance to drink Slot 0 and win
@@ -687,7 +743,7 @@ mod tests {
         st.belief.observe_original_slot(0, hell);
         st.belief.observe_original_slot(1, water);
 
-        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        let chosen = search::select_best_action(&data, &cpu_net, &st);
         assert_ne!(chosen, Action::SelectGlass(0).to_index());
         assert!(
             chosen == Action::SelectGlass(1).to_index()
@@ -698,7 +754,7 @@ mod tests {
     #[test]
     fn search_trick_phase_avoids_double_fist_suicide_with_pukey_kiss() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
 
         // Reproduce guaranteed bust without Pukey Kiss: pl=64/69 with 3x +5 drinks.
         // Double-Fist (+5 halved or +10 full) and EndTrickPhase (+5) all >= 69 bust;
@@ -732,7 +788,7 @@ mod tests {
             },
         ]);
 
-        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        let chosen = search::select_best_action(&data, &cpu_net, &st);
         assert_ne!(chosen, Action::UseDoubleFist.to_index());
         assert_eq!(chosen, Action::UsePukeyKiss.to_index());
     }
@@ -740,7 +796,7 @@ mod tests {
     #[test]
     fn search_select_glass_never_sacrifices_lp_when_safe_glass_exists() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
 
         // Even with lp=3 (full lives), Zero-Death search marks any bust branch p_nd=0.0,
         // never picking the lethal Hellspirytus glass when a safe Water/Hellmouth glass exists.
@@ -763,19 +819,19 @@ mod tests {
         st.belief.observe_original_slot(0, hell);
         st.belief.observe_original_slot(1, water);
 
-        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        let chosen = search::select_best_action(&data, &cpu_net, &st);
         assert_ne!(chosen, Action::SelectGlass(0).to_index());
     }
 
     #[test]
     fn search_all_phases_return_legal_actions() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
         let mut mask = [false; NUM_ACTIONS];
 
         let check_legal = |st: &ChallengeState, mask: &mut [bool]| {
             st.legal_action_mask(&data, mask);
-            let act = crate::search::select_best_action(&data, &cpu_net, st);
+            let act = search::select_best_action(&data, &cpu_net, st);
             assert!(
                 mask[act],
                 "illegal action {act} chosen in phase {:?}",
@@ -828,7 +884,7 @@ mod tests {
     #[test]
     fn search_board_reroll_and_fam_rule_evaluate_nonzero_branches() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
         let mut mask = [false; NUM_ACTIONS];
 
         let mut st_br = ChallengeState::new(&data, 77);
@@ -836,7 +892,7 @@ mod tests {
         st_br.free_changes_left = 1;
         st_br.phase = Phase::BoardReroll;
         st_br.legal_action_mask(&data, &mut mask);
-        let dec_br = crate::search::select_action_for_distill(&data, &cpu_net, &st_br);
+        let dec_br = search::select_action_for_distill(&data, &cpu_net, &st_br);
         assert!(mask[dec_br.action]);
         let sum_br: f32 = dec_br.pi.iter().sum();
         assert!((sum_br - 1.0).abs() < 1e-4, "BoardReroll pi sum={sum_br}");
@@ -850,7 +906,7 @@ mod tests {
         st_fr.set_pending_fam_rules(&[FAM_DOUBLE]);
         st_fr.pending_fam_base_cost = 50;
         st_fr.legal_action_mask(&data, &mut mask);
-        let dec_fr = crate::search::select_action_for_distill(&data, &cpu_net, &st_fr);
+        let dec_fr = search::select_action_for_distill(&data, &cpu_net, &st_fr);
         assert!(mask[dec_fr.action]);
         let sum_fr: f32 = dec_fr.pi.iter().sum();
         assert!(
@@ -908,7 +964,7 @@ mod tests {
     #[test]
     fn search_discard_excess_keeps_survival_tricks_at_lv1_danger() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
 
         // Reproduce R9 T4 danger DiscardExcess: lv=1, pl=13/15, lp=0, hand_limit=2,
         // hand=[HoH, DL1 x4, Check]. Keeping DL1x2 (-2) still loses if dealt +5 next turn,
@@ -960,7 +1016,7 @@ mod tests {
             },
         ]);
 
-        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        let chosen = search::select_best_action(&data, &cpu_net, &st);
         assert_eq!(
             chosen,
             Action::DiscardCardType(CardKind::DemonsLiver(1)).to_index(),
@@ -971,7 +1027,7 @@ mod tests {
     #[test]
     fn search_board_reroll_rerolls_lethal_majority_strong_board() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
 
         // Reproduce R9 T5 lethal BoardReroll: lv=1, pl=13/15, lp=0, coins=310,
         // hand=[DL1, DL1], glasses=[+5, +5, +1] (AcceptBoard has 66.7% instant bust,
@@ -1011,14 +1067,14 @@ mod tests {
         st.glass_mult = [1; 3];
         st.belief = BoardBelief::from_dealt([strong, strong, weak]);
 
-        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        let chosen = search::select_best_action(&data, &cpu_net, &st);
         assert_eq!(chosen, Action::RerollBoard.to_index());
     }
 
     #[test]
     fn search_board_reroll_rerolls_r1_two_strong_suicide_board() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
 
         // Reproduce seed=20038 R1 T3: lv=1, pl=10/15, lp=0, coins=300,
         // hand=[Double-Fist], glasses=[+1, +5, +5] (AcceptBoard has 66.7% instant bust;
@@ -1051,14 +1107,14 @@ mod tests {
         st.glass_mult = [1; 3];
         st.belief = BoardBelief::from_dealt([weak, strong, strong]);
 
-        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        let chosen = search::select_best_action(&data, &cpu_net, &st);
         assert_eq!(chosen, Action::RerollBoard.to_index());
     }
 
     #[test]
     fn kl_policy_improvement_preserves_prior_on_uniform_utility() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
 
         // Three unopened identical Water glasses have exact equal utility and identical class
         // signature, so KL policy improvement must assign uniform 1/3 probability across all 3.
@@ -1074,7 +1130,7 @@ mod tests {
         st.glass_opened = [false; 3];
         st.belief = BoardBelief::from_dealt([water, water, water]);
 
-        let dec = crate::search::select_action_for_distill(&data, &cpu_net, &st);
+        let dec = search::select_action_for_distill(&data, &cpu_net, &st);
         for s in 24..=26 {
             assert!(
                 (dec.pi[s] - (1.0 / 3.0)).abs() < 1e-4,
@@ -1088,7 +1144,7 @@ mod tests {
     fn trick_phase_finds_two_ply_check_then_hoh_water_escape() {
         let data = GameData::load_default().unwrap();
         tch::manual_seed(777);
-        let cpu_net = CpuNet::from_net(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
 
         // pl=14/15, lp=0, fam=253/258 (R99), board=[Water(-3), +1, +5] all unopened,
         // hand=[Check, HoH(Lv.3: 100% water)].
@@ -1128,7 +1184,7 @@ mod tests {
             },
         ]);
 
-        let chosen = crate::search::select_best_action(&data, &cpu_net, &st);
+        let chosen = search::select_best_action(&data, &cpu_net, &st);
         assert!(
             matches!(chosen, 9..=11),
             "expected Check first before blind HoH in 2-ply danger board, got {chosen}"
@@ -1145,7 +1201,7 @@ mod tests {
                 bs.copy_(&Tensor::from_slice(&[1.0f32, 0.0]));
             }
         });
-        let cpu_net = CpuNet::from_net(&net);
+        let cpu_net = cpu_net_from_model(&net);
 
         // Direction A: pl=13/15, FAM_DOUBLE makes even +1 deal +2 (100% bust on all patterns),
         // whereas ChangeFamRule can replace FAM_DOUBLE with non-doubling rules (<100% bust).
@@ -1162,7 +1218,7 @@ mod tests {
         st_escape.pending_fam_base_cost = 50;
         st_escape.hand.clear();
         assert_eq!(
-            crate::search::select_action_for_distill(&data, &cpu_net, &st_escape).action,
+            search::select_action_for_distill(&data, &cpu_net, &st_escape).action,
             Action::ChangeFamRule.to_index()
         );
 
@@ -1183,7 +1239,7 @@ mod tests {
             });
         }
         assert_eq!(
-            crate::search::select_action_for_distill(&data, &cpu_net, &st_doomed).action,
+            search::select_action_for_distill(&data, &cpu_net, &st_doomed).action,
             Action::AcceptFamRule.to_index()
         );
     }
@@ -1199,7 +1255,7 @@ mod tests {
                 bs.copy_(&Tensor::from_slice(&[-3.5f32, 0.0]));
             }
         });
-        let cpu_net = CpuNet::from_net(&net);
+        let cpu_net = cpu_net_from_model(&net);
 
         let mut st = ChallengeState::new(&data, 44);
         st.phase = Phase::SoulShop;
@@ -1207,7 +1263,7 @@ mod tests {
         st.coins = 500;
         st.shop_offers = [Some(0), Some(0), None]; // Identical offers in slots 0 and 1.
 
-        let dec = crate::search::select_action_for_distill(&data, &cpu_net, &st);
+        let dec = search::select_action_for_distill(&data, &cpu_net, &st);
         assert!(
             dec.pi[44] > 1e-4 && dec.pi[45] > 1e-4,
             "Buy offers must not be pruned by log-gap heuristic (pi={:?})",
@@ -1440,7 +1496,7 @@ mod tests {
             );
         }
 
-        let cpu_net = CpuNet::from_net(&net);
+        let cpu_net = cpu_net_from_model(&net);
         let mut cpu_lp = vec![0.0f32; NUM_ACTIONS * 2];
         let mut cpu_v = [0.0f32; 2];
         let mut cpu_r = [0.0f32; 2];
@@ -1581,7 +1637,7 @@ mod tests {
                 }
             }
         });
-        let cpu_net = CpuNet::from_net(&net);
+        let cpu_net = cpu_net_from_model(&net);
 
         // Build explicit states covering all 6 phases.
         let mut st_br = ChallengeState::new(&data, 10);
@@ -1675,7 +1731,7 @@ mod tests {
             &mut critic_nd,
         );
 
-        let mut single_scratch = crate::cpu_infer::CpuScratch::new();
+        let mut single_scratch = CpuScratch::new();
         let mut single_lp = vec![0.0f32; NUM_ACTIONS];
 
         for i in 0..n {

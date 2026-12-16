@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tch::{Device, Kind, Tensor};
 
-use crate::cpu_infer::CpuNet;
 use crate::eval::{eval_greedy_policy, eval_greedy_policy_gpu, is_better_eval, write_metrics_json};
 use crate::gpu_eval::{CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
-use crate::model::{PolicyValueNet, hl_gauss_targets, make_value_bin_edges, select_greedy_action};
+use crate::model::{
+    PolicyValueNet, cpu_net_from_model, hl_gauss_targets, make_value_bin_edges,
+    select_greedy_action,
+};
 use crate::optim::FlatAdamW;
-use crate::search::{
+use pukey_engine::search::{
     LeafCache, board_bust_risk, select_action_for_distill_cached,
     select_action_for_distill_precomputed, symmetric_class_prob,
 };
@@ -1326,7 +1328,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
     } else {
         eval_greedy_policy(
             data,
-            EvalBackend::Cpu(&CpuNet::from_net(&net)),
+            EvalBackend::Cpu(&cpu_net_from_model(&net)),
             cfg.eval_episodes,
             DISTILL_VAL_SEED,
             None,
@@ -1376,7 +1378,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         let collected = if let Some(ref mut srv) = gpu_eval {
             collect_policy_episodes_gpu(data, srv, cfg.policy_episodes, pol_seed)
         } else {
-            let pol_cpu_net = CpuNet::from_net(&net);
+            let pol_cpu_net = cpu_net_from_model(&net);
             collect_policy_episodes_batched(
                 data,
                 EvalBackend::Cpu(&pol_cpu_net),
@@ -1830,7 +1832,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         let mut indexed_outputs = if let Some(ref mut srv) = gpu_eval {
             srv.serve_while(|client| run_search_phase(EvalBackend::Gpu(client)))
         } else {
-            let cpu_net = CpuNet::from_net(&net);
+            let cpu_net = cpu_net_from_model(&net);
             run_search_phase(EvalBackend::Cpu(&cpu_net))
         };
         indexed_outputs.sort_unstable_by_key(|(idx, _)| *idx);
@@ -2098,7 +2100,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         } else {
             eval_greedy_policy(
                 data,
-                EvalBackend::Cpu(&CpuNet::from_net(&net)),
+                EvalBackend::Cpu(&cpu_net_from_model(&net)),
                 cfg.eval_episodes,
                 DISTILL_VAL_SEED,
                 None,

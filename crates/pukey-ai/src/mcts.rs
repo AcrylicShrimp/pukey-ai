@@ -1,10 +1,9 @@
-use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA, Rng};
-
-use crate::cpu_infer::{CpuNet, CpuScratch};
-use crate::search::{
+use pukey_engine::cpu_infer::{CpuNet, CpuScratch};
+use pukey_engine::search::{
     SlotSig, W_CLEAR, W_ND, W_ROUND, W_ROUNDS, is_round_won, mandatory_discard_actions,
     obs_hash128, slot_signature, w_bust_for_lp,
 };
+use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA, Rng};
 
 /// MCTS exploration & progressive-widening parameters:
 /// - `C_PUCT = 1.5`: standard AlphaZero exploration scale over normalized Q in `[0, 1]`.
@@ -510,7 +509,7 @@ mod tests {
     fn mcts_finds_guaranteed_lethal_and_avoids_immediate_bust() {
         let data = GameData::load_default().unwrap();
         let net = PolicyValueNet::new(Device::Cpu);
-        let cpu_net = CpuNet::from_net(&net);
+        let cpu_net = crate::model::cpu_net_from_model(&net);
 
         let water = data.water_idx as u8; // +0
         let hell = data.hellspirytus_idx as u8; // +10
@@ -545,7 +544,7 @@ mod tests {
 
         let data = GameData::load_default().unwrap();
         let net = PolicyValueNet::new(Device::Cpu);
-        let cpu_net = CpuNet::from_net(&net);
+        let cpu_net = crate::model::cpu_net_from_model(&net);
 
         let mut st = ChallengeState::new(&data, 302);
         st.phase = Phase::DiscardExcess;

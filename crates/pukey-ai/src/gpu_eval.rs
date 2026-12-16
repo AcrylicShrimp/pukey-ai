@@ -4,10 +4,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use pukey_cuda::{CudaEvent, CudaGraph, CudaStream, GraphPool, PinnedBoolBuf, PinnedF32Buf};
+use pukey_engine::cpu_infer::CpuNet;
+use pukey_engine::search::SearchBackend;
 use pukey_sim::{NUM_ACTIONS, OBS_DIM};
 use tch::{Device, Kind, Tensor};
 
-use crate::cpu_infer::CpuNet;
 use crate::model::PolicyValueNet;
 
 const BUCKETS: [usize; 7] = [16, 64, 128, 256, 512, 1024, 2048];
@@ -146,6 +147,37 @@ impl<'a> EvalBackend<'a> {
                 c.infer_batch_critic(obs_flat, batch, out_v, out_pr, out_pc, out_pnd);
             }
         }
+    }
+}
+
+impl SearchBackend for EvalBackend<'_> {
+    #[inline]
+    fn infer_actor_one_tls(self, obs: &[f32], mask: &[bool], out_lp: &mut [f32]) {
+        EvalBackend::infer_actor_one_tls(self, obs, mask, out_lp);
+    }
+
+    #[inline]
+    fn infer_batch_actor_seq(
+        self,
+        obs_flat: &[f32],
+        mask_flat: &[bool],
+        batch: usize,
+        out_lp: &mut [f32],
+    ) {
+        EvalBackend::infer_batch_actor_seq(self, obs_flat, mask_flat, batch, out_lp);
+    }
+
+    #[inline]
+    fn infer_batch_critic_seq(
+        self,
+        obs_flat: &[f32],
+        batch: usize,
+        out_v: &mut [f32],
+        out_pr: &mut [f32],
+        out_pc: &mut [f32],
+        out_pnd: &mut [f32],
+    ) {
+        EvalBackend::infer_batch_critic_seq(self, obs_flat, batch, out_v, out_pr, out_pc, out_pnd);
     }
 }
 
@@ -1027,7 +1059,7 @@ mod tests {
         }
 
         for round in 0..2 {
-            let cpu = CpuNet::from_net(&net);
+            let cpu = crate::model::cpu_net_from_model(&net);
             let mut ref_lp = vec![0.0f32; n_all * NUM_ACTIONS];
             let mut ref_v = vec![0.0f32; n_all];
             let mut ref_pr = vec![0.0f32; n_all];

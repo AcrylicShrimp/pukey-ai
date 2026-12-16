@@ -738,6 +738,7 @@ dependencies = [
  "clap",
  "pukey-blas",
  "pukey-cuda",
+ "pukey-engine",
  "pukey-sim",
  "rayon",
  "serde",
@@ -758,12 +759,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "pukey-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "pukey-blas",
+ "pukey-sim",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pukey-extract"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "oozextract",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pukey-helper"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "pukey-engine",
+ "pukey-sim",
  "serde",
  "serde_json",
 ]

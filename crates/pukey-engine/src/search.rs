@@ -9,8 +9,61 @@ use pukey_sim::{
     Rng, SLOT_DIM, SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,
 };
 
-use crate::gpu_eval::EvalBackend;
-use crate::model::select_greedy_action;
+use crate::cpu_infer::CpuNet;
+use crate::select_greedy_action;
+
+/// Inference backend trait implemented by both LibTorch-free `CpuNet` (`&CpuNet`) and
+/// CUDA-Graph `EvalBackend` in `pukey-ai`.
+pub trait SearchBackend: Copy {
+    fn infer_actor_one_tls(self, obs: &[f32], mask: &[bool], out_lp: &mut [f32]);
+    fn infer_batch_actor_seq(
+        self,
+        obs_flat: &[f32],
+        mask_flat: &[bool],
+        batch: usize,
+        out_lp: &mut [f32],
+    );
+    fn infer_batch_critic_seq(
+        self,
+        obs_flat: &[f32],
+        batch: usize,
+        out_v: &mut [f32],
+        out_pr: &mut [f32],
+        out_pc: &mut [f32],
+        out_pnd: &mut [f32],
+    );
+}
+
+impl SearchBackend for &CpuNet {
+    #[inline]
+    fn infer_actor_one_tls(self, obs: &[f32], mask: &[bool], out_lp: &mut [f32]) {
+        CpuNet::infer_actor_one_tls(self, obs, mask, out_lp);
+    }
+
+    #[inline]
+    fn infer_batch_actor_seq(
+        self,
+        obs_flat: &[f32],
+        mask_flat: &[bool],
+        batch: usize,
+        out_lp: &mut [f32],
+    ) {
+        CpuNet::infer_batch_actor_seq(self, obs_flat, mask_flat, batch, out_lp);
+    }
+
+    #[inline]
+    fn infer_batch_critic_seq(
+        self,
+        obs_flat: &[f32],
+        batch: usize,
+        out_v: &mut [f32],
+        out_pr: &mut [f32],
+        out_pc: &mut [f32],
+        out_pnd: &mut [f32],
+    ) {
+        CpuNet::infer_batch_critic_seq(self, obs_flat, batch, out_v, out_pr, out_pc, out_pnd);
+    }
+}
 
 // Separated Inner (1-round tactical) + Outer (99-round strategic, gamma = 1.0) utility:
 // - `v_round` (`W_ROUND = 5.0`): 1-round win prob * turn-speed (`0.995^rem_turns`), resets at round end
@@ -19,18 +72,18 @@ use crate::model::select_greedy_action;
 // - `p_nd` (`W_ND = 6.0`): P(clear Round 99 with 0 further busts) — non-saturated across R19..R99
 // - LP-aware immediate bust penalty: mild (`2.0`) when spare LP exists (since `p_nd` already drops
 //   to `0.0` on any BustLeaf); strict clutch protection (`100.0`) on last life (`lp == 0`).
-pub(crate) const W_ROUND: f32 = 5.0;
-pub(crate) const W_ROUNDS: f32 = 0.5;
-pub(crate) const W_CLEAR: f32 = 25.0;
-pub(crate) const W_ND: f32 = 6.0;
-pub(crate) const W_BUST_FATAL: f32 = 100.0;
-pub(crate) const W_BUST_NONFATAL: f32 = 2.0;
+pub const W_ROUND: f32 = 5.0;
+pub const W_ROUNDS: f32 = 0.5;
+pub const W_CLEAR: f32 = 25.0;
+pub const W_ND: f32 = 6.0;
+pub const W_BUST_FATAL: f32 = 100.0;
+pub const W_BUST_NONFATAL: f32 = 2.0;
 const KL_TAU_COMBAT: f32 = 2.0;
 const KL_TAU_MACRO: f32 = 3.0;
 const BUST_EPS: f32 = 1e-4;
 
 #[inline]
-pub(crate) fn w_bust_for_lp(lp: i32) -> f32 {
+pub fn w_bust_for_lp(lp: i32) -> f32 {
     if lp <= 0 {
         W_BUST_FATAL
     } else {
@@ -39,7 +92,7 @@ pub(crate) fn w_bust_for_lp(lp: i32) -> f32 {
 }
 
 #[inline]
-pub(crate) fn is_round_won(root_round: usize, root_is_win_shop: bool, st: &ChallengeState) -> bool {
+pub fn is_round_won(root_round: usize, root_is_win_shop: bool, st: &ChallengeState) -> bool {
     if root_is_win_shop {
         return false;
     }
@@ -64,6 +117,7 @@ const RESETTING_SHOT_ROOT_K: usize = 6;
 const RESETTING_SHOT_INNER_K: usize = 3;
 const FAM_CHANGE_TOP_K: usize = 6;
 
+#[derive(Debug, Clone)]
 pub struct SearchDecision {
     pub action: usize,
     pub pi: [f32; NUM_ACTIONS],
@@ -73,18 +127,48 @@ pub struct SearchDecision {
     pub has_bust_risk: bool,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct TreeEval {
-    pub(crate) bust: f32,
-    pub(crate) v_round: f32,
-    pub(crate) v_rounds: f32,
-    pub(crate) p_clear: f32,
-    pub(crate) p_nd: f32,
+#[derive(Debug, Clone, Copy)]
+pub struct ActionScore {
+    pub action: usize,
+    pub utility: f32,
+    pub prob: f32,
+    pub bust: f32,
+    pub v_round: f32,
+    pub v_rounds: f32,
+    pub p_clear: f32,
+    pub p_nd: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchAdvice {
+    pub decision: SearchDecision,
+    pub root_v_rounds: f32,
+    pub root_v_round: f32,
+    pub root_p_clear: f32,
+    pub root_p_nd: f32,
+    pub candidates: Vec<ActionScore>,
+    pub shop_subsets: Vec<(u8, TreeEval)>,
+    pub shop_best_subset: Option<Vec<usize>>,
+}
+
+#[derive(Default)]
+struct SearchTrace {
+    candidates: Vec<ActionScore>,
+    shop_subsets: Vec<(u8, TreeEval)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TreeEval {
+    pub bust: f32,
+    pub v_round: f32,
+    pub v_rounds: f32,
+    pub p_clear: f32,
+    pub p_nd: f32,
 }
 
 impl TreeEval {
     #[inline]
-    pub(crate) fn utility(self, w_bust: f32) -> f32 {
+    pub fn utility(self, w_bust: f32) -> f32 {
         W_ROUND * self.v_round
             + W_ROUNDS * self.v_rounds
             + W_CLEAR * self.p_clear
@@ -168,7 +252,7 @@ enum SearchNode {
     Max(Vec<SearchNode>),
 }
 
-pub(crate) type SlotSig = (bool, bool, i32, bool, [i64; NUM_DRINKS]);
+pub type SlotSig = (bool, bool, i32, bool, [i64; NUM_DRINKS]);
 
 #[inline]
 fn one_hot_action(act: usize) -> [f32; NUM_ACTIONS] {
@@ -293,7 +377,7 @@ fn actor_cache_key(obs: &[f32], mask: &[bool]) -> u128 {
 /// Computes a fast 8-lane ILP-parallel 128-bit hash (folded 64x64->128 multiplies over `(f32, f32)`
 /// pairs) over exact IEEE-754 bit patterns of `obs` (~11x faster than a serial 1-lane chain).
 #[inline]
-pub(crate) fn obs_hash128(obs: &[f32]) -> u128 {
+pub fn obs_hash128(obs: &[f32]) -> u128 {
     const K0: u64 = 0x9e37_79b9_7f4a_7c15;
     const K1: u64 = 0xbf58_476d_1ce4_e5b9;
     const K2: u64 = 0x94d0_49bb_1331_11eb;
@@ -360,52 +444,50 @@ pub fn symmetric_class_prob(
 }
 
 /// Selects the search-optimal legal action using Expectimax with fast early-exit shortcuts enabled.
-#[cfg(test)]
-pub fn select_best_action<'a>(
+pub fn select_best_action<B: SearchBackend>(
     data: &GameData,
-    backend: impl Into<EvalBackend<'a>>,
+    backend: B,
     state: &ChallengeState,
 ) -> usize {
     let mut cache = LeafCache::new();
-    select_action_internal(data, backend.into(), state, true, None, &mut cache).action
+    select_action_internal(data, backend, state, true, None, &mut cache, None).action
 }
 
 /// Same as `select_best_action`, reusing a caller-owned `LeafCache` across an episode.
-pub fn select_best_action_cached<'a>(
+pub fn select_best_action_cached<B: SearchBackend>(
     data: &GameData,
-    backend: impl Into<EvalBackend<'a>>,
+    backend: B,
     state: &ChallengeState,
     cache: &mut LeafCache,
 ) -> usize {
-    select_action_internal(data, backend.into(), state, true, None, cache).action
+    select_action_internal(data, backend, state, true, None, cache, None).action
 }
 
 /// Computes exact unshort-circuited search targets and KL policy `pi` for distillation & diagnostics.
-#[cfg(test)]
-pub fn select_action_for_distill<'a>(
+pub fn select_action_for_distill<B: SearchBackend>(
     data: &GameData,
-    backend: impl Into<EvalBackend<'a>>,
+    backend: B,
     state: &ChallengeState,
 ) -> SearchDecision {
     let mut cache = LeafCache::new();
-    select_action_internal(data, backend.into(), state, false, None, &mut cache)
+    select_action_internal(data, backend, state, false, None, &mut cache, None)
 }
 
 /// Same as `select_action_for_distill`, reusing a caller-owned `LeafCache` across an episode.
-pub fn select_action_for_distill_cached<'a>(
+pub fn select_action_for_distill_cached<B: SearchBackend>(
     data: &GameData,
-    backend: impl Into<EvalBackend<'a>>,
+    backend: B,
     state: &ChallengeState,
     cache: &mut LeafCache,
 ) -> SearchDecision {
-    select_action_internal(data, backend.into(), state, false, None, cache)
+    select_action_internal(data, backend, state, false, None, cache, None)
 }
 
 /// Same as `select_action_for_distill_cached`, reusing precomputed root `(obs, mask, lp)` from
 /// the anchor confidence gate or DAgger batch to avoid duplicate `write_obs` + actor work.
-pub fn select_action_for_distill_precomputed<'a>(
+pub fn select_action_for_distill_precomputed<B: SearchBackend>(
     data: &GameData,
-    backend: impl Into<EvalBackend<'a>>,
+    backend: B,
     state: &ChallengeState,
     obs: &[f32; OBS_DIM],
     mask: &[bool; NUM_ACTIONS],
@@ -414,21 +496,128 @@ pub fn select_action_for_distill_precomputed<'a>(
 ) -> SearchDecision {
     select_action_internal(
         data,
-        backend.into(),
+        backend,
         state,
         false,
         Some((obs, mask, lp)),
         cache,
+        None,
     )
 }
 
-fn select_action_internal(
+/// Runs full Expectimax search plus root Critic evaluation, returning top-ranked candidate
+/// utilities, KL posterior weights, and (when in `Phase::SoulShop`) subset evaluations for live UI.
+pub fn advise_cached<B: SearchBackend>(
     data: &GameData,
-    backend: EvalBackend<'_>,
+    backend: B,
+    state: &ChallengeState,
+    cache: &mut LeafCache,
+) -> SearchAdvice {
+    let mut obs = [0.0f32; OBS_DIM];
+    state.write_obs(data, &mut obs);
+    let mut r_vr = [0.0f32; 1];
+    let mut r_vrd = [0.0f32; 1];
+    let mut r_pc = [0.0f32; 1];
+    let mut r_pnd = [0.0f32; 1];
+    backend.infer_batch_critic_seq(&obs, 1, &mut r_vr, &mut r_vrd, &mut r_pc, &mut r_pnd);
+
+    let mut mask = [false; NUM_ACTIONS];
+    state.legal_action_mask(data, &mut mask);
+    let legal_count = mask.iter().filter(|&&b| b).count();
+    let mut lp = [0.0f32; NUM_ACTIONS];
+    let precomputed = if legal_count > 1 {
+        let key = actor_cache_key(&obs, &mask);
+        if let Some(&cached_lp) = cache.actor_map.get(&key) {
+            lp = cached_lp;
+        } else {
+            backend.infer_actor_one_tls(&obs, &mask, &mut lp);
+            if cache.actor_map.len() >= ACTOR_CACHE_CAP {
+                cache.actor_map.clear();
+            }
+            cache.actor_map.insert(key, lp);
+        }
+        Some((&obs, &mask, &lp))
+    } else {
+        None
+    };
+
+    let mut trace = SearchTrace::default();
+    let decision = select_action_internal(
+        data,
+        backend,
+        state,
+        false,
+        precomputed,
+        cache,
+        Some(&mut trace),
+    );
+
+    if trace.candidates.is_empty() {
+        let w_bust = w_bust_for_lp(state.lp);
+        let fallback_ev = TreeEval {
+            bust: 0.0,
+            v_round: r_vrd[0],
+            v_rounds: r_vr[0],
+            p_clear: r_pc[0],
+            p_nd: r_pnd[0],
+        };
+        let u = fallback_ev.utility(w_bust);
+        for (act, &ok) in mask.iter().enumerate() {
+            if ok {
+                trace.candidates.push(ActionScore {
+                    action: act,
+                    utility: u,
+                    prob: decision.pi[act],
+                    bust: fallback_ev.bust,
+                    v_round: fallback_ev.v_round,
+                    v_rounds: fallback_ev.v_rounds,
+                    p_clear: fallback_ev.p_clear,
+                    p_nd: fallback_ev.p_nd,
+                });
+            }
+        }
+    }
+
+    trace.candidates.sort_by(|a, b| {
+        let a_best = a.action == decision.action;
+        let b_best = b.action == decision.action;
+        b_best
+            .cmp(&a_best)
+            .then_with(|| b.prob.total_cmp(&a.prob))
+            .then_with(|| b.utility.total_cmp(&a.utility))
+    });
+
+    let w_bust = w_bust_for_lp(state.lp);
+    let shop_best_subset = if !trace.shop_subsets.is_empty() {
+        trace
+            .shop_subsets
+            .iter()
+            .max_by(|a, b| a.1.utility(w_bust).total_cmp(&b.1.utility(w_bust)))
+            .map(|(sub_mask, _)| (0..3).filter(|&s| (*sub_mask & (1 << s)) != 0).collect())
+    } else {
+        None
+    };
+
+    SearchAdvice {
+        decision,
+        root_v_rounds: r_vr[0],
+        root_v_round: r_vrd[0],
+        root_p_clear: r_pc[0],
+        root_p_nd: r_pnd[0],
+        candidates: trace.candidates,
+        shop_subsets: trace.shop_subsets,
+        shop_best_subset,
+    }
+}
+
+fn select_action_internal<B: SearchBackend>(
+    data: &GameData,
+    backend: B,
     state: &ChallengeState,
     allow_fast_exit: bool,
     precomputed: Option<(&[f32; OBS_DIM], &[bool; NUM_ACTIONS], &[f32; NUM_ACTIONS])>,
     cache: &mut LeafCache,
+    mut trace: Option<&mut SearchTrace>,
 ) -> SearchDecision {
     let mut mask_buf = [false; NUM_ACTIONS];
     let mask: &[bool; NUM_ACTIONS] = if let Some((_, m, _)) = precomputed {
@@ -483,16 +672,50 @@ fn select_action_internal(
     };
 
     let (action, pi) = match state.phase {
-        Phase::SelectGlass => search_select_glass(data, backend, state, &legal, mask, lp, cache),
-        Phase::TrickPhase => search_trick_phase(data, backend, state, obs, mask, lp, cache),
-        Phase::BoardReroll => {
-            search_board_reroll(data, backend, state, mask, lp, allow_fast_exit, cache)
+        Phase::SelectGlass => search_select_glass(
+            data,
+            backend,
+            state,
+            &legal,
+            mask,
+            lp,
+            cache,
+            trace.as_deref_mut(),
+        ),
+        Phase::TrickPhase => search_trick_phase(
+            data,
+            backend,
+            state,
+            obs,
+            mask,
+            lp,
+            cache,
+            trace.as_deref_mut(),
+        ),
+        Phase::BoardReroll => search_board_reroll(
+            data,
+            backend,
+            state,
+            mask,
+            lp,
+            allow_fast_exit,
+            cache,
+            trace.as_deref_mut(),
+        ),
+        Phase::FamRuleSuggest => {
+            search_fam_rule_suggest(data, backend, state, mask, lp, cache, trace.as_deref_mut())
         }
-        Phase::FamRuleSuggest => search_fam_rule_suggest(data, backend, state, mask, lp, cache),
-        Phase::DiscardExcess => {
-            search_discard_excess(data, backend, state, &legal, mask, lp, cache)
-        }
-        Phase::SoulShop => search_soul_shop(data, backend, state, mask, lp, cache),
+        Phase::DiscardExcess => search_discard_excess(
+            data,
+            backend,
+            state,
+            &legal,
+            mask,
+            lp,
+            cache,
+            trace.as_deref_mut(),
+        ),
+        Phase::SoulShop => search_soul_shop(data, backend, state, mask, lp, cache, trace),
         Phase::Terminal { .. } => (legal[0], one_hot_action(legal[0])),
     };
 
@@ -604,7 +827,7 @@ fn reserve_frontier(
     SearchNode::Frontier(slot_id)
 }
 
-pub(crate) fn slot_signature(st: &ChallengeState, slot: usize) -> SlotSig {
+pub fn slot_signature(st: &ChallengeState, slot: usize) -> SlotSig {
     let dist = st.belief.slot_drink_distribution(slot);
     let mut q = [0i64; NUM_DRINKS];
     for (i, &p) in dist.iter().enumerate() {
@@ -766,7 +989,7 @@ fn trick_inner_candidates(
 
 /// Exact mandatory-discard dominance: returns all legal actions for card types with
 /// `cnt > hand_limit`, which MUST be discarded at least once on every optimal path.
-pub(crate) fn mandatory_discard_actions(state: &ChallengeState, mask: &[bool]) -> Vec<usize> {
+pub fn mandatory_discard_actions(state: &ChallengeState, mask: &[bool]) -> Vec<usize> {
     let keep_target = state.hand_limit as usize;
     if state.phase != Phase::DiscardExcess || state.hand.len() <= keep_target {
         return Vec::new();
@@ -1011,12 +1234,12 @@ fn advance_to_trick_frontier(
     advance_to_trick_frontier_into(data, parent, next_st, ctx, root_idx, false, bufs)
 }
 
-/// Multi-ply iterative batched `TrickPhase` frontier expander using actor-only `EvalBackend`
+/// Multi-ply iterative batched `TrickPhase` frontier expander using actor-only `SearchBackend`
 /// backed by the exact `LeafCache` actor-output cache.
 #[allow(clippy::too_many_arguments)]
-fn resolve_trick_frontiers(
+fn resolve_trick_frontiers<B: SearchBackend>(
     data: &GameData,
-    backend: EvalBackend<'_>,
+    backend: B,
     ctx: RootCtx,
     max_extra_plies: usize,
     frontier_cap: usize,
@@ -1189,9 +1412,9 @@ fn resolve_trick_frontiers(
 /// Resolves queued Turn `t+1` frontiers with 1 fast trick ply terminating cleanly at leaves.
 /// Sets `charge_bust = false` and `turns_elapsed = ctx.turns_elapsed + 1` so Turn `t+1` remains
 /// strictly martingale-consistent with `Leaf` nodes.
-fn resolve_turn2_frontiers(
+fn resolve_turn2_frontiers<B: SearchBackend>(
     data: &GameData,
-    backend: EvalBackend<'_>,
+    backend: B,
     ctx: RootCtx,
     bufs: &mut SearchTreeBufs,
     cache: &mut LeafCache,
@@ -1218,14 +1441,16 @@ fn resolve_turn2_frontiers(
     );
 }
 
-fn search_select_glass(
+#[allow(clippy::too_many_arguments)]
+fn search_select_glass<B: SearchBackend>(
     data: &GameData,
-    backend: EvalBackend<'_>,
+    backend: B,
     state: &ChallengeState,
     legal: &[usize],
     mask: &[bool],
     lp: &[f32],
     cache: &mut LeafCache,
+    trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
     let ctx = RootCtx::from_state(state);
     let enable_turn2 = should_expand_second_turn(state);
@@ -1253,17 +1478,20 @@ fn search_select_glass(
         bufs.leaf_states,
         &bufs.frontier_nodes,
         cache,
+        trace,
     )
 }
 
-fn search_trick_phase(
+#[allow(clippy::too_many_arguments)]
+fn search_trick_phase<B: SearchBackend>(
     data: &GameData,
-    backend: EvalBackend<'_>,
+    backend: B,
     state: &ChallengeState,
     obs: &[f32],
     mask: &[bool],
     lp: &[f32],
     cache: &mut LeafCache,
+    trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
     let ctx = RootCtx::from_state(state);
     let enable_turn2 = should_expand_second_turn(state);
@@ -1319,17 +1547,20 @@ fn search_trick_phase(
         bufs.leaf_states,
         &bufs.frontier_nodes,
         cache,
+        trace,
     )
 }
 
-fn search_board_reroll(
+#[allow(clippy::too_many_arguments)]
+fn search_board_reroll<B: SearchBackend>(
     data: &GameData,
-    backend: EvalBackend<'_>,
+    backend: B,
     state: &ChallengeState,
     mask: &[bool],
     lp: &[f32],
     allow_fast_exit: bool,
     cache: &mut LeafCache,
+    trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
     let ctx = RootCtx::from_state(state);
     let accept_act = Action::AcceptBoard.to_index();
@@ -1423,16 +1654,19 @@ fn search_board_reroll(
         bufs.leaf_states,
         &bufs.frontier_nodes,
         cache,
+        trace,
     )
 }
 
-fn search_fam_rule_suggest(
+#[allow(clippy::too_many_arguments)]
+fn search_fam_rule_suggest<B: SearchBackend>(
     data: &GameData,
-    backend: EvalBackend<'_>,
+    backend: B,
     state: &ChallengeState,
     mask: &[bool],
     lp: &[f32],
     cache: &mut LeafCache,
+    trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
     let ctx = RootCtx::from_state(state);
     let accept_act = Action::AcceptFamRule.to_index();
@@ -1485,6 +1719,7 @@ fn search_fam_rule_suggest(
         bufs.leaf_states,
         &bufs.frontier_nodes,
         cache,
+        trace,
     )
 }
 
@@ -1553,14 +1788,16 @@ fn max_unlocked_single_drink_alc(data: &GameData, state: &ChallengeState) -> i32
     max_drink
 }
 
-fn search_discard_excess(
+#[allow(clippy::too_many_arguments)]
+fn search_discard_excess<B: SearchBackend>(
     data: &GameData,
-    backend: EvalBackend<'_>,
+    backend: B,
     state: &ChallengeState,
     legal: &[usize],
     mask: &[bool],
     lp: &[f32],
     cache: &mut LeafCache,
+    trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
     let ctx = RootCtx::from_state(state);
     let keep_target = state.hand_limit as usize;
@@ -1715,7 +1952,7 @@ fn search_discard_excess(
             }
         }
         if !scored.is_empty() {
-            return build_search_policy(state, mask, lp, &scored, ctx.w_bust);
+            return build_search_policy_traced(state, mask, lp, &scored, ctx.w_bust, trace);
         }
     }
 
@@ -1744,6 +1981,7 @@ fn search_discard_excess(
         leaf_states,
         &[],
         cache,
+        trace,
     )
 }
 
@@ -1778,13 +2016,15 @@ fn valid_shop_subsets(data: &GameData, state: &ChallengeState) -> Vec<usize> {
 /// Uniform SoulShop search across all rounds `1..=99` and all offer categories: enumerates all
 /// valid purchase subsets (`<= 8`), evaluates post-shop states via the full-horizon Outer/Inner
 /// Critic (`v_rounds`, `v_round`, `p_clear`, `p_nd`), and assigns Pareto-undominated action credit.
-fn search_soul_shop(
+#[allow(clippy::too_many_arguments)]
+fn search_soul_shop<B: SearchBackend>(
     data: &GameData,
-    backend: EvalBackend<'_>,
+    backend: B,
     state: &ChallengeState,
     root_mask: &[bool],
     lp: &[f32],
     cache: &mut LeafCache,
+    trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
     let ctx = RootCtx::from_state(state);
     let leave_act = Action::LeaveSoulShop.to_index();
@@ -1844,7 +2084,11 @@ fn search_soul_shop(
         let act = select_greedy_action(lp, root_mask);
         return (act, one_hot_action(act));
     }
-    build_search_policy(state, root_mask, lp, &scored, ctx.w_bust)
+    if let Some(tr) = trace {
+        tr.shop_subsets = subset_evals.iter().map(|&(m, ev)| (m as u8, ev)).collect();
+        return build_search_policy_traced(state, root_mask, lp, &scored, ctx.w_bust, Some(tr));
+    }
+    build_search_policy_traced(state, root_mask, lp, &scored, ctx.w_bust, None)
 }
 
 /// Assigns per-action SoulShop credit (`[Buy0, Buy1, Buy2, Leave]`) from all valid evaluated
@@ -1924,12 +2168,24 @@ fn logsumexp_slice(vals: &[f32]) -> f32 {
 
 /// True KL policy improvement: `pi*(a) prop_to pi_0(a) * exp(U(a) / KL_TAU)`,
 /// using `logsumexp` class priors across symmetry equivalence classes and equal within-class splits.
+#[cfg(test)]
 pub(crate) fn build_search_policy(
     state: &ChallengeState,
     mask: &[bool],
     root_lp: &[f32],
     scored: &[(usize, TreeEval)],
     w_bust: f32,
+) -> (usize, [f32; NUM_ACTIONS]) {
+    build_search_policy_traced(state, mask, root_lp, scored, w_bust, None)
+}
+
+fn build_search_policy_traced(
+    state: &ChallengeState,
+    mask: &[bool],
+    root_lp: &[f32],
+    scored: &[(usize, TreeEval)],
+    w_bust: f32,
+    trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
     debug_assert!(
         !scored.is_empty(),
@@ -1947,7 +2203,7 @@ pub(crate) fn build_search_policy(
     }
 
     let tau = phase_kl_tau(state.phase);
-    let mut classes: Vec<(usize, Vec<usize>, f32)> = Vec::with_capacity(dedup.len());
+    let mut classes: Vec<(usize, TreeEval, Vec<usize>, f32)> = Vec::with_capacity(dedup.len());
     let mut best_act = dedup[0].0;
     let mut best_logit = f32::NEG_INFINITY;
     let mut best_u = f32::NEG_INFINITY;
@@ -1963,14 +2219,14 @@ pub(crate) fn build_search_policy(
             best_u = u;
             best_act = act;
         }
-        classes.push((act, equiv, logit));
+        classes.push((act, ev, equiv, logit));
     }
 
     let max_logit = best_logit;
 
     let mut weights = Vec::with_capacity(classes.len());
     let mut weight_sum = 0.0f32;
-    for &(_, _, logit) in &classes {
+    for &(_, _, _, logit) in &classes {
         let w = (logit - max_logit).exp();
         weights.push(w);
         weight_sum += w;
@@ -1980,11 +2236,24 @@ pub(crate) fn build_search_policy(
     }
 
     let mut pi = [0.0f32; NUM_ACTIONS];
-    for ((_, equiv, _), w) in classes.into_iter().zip(weights) {
+    let mut trace = trace;
+    for ((act, ev, equiv, _), w) in classes.into_iter().zip(weights) {
         let prob = w / weight_sum;
         let share = prob / (equiv.len().max(1) as f32);
         for a2 in equiv {
             pi[a2] += share;
+        }
+        if let Some(ref mut tr) = trace {
+            tr.candidates.push(ActionScore {
+                action: act,
+                utility: ev.utility(w_bust),
+                prob,
+                bust: ev.bust,
+                v_round: ev.v_round,
+                v_rounds: ev.v_rounds,
+                p_clear: ev.p_clear,
+                p_nd: ev.p_nd,
+            });
         }
     }
     (best_act, pi)
@@ -2060,9 +2329,9 @@ fn eval_tree(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pick_best_from_nodes(
+fn pick_best_from_nodes<B: SearchBackend>(
     data: &GameData,
-    backend: EvalBackend<'_>,
+    backend: B,
     state: &ChallengeState,
     ctx: RootCtx,
     mask: &[bool],
@@ -2071,18 +2340,19 @@ fn pick_best_from_nodes(
     leaf_states: Vec<ChallengeState>,
     frontiers: &[SearchNode],
     cache: &mut LeafCache,
+    trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
     let leaves = eval_leaves_batch(data, backend, &leaf_states, cache);
     let scored: Vec<(usize, TreeEval)> = branches
         .into_iter()
         .map(|(act, node)| (act, eval_tree(&node, &leaves, frontiers, ctx.w_bust)))
         .collect();
-    build_search_policy(state, mask, root_lp, &scored, ctx.w_bust)
+    build_search_policy_traced(state, mask, root_lp, &scored, ctx.w_bust, trace)
 }
 
-fn eval_leaves_batch(
+fn eval_leaves_batch<B: SearchBackend>(
     data: &GameData,
-    backend: EvalBackend<'_>,
+    backend: B,
     leaves: &[ChallengeState],
     cache: &mut LeafCache,
 ) -> LeafEvals {
@@ -2499,12 +2769,9 @@ mod tests {
     #[test]
     fn symmetric_slots_do_not_trigger_spurious_disagreement() {
         use crate::cpu_infer::CpuNet;
-        use crate::model::PolicyValueNet;
-        use tch::Device;
 
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new(Device::Cpu);
-        let cpu_net = CpuNet::from_net(&net);
+        let cpu_net = CpuNet::new_deterministic_for_test();
         let mut st = ChallengeState::new(&data, 204);
         st.phase = Phase::SelectGlass;
         st.player_alcohol = 0;
@@ -2528,12 +2795,9 @@ mod tests {
     #[test]
     fn turn1_frontier_overflow_pays_bust_penalty_consistently() {
         use crate::cpu_infer::CpuNet;
-        use crate::model::PolicyValueNet;
-        use tch::Device;
 
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new(Device::Cpu);
-        let cpu_net = CpuNet::from_net(&net);
+        let cpu_net = CpuNet::new_deterministic_for_test();
         let strong = data
             .drinks
             .iter()
@@ -2572,7 +2836,7 @@ mod tests {
         let mut cache = LeafCache::new();
         resolve_trick_frontiers(
             &data,
-            EvalBackend::Cpu(&cpu_net),
+            &cpu_net,
             ctx_t1,
             MAX_LOOKAHEAD_TRICK_PLIES,
             MAX_TRICK_FRONTIER_PER_PLY,
@@ -2580,12 +2844,7 @@ mod tests {
             &mut bufs_t1,
             &mut cache,
         );
-        let leaves_t1 = eval_leaves_batch(
-            &data,
-            EvalBackend::Cpu(&cpu_net),
-            &bufs_t1.leaf_states,
-            &mut cache,
-        );
+        let leaves_t1 = eval_leaves_batch(&data, &cpu_net, &bufs_t1.leaf_states, &mut cache);
         for (idx, node) in slots_t1.iter().enumerate() {
             let ev = eval_tree(node, &leaves_t1, &bufs_t1.frontier_nodes, ctx_t1.w_bust);
             assert!(
@@ -2613,7 +2872,7 @@ mod tests {
         }
         resolve_trick_frontiers(
             &data,
-            EvalBackend::Cpu(&cpu_net),
+            &cpu_net,
             ctx_t2,
             MAX_TURN2_TRICK_PLIES,
             MAX_TURN2_FRONTIER,
@@ -2621,12 +2880,7 @@ mod tests {
             &mut bufs_t2,
             &mut cache,
         );
-        let leaves_t2 = eval_leaves_batch(
-            &data,
-            EvalBackend::Cpu(&cpu_net),
-            &bufs_t2.leaf_states,
-            &mut cache,
-        );
+        let leaves_t2 = eval_leaves_batch(&data, &cpu_net, &bufs_t2.leaf_states, &mut cache);
         for (idx, node) in slots_t2.iter().enumerate().skip(MAX_TURN2_FRONTIER) {
             let SearchNode::Frontier(slot_id) = *node else {
                 panic!("expected Frontier node");

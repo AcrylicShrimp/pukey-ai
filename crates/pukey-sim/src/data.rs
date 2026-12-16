@@ -183,6 +183,7 @@ pub enum SoulAppearOn {
 pub struct SoulDef {
     pub index: usize,
     pub soul_id: String,
+    pub name: String,
     pub category: SoulCategory,
     pub appear_on: SoulAppearOn,
     pub draw_series_id: Option<String>,
@@ -239,6 +240,7 @@ pub struct GameData {
     pub transform_rules: Vec<DrinkTransformRule>,
     pub special_drink_mask: u16,
     pub xp_bounds_by_level: Vec<(i32, i32)>,
+    pub hoh_hit_prob: [f32; 4],
 }
 
 impl GameData {
@@ -251,22 +253,51 @@ impl GameData {
         if manifest_data.join("main_game_rule.json").exists() {
             return Self::load(&manifest_data);
         }
-        bail!("Could not locate data/ directory containing main_game_rule.json")
+        Self::load_embedded()
+    }
+
+    pub fn load_embedded() -> Result<Self> {
+        Self::load_from_strs(
+            include_str!("../../../data/main_game_rule.json"),
+            include_str!("../../../data/drinks.json"),
+            include_str!("../../../data/tricks.json"),
+            include_str!("../../../data/fam_ai.json"),
+            include_str!("../../../data/decks.json"),
+            include_str!("../../../data/souls.json"),
+        )
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
-        let rule_raw: RawMainGameRuleFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("main_game_rule.json"))?)?;
-        let drinks_raw: RawDrinksFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("drinks.json"))?)?;
-        let tricks_raw: RawTricksFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("tricks.json"))?)?;
-        let fam_raw: RawFamAiFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("fam_ai.json"))?)?;
-        let decks_raw: RawDecksFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("decks.json"))?)?;
-        let souls_raw: RawSoulsFile =
-            serde_json::from_str(&fs::read_to_string(dir.join("souls.json"))?)?;
+        let rule_raw = fs::read_to_string(dir.join("main_game_rule.json"))?;
+        let drinks_raw = fs::read_to_string(dir.join("drinks.json"))?;
+        let tricks_raw = fs::read_to_string(dir.join("tricks.json"))?;
+        let fam_raw = fs::read_to_string(dir.join("fam_ai.json"))?;
+        let decks_raw = fs::read_to_string(dir.join("decks.json"))?;
+        let souls_raw = fs::read_to_string(dir.join("souls.json"))?;
+        Self::load_from_strs(
+            &rule_raw,
+            &drinks_raw,
+            &tricks_raw,
+            &fam_raw,
+            &decks_raw,
+            &souls_raw,
+        )
+    }
+
+    pub fn load_from_strs(
+        main_game_rule_json: &str,
+        drinks_json: &str,
+        tricks_json: &str,
+        fam_ai_json: &str,
+        decks_json: &str,
+        souls_json: &str,
+    ) -> Result<Self> {
+        let rule_raw: RawMainGameRuleFile = serde_json::from_str(main_game_rule_json)?;
+        let drinks_raw: RawDrinksFile = serde_json::from_str(drinks_json)?;
+        let tricks_raw: RawTricksFile = serde_json::from_str(tricks_json)?;
+        let fam_raw: RawFamAiFile = serde_json::from_str(fam_ai_json)?;
+        let decks_raw: RawDecksFile = serde_json::from_str(decks_json)?;
+        let souls_raw: RawSoulsFile = serde_json::from_str(souls_json)?;
 
         let mut drink_by_id = HashMap::new();
         let mut drinks_vec: Vec<DrinkDef> = Vec::with_capacity(NUM_DRINKS);
@@ -514,9 +545,15 @@ impl GameData {
                 })
                 .collect::<Result<Vec<_>>>()?;
 
+            let name = if rs.soul_name.en.is_empty() {
+                rs.soul_id.clone()
+            } else {
+                rs.soul_name.en
+            };
             souls.push(SoulDef {
                 index: idx,
                 soul_id: rs.soul_id,
+                name,
                 category,
                 appear_on,
                 draw_series_id: rs.draw_series_id,
@@ -635,12 +672,23 @@ impl GameData {
             transform_rules,
             special_drink_mask,
             xp_bounds_by_level,
+            hoh_hit_prob: HEAVEN_OR_HELL_HIT_PROB,
         })
     }
 
     #[inline]
     pub fn drink(&self, idx: usize) -> &DrinkDef {
         &self.drinks[idx]
+    }
+
+    #[inline]
+    pub fn find_drink_index_by_id(&self, drink_id: i32) -> Option<usize> {
+        self.drinks.iter().position(|d| d.id == drink_id)
+    }
+
+    #[inline]
+    pub fn find_soul_index_by_id(&self, soul_id: &str) -> Option<usize> {
+        self.souls.iter().position(|s| s.soul_id == soul_id)
     }
 
     pub fn player_level(&self, level: usize) -> &PlayerLevelDef {
@@ -1106,6 +1154,8 @@ struct RawSoulsFile {
 struct RawSoul {
     #[serde(rename = "SoulID")]
     soul_id: String,
+    #[serde(rename = "SoulName", default)]
+    soul_name: RawLocalizedName,
     #[serde(rename = "Category")]
     category: String,
     #[serde(rename = "AppearOn")]

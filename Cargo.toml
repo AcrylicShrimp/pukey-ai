@@ -2,7 +2,9 @@
 members = [
     "crates/pukey-blas",
     "crates/pukey-cuda",
+    "crates/pukey-engine",
     "crates/pukey-extract",
+    "crates/pukey-helper",
     "crates/pukey-sim",
     "crates/pukey-ai",
 ]
@@ -20,6 +22,7 @@ clap = { version = "4", features = ["derive"] }
 oozextract = "0.5"
 pukey-blas = { path = "crates/pukey-blas" }
 pukey-cuda = { path = "crates/pukey-cuda" }
+pukey-engine = { path = "crates/pukey-engine" }
 pukey-sim = { path = "crates/pukey-sim" }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }

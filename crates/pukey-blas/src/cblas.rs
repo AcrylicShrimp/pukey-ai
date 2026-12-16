@@ -2,7 +2,6 @@
 //! Dispatches to `Accelerate.framework` (SME/AMX) on macOS and `libopenblas` (AVX2/AVX-512)
 //! on Linux while keeping `pukey-ai` and `pukey-sim` under `unsafe_code = "forbid"`.
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod ffi {
     pub const CBLAS_ROW_MAJOR: i32 = 101;
     pub const CBLAS_NO_TRANS: i32 = 111;
@@ -64,51 +63,28 @@ pub fn sgemm_nt_beta(m: usize, n: usize, k: usize, a: &[f32], b: &[f32], beta: f
         return;
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let mi = i32::try_from(m).expect("m fits i32");
-        let ni = i32::try_from(n).expect("n fits i32");
-        let ki = i32::try_from(k).expect("k fits i32");
-        #[allow(unsafe_code)]
-        // SAFETY: Slice lengths for `a` (`m*k`), `b` (`n*k`), and `c` (`m*n`) were verified above,
-        // `c` is uniquely borrowed (`&mut [f32]`), and `m/n/k > 0` fit in `i32`.
-        unsafe {
-            ffi::cblas_sgemm(
-                ffi::CBLAS_ROW_MAJOR,
-                ffi::CBLAS_NO_TRANS,
-                ffi::CBLAS_TRANS,
-                mi,
-                ni,
-                ki,
-                1.0,
-                a.as_ptr(),
-                ki,
-                b.as_ptr(),
-                ki,
-                beta,
-                c.as_mut_ptr(),
-                ni,
-            );
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        for i in 0..m {
-            let a_row = &a[i * k..(i + 1) * k];
-            let c_row = &mut c[i * n..(i + 1) * n];
-            for j in 0..n {
-                let b_row = &b[j * k..(j + 1) * k];
-                let mut acc = 0.0f32;
-                for p in 0..k {
-                    acc = a_row[p].mul_add(b_row[p], acc);
-                }
-                c_row[j] = if beta == 0.0 {
-                    acc
-                } else {
-                    beta.mul_add(c_row[j], acc)
-                };
-            }
-        }
+    let mi = i32::try_from(m).expect("m fits i32");
+    let ni = i32::try_from(n).expect("n fits i32");
+    let ki = i32::try_from(k).expect("k fits i32");
+    #[allow(unsafe_code)]
+    // SAFETY: Slice lengths for `a` (`m*k`), `b` (`n*k`), and `c` (`m*n`) were verified above,
+    // `c` is uniquely borrowed (`&mut [f32]`), and `m/n/k > 0` fit in `i32`.
+    unsafe {
+        ffi::cblas_sgemm(
+            ffi::CBLAS_ROW_MAJOR,
+            ffi::CBLAS_NO_TRANS,
+            ffi::CBLAS_TRANS,
+            mi,
+            ni,
+            ki,
+            1.0,
+            a.as_ptr(),
+            ki,
+            b.as_ptr(),
+            ki,
+            beta,
+            c.as_mut_ptr(),
+            ni,
+        );
     }
 }

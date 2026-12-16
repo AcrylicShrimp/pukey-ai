@@ -1,16 +1,21 @@
+use anyhow::{Result, bail};
 use pukey_blas::{sgemm_nt, sgemm_nt_add};
 use pukey_sim::{
     GLOBAL_DIM, NUM_ACTIONS, OBS_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
-use tch::{Device, nn};
+use std::fs;
+use std::path::Path;
 
-use crate::model::{
+use crate::{
     ATTN_HEADS, BIN_WIDTH, CRITIC_HEAD_HIDDEN, ENTITY_DIM, ENTITY_HEAD_HIDDEN, HEAD_DIM,
-    HIDDEN_DIM, MOE_EXPERT_DIM, MOE_EXPERTS, MOE_TOTAL_DIM, MoeResBlock, NUM_VALUE_BINS,
-    PolicyValueNet, TOKEN_FFN_DIM, VALUE_MIN,
+    HIDDEN_DIM, MOE_EXPERT_DIM, MOE_EXPERTS, MOE_TOTAL_DIM, NUM_VALUE_BINS, TOKEN_FFN_DIM,
+    TRUNK_IN_DIM, VALUE_MIN,
 };
+
+const PUK_MAGIC: &[u8; 8] = b"PUKEYWT1";
+const PUK_VERSION: u32 = 1;
 
 const NEG_MASK_F32: f32 = -1.0e9;
 const MIN_PAR_CHUNK: usize = 16;
@@ -20,84 +25,111 @@ const N_EXP: usize = MOE_EXPERTS as usize;
 const EXP_D: usize = MOE_EXPERT_DIM as usize;
 const MOE_D: usize = MOE_TOTAL_DIM as usize;
 
-#[derive(Clone, Debug)]
-struct LinearW {
-    in_dim: usize,
-    out_dim: usize,
-    w: Vec<f32>,
-    b: Vec<f32>,
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearW {
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub w: Vec<f32>,
+    pub b: Vec<f32>,
 }
 
 impl LinearW {
-    fn from_tch(l: &nn::Linear) -> Self {
-        let size = l.ws.size();
-        assert_eq!(size.len(), 2);
-        let out_dim = size[0] as usize;
-        let in_dim = size[1] as usize;
-        let (w, b) = tch::no_grad(|| {
-            let w_cpu = l.ws.to_device(Device::Cpu).contiguous().flatten(0, -1);
-            let w = Vec::<f32>::try_from(&w_cpu).expect("linear weight to Vec<f32>");
-            let b = if let Some(bias) = &l.bs {
-                let b_cpu = bias.to_device(Device::Cpu).contiguous().flatten(0, -1);
-                Vec::<f32>::try_from(&b_cpu).expect("linear bias to Vec<f32>")
-            } else {
-                vec![0.0; out_dim]
-            };
-            (w, b)
-        });
-        Self {
+    pub fn new(in_dim: usize, out_dim: usize, w: Vec<f32>, b: Vec<f32>) -> Result<Self> {
+        if w.len() != out_dim.saturating_mul(in_dim) {
+            bail!(
+                "LinearW weight len mismatch: got {}, expected {out_dim}x{in_dim}",
+                w.len()
+            );
+        }
+        if b.len() != out_dim {
+            bail!(
+                "LinearW bias len mismatch: got {}, expected {out_dim}",
+                b.len()
+            );
+        }
+        Ok(Self {
             in_dim,
             out_dim,
             w,
             b,
+        })
+    }
+
+    fn zeros(in_dim: usize, out_dim: usize) -> Self {
+        Self {
+            in_dim,
+            out_dim,
+            w: vec![0.0; out_dim * in_dim],
+            b: vec![0.0; out_dim],
         }
     }
 }
 
-#[derive(Clone, Debug)]
-struct LayerNormW {
-    dim: usize,
-    w: Vec<f32>,
-    b: Vec<f32>,
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerNormW {
+    pub dim: usize,
+    pub w: Vec<f32>,
+    pub b: Vec<f32>,
 }
 
 impl LayerNormW {
-    fn from_tch(ln: &nn::LayerNorm) -> Self {
-        let dim = ln.normalized_shape[0] as usize;
-        let (w, b) = tch::no_grad(|| {
-            let w = if let Some(ws) = &ln.ws {
-                let c = ws.to_device(Device::Cpu).contiguous().flatten(0, -1);
-                Vec::<f32>::try_from(&c).expect("ln weight to Vec<f32>")
-            } else {
-                vec![1.0; dim]
-            };
-            let b = if let Some(bs) = &ln.bs {
-                let c = bs.to_device(Device::Cpu).contiguous().flatten(0, -1);
-                Vec::<f32>::try_from(&c).expect("ln bias to Vec<f32>")
-            } else {
-                vec![0.0; dim]
-            };
-            (w, b)
-        });
-        Self { dim, w, b }
+    pub fn new(dim: usize, w: Vec<f32>, b: Vec<f32>) -> Result<Self> {
+        if w.len() != dim || b.len() != dim {
+            bail!(
+                "LayerNormW len mismatch: got ({}, {}), expected {dim}",
+                w.len(),
+                b.len()
+            );
+        }
+        Ok(Self { dim, w, b })
+    }
+
+    fn ones(dim: usize) -> Self {
+        Self {
+            dim,
+            w: vec![1.0; dim],
+            b: vec![0.0; dim],
+        }
     }
 }
 
-#[derive(Clone, Debug)]
-struct CpuMoeBlock {
-    ln: LayerNormW,
-    router: LinearW,
-    fc1: LinearW, // HIDDEN_DIM -> MOE_TOTAL_DIM
-    fc2: LinearW, // MOE_TOTAL_DIM -> HIDDEN_DIM
+#[derive(Clone, Debug, PartialEq)]
+pub struct CpuMoeBlock {
+    pub ln: LayerNormW,
+    pub router: LinearW,
+    pub fc1: LinearW, // HIDDEN_DIM -> MOE_TOTAL_DIM
+    pub fc2: LinearW, // MOE_TOTAL_DIM -> HIDDEN_DIM
 }
 
 impl CpuMoeBlock {
-    fn from_tch(m: &MoeResBlock) -> Self {
+    pub fn new(ln: LayerNormW, router: LinearW, fc1: LinearW, fc2: LinearW) -> Result<Self> {
+        let hd = HIDDEN_DIM as usize;
+        if ln.dim != hd {
+            bail!("CpuMoeBlock ln dim mismatch");
+        }
+        if router.in_dim != hd || router.out_dim != N_EXP {
+            bail!("CpuMoeBlock router shape mismatch");
+        }
+        if fc1.in_dim != hd || fc1.out_dim != MOE_D {
+            bail!("CpuMoeBlock fc1 shape mismatch");
+        }
+        if fc2.in_dim != MOE_D || fc2.out_dim != hd {
+            bail!("CpuMoeBlock fc2 shape mismatch");
+        }
+        Ok(Self {
+            ln,
+            router,
+            fc1,
+            fc2,
+        })
+    }
+
+    fn identity_test(hd: usize) -> Self {
         Self {
-            ln: LayerNormW::from_tch(&m.ln),
-            router: LinearW::from_tch(&m.router),
-            fc1: LinearW::from_tch(&m.fc1),
-            fc2: LinearW::from_tch(&m.fc2),
+            ln: LayerNormW::ones(hd),
+            router: LinearW::zeros(hd, N_EXP),
+            fc1: LinearW::zeros(hd, MOE_D),
+            fc2: LinearW::zeros(MOE_D, hd),
         }
     }
 
@@ -156,39 +188,105 @@ impl CpuMoeBlock {
     }
 }
 
-#[derive(Clone, Debug)]
-struct CpuTrunk {
-    global_enc: LinearW,
-    slot_enc: LinearW,
-    offer_enc: LinearW,
-    attn_ln: LayerNormW,
-    attn_qkv: LinearW,
-    attn_out: LinearW,
-    tok_ffn_ln: LayerNormW,
-    tok_ffn1: LinearW,
-    tok_ffn2: LinearW,
-    in_proj: LinearW,
-    moe1: CpuMoeBlock,
-    moe2: CpuMoeBlock,
-    final_ln: LayerNormW,
+#[derive(Clone, Debug, PartialEq)]
+pub struct CpuTrunk {
+    pub global_enc: LinearW,
+    pub slot_enc: LinearW,
+    pub offer_enc: LinearW,
+    pub attn_ln: LayerNormW,
+    pub attn_qkv: LinearW,
+    pub attn_out: LinearW,
+    pub tok_ffn_ln: LayerNormW,
+    pub tok_ffn1: LinearW,
+    pub tok_ffn2: LinearW,
+    pub in_proj: LinearW,
+    pub moe1: CpuMoeBlock,
+    pub moe2: CpuMoeBlock,
+    pub final_ln: LayerNormW,
 }
 
 impl CpuTrunk {
-    fn from_tch(t: &crate::model::EquivariantTrunk) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        global_enc: LinearW,
+        slot_enc: LinearW,
+        offer_enc: LinearW,
+        attn_ln: LayerNormW,
+        attn_qkv: LinearW,
+        attn_out: LinearW,
+        tok_ffn_ln: LayerNormW,
+        tok_ffn1: LinearW,
+        tok_ffn2: LinearW,
+        in_proj: LinearW,
+        moe1: CpuMoeBlock,
+        moe2: CpuMoeBlock,
+        final_ln: LayerNormW,
+    ) -> Result<Self> {
+        let ed = ENTITY_DIM as usize;
+        let ffn_d = TOKEN_FFN_DIM as usize;
+        let hd = HIDDEN_DIM as usize;
+        if global_enc.in_dim != GLOBAL_DIM || global_enc.out_dim != ed {
+            bail!("CpuTrunk global_enc shape mismatch");
+        }
+        if slot_enc.in_dim != SLOT_DIM || slot_enc.out_dim != ed {
+            bail!("CpuTrunk slot_enc shape mismatch");
+        }
+        if offer_enc.in_dim != OFFER_DIM || offer_enc.out_dim != ed {
+            bail!("CpuTrunk offer_enc shape mismatch");
+        }
+        if attn_ln.dim != ed || tok_ffn_ln.dim != ed || final_ln.dim != hd {
+            bail!("CpuTrunk layernorm dim mismatch");
+        }
+        if attn_qkv.in_dim != ed || attn_qkv.out_dim != 3 * ed {
+            bail!("CpuTrunk attn_qkv shape mismatch");
+        }
+        if attn_out.in_dim != ed || attn_out.out_dim != ed {
+            bail!("CpuTrunk attn_out shape mismatch");
+        }
+        if tok_ffn1.in_dim != ed || tok_ffn1.out_dim != ffn_d {
+            bail!("CpuTrunk tok_ffn1 shape mismatch");
+        }
+        if tok_ffn2.in_dim != ffn_d || tok_ffn2.out_dim != ed {
+            bail!("CpuTrunk tok_ffn2 shape mismatch");
+        }
+        if in_proj.in_dim != TRUNK_IN_DIM as usize || in_proj.out_dim != hd {
+            bail!("CpuTrunk in_proj shape mismatch");
+        }
+        Ok(Self {
+            global_enc,
+            slot_enc,
+            offer_enc,
+            attn_ln,
+            attn_qkv,
+            attn_out,
+            tok_ffn_ln,
+            tok_ffn1,
+            tok_ffn2,
+            in_proj,
+            moe1,
+            moe2,
+            final_ln,
+        })
+    }
+
+    fn zeros_test() -> Self {
+        let ed = ENTITY_DIM as usize;
+        let ffn_d = TOKEN_FFN_DIM as usize;
+        let hd = HIDDEN_DIM as usize;
         Self {
-            global_enc: LinearW::from_tch(&t.global_enc),
-            slot_enc: LinearW::from_tch(&t.slot_enc),
-            offer_enc: LinearW::from_tch(&t.offer_enc),
-            attn_ln: LayerNormW::from_tch(&t.attn_ln),
-            attn_qkv: LinearW::from_tch(&t.attn_qkv),
-            attn_out: LinearW::from_tch(&t.attn_out),
-            tok_ffn_ln: LayerNormW::from_tch(&t.tok_ffn_ln),
-            tok_ffn1: LinearW::from_tch(&t.tok_ffn1),
-            tok_ffn2: LinearW::from_tch(&t.tok_ffn2),
-            in_proj: LinearW::from_tch(&t.in_proj),
-            moe1: CpuMoeBlock::from_tch(&t.moe1),
-            moe2: CpuMoeBlock::from_tch(&t.moe2),
-            final_ln: LayerNormW::from_tch(&t.final_ln),
+            global_enc: LinearW::zeros(GLOBAL_DIM, ed),
+            slot_enc: LinearW::zeros(SLOT_DIM, ed),
+            offer_enc: LinearW::zeros(OFFER_DIM, ed),
+            attn_ln: LayerNormW::ones(ed),
+            attn_qkv: LinearW::zeros(ed, 3 * ed),
+            attn_out: LinearW::zeros(ed, ed),
+            tok_ffn_ln: LayerNormW::ones(ed),
+            tok_ffn1: LinearW::zeros(ed, ffn_d),
+            tok_ffn2: LinearW::zeros(ffn_d, ed),
+            in_proj: LinearW::zeros(TRUNK_IN_DIM as usize, hd),
+            moe1: CpuMoeBlock::identity_test(hd),
+            moe2: CpuMoeBlock::identity_test(hd),
+            final_ln: LayerNormW::ones(hd),
         }
     }
 
@@ -543,7 +641,7 @@ impl CpuTrunk {
 }
 
 /// `Send + Sync` CPU inference snapshot of `PolicyValueNet` backed by `pukey-blas` (`cblas_sgemm`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CpuNet {
     actor_trunk: CpuTrunk,
     actor_board: LinearW,
@@ -762,29 +860,244 @@ impl BlasBatchScratch {
 }
 
 impl CpuNet {
-    pub fn from_net(net: &PolicyValueNet) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        actor_trunk: CpuTrunk,
+        actor_board: LinearW,
+        actor_trick_family: LinearW,
+        actor_slot_fc1: LinearW,
+        actor_slot_fc2: LinearW,
+        actor_discard: LinearW,
+        actor_fam_rule: LinearW,
+        actor_shop_decision: LinearW,
+        actor_offer_fc1: LinearW,
+        actor_offer_fc2: LinearW,
+        critic_trunk: CpuTrunk,
+        value_fc1: LinearW,
+        value_fc2: LinearW,
+        survival_fc1: LinearW,
+        survival_fc2: LinearW,
+    ) -> Result<Self> {
+        let hd = HIDDEN_DIM as usize;
+        let ed = ENTITY_DIM as usize;
+        let eh = ENTITY_HEAD_HIDDEN as usize;
+        let ch = CRITIC_HEAD_HIDDEN as usize;
+        let nb = NUM_VALUE_BINS as usize;
+
+        let check = |l: &LinearW, i: usize, o: usize, name: &str| -> Result<()> {
+            if l.in_dim != i || l.out_dim != o {
+                bail!(
+                    "{name} shape mismatch: got {}x{}, expected {o}x{i}",
+                    l.out_dim,
+                    l.in_dim
+                );
+            }
+            Ok(())
+        };
+        check(&actor_board, hd, 2, "actor_board")?;
+        check(&actor_trick_family, hd, 12, "actor_trick_family")?;
+        check(&actor_slot_fc1, hd + ed, eh, "actor_slot_fc1")?;
+        check(&actor_slot_fc2, eh, 6, "actor_slot_fc2")?;
+        check(&actor_discard, hd, 15, "actor_discard")?;
+        check(&actor_fam_rule, hd, 2, "actor_fam_rule")?;
+        check(&actor_shop_decision, hd, 2, "actor_shop_decision")?;
+        check(&actor_offer_fc1, hd + ed, eh, "actor_offer_fc1")?;
+        check(&actor_offer_fc2, eh, 1, "actor_offer_fc2")?;
+        check(&value_fc1, hd, ch, "value_fc1")?;
+        check(&value_fc2, ch, nb, "value_fc2")?;
+        check(&survival_fc1, hd, ch, "survival_fc1")?;
+        check(&survival_fc2, ch, 3, "survival_fc2")?;
+
         let mut bin_centers = [0.0f32; NUM_VALUE_BINS as usize];
         for (k, c) in bin_centers.iter_mut().enumerate() {
             *c = VALUE_MIN + (k as f32) * BIN_WIDTH;
         }
-        Self {
-            actor_trunk: CpuTrunk::from_tch(&net.actor_trunk),
-            actor_board: LinearW::from_tch(&net.actor_board),
-            actor_trick_family: LinearW::from_tch(&net.actor_trick_family),
-            actor_slot_fc1: LinearW::from_tch(&net.actor_slot_fc1),
-            actor_slot_fc2: LinearW::from_tch(&net.actor_slot_fc2),
-            actor_discard: LinearW::from_tch(&net.actor_discard),
-            actor_fam_rule: LinearW::from_tch(&net.actor_fam_rule),
-            actor_shop_decision: LinearW::from_tch(&net.actor_shop_decision),
-            actor_offer_fc1: LinearW::from_tch(&net.actor_offer_fc1),
-            actor_offer_fc2: LinearW::from_tch(&net.actor_offer_fc2),
-            critic_trunk: CpuTrunk::from_tch(&net.critic_trunk),
-            value_fc1: LinearW::from_tch(&net.value_fc1),
-            value_fc2: LinearW::from_tch(&net.value_fc2),
-            survival_fc1: LinearW::from_tch(&net.survival_fc1),
-            survival_fc2: LinearW::from_tch(&net.survival_fc2),
+        Ok(Self {
+            actor_trunk,
+            actor_board,
+            actor_trick_family,
+            actor_slot_fc1,
+            actor_slot_fc2,
+            actor_discard,
+            actor_fam_rule,
+            actor_shop_decision,
+            actor_offer_fc1,
+            actor_offer_fc2,
+            critic_trunk,
+            value_fc1,
+            value_fc2,
+            survival_fc1,
+            survival_fc2,
             bin_centers,
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn new_deterministic_for_test() -> Self {
+        let hd = HIDDEN_DIM as usize;
+        let ed = ENTITY_DIM as usize;
+        let eh = ENTITY_HEAD_HIDDEN as usize;
+        let ch = CRITIC_HEAD_HIDDEN as usize;
+        let nb = NUM_VALUE_BINS as usize;
+        let mut net = Self::from_parts(
+            CpuTrunk::zeros_test(),
+            LinearW::zeros(hd, 2),
+            LinearW::zeros(hd, 12),
+            LinearW::zeros(hd + ed, eh),
+            LinearW::zeros(eh, 6),
+            LinearW::zeros(hd, 15),
+            LinearW::zeros(hd, 2),
+            LinearW::zeros(hd, 2),
+            LinearW::zeros(hd + ed, eh),
+            LinearW::zeros(eh, 1),
+            CpuTrunk::zeros_test(),
+            LinearW::zeros(hd, ch),
+            LinearW::zeros(ch, nb),
+            LinearW::zeros(hd, ch),
+            LinearW::zeros(ch, 3),
+        )
+        .expect("deterministic test shapes");
+        // Seed small non-zero weights on output biases/weights so roundtrip tests see distinct bits.
+        for (i, v) in net.actor_board.b.iter_mut().enumerate() {
+            *v = 0.05 * (i as f32 + 1.0);
         }
+        for (i, v) in net.survival_fc2.b.iter_mut().enumerate() {
+            *v = -0.1 * (i as f32);
+        }
+        net
+    }
+
+    /// Exports all FP32 actor/critic weights to the LibTorch-free `.pukey` binary format
+    /// with exact header metadata and trailing FNV-1a checksum. Returns the checksum.
+    pub fn save_pukey(&self, path: &Path) -> Result<u64> {
+        let mut buf = Vec::with_capacity(6_500_000);
+        buf.extend_from_slice(PUK_MAGIC);
+        push_u32(&mut buf, PUK_VERSION);
+        for d in pukey_arch_header() {
+            push_u32(&mut buf, d);
+        }
+
+        write_trunk(&mut buf, &self.actor_trunk);
+        for l in [
+            &self.actor_board,
+            &self.actor_trick_family,
+            &self.actor_slot_fc1,
+            &self.actor_slot_fc2,
+            &self.actor_discard,
+            &self.actor_fam_rule,
+            &self.actor_shop_decision,
+            &self.actor_offer_fc1,
+            &self.actor_offer_fc2,
+        ] {
+            write_linear(&mut buf, l);
+        }
+
+        write_trunk(&mut buf, &self.critic_trunk);
+        for l in [
+            &self.value_fc1,
+            &self.value_fc2,
+            &self.survival_fc1,
+            &self.survival_fc2,
+        ] {
+            write_linear(&mut buf, l);
+        }
+
+        write_f32s(&mut buf, &self.bin_centers);
+        let csum = fnv1a64(&buf);
+        buf.extend_from_slice(&csum.to_le_bytes());
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, &buf)?;
+        Ok(csum)
+    }
+
+    /// Loads FP32 weights from a verified `.pukey` file without any LibTorch dependency.
+    pub fn load_pukey(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path)?;
+        if bytes.len() < 8 + 4 + 14 * 4 + 8 {
+            bail!("{} is too small to be a valid .pukey file", path.display());
+        }
+        let (payload, csum_bytes) = bytes.split_at(bytes.len() - 8);
+        let expected_csum = u64::from_le_bytes(csum_bytes.try_into().expect("8 bytes"));
+        let actual_csum = fnv1a64(payload);
+        if actual_csum != expected_csum {
+            bail!(
+                "{} checksum mismatch (expected {expected_csum:#018x}, got {actual_csum:#018x})",
+                path.display()
+            );
+        }
+
+        let mut cur = payload;
+        let magic = take_bytes(&mut cur, 8)?;
+        if magic != PUK_MAGIC {
+            bail!("{} has invalid magic header", path.display());
+        }
+        let ver = take_u32(&mut cur)?;
+        if ver != PUK_VERSION {
+            bail!(
+                "{} unsupported .pukey version {ver} (expected {PUK_VERSION})",
+                path.display()
+            );
+        }
+        let expected_hdr = pukey_arch_header();
+        for (idx, &exp) in expected_hdr.iter().enumerate() {
+            let got = take_u32(&mut cur)?;
+            if got != exp {
+                bail!(
+                    "{} architecture mismatch at header field {idx}: got {got}, expected {exp}",
+                    path.display()
+                );
+            }
+        }
+
+        let actor_trunk = read_trunk(&mut cur)?;
+        let actor_board = read_linear(&mut cur)?;
+        let actor_trick_family = read_linear(&mut cur)?;
+        let actor_slot_fc1 = read_linear(&mut cur)?;
+        let actor_slot_fc2 = read_linear(&mut cur)?;
+        let actor_discard = read_linear(&mut cur)?;
+        let actor_fam_rule = read_linear(&mut cur)?;
+        let actor_shop_decision = read_linear(&mut cur)?;
+        let actor_offer_fc1 = read_linear(&mut cur)?;
+        let actor_offer_fc2 = read_linear(&mut cur)?;
+
+        let critic_trunk = read_trunk(&mut cur)?;
+        let value_fc1 = read_linear(&mut cur)?;
+        let value_fc2 = read_linear(&mut cur)?;
+        let survival_fc1 = read_linear(&mut cur)?;
+        let survival_fc2 = read_linear(&mut cur)?;
+
+        let bins = take_f32s(&mut cur, NUM_VALUE_BINS as usize)?;
+        if !cur.is_empty() {
+            bail!(
+                "{} has {} trailing unparsed bytes",
+                path.display(),
+                cur.len()
+            );
+        }
+        let mut net = Self::from_parts(
+            actor_trunk,
+            actor_board,
+            actor_trick_family,
+            actor_slot_fc1,
+            actor_slot_fc2,
+            actor_discard,
+            actor_fam_rule,
+            actor_shop_decision,
+            actor_offer_fc1,
+            actor_offer_fc2,
+            critic_trunk,
+            value_fc1,
+            value_fc2,
+            survival_fc1,
+            survival_fc2,
+        )?;
+        net.bin_centers.copy_from_slice(&bins);
+        Ok(net)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1770,5 +2083,182 @@ fn masked_log_softmax_slice(logits: &[f32], mask: &[bool], out: &mut [f32]) {
     let lse = sum_exp.ln();
     for dst in out.iter_mut() {
         *dst -= lse;
+    }
+}
+
+fn pukey_arch_header() -> [u32; 14] {
+    [
+        OBS_DIM as u32,
+        GLOBAL_DIM as u32,
+        SLOT_DIM as u32,
+        OFFER_DIM as u32,
+        NUM_ACTIONS as u32,
+        HIDDEN_DIM as u32,
+        ENTITY_DIM as u32,
+        ATTN_HEADS as u32,
+        TOKEN_FFN_DIM as u32,
+        ENTITY_HEAD_HIDDEN as u32,
+        CRITIC_HEAD_HIDDEN as u32,
+        MOE_EXPERTS as u32,
+        MOE_EXPERT_DIM as u32,
+        NUM_VALUE_BINS as u32,
+    ]
+}
+
+#[inline]
+fn push_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn write_f32s(buf: &mut Vec<u8>, vals: &[f32]) {
+    buf.reserve(vals.len() * 4);
+    for &v in vals {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn write_linear(buf: &mut Vec<u8>, l: &LinearW) {
+    push_u32(buf, l.in_dim as u32);
+    push_u32(buf, l.out_dim as u32);
+    write_f32s(buf, &l.w);
+    write_f32s(buf, &l.b);
+}
+
+fn write_ln(buf: &mut Vec<u8>, ln: &LayerNormW) {
+    push_u32(buf, ln.dim as u32);
+    write_f32s(buf, &ln.w);
+    write_f32s(buf, &ln.b);
+}
+
+fn write_moe(buf: &mut Vec<u8>, m: &CpuMoeBlock) {
+    write_ln(buf, &m.ln);
+    write_linear(buf, &m.router);
+    write_linear(buf, &m.fc1);
+    write_linear(buf, &m.fc2);
+}
+
+fn write_trunk(buf: &mut Vec<u8>, t: &CpuTrunk) {
+    write_linear(buf, &t.global_enc);
+    write_linear(buf, &t.slot_enc);
+    write_linear(buf, &t.offer_enc);
+    write_ln(buf, &t.attn_ln);
+    write_linear(buf, &t.attn_qkv);
+    write_linear(buf, &t.attn_out);
+    write_ln(buf, &t.tok_ffn_ln);
+    write_linear(buf, &t.tok_ffn1);
+    write_linear(buf, &t.tok_ffn2);
+    write_linear(buf, &t.in_proj);
+    write_moe(buf, &t.moe1);
+    write_moe(buf, &t.moe2);
+    write_ln(buf, &t.final_ln);
+}
+
+fn take_bytes<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    if cur.len() < n {
+        bail!(
+            "unexpected EOF in .pukey file (need {n}, have {})",
+            cur.len()
+        );
+    }
+    let (head, rest) = cur.split_at(n);
+    *cur = rest;
+    Ok(head)
+}
+
+fn take_u32(cur: &mut &[u8]) -> Result<u32> {
+    let b = take_bytes(cur, 4)?;
+    Ok(u32::from_le_bytes(b.try_into().expect("4 bytes")))
+}
+
+fn take_f32s(cur: &mut &[u8], count: usize) -> Result<Vec<f32>> {
+    let byte_len = count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("f32 count overflow"))?;
+    let b = take_bytes(cur, byte_len)?;
+    let mut out = Vec::with_capacity(count);
+    for &chunk in b.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(chunk));
+    }
+    Ok(out)
+}
+
+fn read_linear(cur: &mut &[u8]) -> Result<LinearW> {
+    let in_dim = take_u32(cur)? as usize;
+    let out_dim = take_u32(cur)? as usize;
+    let w_len = out_dim
+        .checked_mul(in_dim)
+        .ok_or_else(|| anyhow::anyhow!("linear shape overflow"))?;
+    let w = take_f32s(cur, w_len)?;
+    let b = take_f32s(cur, out_dim)?;
+    LinearW::new(in_dim, out_dim, w, b)
+}
+
+fn read_ln(cur: &mut &[u8]) -> Result<LayerNormW> {
+    let dim = take_u32(cur)? as usize;
+    let w = take_f32s(cur, dim)?;
+    let b = take_f32s(cur, dim)?;
+    LayerNormW::new(dim, w, b)
+}
+
+fn read_moe(cur: &mut &[u8]) -> Result<CpuMoeBlock> {
+    let ln = read_ln(cur)?;
+    let router = read_linear(cur)?;
+    let fc1 = read_linear(cur)?;
+    let fc2 = read_linear(cur)?;
+    CpuMoeBlock::new(ln, router, fc1, fc2)
+}
+
+fn read_trunk(cur: &mut &[u8]) -> Result<CpuTrunk> {
+    let global_enc = read_linear(cur)?;
+    let slot_enc = read_linear(cur)?;
+    let offer_enc = read_linear(cur)?;
+    let attn_ln = read_ln(cur)?;
+    let attn_qkv = read_linear(cur)?;
+    let attn_out = read_linear(cur)?;
+    let tok_ffn_ln = read_ln(cur)?;
+    let tok_ffn1 = read_linear(cur)?;
+    let tok_ffn2 = read_linear(cur)?;
+    let in_proj = read_linear(cur)?;
+    let moe1 = read_moe(cur)?;
+    let moe2 = read_moe(cur)?;
+    let final_ln = read_ln(cur)?;
+    CpuTrunk::new(
+        global_enc, slot_enc, offer_enc, attn_ln, attn_qkv, attn_out, tok_ffn_ln, tok_ffn1,
+        tok_ffn2, in_proj, moe1, moe2, final_ln,
+    )
+}
+
+#[inline]
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3u64);
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pukey_save_load_roundtrip_and_checksum_rejection() {
+        let dir = std::env::temp_dir().join(format!("pukey_wt_test_{}", std::process::id()));
+        let path = dir.join("test.pukey");
+        let net = CpuNet::new_deterministic_for_test();
+        let csum = net.save_pukey(&path).expect("save_pukey");
+        assert_ne!(csum, 0);
+
+        let loaded = CpuNet::load_pukey(&path).expect("load_pukey");
+        assert_eq!(net, loaded);
+
+        // Flip a byte in the middle and verify checksum rejection.
+        let mut corrupted = fs::read(&path).expect("read written file");
+        corrupted[100] ^= 0xFF;
+        fs::write(&path, &corrupted).expect("write corrupted file");
+        assert!(CpuNet::load_pukey(&path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

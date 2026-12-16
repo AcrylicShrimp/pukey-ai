@@ -1,0 +1,61 @@
+name: Build PukeyHelper Windows Mod
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "data/**"
+      - "crates/pukey-blas/**"
+      - "crates/pukey-sim/**"
+      - "crates/pukey-engine/**"
+      - "crates/pukey-helper/**"
+      - "mods/ue4ss/PukeyHelper/**"
+      - ".github/workflows/build-helper.yml"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.95
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run pure-Rust engine and helper tests
+        run: cargo test --locked --release -p pukey-blas -p pukey-sim -p pukey-engine -p pukey-helper
+
+      - name: Build pukey_helper.dll (release)
+        run: cargo build --locked --release -p pukey-helper
+
+      - name: Stage RE-UE4SS mod package
+        shell: pwsh
+        run: |
+          $root = "dist/ue4ss/Mods/PukeyHelper"
+          New-Item -ItemType Directory -Force -Path "$root/Scripts" | Out-Null
+          Copy-Item "mods/ue4ss/PukeyHelper/enabled.txt" "$root/enabled.txt"
+          Copy-Item "mods/ue4ss/PukeyHelper/config.json" "$root/config.json"
+          Copy-Item "mods/ue4ss/PukeyHelper/INSTALL.md" "$root/INSTALL.md"
+          Copy-Item "mods/ue4ss/PukeyHelper/Scripts/main.lua" "$root/Scripts/main.lua"
+          Copy-Item "mods/ue4ss/PukeyHelper/Scripts/json.lua" "$root/Scripts/json.lua"
+          Copy-Item "target/release/pukey_helper.dll" "$root/Scripts/pukey_helper.dll"
+          Compress-Archive -Path "dist/ue4ss" -DestinationPath "PukeyHelper-windows.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PukeyHelper-windows
+          path: PukeyHelper-windows.zip
+
+      - name: Attach PukeyHelper-windows.zip to Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" PukeyHelper-windows.zip --clobber

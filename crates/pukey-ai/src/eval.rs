@@ -18,11 +18,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tch::Device;
 
-use crate::cpu_infer::{CpuNet, CpuScratch};
+use pukey_engine::cpu_infer::CpuScratch;
+use pukey_engine::search::{
+    LeafCache, select_action_for_distill_cached, select_best_action_cached,
+};
+
 use crate::gpu_eval::{CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
 use crate::mcts::select_action_mcts;
-use crate::model::{MOE_EXPERTS, PolicyValueNet, select_greedy_action};
-use crate::search::{LeafCache, select_action_for_distill_cached, select_best_action_cached};
+use crate::model::{MOE_EXPERTS, PolicyValueNet, cpu_net_from_model, select_greedy_action};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EvalSummary {
@@ -1150,7 +1153,7 @@ pub fn eval_agent(
                     eval_greedy_policy_gpu(data, &mut srv, episodes, base_seed, trace_from_round)
                 }
                 _ => {
-                    let cpu_net = CpuNet::from_net(model);
+                    let cpu_net = cpu_net_from_model(model);
                     eval_greedy_policy(
                         data,
                         EvalBackend::Cpu(&cpu_net),
@@ -1337,7 +1340,7 @@ pub fn eval_agent(
                     srv.serve_while(|client| run_search(EvalBackend::Gpu(client)))
                 }
                 _ => {
-                    let cpu_net = CpuNet::from_net(model);
+                    let cpu_net = cpu_net_from_model(model);
                     run_search(EvalBackend::Cpu(&cpu_net))
                 }
             };
@@ -1371,7 +1374,7 @@ pub fn eval_agent(
         AgentMode::Mcts(sims) => {
             let start = Instant::now();
             let agent_label = format!("mcts-{sims}");
-            let cpu_net = CpuNet::from_net(net.expect("mcts mode requires model"));
+            let cpu_net = cpu_net_from_model(net.expect("mcts mode requires model"));
 
             let run_one = |e: usize| {
                 let seed = base_seed + e as u64;
@@ -1718,7 +1721,7 @@ pub fn diagnose_model(
     search_episodes: usize,
     base_seed: u64,
 ) {
-    let cpu_net = CpuNet::from_net(net);
+    let cpu_net = cpu_net_from_model(net);
 
     if episodes > 0 {
         let mut states: Vec<ChallengeState> = (0..episodes)

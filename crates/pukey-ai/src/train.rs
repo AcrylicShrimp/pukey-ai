@@ -7,14 +7,15 @@ use std::path::Path;
 use std::time::Instant;
 use tch::{Device, Kind, Tensor};
 
-use crate::cpu_infer::CpuNet;
 use crate::eval::{
     EvalSummary, eval_greedy_policy, eval_greedy_policy_gpu, is_better_eval, write_metrics_json,
 };
 use crate::gpu_eval::{
     CRITIC_OUT_STRIDE, CaptureMode, EvalBackend, FULL_OUT_STRIDE, GpuEvalServer, MAX_GPU_BATCH,
 };
-use crate::model::{NUM_VALUE_BINS, PolicyValueNet, hl_gauss_targets, make_value_bin_edges};
+use crate::model::{
+    NUM_VALUE_BINS, PolicyValueNet, cpu_net_from_model, hl_gauss_targets, make_value_bin_edges,
+};
 use crate::optim::FlatAdamW;
 
 const TARGET_KL: f64 = 0.02;
@@ -1491,7 +1492,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     &mut ret_buf,
                 )
             } else {
-                let cpu_net = CpuNet::from_net(&net);
+                let cpu_net = cpu_net_from_model(&net);
                 run_rollout_workers_cpu(
                     &mut workers,
                     EvalBackend::Cpu(&cpu_net),
@@ -2192,7 +2193,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     // Unified non-blocking eval across all devices: snapshot `CpuNet` and overlap
                     // with the next `eval_every_updates` rollout/update window on idle CPU cores.
                     std::fs::copy(&latest_ot, &pending_ot)?;
-                    let eval_cpu = CpuNet::from_net(&net);
+                    let eval_cpu = cpu_net_from_model(&net);
                     let eval_eps = cfg.eval_episodes;
                     let pool_ref = &eval_pool;
                     let handle = eval_scope.spawn(move || {
@@ -2214,7 +2215,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     let (summary, _) = if let Some(ref mut server) = gpu_eval {
                         eval_greedy_policy_gpu(data, server, cfg.eval_episodes, PPO_VAL_SEED, None)
                     } else {
-                        let eval_cpu = CpuNet::from_net(&net);
+                        let eval_cpu = cpu_net_from_model(&net);
                         eval_greedy_policy(
                             data,
                             EvalBackend::Cpu(&eval_cpu),

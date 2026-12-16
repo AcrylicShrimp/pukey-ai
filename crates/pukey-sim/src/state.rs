@@ -1,8 +1,8 @@
 use crate::action::{Action, CardKind, NUM_ACTIONS};
 use crate::belief::BoardBelief;
 use crate::data::{
-    GameData, HEAVEN_OR_HELL_HIT_PROB, NUM_ACTIVE_TRICKS, NUM_DRINKS, NUM_FAM_SKILLS, SoulAppearOn,
-    SoulCategory, WeightScaling,
+    GameData, NUM_ACTIVE_TRICKS, NUM_DRINKS, NUM_FAM_SKILLS, SoulAppearOn, SoulCategory,
+    WeightScaling,
 };
 use crate::rng::Rng;
 use std::ops::{Index, IndexMut};
@@ -1414,7 +1414,7 @@ impl ChallengeState {
                     self.pending_doping_livers[lvl_idx].saturating_add(count);
             }
             Action::UseHeavenOrHell { slot, want_hell } => {
-                let hit = self.rng.chance_f32(HEAVEN_OR_HELL_HIT_PROB[eff_rank]);
+                let hit = self.rng.chance_f32(data.hoh_hit_prob[eff_rank]);
                 let new_drink = if hit == want_hell {
                     data.hellspirytus_idx as u8
                 } else {
@@ -2230,7 +2230,7 @@ impl ChallengeState {
             }
             Action::UseHeavenOrHell { slot, want_hell } => {
                 let eff_rank = self.effective_rank(data, TRICK_HEAVEN_OR_HELL) as usize;
-                let p_hit = HEAVEN_OR_HELL_HIT_PROB[eff_rank];
+                let p_hit = data.hoh_hit_prob[eff_rank];
                 let mut out = Vec::with_capacity(2);
                 for (hit, prob) in [(true, p_hit), (false, 1.0 - p_hit)] {
                     if prob > 0.0 {

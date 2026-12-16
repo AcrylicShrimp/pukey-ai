@@ -21,16 +21,29 @@ Trained from scratch on a single RTX 4090 (~2.5 hours total) using PPO followed 
 - **Emergent Strategy**: Without hand-crafted rules or turn-count reward shaping, the agent discovered high-tempo burst combos (`~13.7` turns/round, stacking `Blessing`, `Bell of Confusion`, `Heaven or Hell`, and `Double-Fist`) alongside a `Doping` + `Demon's Liver` discard coin engine to fund late-game rerolls.
 
 See **[docs/training-recipe.md](docs/training-recipe.md)** for the full architecture, multi-stage training schedule, calibration diagnostics, and ablations.
+Pretrained **v8-champion** weights (`best.ot` and LibTorch-free `model.pukey`) are available on **[GitHub Releases (`v8-champion`)](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v8-champion)**.
+
+---
+
+## In-Game Helper Mod (`PukeyHelper`)
+
+Self-contained **RE-UE4SS (UE 5.8)** mod running the exact Belief Expectimax Search engine directly inside the game process with zero separate server setup:
+
+- **LibTorch-Free Native Engine**: `pukey_helper.dll` runs pure-Rust inference + search on a background thread, loaded cleanly via RE-UE4SS Lua `package.loadlib` without system DLL proxying (`version.dll`, etc.) or unstable Lua C API calls.
+- **Strict Fair-Play**: Reads only public player state and the pre-shuffle drink multiset; never inspects hidden post-shuffle glasses or unvisited Soul Shop spots (`0/3 -> 3/3` scan gating, `F7` for partial override).
+- **In-Engine HUD Overlay**: Renders the 4-Head evaluation bar, Top-3 actions, per-glass Bayesian belief probabilities, and Soul Shop bundle recommendations via `AHUD:ReceiveDrawHUD` (`F8` toggle HUD, `F7` force shop advise, `F9` diagnostics log).
+
+See **[mods/ue4ss/PukeyHelper/INSTALL.md](mods/ue4ss/PukeyHelper/INSTALL.md)** for setup instructions.
 
 ---
 
 ## Overview
 
-- **Simulator (`pukey-sim`)**: Pure-Rust Challenge Mode simulator driven by `data/*.json` balance tables, paired with an exact analytical belief tracker over hidden drink configurations. See [docs/game-rules.md](docs/game-rules.md) for the complete ruleset.
-- **Actor/Critic Network (`pukey-ai`)**: Separate Actor and Critic backbones combining 7-token masked entity self-attention (global state, 3 glass slots, 3 Soul Shop offers) with DeepSeek-style Shared+Soft MoE residual blocks.
-- **Inner/Outer 4-Head Critic**: Separates short-horizon tactical combat (`1`-round win × turn speed) from undiscounted long-horizon outcomes (expected remaining rounds cleared via 65-bin HL-Gauss, full-run clear probability, and zero-death clear probability).
-- **Belief Expectimax Search (`pukey-ai`)**: Batched multi-ply tactical search, multi-reroll DP, exact discard dominance, and Pareto-undominated Soul Shop subset evaluation with phase-aware KL policy improvement.
-- **CUDA & BLAS Acceleration (`pukey-cuda`, `pukey-blas`)**: Custom `nvcc` fused kernels, static CUDA Graphs, 2-stream Actor/Critic PPO (`~95k steps/s` on RTX 4090), BF16 Critic autocast, and a pure-Rust CBLAS (`Accelerate` / `OpenBLAS`) CPU inference engine.
+- **Simulator (`pukey-sim`)**: Pure-Rust Challenge Mode simulator driven by `data/*.json` tables (also embeddable), paired with an exact analytical belief tracker over hidden drink configurations. See [docs/game-rules.md](docs/game-rules.md) for the complete ruleset.
+- **Inference, Search & Advisor Engine (`pukey-engine`)**: LibTorch-free pure-Rust CPU inference, Belief Expectimax Search (`SearchBackend` unifying CPU & CUDA-Graph inference), `.pukey` weight codec, and stateful Fair-Play `AdvisorSession`.
+- **In-Game Helper DLL & Verifier (`pukey-helper`)**: Windows `cdylib` (`pukey_helper.dll`) loaded by RE-UE4SS Lua plus `pukey-helper-sim` verifying 100% Fair-Play action parity against direct search.
+- **Actor/Critic Network & Training (`pukey-ai`)**: Separate Actor and Critic backbones combining 7-token masked entity self-attention (global state, 3 glass slots, 3 Soul Shop offers) with DeepSeek-style Shared+Soft MoE residual blocks, trained via PPO + AlphaZero PVI over the 4-head Inner/Outer Critic.
+- **CUDA & BLAS Acceleration (`pukey-cuda`, `pukey-blas`)**: Custom `nvcc` fused kernels, static CUDA Graphs, 2-stream Actor/Critic PPO (`~95k steps/s` on RTX 4090), BF16 Critic autocast, CBLAS (`Accelerate` / `OpenBLAS`), and a pure-Rust tiled FMA fallback (`fallback.rs`) for Windows.
 
 ---
 
@@ -41,9 +54,13 @@ pukey-ai/
 ├── crates/
 │   ├── pukey-extract/   # UE5 game data extractor -> data/*.json
 │   ├── pukey-sim/       # Pure-Rust 99-round simulator, belief tracker & obs encoder
-│   ├── pukey-blas/      # CBLAS FFI bridge (Accelerate / OpenBLAS)
+│   ├── pukey-blas/      # CBLAS FFI bridge (Accelerate / OpenBLAS) + pure-Rust fallback
+│   ├── pukey-engine/    # Pure-Rust CPU inference, Belief Search & Fair-Play advisor
+│   ├── pukey-helper/    # LibTorch-free Windows cdylib (pukey_helper.dll) & parity CLI
 │   ├── pukey-cuda/      # Fused CUDA kernels, CUDA Graphs & pinned async DMA
-│   └── pukey-ai/        # Networks, CPU/GPU inference, PPO, Belief Search & PVI
+│   └── pukey-ai/        # Actor/Critic networks, GPU eval server, PPO, PVI & export
+├── mods/
+│   └── ue4ss/PukeyHelper/ # RE-UE4SS (UE 5.8) Lua mod + HUD overlay & install guide
 ├── data/                # Extracted game balance tables
 ├── docs/
 │   ├── game-rules.md    # Complete 99-Round Challenge Mode rules specification
@@ -95,6 +112,12 @@ scripts/torch-cargo run --release --bin pukey-ai -- eval \
 scripts/torch-cargo run --release --bin pukey-ai -- eval \
   --mode search --model checkpoints/pvi/best.ot \
   --episodes 64 --device auto --seed 20000
+
+# 4. Export pure-Rust .pukey weights & verify Fair-Play helper parity
+scripts/torch-cargo run --release --bin pukey-ai -- export-weights \
+  --model checkpoints/pvi/best.ot --out model.pukey
+
+target/release/pukey-helper-sim --model model.pukey --episodes 3 --seed 20000
 ```
 
 For the full multi-stage training schedule and diagnostic commands (`diagnose`, `--autopsy`, `--trace-from-round`), see [docs/training-recipe.md](docs/training-recipe.md).
