@@ -25,6 +25,8 @@ local TRACE_PATH = RUNTIME_DIR .. "trace.jsonl"
 local TRACE_MAX_BYTES = 10 * 1024 * 1024
 local STATE_PATH = RUNTIME_DIR .. "state.json"
 local STATE_TMP_PATH = RUNTIME_DIR .. "state.tmp"
+local SCREEN_PATH = RUNTIME_DIR .. "screen.json"
+local SCREEN_TMP_PATH = RUNTIME_DIR .. "screen.tmp"
 local ADVICE_PATH = RUNTIME_DIR .. "advice.json"
 local DIAG_PATH = RUNTIME_DIR .. "lua_diag.log"
 local DIAG_FALLBACK_PATH = MOD_ROOT .. "lua_diag.log"
@@ -88,6 +90,7 @@ local tracker = {
     shop_bought_by_point = {},  -- [point_id] = true once cleared from SearchAssignments
     last_round = 0,
     last_state_json = nil,
+    last_screen_json = nil,
     write_fail_streak = 0,
     hooks_installed = {},
     hook_results = {},
@@ -1393,6 +1396,38 @@ local function inspect_player_drinker_effects(p_status)
     return pukey_kiss_from_status, pukey_kiss_keep_checks, pending_draw_checks
 end
 
+local function finite(v)
+    return type(v) == "number" and v == v and math.abs(v) < 1e7
+end
+
+local function find_active_board_ability()
+    local ok, abilities = pcall(FindAllOf, "GA_MainGameState_PlayDrinkToBoard_C")
+    if not ok or type(abilities) ~= "table" then return end
+    for _, ab in ipairs(abilities) do
+        local name = safe_call(ab, "GetFullName")
+        if type(name) == "string" and not name:find("Default__", 1, true) then
+            local active = safe_call(ab, "IsActive")
+            if active == true then return ab end
+            if active == nil then
+                local cost = safe_get(ab, "RerollCost")
+                if finite(cost) and cost >= 0 then return ab end
+            end
+        end
+    end
+end
+
+local function foreach_hand_card(prog_sub, visit)
+    local slot = 0
+    foreach_tarray(safe_get(prog_sub, "CurrentSkillItems"), function(_, card)
+        if not is_valid_uobj(card) then return end
+        local id = safe_get(card, "SkillItemID")
+        if type(id) == "number" and id > 0 then
+            visit(card, slot, math.floor(id), safe_get(card, "bIsSealed") == true)
+            slot = slot + 1
+        end
+    end)
+end
+
 local function build_live_snapshot()
     local main_sub = find_subsystem("BCS_MainGameSubsystem")
     local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
@@ -1517,19 +1552,14 @@ local function build_live_snapshot()
     end
     local hand = {}
     if in_combat or is_lose then
-        foreach_tarray(safe_get(prog_sub, "CurrentSkillItems"), function(_, card)
-            if is_valid_uobj(card) then
-                local sk_id = safe_get(card, "SkillItemID")
-                if type(sk_id) == "number" and sk_id > 0 then
-                    local auto_rm = safe_get(card, "bAutoRemove") == true
-                    local rem = auto_rm and (safe_get(card, "AutoRemoveRemainTurn") or -1) or -1
-                    hand[#hand + 1] = json.object({
-                        skill_id = math.floor(sk_id),
-                        remain_turns = math.floor(rem),
-                        sealed = safe_get(card, "bIsSealed") == true,
-                    })
-                end
-            end
+        foreach_hand_card(prog_sub, function(card, slot, id, sealed)
+            local auto_rm = safe_get(card, "bAutoRemove") == true
+            local rem = auto_rm and (safe_get(card, "AutoRemoveRemainTurn") or -1) or -1
+            hand[slot + 1] = json.object({
+                skill_id = id,
+                remain_turns = math.floor(rem),
+                sealed = sealed,
+            })
         end)
     end
 
@@ -1736,17 +1766,23 @@ local function build_live_snapshot()
         or 0
     local total_free = 1 + bonus_free
     local ui_cost
+    if effective_phase == "BoardReroll" and not is_valid_uobj(tracker.board_ability) then
+        tracker.board_ability = find_active_board_ability()
+        if tracker.board_ability then tracker.board_ability_turn = turn_in_round end
+    end
     -- `GetRerollCost` returns > 0 iff all `1 + bonus_free` free changes this turn are already spent.
     if effective_phase == "BoardReroll"
-        and tracker.phase == "BoardReroll"
         and is_valid_uobj(tracker.board_ability)
         and tracker.board_ability_turn == turn_in_round
     then
         ui_cost = safe_get(tracker.board_ability, "RerollCost")
         if type(ui_cost) == "number" and ui_cost > 0 then
             local base_step = (round <= 10 and 50 or 60) * (has_active_triple and 3 or (has_active_double and 2 or 1))
-            local paid_step = math.max(1, math.floor(ui_cost / base_step + 0.5))
-            tracker.turn_rerolls_used = math.max(tracker.turn_rerolls_used, total_free + paid_step - 1)
+            -- Native GetRerollCost = base_step * (paid rerolls already used + 1).
+            if base_step > 0 and ui_cost % base_step == 0 then
+                local paid_step = ui_cost / base_step
+                tracker.turn_rerolls_used = math.max(tracker.turn_rerolls_used, total_free + paid_step - 1)
+            end
         end
     end
     local free_changes_left = math.max(0, total_free - tracker.turn_rerolls_used)
@@ -1835,6 +1871,20 @@ local function append_trace(encoded)
     assert(written, err)
 end
 
+local function write_file_atomic(tmp_path, dst_path, content)
+    local f = assert(io.open(tmp_path, "wb"))
+    local written, err = f:write(content)
+    assert(f:close())
+    assert(written, err)
+    for attempt = 1, 4 do
+        local ok, rename_err = os.rename(tmp_path, dst_path)
+        if ok then return end
+        if attempt == 4 then error(rename_err or "os.rename failed") end
+        -- Windows rename cannot replace an existing destination.
+        os.remove(dst_path)
+    end
+end
+
 local function write_state_if_changed()
     ensure_bp_hooks_installed()
     local snap = build_live_snapshot()
@@ -1843,7 +1893,7 @@ local function write_state_if_changed()
     snap.hook_events = {}
     local body_key = json.encode(snap)
     if body_key == tracker.last_state_json then
-        return
+        return snap.phase
     end
 
     local next_seq = tracker.seq + 1
@@ -1851,28 +1901,7 @@ local function write_state_if_changed()
     snap.hook_events = drain_hook_events()
     local encoded = json.encode(snap)
 
-    local ok, err = pcall(function()
-        local f = assert(io.open(STATE_TMP_PATH, "wb"))
-        local written, write_err = f:write(encoded)
-        assert(f:close())
-        assert(written, write_err)
-        local rename_ok, rename_err = false, nil
-        for attempt = 1, 4 do
-            local rok, rerr = os.rename(STATE_TMP_PATH, STATE_PATH)
-            if rok then
-                rename_ok = true
-                break
-            end
-            -- Windows rename cannot replace an existing destination.
-            if attempt < 4 then
-                os.remove(STATE_PATH)
-            end
-            rename_err = rerr
-        end
-        if not rename_ok then
-            error(tostring(rename_err or "os.rename failed"))
-        end
-    end)
+    local ok, err = pcall(write_file_atomic, STATE_TMP_PATH, STATE_PATH, encoded)
     if ok then
         if snap.phase ~= "Idle" or tracker.last_written_phase ~= "Idle" then
             local traced, trace_err = pcall(append_trace, encoded)
@@ -1891,16 +1920,274 @@ local function write_state_if_changed()
             log_diag("write state.json failed (x5): " .. tostring(err))
         end
     end
+    return snap.phase
+end
+
+local function q(v)
+    return math.floor(v / 2 + 0.5) * 2
+end
+
+local function rect(x0, y0, x1, y1)
+    if finite(x0) and finite(y0) and finite(x1) and finite(y1) and x1 > x0 + 2 and y1 > y0 + 2 then
+        return json.object({ x0 = q(x0), y0 = q(y0), x1 = q(x1), y1 = q(y1) })
+    end
+end
+
+local function xy(v)
+    if not v then return end
+    local ok, x, y = pcall(function() return v.X, v.Y end)
+    if ok and finite(x) and finite(y) then return { X = x, Y = y } end
+end
+
+-- UE4SS may fill output arguments in place or return them after the function result.
+local function viewport_size(pc)
+    if not is_valid_uobj(pc) then return 0, 0 end
+    local x, y = {}, {}
+    local ok, a, b, c = pcall(function() return pc:GetViewportSize(x, y) end)
+    if not ok then return 0, 0 end
+    local w, h = x.SizeX or x.X, y.SizeY or y.Y
+    if finite(a) and finite(b) then
+        w, h = a, b
+    elseif finite(b) and finite(c) then
+        w, h = b, c
+    end
+    if finite(w) and finite(h) and w > 0 and h > 0 then return q(w), q(h) end
+    return 0, 0
+end
+
+local function local_pixel(pc, sbl, g, pos)
+    local px, vp = {}, {}
+    local ok, a, b = pcall(function() return sbl:LocalToViewport(pc, g, pos, px, vp) end)
+    if ok then return xy(px) or xy(a) or xy(b) end
+end
+
+local function widget_screen_rect(pc, sbl, w)
+    if not is_valid_uobj(w) or safe_call(w, "IsVisible") == false or safe_call(w, "IsRendered") == false then
+        return
+    end
+    local g = safe_call(w, "GetCachedGeometry")
+    if not g then return end
+    local sz = xy(safe_call(sbl, "GetLocalSize", g))
+    if not sz or sz.X <= 1 or sz.Y <= 1 then return end
+    local p0 = local_pixel(pc, sbl, g, { X = 0, Y = 0 })
+    local p1 = local_pixel(pc, sbl, g, sz)
+    if p0 and p1 then return rect(p0.X, p0.Y, p1.X, p1.Y) end
+end
+
+local function project_world(pc, loc, vp_w, vp_h)
+    if not xy(loc) then return end
+    local valid, z = pcall(function() return loc.Z end)
+    if not valid or not finite(z) then return end
+    local out = {}
+    local ok, projected, result = pcall(function() return pc:ProjectWorldLocationToScreen(loc, out, true) end)
+    if not ok or projected ~= true then return end
+    local pt = xy(out) or xy(result)
+    if not pt then return end
+    if vp_w > 0 and vp_h > 0
+        and (pt.X < -100 or pt.X > vp_w + 100 or pt.Y < -100 or pt.Y > vp_h + 100)
+    then return end
+    return pt
+end
+
+local function raised(loc, dz)
+    local pt = xy(loc)
+    if not pt then return end
+    local ok, z = pcall(function() return loc.Z end)
+    if ok and finite(z) then
+        pt.Z = z + dz
+        return pt
+    end
+end
+
+local function measure_hand(screen, pc, sbl, main_sub)
+    local hand = safe_get(safe_get(main_sub, "MainGameDirector"), "HandCardsWidget")
+    local right = safe_call(hand, "GetWidgetFromName", "WB_ChoiseHandItem_Right")
+    screen.right_button = widget_screen_rect(pc, sbl, safe_call(right, "GetWidgetFromName", "NavButton"))
+        or widget_screen_rect(pc, sbl, right) or json.null
+    screen.discard_mode = safe_get(hand, "bDiscardMode") == true
+    local sel = safe_get(hand, "DiscardSelection")
+    if is_valid_uobj(sel) then
+        local selected = safe_call(sel, "GetSelectedCount")
+        local required = safe_call(sel, "GetRequiredCount")
+        if finite(selected) and selected >= 0 then screen.discard_selected_count = math.floor(selected) end
+        if finite(required) and required >= 0 then screen.discard_required_count = math.floor(required) end
+        screen.discard_can_confirm = safe_call(sel, "CanConfirm") == true
+    end
+
+    local switcher = safe_call(hand, "GetWidgetFromName", "WidgetSwitcher")
+    local panel = safe_call(switcher, "GetActiveWidget")
+    local count = safe_call(panel, "GetChildrenCount")
+    if not finite(count) or count <= 0 then return end
+    local by_address = {}
+    foreach_hand_card(find_subsystem("BCS_PlayerProgressSubsystem"), function(card, slot, id, sealed)
+        local addr = safe_call(card, "GetAddress")
+        if addr then by_address[addr] = { slot = slot, skill_id = id, sealed = sealed, uobj = card } end
+    end)
+    for i = 0, count - 1 do
+        local widget = safe_call(panel, "GetChildAt", i)
+        local addr = safe_call(safe_get(widget, "SkillData"), "GetAddress")
+        local entry = by_address[addr]
+        local bounds = entry and widget_screen_rect(pc, sbl, widget)
+        if bounds then
+            screen.hand_cards[#screen.hand_cards + 1] = json.object({
+                slot = entry.slot, skill_id = entry.skill_id, sealed = entry.sealed, rect = bounds,
+                selected = screen.discard_mode and safe_call(sel, "IsSelected", entry.uobj) == true,
+            })
+        end
+    end
+    table.sort(screen.hand_cards, function(a, b) return a.slot < b.slot end)
+end
+
+local function measure_glass(g, project)
+    local loc = safe_call(g, "K2_GetActorLocation")
+    local bot = project(loc)
+    if not bot then return end
+    -- The actor exposes its base but no screen bounds. Estimate the silhouette
+    -- from an 18-unit height, using a fixed pixel height if the top clips.
+    local top = project(raised(loc, 18))
+    local h = top and math.max(40, math.abs(bot.Y - top.Y)) or 110
+    local half = math.floor(math.floor(h * 0.75) / 2)
+    local y0 = math.min(top and top.Y or bot.Y - h, bot.Y) - math.floor(h * 0.15)
+    local y1 = math.max(top and top.Y or bot.Y, bot.Y) + math.floor(h * 0.10)
+    local bounds = rect(bot.X - half, y0, bot.X + half, y1)
+    if not bounds then return end
+    local label = project(safe_call(safe_get(g, "LabelWidget"), "K2_GetComponentLocation")) or top or bot
+    return json.object({ rect = bounds, label_x = q(label.X), label_y = q(math.min(label.Y, y0 - 12)) })
+end
+
+local function measure_shop(screen, project)
+    local soul = find_subsystem("BCS_SoulSubsystem")
+    local search = find_subsystem("BCS_SearchModeSubsystem")
+    local active = {}
+    -- Only point IDs are public. Never unwrap assignment values for geometry.
+    foreach_tmap(safe_get(soul, "SearchAssignments"), function(k)
+        active[k] = true
+    end, function() return false end)
+    local current = safe_get(search, "CurrentInteractingObject")
+    foreach_tarray(safe_get(search, "InteractObjects"), function(_, obj)
+        if not is_valid_uobj(obj) then return end
+        local pid = safe_get(obj, "InteractPointID")
+        if not finite(pid) then return end
+        -- Anchor above the interaction origin to clear the floor.
+        local pt = project(raised(safe_call(obj, "K2_GetActorLocation"), 35))
+        if not pt then return end
+        if pid == 15 or (pid == 1 and screen.shop_exit == json.null) then
+            screen.shop_exit = json.object({ x = q(pt.X), y = q(pt.Y) })
+        end
+        if active[pid] and not tracker.shop_bought_by_point[pid] then
+            local id = tracker.shop_scanned_by_point[pid]
+            screen.shop_spots[#screen.shop_spots + 1] = json.object({
+                point_id = pid, x = q(pt.X), y = q(pt.Y), inspected = id ~= nil,
+                soul_id = id or json.null, is_interacting = same_uobj(obj, current),
+            })
+        end
+    end)
+end
+
+local slate
+local function build_screen_layout(effective_phase)
+    local pc = find_subsystem("BP_PlayerController_MainGame_C") or find_subsystem("PlayerController")
+    local w, h = viewport_size(pc)
+    local screen = json.object({
+        viewport_w = w, viewport_h = h,
+        choice_left = json.null, choice_right = json.null, right_button = json.null,
+        hand_cards = {}, discard_mode = false, discard_selected_count = 0,
+        discard_required_count = 0, discard_can_confirm = false,
+        glasses = { json.null, json.null, json.null }, waiting_glass_select = false,
+        hoh_coinflip_open = false, shop_spots = {}, shop_exit = json.null,
+        shop_confirm_yes = json.null, shop_confirm_no = json.null,
+    })
+    if not pc then return screen end
+    if not is_valid_uobj(slate) then
+        local ok, obj = pcall(StaticFindObject, "/Script/UMG.Default__SlateBlueprintLibrary")
+        if ok then slate = obj end
+    end
+    local function project(loc)
+        return project_world(pc, loc, w, h)
+    end
+    local function button_rect(button)
+        return widget_screen_rect(pc, slate, safe_get(button, "NavButton"))
+            or widget_screen_rect(pc, slate, button)
+    end
+    local nav = safe_get(pc, "UINavPC")
+    local active = safe_call(nav, "GetActiveWidget")
+    local sub = safe_call(nav, "GetActiveSubWidget")
+    for _, widget in ipairs({ active or false, sub or false }) do
+        if is_valid_uobj(widget) then
+            local name = safe_call(widget, "GetFullName")
+            local coinflip = (type(name) == "string" and name:find("WB_CoinFlip", 1, true))
+                or safe_class_name(widget):find("WB_CoinFlip", 1, true)
+            if coinflip and safe_call(widget, "IsVisible") ~= false then
+                screen.hoh_coinflip_open = true
+            end
+            if effective_phase == "BoardReroll" or effective_phase == "FamRuleSuggest" then
+                if screen.choice_left == json.null then
+                    screen.choice_left = button_rect(safe_get(widget, "NavButtonLeft")) or json.null
+                end
+                if screen.choice_right == json.null then
+                    screen.choice_right = button_rect(safe_get(widget, "NavButtonRight")) or json.null
+                end
+            elseif effective_phase == "SoulShop" and screen.shop_confirm_yes == json.null then
+                local buttons = {}
+                foreach_tarray(safe_get(widget, "ChoiceButtons"), function(_, button)
+                    buttons[#buttons + 1] = button
+                end)
+                if #buttons >= 2 then
+                    screen.shop_confirm_yes = button_rect(buttons[1]) or json.null
+                    screen.shop_confirm_no = button_rect(buttons[2]) or json.null
+                end
+            end
+        end
+    end
+    if not screen.hoh_coinflip_open then
+        local coin = find_subsystem("WB_CoinFlip_C")
+        screen.hoh_coinflip_open = safe_call(coin, "IsVisible") == true and safe_call(coin, "IsInViewport") ~= false
+    end
+    if effective_phase == "SoulShop" then
+        measure_shop(screen, project)
+    elseif effective_phase ~= "Idle" then
+        local main = find_subsystem("BCS_MainGameSubsystem")
+        if effective_phase == "TrickPhase" or effective_phase == "DiscardExcess" then
+            measure_hand(screen, pc, slate, main)
+        end
+        local player = safe_get(main, "Player")
+        local glasses = read_visual_glasses(main)
+        for i = 1, 3 do
+            local glass = glasses[i]
+            if glass then
+                if safe_get(glass, "WaitSelectForSkill") == true then screen.waiting_glass_select = true end
+                local owner = safe_get(glass, "SelectedBy")
+                if not is_valid_uobj(owner) or same_uobj(owner, player) then
+                    screen.glasses[i] = measure_glass(glass, project) or json.null
+                end
+            end
+        end
+    end
+    return screen
+end
+
+local function write_screen_if_changed(phase)
+    local encoded = json.encode(build_screen_layout(phase))
+    if encoded == tracker.last_screen_json then return end
+    local ok, err = pcall(write_file_atomic, SCREEN_TMP_PATH, SCREEN_PATH, encoded)
+    if ok then
+        tracker.last_screen_json = encoded
+    elseif not tracker.screen_write_failed then
+        log_diag("write screen.json failed: " .. tostring(err))
+    end
+    tracker.screen_write_failed = not ok
+end
+
+local function update_live_files()
+    write_screen_if_changed(write_state_if_changed())
+    return false
 end
 
 if LoopInGameThreadWithDelay then
-    LoopInGameThreadWithDelay(120, function()
-        write_state_if_changed()
-        return false
-    end)
+    LoopInGameThreadWithDelay(60, update_live_files)
 elseif LoopAsync and ExecuteInGameThread then
-    LoopAsync(120, function()
-        ExecuteInGameThread(write_state_if_changed)
+    LoopAsync(60, function()
+        ExecuteInGameThread(update_live_files)
         return false
     end)
 end
@@ -1977,7 +2264,9 @@ pcall(function()
                     end
                 end
             end)
-            log_diag("Live snapshot: " .. json.encode(build_live_snapshot()))
+            local snap = build_live_snapshot()
+            log_diag("Live snapshot: " .. json.encode(snap))
+            log_diag("Live screen: " .. json.encode(build_screen_layout(snap.phase)))
             print("[PukeyHelper] Wrote diagnostics to " .. DIAG_PATH)
         end)
     end)
