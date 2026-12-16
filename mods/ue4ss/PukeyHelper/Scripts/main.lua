@@ -48,8 +48,13 @@ local tracker = {
     seq = 0,
     phase = "Idle",
     board_gen = 0,
+    board_pouring = false,
     is_shuffled = false,
     pre_shuffle_drinks = nil, -- sorted multiset {id1, id2, id3} captured before shuffle
+    reroll_in_progress_round = nil,
+    reroll_in_progress_turn = nil,
+    board_ability = nil,
+    board_ability_turn = -1,
     overridden_slots = {},    -- [slot0_based] = true when replaced by Heaven or Hell
     last_known_ids = {},      -- [slot0_based] = drink_id for override change detection
     hoh_window_active = false,
@@ -239,10 +244,12 @@ local function foreach_tarray(arr, fn)
                 end
                 fn(idx, val)
             end)
-        else
+        elseif type(arr) == "table" then
             for i = 1, #arr do
                 fn(i, arr[i])
             end
+        else
+            error("not iterable")
         end
     end)
     return ok
@@ -271,19 +278,32 @@ local function foreach_tmap(mp, fn)
 end
 
 -- Unordered raw GlassesOnBoard array, used strictly for pre-shuffle multiset capture.
+-- Returns (list, ok) so verified empty ({}, true) is distinct from lookup/iteration failure ({}, false).
 local function read_glasses_array(main_sub)
+    if not is_valid_uobj(main_sub) then
+        return {}, false
+    end
     local handler = safe_get(main_sub, "GlassPlacementHandler")
     if not is_valid_uobj(handler) then
-        return {}
+        return {}, false
     end
     local glasses_arr = safe_get(handler, "GlassesOnBoard")
+    if glasses_arr == nil then
+        return {}, false
+    end
     local list = {}
-    foreach_tarray(glasses_arr, function(_, g)
+    local all_valid = true
+    local ok = foreach_tarray(glasses_arr, function(_, g)
         if is_valid_uobj(g) then
             list[#list + 1] = g
+        else
+            all_valid = false
         end
     end)
-    return list
+    if not ok or not all_valid then
+        return {}, false
+    end
+    return list, true
 end
 
 -- Canonical visual Left/Center/Right glass slots (1..3), stable even after Breakthrough smashes one.
@@ -302,13 +322,70 @@ local function read_visual_glasses(main_sub)
     }
 end
 
--- Fair-Play pre-shuffle capture: only reads when pre-shuffle AND exactly 3 glasses are visibly open.
-local function capture_pre_shuffle_drinks(main_sub)
+-- Read UE5's 0-based CurrentTurn as 1-indexed turn_in_round matching pukey-sim.
+local function read_turn_in_round(main_sub)
+    if not is_valid_uobj(main_sub) then
+        return 1
+    end
+    return math.max(0, math.floor(safe_get(main_sub, "CurrentTurn") or 0)) + 1
+end
+
+-- Read the 3 face-up dealt bottle IDs shown during BoardReroll; only called pre-pour / pre-shuffle.
+local function read_drink_deck_ids(main_sub)
+    local deck_arr = safe_get(main_sub, "DrinkDeck")
+    local ids = {}
+    local valid = true
+    local ok = foreach_tarray(deck_arr, function(_, asset)
+        if not is_valid_uobj(asset) then
+            valid = false
+            return
+        end
+        local d_id = safe_get(asset, "DrinkID")
+        if type(d_id) ~= "number" or d_id <= 0 then
+            valid = false
+            return
+        end
+        ids[#ids + 1] = math.floor(d_id)
+    end)
+    if not ok or not valid or #ids ~= 3 then
+        return nil
+    end
+    table.sort(ids)
+    return ids
+end
+
+local function store_pre_shuffle_drinks(ids)
+    local prev = tracker.pre_shuffle_drinks
+    if prev and (prev[1] ~= ids[1] or prev[2] ~= ids[2] or prev[3] ~= ids[3]) then
+        tracker.board_gen = tracker.board_gen + 1
+    end
+    tracker.pre_shuffle_drinks = ids
+end
+
+-- Fair-Play pre-shuffle capture: reads DrinkDeck in SetupDrinkDeck/pre-pour BoardReroll
+-- only when GlassesOnBoard is verified empty and pouring has not started, or falls back to
+-- GlassesOnBoard only when all 3 poured glasses are visibly open and unselected.
+local function capture_pre_shuffle_drinks(main_sub, allow_deck_read)
     if tracker.is_shuffled or not is_valid_uobj(main_sub) then
         return
     end
-    local glasses = read_glasses_array(main_sub)
-    if #glasses ~= 3 then
+    local glasses, glasses_ok = read_glasses_array(main_sub)
+    if glasses_ok and #glasses > 0 then
+        tracker.board_pouring = true
+    end
+    if allow_deck_read
+        and not tracker.board_pouring
+        and tracker.phase == "BoardReroll"
+        and glasses_ok
+        and #glasses == 0
+    then
+        local deck_ids = read_drink_deck_ids(main_sub)
+        if deck_ids then
+            store_pre_shuffle_drinks(deck_ids)
+            return
+        end
+    end
+    if not glasses_ok or #glasses ~= 3 then
         return
     end
     local ids = {}
@@ -325,11 +402,7 @@ local function capture_pre_shuffle_drinks(main_sub)
         ids[i] = math.floor(d_id)
     end
     table.sort(ids)
-    local prev = tracker.pre_shuffle_drinks
-    if prev and (prev[1] ~= ids[1] or prev[2] ~= ids[2] or prev[3] ~= ids[3]) then
-        tracker.board_gen = tracker.board_gen + 1
-    end
-    tracker.pre_shuffle_drinks = ids
+    store_pre_shuffle_drinks(ids)
 end
 
 local function read_win_count(prog_sub)
@@ -355,7 +428,13 @@ end
 local function reset_board_state(bump_gen)
     if bump_gen then
         tracker.board_gen = tracker.board_gen + 1
+    else
+        tracker.board_ability = nil
+        tracker.board_ability_turn = -1
     end
+    tracker.board_pouring = false
+    tracker.reroll_in_progress_round = nil
+    tracker.reroll_in_progress_turn = nil
     tracker.is_shuffled = false
     tracker.pre_shuffle_drinks = nil
     tracker.overridden_slots = {}
@@ -370,6 +449,10 @@ local function reset_round_state(is_fresh_run, preserve_board_reroll)
     tracker.fam_change_count = 0
     tracker.fam_suggest_turn = -1
     tracker.fam_triple_forced_next = false
+    tracker.reroll_in_progress_round = nil
+    tracker.reroll_in_progress_turn = nil
+    tracker.board_ability = nil
+    tracker.board_ability_turn = -1
     tracker.pending_trick_id = nil
     tracker.pending_trick_card = nil
     clear_turn_trick_flags()
@@ -403,6 +486,10 @@ local function on_new_shop_room(is_lose, assignments_ready)
     tracker.fam_triple_forced_next = false
     tracker.last_turn = -1
     tracker.turn_rerolls_used = 0
+    tracker.reroll_in_progress_round = nil
+    tracker.reroll_in_progress_turn = nil
+    tracker.board_ability = nil
+    tracker.board_ability_turn = -1
     tracker.fam_change_count = 0
     tracker.fam_suggest_turn = -1
     tracker.pending_trick_id = nil
@@ -528,8 +615,19 @@ local function install_native_hooks()
             local main_sub = nil
             pcall(function() main_sub = ctx:get() end)
             main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
-            local cur_turn = is_valid_uobj(main_sub) and math.floor(safe_get(main_sub, "CurrentTurn") or 0) or 0
-            if cur_turn ~= tracker.last_turn or tracker.phase ~= "BoardReroll" then
+            local cur_turn = read_turn_in_round(main_sub)
+            local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
+            local cur_round = math.max(1, math.min(99, read_win_count(prog_sub) + 1))
+            local resumed_same_turn_reroll = tracker.phase == "Idle"
+                and tracker.reroll_in_progress_round == cur_round
+                and tracker.reroll_in_progress_turn == cur_turn
+            tracker.reroll_in_progress_round = nil
+            tracker.reroll_in_progress_turn = nil
+            if resumed_same_turn_reroll then
+                tracker.turn_rerolls_used = 1
+                tracker.last_turn = cur_turn
+                clear_turn_trick_flags()
+            elseif cur_turn ~= tracker.last_turn or tracker.phase ~= "BoardReroll" then
                 tracker.turn_rerolls_used = 0
                 tracker.last_turn = cur_turn
                 clear_turn_trick_flags()
@@ -538,40 +636,58 @@ local function install_native_hooks()
             end
             tracker.phase = "BoardReroll"
             reset_board_state(true)
+        end,
+        function(ctx)
+            local main_sub = nil
+            pcall(function() main_sub = ctx:get() end)
+            main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
+            if main_sub
+                and not tracker.is_shuffled
+                and not tracker.board_pouring
+                and tracker.phase == "BoardReroll"
+            then
+                capture_pre_shuffle_drinks(main_sub, true)
+            end
         end
     )
 
     install_native_hook(
         "/Script/Bacchus.BCS_MainGameSubsystem:AddGlassToBoard",
-        function() end,
+        function()
+            tracker.board_pouring = true
+        end,
         function(ctx)
             local main_sub = nil
             pcall(function() main_sub = ctx:get() end)
             main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
             if main_sub and not tracker.is_shuffled and tracker.phase == "BoardReroll" then
-                capture_pre_shuffle_drinks(main_sub)
+                capture_pre_shuffle_drinks(main_sub, false)
             end
         end
     )
 
     install_native_hook(
         "/Script/Bacchus.BCS_GlassPlacementHandler:AddGlassToBoard",
-        function() end,
+        function()
+            tracker.board_pouring = true
+        end,
         function()
             local main_sub = find_subsystem("BCS_MainGameSubsystem")
             if main_sub and not tracker.is_shuffled and tracker.phase == "BoardReroll" then
-                capture_pre_shuffle_drinks(main_sub)
+                capture_pre_shuffle_drinks(main_sub, false)
             end
         end
     )
 
     install_native_hook(
         "/Script/Bacchus.BCS_Glass:OpenToPlayer",
-        function() end,
+        function()
+            tracker.board_pouring = true
+        end,
         function()
             local main_sub = find_subsystem("BCS_MainGameSubsystem")
             if main_sub and not tracker.is_shuffled and tracker.phase == "BoardReroll" then
-                capture_pre_shuffle_drinks(main_sub)
+                capture_pre_shuffle_drinks(main_sub, false)
             end
         end
     )
@@ -579,9 +695,14 @@ local function install_native_hooks()
     install_native_hook(
         "/Script/Bacchus.BCS_GlassPlacementHandler:Shuffle",
         function()
+            tracker.board_pouring = true
+            tracker.reroll_in_progress_round = nil
+            tracker.reroll_in_progress_turn = nil
+            tracker.board_ability = nil
+            tracker.board_ability_turn = -1
             local main_sub = find_subsystem("BCS_MainGameSubsystem")
             if main_sub then
-                capture_pre_shuffle_drinks(main_sub)
+                capture_pre_shuffle_drinks(main_sub, false)
             end
             if tracker.board_gen == 0 then
                 tracker.board_gen = 1
@@ -590,6 +711,11 @@ local function install_native_hooks()
             tracker.phase = "Resolving"
         end,
         function()
+            tracker.board_pouring = true
+            tracker.reroll_in_progress_round = nil
+            tracker.reroll_in_progress_turn = nil
+            tracker.board_ability = nil
+            tracker.board_ability_turn = -1
             tracker.is_shuffled = true
         end
     )
@@ -600,7 +726,7 @@ local function install_native_hooks()
             local main_sub = nil
             pcall(function() main_sub = ctx:get() end)
             main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
-            local cur_turn = is_valid_uobj(main_sub) and math.floor(safe_get(main_sub, "CurrentTurn") or 0) or 0
+            local cur_turn = read_turn_in_round(main_sub)
             if tracker.phase ~= "FamRuleSuggest" or cur_turn ~= tracker.fam_suggest_turn then
                 tracker.fam_change_count = 0
                 tracker.fam_suggest_turn = cur_turn
@@ -789,6 +915,10 @@ end
 
 local function enter_resolving_phase()
     tracker.hoh_window_active = false
+    tracker.reroll_in_progress_round = nil
+    tracker.reroll_in_progress_turn = nil
+    tracker.board_ability = nil
+    tracker.board_ability_turn = -1
     clear_pending_trick_cancel()
     if tracker.phase ~= "BoardReroll"
         and tracker.phase ~= "FamRuleSuggest"
@@ -810,6 +940,44 @@ local bp_hook_specs = {
         end,
     },
     {
+        fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_PlayDrinkToBoard.GA_MainGameState_PlayDrinkToBoard_C:K2_ActivateAbility",
+        cb = function()
+            tracker.reroll_in_progress_round = nil
+            tracker.reroll_in_progress_turn = nil
+            tracker.board_ability = nil
+            tracker.board_ability_turn = -1
+        end,
+    },
+    {
+        fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_PlayDrinkToBoard.GA_MainGameState_PlayDrinkToBoard_C:Reroll",
+        cb = function()
+            local main_sub = find_subsystem("BCS_MainGameSubsystem")
+            local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
+            tracker.reroll_in_progress_round = math.max(1, math.min(99, read_win_count(prog_sub) + 1))
+            tracker.reroll_in_progress_turn = read_turn_in_round(main_sub)
+        end,
+    },
+    {
+        fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_PlayDrinkToBoard.GA_MainGameState_PlayDrinkToBoard_C:Update Reroll Cost",
+        cb = function(ctx)
+            local ability = nil
+            pcall(function() ability = ctx:get() end)
+            if is_valid_uobj(ability) then
+                tracker.board_ability = ability
+                tracker.board_ability_turn = read_turn_in_round(find_subsystem("BCS_MainGameSubsystem"))
+            end
+        end,
+    },
+    {
+        fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_PlayDrinkToBoard.GA_MainGameState_PlayDrinkToBoard_C:K2_OnEndAbility",
+        cb = function()
+            tracker.reroll_in_progress_round = nil
+            tracker.reroll_in_progress_turn = nil
+            tracker.board_ability = nil
+            tracker.board_ability_turn = -1
+        end,
+    },
+    {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_BustBoth.GA_MainGameState_BustBoth_C:K2_ActivateAbility",
         cb = function()
             reset_round_state(false, true)
@@ -822,6 +990,7 @@ local bp_hook_specs = {
                 tracker.phase = "TrickPhase"
             end
             tracker.hoh_window_active = false
+            tracker.board_pouring = true
             tracker.is_shuffled = true
         end,
     },
@@ -829,6 +998,7 @@ local bp_hook_specs = {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_SelectGlassPlayer.GA_MainGameState_SelectGlassPlayer_C:K2_ActivateAbility",
         cb = function()
             tracker.hoh_window_active = false
+            tracker.board_pouring = true
             tracker.is_shuffled = true
             clear_pending_trick_cancel()
             tracker.phase = tracker.skip_player_pick and "Resolving" or "SelectGlass"
@@ -1174,10 +1344,12 @@ local function build_live_snapshot()
             if avail == 1 and effective_phase ~= "FamRuleSuggest" then
                 effective_phase = "TrickPhase"
                 tracker.phase = "TrickPhase"
+                tracker.board_pouring = true
                 tracker.is_shuffled = true
             elseif avail == 2 and effective_phase ~= "FamRuleSuggest" then
                 effective_phase = tracker.skip_player_pick and "Resolving" or "SelectGlass"
                 tracker.phase = effective_phase
+                tracker.board_pouring = true
                 tracker.is_shuffled = true
             elseif effective_phase == "Idle" or effective_phase == "SoulShop" then
                 effective_phase = "BoardReroll"
@@ -1206,7 +1378,7 @@ local function build_live_snapshot()
     local round = (effective_phase == "SoulShop" and not is_lose)
         and math.max(1, math.min(99, win_count))
         or math.max(1, math.min(99, win_count + 1))
-    local turn_in_round = in_combat and math.max(0, math.floor(safe_get(main_sub, "CurrentTurn") or 0)) or 0
+    local turn_in_round = in_combat and read_turn_in_round(main_sub) or 0
     if round ~= tracker.last_round then
         tracker.last_round = round
         tracker.fam_change_count = 0
@@ -1216,9 +1388,17 @@ local function build_live_snapshot()
         if not (in_combat and tracker.phase == "BoardReroll") then
             tracker.turn_rerolls_used = 0
             tracker.last_turn = -1
+            tracker.reroll_in_progress_round = nil
+            tracker.reroll_in_progress_turn = nil
+            tracker.board_ability = nil
+            tracker.board_ability_turn = -1
         end
-    elseif in_combat and tracker.last_turn >= 0 and turn_in_round < tracker.last_turn then
+    elseif in_combat and tracker.last_turn >= 1 and turn_in_round < tracker.last_turn then
         tracker.turn_rerolls_used = 0
+        tracker.reroll_in_progress_round = nil
+        tracker.reroll_in_progress_turn = nil
+        tracker.board_ability = nil
+        tracker.board_ability_turn = -1
         tracker.fam_change_count = 0
         tracker.fam_suggest_turn = -1
         tracker.fam_triple_forced_next = false
@@ -1264,7 +1444,10 @@ local function build_live_snapshot()
     end
 
     if effective_phase == "BoardReroll" and not tracker.is_shuffled and is_valid_uobj(main_sub) then
-        capture_pre_shuffle_drinks(main_sub)
+        local allow_deck_poll = (tracker.phase == "BoardReroll"
+            and not tracker.board_pouring
+            and tracker.pre_shuffle_drinks == nil)
+        capture_pre_shuffle_drinks(main_sub, allow_deck_poll)
         if tracker.phase == "Idle" and tracker.pre_shuffle_drinks ~= nil then
             tracker.phase = "BoardReroll"
             tracker.last_turn = turn_in_round
@@ -1458,7 +1641,23 @@ local function build_live_snapshot()
         end)
     end
 
-    local total_free = is_valid_uobj(main_sub) and math.max(0, math.floor(safe_call(main_sub, "GetFreeChangeCountPerTurn") or 0)) or 0
+    -- `GetRerollCost` charges `max(0, TurnDelta - FreeChangeCountBonus) * BaseCost`,
+    -- so every turn grants 1 base free board reroll plus any Soul bonus.
+    local bonus_free = is_valid_uobj(main_sub)
+        and math.max(0, math.floor(safe_call(main_sub, "GetFreeChangeCountPerTurn") or 0))
+        or 0
+    local total_free = 1 + bonus_free
+    -- `GetRerollCost` returns > 0 iff all `1 + bonus_free` free changes this turn are already spent.
+    if effective_phase == "BoardReroll"
+        and tracker.phase == "BoardReroll"
+        and is_valid_uobj(tracker.board_ability)
+        and tracker.board_ability_turn == turn_in_round
+    then
+        local ui_cost = safe_get(tracker.board_ability, "RerollCost")
+        if type(ui_cost) == "number" and ui_cost > 0 and tracker.turn_rerolls_used < total_free then
+            tracker.turn_rerolls_used = total_free
+        end
+    end
     local free_changes_left = math.max(0, total_free - tracker.turn_rerolls_used)
     local paid_rerolls = math.max(0, tracker.turn_rerolls_used - total_free)
 

@@ -1,6 +1,8 @@
 #![allow(unsafe_code)]
 
-use crate::overlay::{CLR_BAR_BG, CLR_BG, CLR_CYAN, CLR_HEADER_BG, CLR_MUTED, OverlayModel};
+use crate::overlay::{
+    CLR_BAR_BG, CLR_BG, CLR_CYAN, CLR_HEADER_BG, CLR_MUTED, OverlayMetrics, OverlayModel,
+};
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, OpenOptions};
@@ -234,7 +236,70 @@ struct OverlayGeom {
 thread_local! {
     static FONT_REG: Cell<Hfont> = const { Cell::new(null_mut()) };
     static FONT_BOLD: Cell<Hfont> = const { Cell::new(null_mut()) };
+    static FONT_PX: Cell<i32> = const { Cell::new(0) };
+    static LAST_CLIENT_H: Cell<i32> = const { Cell::new(1080) };
     static LAST_POS: RefCell<Option<OverlayGeom>> = const { RefCell::new(None) };
+}
+
+fn create_consolas_font(font_px: i32, weight: i32, face: &[u16]) -> Hfont {
+    unsafe {
+        CreateFontW(
+            -font_px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            0,
+            0,
+            CLEARTYPE_QUALITY,
+            FIXED_PITCH_MODERN,
+            face.as_ptr(),
+        )
+    }
+}
+
+fn free_fonts() {
+    let old_reg = FONT_REG.with(|c| c.replace(null_mut()));
+    if !old_reg.is_null() {
+        unsafe {
+            let _ = DeleteObject(old_reg);
+        }
+    }
+    let old_bold = FONT_BOLD.with(|c| c.replace(null_mut()));
+    if !old_bold.is_null() {
+        unsafe {
+            let _ = DeleteObject(old_bold);
+        }
+    }
+    FONT_PX.with(|c| c.set(0));
+}
+
+fn ensure_fonts(font_px: i32) {
+    let cur_px = FONT_PX.with(Cell::get);
+    let cur_reg = FONT_REG.with(Cell::get);
+    let cur_bold = FONT_BOLD.with(Cell::get);
+    if cur_px == font_px && (!cur_reg.is_null() || !cur_bold.is_null()) {
+        return;
+    }
+
+    free_fonts();
+
+    let face = str_to_wide_null("Consolas");
+    let f_reg = create_consolas_font(font_px, FW_NORMAL, &face);
+    let f_bold = create_consolas_font(font_px, FW_BOLD, &face);
+    FONT_REG.with(|c| c.set(f_reg));
+    FONT_BOLD.with(|c| c.set(f_bold));
+    FONT_PX.with(|c| {
+        c.set(if !f_reg.is_null() || !f_bold.is_null() {
+            font_px
+        } else {
+            0
+        });
+    });
 }
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -408,25 +473,45 @@ fn sync_overlay_window(hwnd: Hwnd, force_repaint: bool) {
         return;
     };
 
-    let (x, y, should_show) = if model.visible {
+    let desired = if model.visible {
         match find_game_window_rect(hwnd) {
             Some((rc, true)) => {
-                let x = (rc.right - model.width - 18).max(rc.left + 8);
-                let y = rc.top + 18;
-                (x, y, true)
+                let client_w = (rc.right - rc.left).max(1);
+                let client_h = (rc.bottom - rc.top).max(1);
+                LAST_CLIENT_H.with(|c| c.set(client_h));
+                let metrics = OverlayMetrics::for_client_height(client_h);
+                let (x, y, w, h) = metrics.window_rect(
+                    rc.left,
+                    rc.top,
+                    client_w,
+                    client_h,
+                    model.lines.len(),
+                    model.bar.is_some(),
+                );
+                OverlayGeom {
+                    x,
+                    y,
+                    w,
+                    h,
+                    visible: true,
+                }
             }
-            _ => (0, 0, false),
+            _ => OverlayGeom {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+                visible: false,
+            },
         }
     } else {
-        (0, 0, false)
-    };
-
-    let desired = OverlayGeom {
-        x,
-        y,
-        w: model.width,
-        h: model.height,
-        visible: should_show,
+        OverlayGeom {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            visible: false,
+        }
     };
     let prev = LAST_POS.with(|p| *p.borrow());
     if prev != Some(desired) {
@@ -477,150 +562,214 @@ fn paint_overlay(hwnd: Hwnd) {
     let w = (rc.right - rc.left).max(1);
     let h = (rc.bottom - rc.top).max(1);
 
+    let metrics = OverlayMetrics::for_client_height(LAST_CLIENT_H.with(Cell::get));
+    ensure_fonts(metrics.font_px);
+    let max_b = (w / 4).min(h / 4).max(1);
+    let b = metrics.border.clamp(1, max_b);
+    let inner_x0 = (b + metrics.pad_x).min((w - b - 1).max(b));
+    let inner_x1 = (w - inner_x0).max(inner_x0 + 1);
+    let inner_w = (inner_x1 - inner_x0).max(1);
+
     unsafe {
         let mem_dc = CreateCompatibleDC(hdc);
         if !mem_dc.is_null() {
+            let mut dc_deleted = false;
             let bmp = CreateCompatibleBitmap(hdc, w, h);
             if !bmp.is_null() {
                 let old_bmp = SelectObject(mem_dc, bmp);
-
-                let bg_br = CreateSolidBrush(CLR_BG);
-                if !bg_br.is_null() {
-                    let _ = FillRect(mem_dc, &rc, bg_br);
-                    let _ = DeleteObject(bg_br);
-                }
-
-                if let Some(ref m) = model {
-                    let hdr_rc = Rect {
-                        left: 0,
-                        top: 0,
-                        right: w,
-                        bottom: 28,
-                    };
-                    let hdr_br = CreateSolidBrush(CLR_HEADER_BG);
-                    if !hdr_br.is_null() {
-                        let _ = FillRect(mem_dc, &hdr_rc, hdr_br);
-                        let _ = DeleteObject(hdr_br);
+                if !old_bmp.is_null() {
+                    let bg_br = CreateSolidBrush(CLR_BG);
+                    if !bg_br.is_null() {
+                        let _ = FillRect(mem_dc, &rc, bg_br);
+                        let _ = DeleteObject(bg_br);
                     }
 
-                    let _ = SetBkMode(mem_dc, TRANSPARENT_BK);
-                    let font_reg = FONT_REG.with(Cell::get);
-                    let font_bold = FONT_BOLD.with(Cell::get);
-                    let old_font = if !font_reg.is_null() {
-                        SelectObject(mem_dc, font_reg)
-                    } else if !font_bold.is_null() {
-                        SelectObject(mem_dc, font_bold)
-                    } else {
-                        null_mut()
-                    };
-
-                    if !font_bold.is_null() && !font_reg.is_null() {
-                        let _ = SelectObject(mem_dc, font_bold);
-                    }
-                    let _ = SetTextColor(mem_dc, CLR_CYAN);
-                    let mut title_rc = Rect {
-                        left: 10,
-                        top: 2,
-                        right: w - 10,
-                        bottom: 26,
-                    };
-                    let title_w = str_to_wide_null(&m.title);
-                    let _ = DrawTextW(
-                        mem_dc,
-                        title_w.as_ptr(),
-                        -1,
-                        &mut title_rc,
-                        DT_LEFT_VCENTER_SINGLE_NOPREFIX,
-                    );
-
-                    let mut y = 32;
-                    for (idx, line) in m.lines.iter().enumerate() {
-                        if idx == 1
-                            && let Some(bar) = m.bar
-                        {
-                            let bar_rc = Rect {
-                                left: 10,
-                                top: y,
-                                right: w - 10,
-                                bottom: y + 7,
-                            };
-                            let bar_bg = CreateSolidBrush(CLR_BAR_BG);
-                            if !bar_bg.is_null() {
-                                let _ = FillRect(mem_dc, &bar_rc, bar_bg);
-                                let _ = DeleteObject(bar_bg);
-                            }
-                            let fill_w = (((w - 20) as f32) * bar.fill.clamp(0.0, 1.0)) as i32;
-                            if fill_w > 2 {
-                                let fill_rc = Rect {
-                                    left: 10,
-                                    top: y,
-                                    right: 10 + fill_w,
-                                    bottom: y + 7,
-                                };
-                                let fill_br = CreateSolidBrush(bar.color);
-                                if !fill_br.is_null() {
-                                    let _ = FillRect(mem_dc, &fill_rc, fill_br);
-                                    let _ = DeleteObject(fill_br);
-                                }
-                            }
-                            y += 12;
+                    if let Some(ref m) = model {
+                        let hdr_hi = (h - b).max(b);
+                        let hdr_bottom = (b + metrics.header_h).clamp(b, hdr_hi);
+                        let hdr_rc = Rect {
+                            left: b,
+                            top: b,
+                            right: (w - b).max(b),
+                            bottom: hdr_bottom,
+                        };
+                        let hdr_br = CreateSolidBrush(CLR_HEADER_BG);
+                        if !hdr_br.is_null() {
+                            let _ = FillRect(mem_dc, &hdr_rc, hdr_br);
+                            let _ = DeleteObject(hdr_br);
                         }
 
-                        let target_font = if line.bold && !font_bold.is_null() {
-                            font_bold
+                        let _ = SetBkMode(mem_dc, TRANSPARENT_BK);
+                        let font_reg = FONT_REG.with(Cell::get);
+                        let font_bold = FONT_BOLD.with(Cell::get);
+                        let old_font = if !font_reg.is_null() {
+                            SelectObject(mem_dc, font_reg)
+                        } else if !font_bold.is_null() {
+                            SelectObject(mem_dc, font_bold)
                         } else {
-                            font_reg
+                            null_mut()
                         };
-                        if !target_font.is_null() {
-                            let _ = SelectObject(mem_dc, target_font);
+
+                        if !font_bold.is_null() && !font_reg.is_null() {
+                            let _ = SelectObject(mem_dc, font_bold);
                         }
-                        let _ = SetTextColor(mem_dc, line.color);
-                        let mut line_rc = Rect {
-                            left: 10,
-                            top: y,
-                            right: w - 10,
-                            bottom: y + 20,
+                        let _ = SetTextColor(mem_dc, CLR_CYAN);
+                        let mut title_rc = Rect {
+                            left: inner_x0,
+                            top: b,
+                            right: inner_x1,
+                            bottom: hdr_bottom,
                         };
-                        let line_w = str_to_wide_null(&line.text);
+                        let title_w = str_to_wide_null(&m.title);
                         let _ = DrawTextW(
                             mem_dc,
-                            line_w.as_ptr(),
+                            title_w.as_ptr(),
                             -1,
-                            &mut line_rc,
+                            &mut title_rc,
                             DT_LEFT_VCENTER_SINGLE_NOPREFIX,
                         );
-                        y += 20;
+
+                        let ftr_bottom = (h - b).max(hdr_bottom);
+                        let ftr_top = (ftr_bottom - metrics.footer_h).max(hdr_bottom);
+                        let body_limit = (ftr_top - metrics.pad_y / 2).max(hdr_bottom);
+
+                        let mut y = b + metrics.header_h + metrics.pad_y;
+                        for (idx, line) in m.lines.iter().enumerate() {
+                            if idx == 1
+                                && let Some(bar) = m.bar
+                            {
+                                if y + metrics.bar_advance > body_limit {
+                                    break;
+                                }
+                                let bar_rc = Rect {
+                                    left: inner_x0,
+                                    top: y,
+                                    right: inner_x1,
+                                    bottom: y + metrics.bar_h,
+                                };
+                                let bar_bg = CreateSolidBrush(CLR_BAR_BG);
+                                if !bar_bg.is_null() {
+                                    let _ = FillRect(mem_dc, &bar_rc, bar_bg);
+                                    let _ = DeleteObject(bar_bg);
+                                }
+                                let fill_w = ((inner_w as f32) * bar.fill.clamp(0.0, 1.0)) as i32;
+                                if fill_w > 2 {
+                                    let fill_rc = Rect {
+                                        left: inner_x0,
+                                        top: y,
+                                        right: inner_x0 + fill_w,
+                                        bottom: y + metrics.bar_h,
+                                    };
+                                    let fill_br = CreateSolidBrush(bar.color);
+                                    if !fill_br.is_null() {
+                                        let _ = FillRect(mem_dc, &fill_rc, fill_br);
+                                        let _ = DeleteObject(fill_br);
+                                    }
+                                }
+                                y += metrics.bar_advance;
+                            }
+
+                            if y + metrics.line_h > body_limit {
+                                break;
+                            }
+
+                            let target_font = if line.bold && !font_bold.is_null() {
+                                font_bold
+                            } else {
+                                font_reg
+                            };
+                            if !target_font.is_null() {
+                                let _ = SelectObject(mem_dc, target_font);
+                            }
+                            let _ = SetTextColor(mem_dc, line.color);
+                            let mut line_rc = Rect {
+                                left: inner_x0,
+                                top: y,
+                                right: inner_x1,
+                                bottom: y + metrics.line_h,
+                            };
+                            let line_w = str_to_wide_null(&line.text);
+                            let _ = DrawTextW(
+                                mem_dc,
+                                line_w.as_ptr(),
+                                -1,
+                                &mut line_rc,
+                                DT_LEFT_VCENTER_SINGLE_NOPREFIX,
+                            );
+                            y += metrics.line_h;
+                        }
+
+                        if ftr_bottom > ftr_top {
+                            if !font_reg.is_null() {
+                                let _ = SelectObject(mem_dc, font_reg);
+                            }
+                            let _ = SetTextColor(mem_dc, CLR_MUTED);
+                            let mut ftr_rc = Rect {
+                                left: inner_x0,
+                                top: ftr_top,
+                                right: inner_x1,
+                                bottom: ftr_bottom,
+                            };
+                            let ftr_w = str_to_wide_null(&m.footer);
+                            let _ = DrawTextW(
+                                mem_dc,
+                                ftr_w.as_ptr(),
+                                -1,
+                                &mut ftr_rc,
+                                DT_LEFT_VCENTER_SINGLE_NOPREFIX,
+                            );
+                        }
+
+                        if !old_font.is_null() {
+                            let _ = SelectObject(mem_dc, old_font);
+                        }
                     }
 
-                    if !font_reg.is_null() {
-                        let _ = SelectObject(mem_dc, font_reg);
+                    let border_br = CreateSolidBrush(CLR_CYAN);
+                    if !border_br.is_null() {
+                        let edges = [
+                            Rect {
+                                left: 0,
+                                top: 0,
+                                right: w,
+                                bottom: b,
+                            },
+                            Rect {
+                                left: 0,
+                                top: (h - b).max(0),
+                                right: w,
+                                bottom: h,
+                            },
+                            Rect {
+                                left: 0,
+                                top: 0,
+                                right: b,
+                                bottom: h,
+                            },
+                            Rect {
+                                left: (w - b).max(0),
+                                top: 0,
+                                right: w,
+                                bottom: h,
+                            },
+                        ];
+                        for edge in &edges {
+                            let _ = FillRect(mem_dc, edge, border_br);
+                        }
+                        let _ = DeleteObject(border_br);
                     }
-                    let _ = SetTextColor(mem_dc, CLR_MUTED);
-                    let mut ftr_rc = Rect {
-                        left: 10,
-                        top: (h - 22).max(y + 2),
-                        right: w - 10,
-                        bottom: h - 4,
-                    };
-                    let ftr_w = str_to_wide_null(&m.footer);
-                    let _ = DrawTextW(
-                        mem_dc,
-                        ftr_w.as_ptr(),
-                        -1,
-                        &mut ftr_rc,
-                        DT_LEFT_VCENTER_SINGLE_NOPREFIX,
-                    );
 
-                    if !old_font.is_null() {
-                        let _ = SelectObject(mem_dc, old_font);
+                    let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                    if SelectObject(mem_dc, old_bmp).is_null() {
+                        let _ = DeleteDC(mem_dc);
+                        dc_deleted = true;
                     }
                 }
-
-                let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-                let _ = SelectObject(mem_dc, old_bmp);
                 let _ = DeleteObject(bmp);
             }
-            let _ = DeleteDC(mem_dc);
+            if !dc_deleted {
+                let _ = DeleteDC(mem_dc);
+            }
         }
         let _ = EndPaint(hwnd, &ps);
     }
@@ -630,42 +779,8 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: 
     let res = std::panic::catch_unwind(|| unsafe {
         match msg {
             WM_CREATE => {
-                let face = str_to_wide_null("Consolas");
-                let f_reg = CreateFontW(
-                    -14,
-                    0,
-                    0,
-                    0,
-                    FW_NORMAL,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    0,
-                    0,
-                    CLEARTYPE_QUALITY,
-                    FIXED_PITCH_MODERN,
-                    face.as_ptr(),
-                );
-                let f_bold = CreateFontW(
-                    -14,
-                    0,
-                    0,
-                    0,
-                    FW_BOLD,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    0,
-                    0,
-                    CLEARTYPE_QUALITY,
-                    FIXED_PITCH_MODERN,
-                    face.as_ptr(),
-                );
-                FONT_REG.with(|c| c.set(f_reg));
-                FONT_BOLD.with(|c| c.set(f_bold));
-                let _ = SetLayeredWindowAttributes(hwnd, 0, 232, LWA_ALPHA);
+                ensure_fonts(OverlayMetrics::for_client_height(1080).font_px);
+                let _ = SetLayeredWindowAttributes(hwnd, 0, 242, LWA_ALPHA);
                 let _ = SetTimer(hwnd, 1, 250, null());
                 0
             }
@@ -684,14 +799,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: usize, lparam: 
             }
             WM_DESTROY => {
                 let _ = KillTimer(hwnd, 1);
-                let f_reg = FONT_REG.with(|c| c.replace(null_mut()));
-                if !f_reg.is_null() {
-                    let _ = DeleteObject(f_reg);
-                }
-                let f_bold = FONT_BOLD.with(|c| c.replace(null_mut()));
-                if !f_bold.is_null() {
-                    let _ = DeleteObject(f_bold);
-                }
+                free_fonts();
                 OVERLAY_HWND.store(0, Ordering::Release);
                 PostQuitMessage(0);
                 0
@@ -732,6 +840,7 @@ fn run_overlay_thread(log_path: PathBuf) {
 
     let ex_style =
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    let init_w = OverlayMetrics::for_client_height(1080).width;
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
@@ -740,8 +849,8 @@ fn run_overlay_thread(log_path: PathBuf) {
             WS_POPUP,
             0,
             0,
-            472,
-            240,
+            init_w,
+            260,
             null_mut(),
             null_mut(),
             hinst,

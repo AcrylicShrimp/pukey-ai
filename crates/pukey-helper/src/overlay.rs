@@ -24,11 +24,76 @@ pub struct OverlayBar {
     pub color: u32,
 }
 
+/// Resolution-scaled layout and typography metrics derived from the game client window height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayMetrics {
+    pub width: i32,
+    pub font_px: i32,
+    pub border: i32,
+    pub pad_x: i32,
+    pub pad_y: i32,
+    pub header_h: i32,
+    pub line_h: i32,
+    pub bar_h: i32,
+    pub bar_advance: i32,
+    pub footer_h: i32,
+    pub margin_x: i32,
+}
+
+impl OverlayMetrics {
+    /// Computes resolution-scaled geometry anchored to a `1080p` baseline (`0.85x..=2.5x`).
+    pub fn for_client_height(client_h: i32) -> Self {
+        let scale = (client_h.max(480) as f32 / 1080.0).clamp(0.85, 2.5);
+        let sc = |base: i32| ((base as f32) * scale).round() as i32;
+        Self {
+            width: sc(560),
+            font_px: sc(15).max(12),
+            border: sc(2).max(1),
+            pad_x: sc(12),
+            pad_y: sc(6),
+            header_h: sc(30),
+            line_h: sc(21),
+            bar_h: sc(8).max(4),
+            bar_advance: sc(14),
+            footer_h: sc(24),
+            margin_x: sc(18),
+        }
+    }
+
+    pub fn panel_height(&self, line_count: usize, has_bar: bool) -> i32 {
+        self.border * 2
+            + self.header_h
+            + self.pad_y
+            + if has_bar { self.bar_advance } else { 0 }
+            + (line_count as i32) * self.line_h
+            + self.footer_h
+            + self.pad_y
+    }
+
+    /// Places the overlay on the upper-left directly below the in-game `[ESC]` button.
+    pub fn window_rect(
+        &self,
+        client_left: i32,
+        client_top: i32,
+        client_w: i32,
+        client_h: i32,
+        line_count: usize,
+        has_bar: bool,
+    ) -> (i32, i32, i32, i32) {
+        let top_offset = ((client_h as f32) * 0.10).round() as i32;
+        let safe_w = client_w.max(1);
+        let max_w = (client_w - self.margin_x * 2).clamp(160.min(safe_w), safe_w);
+        let w = self.width.min(max_w);
+        let safe_h = (client_h - top_offset).max(1);
+        let max_h = (client_h - top_offset - self.margin_x).clamp(80.min(safe_h), safe_h);
+        let h = self.panel_height(line_count, has_bar).min(max_h);
+        (client_left + self.margin_x, client_top + top_offset, w, h)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayModel {
     pub visible: bool,
-    pub width: i32,
-    pub height: i32,
     pub title: String,
     pub bar: Option<OverlayBar>,
     pub lines: Vec<OverlayLine>,
@@ -74,20 +139,21 @@ pub fn build_overlay_model(visible: bool, advice: &AdviceOutput) -> OverlayModel
         && let Some(best) = &advice.best_action
     {
         lines.push(OverlayLine {
-            text: format!(">> {}", best.label),
+            text: format!(">> {} ({:.0}%)", best.label, best.prob * 100.0),
             color: CLR_GOLD,
             bold: true,
         });
         for (i, r) in advice.recommendations.iter().take(3).enumerate() {
-            let short_lbl: String = r.label.chars().take(22).collect();
+            let short_lbl = compact_action_label(&r.label, 19);
             lines.push(OverlayLine {
                 text: format!(
-                    "{}) {:<22} R99 {:5.1}% ND {:4.1}% ({:+.1}%)",
+                    "{}) {:<19} {:3.0}% | Rnd {:5.1}% R99 {:5.1}% ND {:4.1}%",
                     i + 1,
                     short_lbl,
+                    r.prob * 100.0,
+                    r.v_round * 100.0,
                     r.p_clear * 100.0,
-                    r.p_nd * 100.0,
-                    r.delta_p_clear * 100.0
+                    r.p_nd * 100.0
                 ),
                 color: if i == 0 { CLR_GREEN } else { CLR_MUTED },
                 bold: false,
@@ -144,7 +210,7 @@ pub fn build_overlay_model(visible: bool, advice: &AdviceOutput) -> OverlayModel
                 .iter()
                 .take(2)
                 .map(|d| {
-                    let short_name: String = d.name.chars().take(8).collect();
+                    let short_name: String = d.name.chars().take(9).collect();
                     format!("{short_name} {:.0}%", d.prob * 100.0)
                 })
                 .collect::<Vec<_>>()
@@ -202,19 +268,36 @@ pub fn build_overlay_model(visible: bool, advice: &AdviceOutput) -> OverlayModel
         }
     }
 
-    let line_h = 20i32;
-    let bar_h = if bar.is_some() { 14 } else { 4 };
-    let height = 34 + bar_h + (lines.len() as i32) * line_h + 26;
-
     OverlayModel {
         visible,
-        width: 472,
-        height,
         title,
         bar,
         lines,
         footer: "[F8] HUD   [F7] Force Shop   [F9] Diag".to_string(),
     }
+}
+
+fn compact_action_label(label: &str, max_chars: usize) -> String {
+    if label.chars().count() <= max_chars {
+        return label.to_string();
+    }
+    let shortened = label
+        .replace(" (Breakthrough)", "")
+        .replace(" -> Select Glass", " -> Glass")
+        .replace("Demon's Liver ", "Liver ")
+        .replace(" Glass ", " G");
+    let chars: Vec<char> = shortened.chars().collect();
+    if chars.len() <= max_chars {
+        return shortened;
+    }
+    if max_chars <= 3 {
+        return chars[..max_chars].iter().collect();
+    }
+    let keep_tail = (max_chars - 3) / 2;
+    let keep_head = max_chars - 3 - keep_tail;
+    let head: String = chars[..keep_head].iter().collect();
+    let tail: String = chars[chars.len() - keep_tail..].iter().collect();
+    format!("{head}...{tail}")
 }
 
 fn wrap_text(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
@@ -383,9 +466,26 @@ mod tests {
             model
                 .lines
                 .iter()
-                .any(|l| l.text.contains("G1(L) [PICK] x3"))
+                .any(|l| l.text == ">> DRINK Glass 2 (90%)")
         );
-        assert!(model.lines.iter().any(|l| l.text.contains("G2(C) [OPEN]")));
+        assert!(
+            model
+                .lines
+                .iter()
+                .any(|l| l.text.contains("1) DRINK Glass 2") && l.text.contains("90% | Rnd  91.0%"))
+        );
+        assert!(
+            model
+                .lines
+                .iter()
+                .any(|l| l.text.contains("G1(L) [PICK] x3") && l.text.contains("Hellquila 100%"))
+        );
+        assert!(
+            model
+                .lines
+                .iter()
+                .any(|l| l.text.contains("G2(C) [OPEN]") && l.text.contains("Hellmouth 100%"))
+        );
         assert!(
             model
                 .lines
@@ -395,6 +495,131 @@ mod tests {
 
         let hidden = build_overlay_model(false, &advice);
         assert!(!hidden.visible);
+    }
+
+    #[test]
+    fn overlay_metrics_scales_across_resolutions_and_clamps_within_client() {
+        let m720 = OverlayMetrics::for_client_height(720);
+        let m1080 = OverlayMetrics::for_client_height(1080);
+        let m1440 = OverlayMetrics::for_client_height(1440);
+        let m4k = OverlayMetrics::for_client_height(2160);
+
+        assert_eq!(m1080.font_px, 15);
+        assert_eq!(m1080.width, 560);
+        assert_eq!(m4k.font_px, 30);
+        assert_eq!(m4k.width, 1120);
+        assert!(m720.font_px < m1080.font_px);
+        assert!(m1080.font_px < m1440.font_px);
+        assert!(m1440.font_px < m4k.font_px);
+
+        let (x4k, y4k, w4k, h4k) = m4k.window_rect(0, 0, 3840, 2160, 8, true);
+        assert_eq!(w4k, 1120);
+        assert_eq!(x4k, m4k.margin_x);
+        assert_eq!(y4k, 216);
+        assert_eq!(h4k, m4k.panel_height(8, true));
+        assert!(x4k + w4k <= 3840 - m4k.margin_x);
+        assert!(y4k + h4k <= 2160 - m4k.margin_x);
+
+        let (xs, ys, ws, hs) =
+            OverlayMetrics::for_client_height(480).window_rect(100, 50, 640, 480, 12, true);
+        assert!(xs >= 100);
+        assert!(ys >= 50 + 48);
+        assert!(ws <= 640 - 2 * OverlayMetrics::for_client_height(480).margin_x);
+        assert!(hs <= 480 - 48 - OverlayMetrics::for_client_height(480).margin_x);
+
+        let m320 = OverlayMetrics::for_client_height(240);
+        let (x320, y320, w320, h320) = m320.window_rect(0, 0, 320, 240, 9, true);
+        assert_eq!(x320, m320.margin_x);
+        assert_eq!(y320, 24);
+        assert!(w320 <= 320 - 2 * m320.margin_x);
+        assert!(h320 <= 240 - 24 - m320.margin_x);
+        assert!(h320 > m320.border * 2 + m320.header_h + m320.footer_h);
+
+        let m_tiny = OverlayMetrics::for_client_height(60);
+        let (_, _, wt, ht) = m_tiny.window_rect(0, 0, 100, 60, 9, true);
+        assert!(wt <= 100);
+        assert!(ht <= 54);
+    }
+
+    #[test]
+    fn overlay_compact_action_labels_preserve_slot_and_tier_identity() {
+        let hoh_g1 = compact_action_label("HoH -> WATER Glass 1", 19);
+        let hoh_g2 = compact_action_label("HoH -> WATER Glass 2", 19);
+        let hoh_g3 = compact_action_label("HoH -> WATER Glass 3", 19);
+        assert_eq!(hoh_g1, "HoH -> WATER G1");
+        assert_eq!(hoh_g2, "HoH -> WATER G2");
+        assert_eq!(hoh_g3, "HoH -> WATER G3");
+        assert_ne!(hoh_g1, hoh_g2);
+        assert_ne!(hoh_g2, hoh_g3);
+
+        let lv1 = compact_action_label("DISCARD Demon's Liver Lv.1", 19);
+        let lv4 = compact_action_label("DISCARD Demon's Liver Lv.4", 19);
+        assert!(lv1.chars().count() <= 19 && lv1.contains("Lv.1"));
+        assert!(lv4.chars().count() <= 19 && lv4.contains("Lv.4"));
+        assert_ne!(lv1, lv4);
+
+        let smash1 = compact_action_label("SMASH Glass 1 (Breakthrough)", 19);
+        let smash2 = compact_action_label("SMASH Glass 2 (Breakthrough)", 19);
+        assert!(smash1.chars().count() <= 19 && smash1.contains("G1"));
+        assert!(smash2.chars().count() <= 19 && smash2.contains("G2"));
+        assert_ne!(smash1, smash2);
+
+        assert_eq!(
+            compact_action_label("END Tricks -> Select Glass", 19),
+            "END Tricks -> Glass"
+        );
+        let bell = compact_action_label("DISCARD Bell of Confusion", 19);
+        assert!(bell.chars().count() <= 19);
+        assert!(bell.contains("...") && bell.ends_with("onfusion"));
+
+        let rec = |label: &str, slot: usize, prob: f32| ActionRecommendation {
+            action: slot,
+            label: label.to_string(),
+            slot: Some(slot),
+            prob,
+            utility: 1.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.9,
+            p_nd: 0.7,
+            v_round: 0.95,
+            bust: 0.0,
+        };
+        let advice = AdviceOutput {
+            seq: 10,
+            status: "ok".to_string(),
+            message: "HoH -> WATER Glass 1".to_string(),
+            round: 12,
+            phase: "TrickPhase".to_string(),
+            eval: None,
+            best_action: Some(rec("HoH -> WATER Glass 1", 0, 0.5)),
+            recommendations: vec![
+                rec("HoH -> WATER Glass 1", 0, 0.5),
+                rec("HoH -> WATER Glass 2", 1, 0.3),
+                rec("HoH -> WATER Glass 3", 2, 0.2),
+            ],
+            slots: Vec::new(),
+            shop: None,
+            search_ms: 1.0,
+        };
+        let model = build_overlay_model(true, &advice);
+        assert!(
+            model
+                .lines
+                .iter()
+                .any(|l| l.text.contains("HoH -> WATER G1"))
+        );
+        assert!(
+            model
+                .lines
+                .iter()
+                .any(|l| l.text.contains("HoH -> WATER G2"))
+        );
+        assert!(
+            model
+                .lines
+                .iter()
+                .any(|l| l.text.contains("HoH -> WATER G3"))
+        );
     }
 
     #[test]
@@ -418,7 +643,7 @@ mod tests {
             search_ms: 0.0,
         };
         let err_model = build_overlay_model(true, &long_path_err);
-        assert!(err_model.lines.len() >= 2 && err_model.lines.len() <= 3);
+        assert!((2..=3).contains(&err_model.lines.len()));
         for line in &err_model.lines {
             assert!(line.text.chars().count() <= 56);
         }
