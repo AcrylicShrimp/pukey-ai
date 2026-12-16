@@ -1403,25 +1403,25 @@ end
 local function find_active_board_ability()
     local ok, abilities = pcall(FindAllOf, "GA_MainGameState_PlayDrinkToBoard_C")
     if not ok or type(abilities) ~= "table" then return end
-    local fallback, fallback_count = nil, 0
+    local fallback, unknown_count = nil, 0
     for _, ab in ipairs(abilities) do
         if is_valid_uobj(ab) then
             local name = safe_call(ab, "GetFullName")
-            if type(name) ~= "string" or not name:find("Default__", 1, true) then
+            if type(name) == "string" and not name:find("Default__", 1, true) then
                 local active = safe_call(ab, "IsActive")
                 if active == true then
                     return ab
                 elseif active == nil then
+                    unknown_count = unknown_count + 1
                     local cost = safe_get(ab, "RerollCost")
                     if finite(cost) and cost >= 0 then
                         fallback = ab
-                        fallback_count = fallback_count + 1
                     end
                 end
             end
         end
     end
-    if fallback_count == 1 then
+    if unknown_count == 1 then
         return fallback
     end
 end
@@ -2009,6 +2009,21 @@ local function raised(loc, dz)
     end
 end
 
+local function widget_has_name(w, name)
+    if not is_valid_uobj(w) then return false end
+    if safe_fname_str(safe_call(w, "GetFName")) == name then
+        return true
+    end
+    local full = safe_call(w, "GetFullName")
+    if type(full) == "string" then
+        local tail = full:match("[%.%:]([^%.%:]+)$")
+        if (tail or full) == name then
+            return true
+        end
+    end
+    return false
+end
+
 local function find_child_widget(widget, name)
     if not is_valid_uobj(widget) or type(name) ~= "string" then return end
     local direct = safe_get(widget, name)
@@ -2018,7 +2033,7 @@ local function find_child_widget(widget, name)
     if is_valid_uobj(tree) then
         local found = nil
         foreach_tarray(safe_get(tree, "AllWidgets"), function(_, child)
-            if not found and is_valid_uobj(child) and safe_fname_str(safe_call(child, "GetFName")) == name then
+            if not found and widget_has_name(child, name) then
                 found = child
             end
         end)
@@ -2034,7 +2049,7 @@ local function find_child_widget(widget, name)
         head = head + 1
         if is_valid_uobj(cur) then
             visited = visited + 1
-            if cur ~= widget and safe_fname_str(safe_call(cur, "GetFName")) == name then
+            if cur ~= widget and widget_has_name(cur, name) then
                 return cur
             end
             local count = safe_call(cur, "GetChildrenCount")

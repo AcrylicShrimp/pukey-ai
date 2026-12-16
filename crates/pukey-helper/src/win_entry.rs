@@ -799,25 +799,66 @@ impl Painter<'_> {
         )
     }
 
-    fn tag(&mut self, x: i32, y: i32, text: &str, ink: u32, border: u32, strong: bool) {
+    fn draw_tag_box(
+        &mut self,
+        area: [i32; 4],
+        run: MeasuredText,
+        ink: u32,
+        border: u32,
+        strong: bool,
+    ) {
+        let radius = (area[3] - area[1]) / 2;
+        self.canvas
+            .fill_rounded_rect(area, radius, color(CLR_BG, 235));
+        self.canvas.stroke_rounded_rect(
+            area,
+            radius,
+            if strong { 3 } else { 1 },
+            color(border, 255),
+        );
+        self.draw_text(run, area, ink, true);
+    }
+
+    fn tag(
+        &mut self,
+        x: i32,
+        y: i32,
+        text: &str,
+        ink: u32,
+        border: u32,
+        strong: bool,
+    ) -> Option<[i32; 4]> {
+        let px = self.px;
+        let run = self.measure(text, true, px)?;
+        let w = (run.bounds.right + px).min(self.w);
+        let h = px * 2;
+        let l = x.saturating_sub(w / 2).clamp(0, (self.w - w).max(0));
+        let t = y.saturating_sub(h / 2).clamp(0, (self.h - h).max(0));
+        let area = [l, t, l + w, t + h];
+        self.draw_tag_box(area, run, ink, border, strong);
+        Some(area)
+    }
+
+    fn pill_tag(&mut self, x: i32, y: i32, text: &str, ink: u32, border: u32, avoid: &[[i32; 4]]) {
         let px = self.px;
         let Some(run) = self.measure(text, true, px) else {
             return;
         };
         let w = (run.bounds.right + px).min(self.w);
         let h = px * 2;
-        let l = x.saturating_sub(w / 2).clamp(0, self.w - w);
-        let t = y.saturating_sub(h / 2).clamp(0, self.h - h);
-        let area = [l, t, l + w, t + h];
-        self.canvas
-            .fill_rounded_rect(area, h / 2, color(CLR_BG, 235));
-        self.canvas.stroke_rounded_rect(
-            area,
-            h / 2,
-            if strong { 3 } else { 1 },
-            color(border, 255),
-        );
-        self.draw_text(run, area, ink, true)
+        let l = x.saturating_sub(w / 2).clamp(0, (self.w - w).max(0));
+        let max_t = (self.h - h).max(0);
+        let mut t = y.saturating_sub(h / 2).clamp(0, max_t);
+        for &[bl, bt, br, bb] in avoid {
+            if l < br && l + w > bl && t < bb && t + h > bt {
+                t = if bt >= h + 4 {
+                    bt - h - 4
+                } else {
+                    (bb + 4).clamp(0, max_t)
+                };
+            }
+        }
+        self.draw_tag_box([l, t, l + w, t + h], run, ink, border, false);
     }
 
     fn paint(&mut self, m: &OverlayModel) {
@@ -826,8 +867,7 @@ impl Painter<'_> {
         let scale = ClientScale::new((m.viewport_w, m.viewport_h), (w, h));
         let metrics = OverlayMetrics::for_client_height(h);
         let px = self.px;
-        let tag_h = px * 2;
-        let mut badge_boxes = Vec::with_capacity(m.boxes.len());
+        let mut badge_rects = Vec::with_capacity(m.boxes.len());
         for highlight in &m.boxes {
             let Some(r) = scale.rect(highlight.rect) else {
                 continue;
@@ -845,9 +885,8 @@ impl Painter<'_> {
                 metrics.border + i32::from(highlight.emphasized),
                 color(highlight.color, 255),
             );
-            if let Some(badge) = &highlight.badge {
-                badge_boxes.push([l, t, right]);
-                self.tag(
+            if let Some(badge) = &highlight.badge
+                && let Some(rect) = self.tag(
                     l.midpoint(right),
                     t,
                     badge,
@@ -855,31 +894,32 @@ impl Painter<'_> {
                     highlight.color,
                     highlight.emphasized,
                 )
+            {
+                badge_rects.push(rect);
             }
         }
         for pill in &m.pills {
             if let Some((px_x, px_y)) = scale.point(pill.anchor_x, pill.anchor_y) {
-                let x = px_x.round() as i32;
-                let mut y = px_y.round() as i32;
-                for &[l, t, right] in &badge_boxes {
-                    if x >= l - px * 4 && x <= right + px * 4 && y > t - tag_h - 4 && y <= t + tag_h
-                    {
-                        y = (t - tag_h - 4).max(tag_h / 2);
-                    }
-                }
-                self.tag(x, y, &pill.text, pill.text_color, pill.border_color, false)
+                self.pill_tag(
+                    px_x.round() as i32,
+                    px_y.round() as i32,
+                    &pill.text,
+                    pill.text_color,
+                    pill.border_color,
+                    &badge_rects,
+                );
             }
         }
         for marker in &m.markers {
             if let Some((x, y)) = scale.point(marker.x, marker.y) {
-                self.tag(
+                let _ = self.tag(
                     x as i32,
                     y as i32,
                     &marker.text,
                     marker.color,
                     marker.color,
                     marker.emphasized,
-                )
+                );
             }
         }
         let hud = &m.hud;
