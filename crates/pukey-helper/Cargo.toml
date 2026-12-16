@@ -23,3 +23,7 @@ serde_json.workspace = true
 
 [lints.rust]
 unsafe_code = "deny"
+
+[[bin]]
+name = "pukey-trace-diff"
+path = "src/bin/trace_diff.rs"

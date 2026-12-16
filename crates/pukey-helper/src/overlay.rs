@@ -278,10 +278,11 @@ pub fn build_overlay_model(visible: bool, advice: &AdviceOutput) -> OverlayModel
 }
 
 fn compact_action_label(label: &str, max_chars: usize) -> String {
-    if label.chars().count() <= max_chars {
+    if !label.starts_with("BUY ") && label.chars().count() <= max_chars {
         return label.to_string();
     }
     let shortened = label
+        .replace(" Soul", "")
         .replace(" (Breakthrough)", "")
         .replace(" -> Select Glass", " -> Glass")
         .replace("Demon's Liver ", "Liver ")
@@ -293,7 +294,19 @@ fn compact_action_label(label: &str, max_chars: usize) -> String {
     if max_chars <= 3 {
         return chars[..max_chars].iter().collect();
     }
-    let keep_tail = (max_chars - 3) / 2;
+    let suffix = shortened.strip_suffix("c)").and_then(|body| {
+        let (name, price) = body.rsplit_once(" (")?;
+        if price.is_empty() || !price.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let rank = name
+            .rsplit_once(' ')
+            .filter(|(_, r)| matches!(*r, "I" | "II" | "III" | "IV" | "V"));
+        Some(price.len() + 4 + rank.map_or(0, |(_, r)| r.len() + 1))
+    });
+    let keep_tail = suffix
+        .filter(|n| n + 4 <= max_chars)
+        .unwrap_or((max_chars - 3) / 2);
     let keep_head = max_chars - 3 - keep_tail;
     let head: String = chars[..keep_head].iter().collect();
     let tail: String = chars[chars.len() - keep_tail..].iter().collect();
@@ -539,6 +552,43 @@ mod tests {
         let (_, _, wt, ht) = m_tiny.window_rect(0, 0, 100, 60, 9, true);
         assert!(wt <= 100);
         assert!(ht <= 54);
+    }
+
+    #[test]
+    fn compact_labels_are_unique_across_all_actions() {
+        let data = pukey_sim::GameData::load_default().unwrap();
+        assert_eq!(data.souls.len(), 54);
+        assert_eq!(data.active_tricks.len(), 10);
+        let mut seen = std::collections::HashSet::new();
+        let mut check = |label: String| {
+            let short = compact_action_label(&label, 19);
+            assert!(short.chars().count() <= 19, "{short}");
+            assert!(seen.insert(short.clone()), "{label} collided at {short}");
+        };
+        for soul in &data.souls {
+            check(format!("BUY {} ({}c)", soul.name, soul.required_coin));
+        }
+        for trick in &data.active_tricks {
+            check(format!("DISCARD {}", trick.name));
+        }
+        for tier in 1..=4 {
+            check(format!("DISCARD Demon's Liver Lv.{tier}"));
+        }
+        for slot in 1..=3 {
+            for verb in ["HoH -> WATER", "HoH -> HELL", "BLESS", "CHECK", "DRINK"] {
+                check(format!("{verb} Glass {slot}"));
+            }
+            check(format!("SMASH Glass {slot} (Breakthrough)"));
+        }
+        for label in [
+            "DISCARD Bad Buzz",
+            "ACCEPT Board",
+            "REROLL Board (Free)",
+            "REROLL Board (50c)",
+        ] {
+            check(label.into());
+        }
+        assert_eq!(seen.len(), data.souls.len() + 10 + 4 + 18 + 4);
     }
 
     #[test]

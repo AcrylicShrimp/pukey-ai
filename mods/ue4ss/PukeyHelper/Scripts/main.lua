@@ -21,6 +21,8 @@ end
 local SCRIPTS_DIR = get_scripts_dir()
 local MOD_ROOT = SCRIPTS_DIR:gsub("[Ss][Cc][Rr][Ii][Pp][Tt][Ss]/$", "")
 local RUNTIME_DIR = MOD_ROOT .. "runtime/"
+local TRACE_PATH = RUNTIME_DIR .. "trace.jsonl"
+local TRACE_MAX_BYTES = 10 * 1024 * 1024
 local STATE_PATH = RUNTIME_DIR .. "state.json"
 local STATE_TMP_PATH = RUNTIME_DIR .. "state.tmp"
 local ADVICE_PATH = RUNTIME_DIR .. "advice.json"
@@ -62,7 +64,9 @@ local tracker = {
     last_turn = -1,
     fam_change_count = 0,
     fam_suggest_turn = -1,
-    fam_triple_forced_next = false,
+    hook_events = {},
+    last_written_phase = "Idle",
+    pending_doping_casts = { 0, 0, 0, 0 },
     cool_off_uses = 0,
     double_fist_remaining = 0,
     bell_of_confusion_active = false,
@@ -255,7 +259,7 @@ local function foreach_tarray(arr, fn)
     return ok
 end
 
-local function foreach_tmap(mp, fn)
+local function foreach_tmap(mp, fn, visible_key)
     if not mp then
         return false
     end
@@ -267,6 +271,10 @@ local function foreach_tmap(mp, fn)
                 pcall(function()
                     kv = k:get()
                 end)
+                if visible_key and not visible_key(kv) then
+                    fn(kv, nil)
+                    return
+                end
                 pcall(function()
                     vv = v:get()
                 end)
@@ -412,7 +420,21 @@ local function read_win_count(prog_sub)
     return math.max(0, math.floor(safe_get(prog_sub, "CurrentLevelWinCount") or 0))
 end
 
+local function record_hook_event(tag)
+    if #tracker.hook_events == 32 then
+        table.remove(tracker.hook_events, 1)
+    end
+    table.insert(tracker.hook_events, tag)
+end
+
+local function drain_hook_events()
+    local events = tracker.hook_events
+    tracker.hook_events = {}
+    return events
+end
+
 local function clear_turn_trick_flags()
+    tracker.pending_doping_casts = { 0, 0, 0, 0 }
     tracker.double_fist_remaining = 0
     tracker.bell_of_confusion_active = false
     tracker.skip_player_pick = false
@@ -448,7 +470,6 @@ local function reset_round_state(is_fresh_run, preserve_board_reroll)
     tracker.cool_off_uses = 0
     tracker.fam_change_count = 0
     tracker.fam_suggest_turn = -1
-    tracker.fam_triple_forced_next = false
     tracker.reroll_in_progress_round = nil
     tracker.reroll_in_progress_turn = nil
     tracker.board_ability = nil
@@ -483,7 +504,6 @@ local function on_new_shop_room(is_lose, assignments_ready)
     tracker.shop_scanned_by_point = {}
     tracker.shop_bought_by_point = {}
     tracker.cool_off_uses = 0
-    tracker.fam_triple_forced_next = false
     tracker.last_turn = -1
     tracker.turn_rerolls_used = 0
     tracker.reroll_in_progress_round = nil
@@ -520,6 +540,9 @@ local function revert_canceled_trick(sk_id, prev_val)
         tracker.bell_of_confusion_active = (prev_val == true)
     elseif sk_id == 6 then
         tracker.skip_player_pick = (prev_val == true)
+    elseif sk_id == 7 and prev_val then
+        local casts = tracker.pending_doping_casts
+        casts[prev_val.tier] = math.max(0, casts[prev_val.tier] - 1)
     elseif sk_id == 8 then
         tracker.hoh_window_active = (prev_val == true)
     elseif sk_id == 9 then
@@ -560,17 +583,14 @@ local function clear_pending_trick_cancel(main_sub)
     tracker.cancel_window_was_open = false
 end
 
-local function read_search_assignments(soul_sub)
+-- Only enumerate point keys for availability. Never unwrap a hidden offer.
+local function read_search_assignments(soul_sub, inspected)
     local assignments = {}
-    if not is_valid_uobj(soul_sub) then
-        return assignments
-    end
     foreach_tmap(safe_get(soul_sub, "SearchAssignments"), function(k, v)
-        local sid = safe_fname_str(v)
-        if type(k) == "number" and sid then
-            assignments[math.floor(k)] = sid
+        if type(k) == "number" then
+            assignments[k] = v and safe_fname_str(v) or true
         end
-    end)
+    end, function(k) return k == inspected end)
     return assignments
 end
 
@@ -598,6 +618,7 @@ local function install_native_hooks()
     install_native_hook(
         "/Script/Bacchus.BCS_MainGameSubsystem:Start",
         function()
+            record_hook_event("Start")
             reset_round_state(read_win_count(find_subsystem("BCS_PlayerProgressSubsystem")) == 0)
         end
     )
@@ -605,6 +626,7 @@ local function install_native_hooks()
     install_native_hook(
         "/Script/Bacchus.BCS_MainGameSubsystem:RestartRoundForDraw",
         function()
+            record_hook_event("RestartRoundForDraw")
             reset_round_state(false)
         end
     )
@@ -612,6 +634,7 @@ local function install_native_hooks()
     install_native_hook(
         "/Script/Bacchus.BCS_MainGameSubsystem:SetupDrinkDeck",
         function(ctx)
+            record_hook_event("SetupDrinkDeck")
             local main_sub = nil
             pcall(function() main_sub = ctx:get() end)
             main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
@@ -654,6 +677,7 @@ local function install_native_hooks()
     install_native_hook(
         "/Script/Bacchus.BCS_MainGameSubsystem:AddGlassToBoard",
         function()
+            record_hook_event("AddGlassToBoard")
             tracker.board_pouring = true
         end,
         function(ctx)
@@ -669,6 +693,7 @@ local function install_native_hooks()
     install_native_hook(
         "/Script/Bacchus.BCS_GlassPlacementHandler:AddGlassToBoard",
         function()
+            record_hook_event("AddGlassToBoard")
             tracker.board_pouring = true
         end,
         function()
@@ -695,6 +720,7 @@ local function install_native_hooks()
     install_native_hook(
         "/Script/Bacchus.BCS_GlassPlacementHandler:Shuffle",
         function()
+            record_hook_event("Shuffle")
             tracker.board_pouring = true
             tracker.reroll_in_progress_round = nil
             tracker.reroll_in_progress_turn = nil
@@ -723,6 +749,7 @@ local function install_native_hooks()
     install_native_hook(
         "/Script/Bacchus.BCS_MainGameSubsystem:SelectRandomFamSkillItem",
         function(ctx)
+            record_hook_event("SelectRandomFamSkillItem")
             local main_sub = nil
             pcall(function() main_sub = ctx:get() end)
             main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
@@ -731,7 +758,6 @@ local function install_native_hooks()
                 tracker.fam_change_count = 0
                 tracker.fam_suggest_turn = cur_turn
             end
-            tracker.fam_triple_forced_next = false
         end,
         function()
             tracker.phase = "FamRuleSuggest"
@@ -740,7 +766,9 @@ local function install_native_hooks()
 
     install_native_hook(
         "/Script/Bacchus.BCS_MainGameSubsystem:PayFamRuleChangeCost",
-        function() end,
+        function()
+            record_hook_event("PayFamRuleChangeCost")
+        end,
         function()
             tracker.fam_change_count = tracker.fam_change_count + 1
         end
@@ -787,6 +815,7 @@ local function install_native_hooks()
                     return
                 end
             end
+            record_hook_event("NotifyTrickUsed:" .. sk_id)
             tracker.last_used_trick_id = sk_id
             tracker.pending_cancel_card = used_card
             tracker.pending_cancel_card_absent = is_valid_uobj(used_card)
@@ -807,6 +836,28 @@ local function install_native_hooks()
                 tracker.hoh_window_active = false
                 tracker.pending_trick_prev_val = tracker.skip_player_pick
                 tracker.skip_player_pick = true
+            elseif sk_id == 7 then
+                tracker.hoh_window_active = false
+                local prog = find_subsystem("BCS_PlayerProgressSubsystem")
+                local soul = find_subsystem("BCS_SoulSubsystem")
+                local status = safe_get(safe_get(main_sub, "Player"), "DrinkerStatus")
+                local alc = safe_get(status, "AlcoholCurrent") or 0
+                local restriction = safe_get(main_sub, "TrickUseRestriction")
+                local addition = safe_get(restriction, "RequiredAlcoholAddition") or 0
+                local totals = safe_get(soul, "ActiveRoundTotals")
+                local offset = safe_get(totals, "RequiredAlcoholOffset") or 0
+                local tier = 1
+                foreach_tmap(safe_get(prog, "SkillItemRanks"), function(k, v)
+                    if k == 7 and type(v) == "number" then
+                        tier = math.max(1, math.min(4, math.floor(v) + 1))
+                    end
+                end)
+                local thresholds = { 1, 13, 25, 37 }
+                while tier > 1 and alc < math.max(0, thresholds[tier] + addition + offset) do
+                    tier = tier - 1
+                end
+                tracker.pending_doping_casts[tier] = tracker.pending_doping_casts[tier] + 1
+                tracker.pending_trick_prev_val = { tier = tier }
             elseif sk_id == 8 then
                 tracker.pending_trick_prev_val = tracker.hoh_window_active
                 tracker.hoh_window_active = true
@@ -824,6 +875,7 @@ local function install_native_hooks()
     install_native_hook(
         "/Script/Bacchus.BCS_MainGameSubsystem:CancelCurrentTrickUse",
         function(ctx)
+            record_hook_event("CancelTrick")
             local main_sub = nil
             pcall(function() main_sub = ctx:get() end)
             main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
@@ -850,7 +902,9 @@ local function install_native_hooks()
 
     install_native_hook(
         "/Script/Bacchus.BCS_MainGameSubsystem:CloseTrickCancelWindow",
-        function() end,
+        function()
+            record_hook_event("CloseTrickCancel")
+        end,
         function(ctx)
             local main_sub = nil
             pcall(function() main_sub = ctx:get() end)
@@ -861,6 +915,7 @@ local function install_native_hooks()
     install_native_hook(
         "/Script/Bacchus.BCS_MainGameStateAbility:OnTrickUseCanceled",
         function()
+            record_hook_event("OnTrickUseCanceled")
             if tracker.last_used_trick_id then
                 revert_canceled_trick(tracker.last_used_trick_id, tracker.pending_trick_prev_val)
             end
@@ -874,7 +929,9 @@ local function install_native_hooks()
 
     install_native_hook(
         "/Script/Bacchus.BCS_SearchModeSubsystem:ActivateInteractPointsByWin",
-        function() end,
+        function()
+            record_hook_event("ShopWin")
+        end,
         function()
             on_new_shop_room(false, true)
         end
@@ -882,7 +939,9 @@ local function install_native_hooks()
 
     install_native_hook(
         "/Script/Bacchus.BCS_SearchModeSubsystem:ActivateInteractPointsByLose",
-        function() end,
+        function()
+            record_hook_event("ShopLose")
+        end,
         function()
             on_new_shop_room(true, true)
         end
@@ -902,10 +961,11 @@ local function install_native_hooks()
                 if pt_id <= 0 or tracker.shop_bought_by_point[pt_id] then
                     return
                 end
+                record_hook_event("Interact:" .. pt_id)
                 local soul_sub = find_subsystem("BCS_SoulSubsystem")
-                local assignments = read_search_assignments(soul_sub)
+                local assignments = read_search_assignments(soul_sub, pt_id)
                 local sid = assignments[pt_id]
-                if sid then
+                if type(sid) == "string" then
                     tracker.shop_scanned_by_point[pt_id] = sid
                 end
             end)
@@ -936,21 +996,29 @@ local bp_hook_specs = {
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_Start.GA_MainGameState_Start_C:K2_ActivateAbility",
         cb = function()
+            record_hook_event("BP:Start")
             reset_round_state(read_win_count(find_subsystem("BCS_PlayerProgressSubsystem")) == 0, true)
         end,
     },
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_PlayDrinkToBoard.GA_MainGameState_PlayDrinkToBoard_C:K2_ActivateAbility",
         cb = function()
+            record_hook_event("BP:PlayDrinkToBoard:Activate")
+            -- This post-hook runs after Update Reroll Cost has cached the ability.
             tracker.reroll_in_progress_round = nil
             tracker.reroll_in_progress_turn = nil
-            tracker.board_ability = nil
-            tracker.board_ability_turn = -1
+        end,
+    },
+    {
+        fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_PlayDrinkToBoard.GA_MainGameState_PlayDrinkToBoard_C:Accept",
+        cb = function()
+            record_hook_event("BP:PlayDrinkToBoard:Accept")
         end,
     },
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_PlayDrinkToBoard.GA_MainGameState_PlayDrinkToBoard_C:Reroll",
         cb = function()
+            record_hook_event("BP:PlayDrinkToBoard:Reroll")
             local main_sub = find_subsystem("BCS_MainGameSubsystem")
             local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
             tracker.reroll_in_progress_round = math.max(1, math.min(99, read_win_count(prog_sub) + 1))
@@ -965,12 +1033,19 @@ local bp_hook_specs = {
             if is_valid_uobj(ability) then
                 tracker.board_ability = ability
                 tracker.board_ability_turn = read_turn_in_round(find_subsystem("BCS_MainGameSubsystem"))
+                if tracker.phase == "Idle" and not tracker.is_shuffled then
+                    -- On reload, the UI confirms the phase but cannot prove the deck is pre-pour.
+                    tracker.phase = "BoardReroll"
+                    tracker.last_turn = tracker.board_ability_turn
+                    tracker.board_pouring = true
+                end
             end
         end,
     },
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_PlayDrinkToBoard.GA_MainGameState_PlayDrinkToBoard_C:K2_OnEndAbility",
         cb = function()
+            record_hook_event("BP:PlayDrinkToBoard:End")
             tracker.reroll_in_progress_round = nil
             tracker.reroll_in_progress_turn = nil
             tracker.board_ability = nil
@@ -980,12 +1055,14 @@ local bp_hook_specs = {
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_BustBoth.GA_MainGameState_BustBoth_C:K2_ActivateAbility",
         cb = function()
+            record_hook_event("BP:BustBoth")
             reset_round_state(false, true)
         end,
     },
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_SelectTrickCard.GA_MainGameState_SelectTrickCard_C:K2_ActivateAbility",
         cb = function()
+            record_hook_event("BP:SelectTrickCard")
             if tracker.phase ~= "SelectGlass" then
                 tracker.phase = "TrickPhase"
             end
@@ -997,6 +1074,7 @@ local bp_hook_specs = {
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_SelectGlassPlayer.GA_MainGameState_SelectGlassPlayer_C:K2_ActivateAbility",
         cb = function()
+            record_hook_event("BP:SelectGlassPlayer")
             tracker.hoh_window_active = false
             tracker.board_pouring = true
             tracker.is_shuffled = true
@@ -1006,23 +1084,38 @@ local bp_hook_specs = {
     },
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_SelectGlassBartender.GA_MainGameState_SelectGlassBartender_C:K2_ActivateAbility",
-        cb = enter_resolving_phase,
+        cb = function()
+            record_hook_event("BP:SelectGlassBartender")
+            enter_resolving_phase()
+        end,
     },
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_Cheer.GA_MainGameState_Cheer_C:K2_ActivateAbility",
-        cb = enter_resolving_phase,
+        cb = function()
+            record_hook_event("BP:Cheer")
+            enter_resolving_phase()
+            clear_turn_trick_flags()
+        end,
     },
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_SelectedGlassBoth.GA_MainGameState_SelectedGlassBoth_C:K2_ActivateAbility",
-        cb = enter_resolving_phase,
+        cb = function()
+            record_hook_event("BP:SelectedGlassBoth")
+            enter_resolving_phase()
+            clear_turn_trick_flags()
+        end,
     },
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_BustPlayer.GA_MainGameState_BustPlayer_C:K2_ActivateAbility",
-        cb = enter_resolving_phase,
+        cb = function()
+            record_hook_event("BP:BustPlayer")
+            enter_resolving_phase()
+        end,
     },
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_BustBartender.GA_MainGameState_BustBartender_C:K2_ActivateAbility",
         cb = function()
+            record_hook_event("BP:BustBartender")
             tracker.hoh_window_active = false
             clear_pending_trick_cancel()
             local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
@@ -1043,6 +1136,7 @@ local bp_hook_specs = {
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_GameOver.GA_MainGameState_GameOver_C:K2_ActivateAbility",
         cb = function()
+            record_hook_event("BP:GameOver")
             tracker.phase = "TerminalFailed"
             tracker.hoh_window_active = false
             clear_pending_trick_cancel()
@@ -1051,6 +1145,7 @@ local bp_hook_specs = {
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/SkillItem/Skill/Ability/GA_SkillEffect_SelectGlass_ChangeDrinkByCoinflip.GA_SkillEffect_SelectGlass_ChangeDrinkByCoinflip_C:Change Drink",
         cb = function(ctx)
+            record_hook_event("BP:HoH:ChangeDrink")
             local matched = false
             pcall(function()
                 local ability = ctx:get()
@@ -1143,7 +1238,8 @@ local function read_shop_state(soul_sub, search_sub)
     local is_lose = tracker.shop_is_lose
     local searches_left = 0
     local total_offers = json.null
-    local assignments = read_search_assignments(soul_sub)
+    local current_obj = safe_get(search_sub, "CurrentInteractingObject")
+    local assignments = read_search_assignments(soul_sub, safe_get(current_obj, "InteractPointID"))
 
     if is_valid_uobj(search_sub) then
         local won_lose, ok_lose = safe_call(search_sub, "IsLoseSearch")
@@ -1161,7 +1257,6 @@ local function read_shop_state(soul_sub, search_sub)
         end
 
         local active_slots = {}
-        local current_obj = safe_get(search_sub, "CurrentInteractingObject")
         local inter_objs = safe_get(search_sub, "InteractObjects")
         foreach_tarray(inter_objs, function(_, obj)
             if is_valid_uobj(obj) then
@@ -1183,7 +1278,7 @@ local function read_shop_state(soul_sub, search_sub)
                     if not tracker.shop_bought_by_point[pt_id] then
                         active_slots[pt_id] = true
                         local interacted = same_uobj(current_obj, obj)
-                        if interacted then
+                        if interacted and type(assignments[pt_id]) == "string" then
                             tracker.shop_scanned_by_point[pt_id] = assignments[pt_id]
                         end
                     end
@@ -1257,9 +1352,8 @@ local function inspect_player_drinker_effects(p_status)
     local pukey_kiss_from_status = false
     local pukey_kiss_keep_checks = 0
     local pending_draw_checks = 0
-    local pending_livers = { 0, 0, 0, 0 }
     if not p_status then
-        return pukey_kiss_from_status, pukey_kiss_keep_checks, pending_draw_checks, pending_livers
+        return pukey_kiss_from_status, pukey_kiss_keep_checks, pending_draw_checks
     end
 
     foreach_tarray(safe_get(p_status, "DrinkResultEffects"), function(_, eff)
@@ -1288,9 +1382,6 @@ local function inspect_player_drinker_effects(p_status)
                             sk_id = math.floor(sk_id)
                             if sk_id == 1 then
                                 pending_draw_checks = pending_draw_checks + 1
-                            elseif sk_id >= 101 and sk_id <= 104 then
-                                local tier = sk_id - 100
-                                pending_livers[tier] = pending_livers[tier] + 1
                             end
                         end
                     end
@@ -1299,7 +1390,7 @@ local function inspect_player_drinker_effects(p_status)
         end
     end)
 
-    return pukey_kiss_from_status, pukey_kiss_keep_checks, pending_draw_checks, pending_livers
+    return pukey_kiss_from_status, pukey_kiss_keep_checks, pending_draw_checks
 end
 
 local function build_live_snapshot()
@@ -1363,6 +1454,7 @@ local function build_live_snapshot()
             and effective_phase ~= "TerminalCleared"
             and effective_phase ~= "TerminalFailed"
         then
+            clear_turn_trick_flags()
             effective_phase = "DiscardExcess"
         end
     end
@@ -1383,7 +1475,6 @@ local function build_live_snapshot()
         tracker.last_round = round
         tracker.fam_change_count = 0
         tracker.fam_suggest_turn = -1
-        tracker.fam_triple_forced_next = false
         tracker.cool_off_uses = 0
         if not (in_combat and tracker.phase == "BoardReroll") then
             tracker.turn_rerolls_used = 0
@@ -1401,7 +1492,6 @@ local function build_live_snapshot()
         tracker.board_ability_turn = -1
         tracker.fam_change_count = 0
         tracker.fam_suggest_turn = -1
-        tracker.fam_triple_forced_next = false
         tracker.cool_off_uses = 0
         tracker.last_turn = turn_in_round
         clear_turn_trick_flags()
@@ -1471,8 +1561,7 @@ local function build_live_snapshot()
     local f_alc_max = safe_get(b_status, "AlcoholMax")
 
     local lp = safe_get(prog_sub, "CurrentLP") or 0
-    local max_lp = safe_get(prog_sub, "CurrentMaxLP") or 3
-    local total_busts = math.max(0, math.floor(max_lp) - math.floor(lp))
+    local raw_max_lp = safe_get(prog_sub, "CurrentMaxLP")
 
     local unlocked_drinks = {}
     foreach_tarray(safe_get(prog_sub, "UnlockedDrinks"), function(_, d_asset)
@@ -1512,7 +1601,6 @@ local function build_live_snapshot()
                     has_active_double = true
                 elseif fid_int == 2 then
                     has_active_triple = true
-                    tracker.fam_triple_forced_next = true
                 end
             end
         end)
@@ -1647,35 +1735,29 @@ local function build_live_snapshot()
         and math.max(0, math.floor(safe_call(main_sub, "GetFreeChangeCountPerTurn") or 0))
         or 0
     local total_free = 1 + bonus_free
+    local ui_cost
     -- `GetRerollCost` returns > 0 iff all `1 + bonus_free` free changes this turn are already spent.
     if effective_phase == "BoardReroll"
         and tracker.phase == "BoardReroll"
         and is_valid_uobj(tracker.board_ability)
         and tracker.board_ability_turn == turn_in_round
     then
-        local ui_cost = safe_get(tracker.board_ability, "RerollCost")
-        if type(ui_cost) == "number" and ui_cost > 0 and tracker.turn_rerolls_used < total_free then
-            tracker.turn_rerolls_used = total_free
+        ui_cost = safe_get(tracker.board_ability, "RerollCost")
+        if type(ui_cost) == "number" and ui_cost > 0 then
+            local base_step = (round <= 10 and 50 or 60) * (has_active_triple and 3 or (has_active_double and 2 or 1))
+            local paid_step = math.max(1, math.floor(ui_cost / base_step + 0.5))
+            tracker.turn_rerolls_used = math.max(tracker.turn_rerolls_used, total_free + paid_step - 1)
         end
     end
     local free_changes_left = math.max(0, total_free - tracker.turn_rerolls_used)
     local paid_rerolls = math.max(0, tracker.turn_rerolls_used - total_free)
-
-    local drinks_drunk = 0
-    if in_combat and p_status then
-        foreach_tmap(safe_get(p_status, "DrinkHistory"), function(_, drink_list)
-            foreach_tarray(safe_get(drink_list, "Drinks"), function()
-                drinks_drunk = drinks_drunk + 1
-            end)
-        end)
-    end
 
     local trick_coin_cost, ok_cost = safe_call(main_sub, "GetTrickUseCoinCost")
     if not ok_cost or type(trick_coin_cost) ~= "number" then
         trick_coin_cost = safe_get(rest, "TrickUseCoinCost") or 0
     end
 
-    local pk_status, pk_keep_checks, pending_draw_checks, pending_livers = inspect_player_drinker_effects(p_status)
+    local pk_status, pk_keep_checks, pending_draw_checks = inspect_player_drinker_effects(p_status)
 
     return {
         seq = tracker.seq,
@@ -1693,14 +1775,14 @@ local function build_live_snapshot()
         fam_alcohol = math.max(0, math.floor(f_alc)),
         fam_alcohol_max = type(f_alc_max) == "number" and math.max(1, math.floor(f_alc_max)) or json.null,
         lp = math.max(0, math.floor(lp)),
-        max_lp = math.max(0, math.floor(max_lp)),
-        total_busts = total_busts,
+        max_lp = type(raw_max_lp) == "number" and math.max(0, math.floor(raw_max_lp)) or json.null,
+        total_busts = type(raw_max_lp) == "number" and math.max(0, math.floor(raw_max_lp) - math.floor(lp)) or json.null,
         coins = math.max(0, math.floor(safe_get(prog_sub, "CurrentCoins") or 0)),
         hand_limit = hand_limit,
         fam_rule_gauge = in_combat and math.max(0, math.floor(safe_get(main_sub, "FamRuleGauge") or 0)) or 0,
         reroll_count = paid_rerolls,
         free_changes_left = free_changes_left,
-        player_drinks_drunk_round = math.floor(drinks_drunk),
+        ui_reroll_cost = (type(ui_cost) == "number" and ui_cost >= 0) and math.floor(ui_cost) or json.null,
         cool_off_uses = math.min(255, math.max(0, math.floor(tracker.cool_off_uses))),
         double_fist_remaining = double_fist_rem,
         double_fist_proc_pct = 0,
@@ -1711,16 +1793,10 @@ local function build_live_snapshot()
         pukey_kiss_active = pk_status or tracker.pukey_kiss_active,
         pukey_kiss_keep_checks = math.max(0, math.floor(pk_keep_checks)),
         pending_draw_checks = math.max(0, math.floor(pending_draw_checks)),
-        pending_doping_livers = {
-            math.min(255, math.floor(pending_livers[1])),
-            math.min(255, math.floor(pending_livers[2])),
-            math.min(255, math.floor(pending_livers[3])),
-            math.min(255, math.floor(pending_livers[4])),
-        },
+        pending_doping_casts = tracker.pending_doping_casts,
         locked_trick_skill_id = locked_id,
         req_alcohol_addition = math.floor(safe_get(rest, "RequiredAlcoholAddition") or 0),
         trick_coin_cost = math.max(0, math.floor(trick_coin_cost)),
-        fam_triple_forced_next = tracker.fam_triple_forced_next and (not has_active_triple),
         fam_change_count = math.min(255, math.max(0, math.floor(tracker.fam_change_count))),
         pending_fam_base_cost = pending_fam_base_cost,
         unlocked_drink_ids = unlocked_drinks,
@@ -1745,11 +1821,26 @@ local function build_live_snapshot()
     }
 end
 
+local function append_trace(encoded)
+    local f = assert(io.open(TRACE_PATH, "ab"))
+    if (f:seek("end") or 0) + #encoded + 1 > TRACE_MAX_BYTES then
+        assert(f:close())
+        local previous = RUNTIME_DIR .. "trace.prev.jsonl"
+        os.remove(previous)
+        assert(os.rename(TRACE_PATH, previous))
+        f = assert(io.open(TRACE_PATH, "wb"))
+    end
+    local written, err = f:write(encoded, "\n")
+    assert(f:close())
+    assert(written, err)
+end
+
 local function write_state_if_changed()
     ensure_bp_hooks_installed()
     local snap = build_live_snapshot()
     -- Compare without seq first so unchanged ticks never bump seq.
     snap.seq = 0
+    snap.hook_events = {}
     local body_key = json.encode(snap)
     if body_key == tracker.last_state_json then
         return
@@ -1757,19 +1848,24 @@ local function write_state_if_changed()
 
     local next_seq = tracker.seq + 1
     snap.seq = next_seq
+    snap.hook_events = drain_hook_events()
     local encoded = json.encode(snap)
 
     local ok, err = pcall(function()
         local f = assert(io.open(STATE_TMP_PATH, "wb"))
-        f:write(encoded)
-        f:close()
+        local written, write_err = f:write(encoded)
+        assert(f:close())
+        assert(written, write_err)
         local rename_ok, rename_err = false, nil
-        for _ = 1, 4 do
-            os.remove(STATE_PATH)
+        for attempt = 1, 4 do
             local rok, rerr = os.rename(STATE_TMP_PATH, STATE_PATH)
             if rok then
                 rename_ok = true
                 break
+            end
+            -- Windows rename cannot replace an existing destination.
+            if attempt < 4 then
+                os.remove(STATE_PATH)
             end
             rename_err = rerr
         end
@@ -1778,10 +1874,18 @@ local function write_state_if_changed()
         end
     end)
     if ok then
+        if snap.phase ~= "Idle" or tracker.last_written_phase ~= "Idle" then
+            local traced, trace_err = pcall(append_trace, encoded)
+            if not traced then
+                log_diag("trace append failed: " .. tostring(trace_err))
+            end
+        end
+        tracker.last_written_phase = snap.phase
         tracker.seq = next_seq
         tracker.last_state_json = body_key
         tracker.write_fail_streak = 0
     else
+        tracker.hook_events = snap.hook_events
         tracker.write_fail_streak = tracker.write_fail_streak + 1
         if tracker.write_fail_streak == 5 then
             log_diag("write state.json failed (x5): " .. tostring(err))
