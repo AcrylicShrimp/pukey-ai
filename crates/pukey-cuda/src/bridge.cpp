@@ -311,6 +311,26 @@ int pukey_cuda_stream_sync_current(int dev_idx) {
   }
 }
 
+int pukey_cuda_device_synchronize(int dev_idx) {
+  if (dev_idx < 0) return 1;
+  try {
+    c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+      std::fprintf(
+          stderr, "cudaDeviceSynchronize(dev=%d) failed: %s\n", dev_idx, cudaGetErrorString(err));
+      return static_cast<int>(err);
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_device_synchronize failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_device_synchronize failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
 int pukey_cuda_event_create(int dev_idx, void** out_ev) {
   if (!out_ev || dev_idx < 0) return 1;
   *out_ev = nullptr;

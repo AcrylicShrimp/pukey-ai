@@ -102,61 +102,62 @@ __global__ void attn7_kernel(
     __syncthreads();
 
     if (tid < AttnHeads * 7) {
-      const float* row_qkv = qkv + b * (7LL * QkvStride);
-      const float* q_ptr =
-          row_qkv + static_cast<int64_t>(qi) * QkvStride + static_cast<int64_t>(h * HeadDim);
-
-      float q_reg[HeadDim];
-      #pragma unroll
-      for (int d = 0; d < HeadDim; ++d) {
-        q_reg[d] = q_ptr[d];
-      }
-
-      float scores[7];
-      float max_s = -INFINITY;
-      #pragma unroll
-      for (int ki = 0; ki < 7; ++ki) {
-        if (sv[ki]) {
-          const float* k_ptr = row_qkv + static_cast<int64_t>(ki) * QkvStride + Ed64 +
-                               static_cast<int64_t>(h * HeadDim);
-          float dot = 0.0f;
-          #pragma unroll
-          for (int d = 0; d < HeadDim; ++d) {
-            dot = fmaf(q_reg[d], k_ptr[d], dot);
-          }
-          const float s = dot * scale;
-          scores[ki] = s;
-          if (s > max_s) max_s = s;
-        } else {
-          scores[ki] = -INFINITY;
-        }
-      }
-
-      float sum = 0.0f;
-      #pragma unroll
-      for (int ki = 0; ki < 7; ++ki) {
-        const float e = sv[ki] ? expf(scores[ki] - max_s) : 0.0f;
-        scores[ki] = e;
-        sum += e;
-      }
-
+      const bool any_valid = (sv[0] | sv[1] | sv[2] | sv[3] | sv[4] | sv[5] | sv[6]) != 0;
       float acc[HeadDim];
       #pragma unroll
       for (int d = 0; d < HeadDim; ++d) {
         acc[d] = 0.0f;
       }
-      if (sum > 0.0f) {
+
+      if (any_valid) {
+        const float* row_qkv = qkv + b * (7LL * QkvStride);
+        const float* q_ptr =
+            row_qkv + static_cast<int64_t>(qi) * QkvStride + static_cast<int64_t>(h * HeadDim);
+
+        float q_reg[HeadDim];
+        #pragma unroll
+        for (int d = 0; d < HeadDim; ++d) {
+          q_reg[d] = q_ptr[d];
+        }
+
+        float scores[7];
+        float max_s = -INFINITY;
+        #pragma unroll
+        for (int ki = 0; ki < 7; ++ki) {
+          float s;
+          if (sv[ki]) {
+            const float* k_ptr = row_qkv + static_cast<int64_t>(ki) * QkvStride + Ed64 +
+                                 static_cast<int64_t>(h * HeadDim);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int d = 0; d < HeadDim; ++d) {
+              dot = fmaf(q_reg[d], k_ptr[d], dot);
+            }
+            s = dot * scale;
+          } else {
+            s = kNegMask;
+          }
+          scores[ki] = s;
+          if (s > max_s) max_s = s;
+        }
+
+        float sum = 0.0f;
+        #pragma unroll
+        for (int ki = 0; ki < 7; ++ki) {
+          const float e = expf(scores[ki] - max_s);
+          scores[ki] = e;
+          sum += e;
+        }
+
         const float inv_sum = 1.0f / sum;
         #pragma unroll
         for (int ki = 0; ki < 7; ++ki) {
-          if (sv[ki]) {
-            const float w = scores[ki] * inv_sum;
-            const float* v_ptr = row_qkv + static_cast<int64_t>(ki) * QkvStride + 2LL * Ed64 +
-                                 static_cast<int64_t>(h * HeadDim);
-            #pragma unroll
-            for (int d = 0; d < HeadDim; ++d) {
-              acc[d] = fmaf(w, v_ptr[d], acc[d]);
-            }
+          const float w = scores[ki] * inv_sum;
+          const float* v_ptr = row_qkv + static_cast<int64_t>(ki) * QkvStride + 2LL * Ed64 +
+                               static_cast<int64_t>(h * HeadDim);
+          #pragma unroll
+          for (int d = 0; d < HeadDim; ++d) {
+            acc[d] = fmaf(w, v_ptr[d], acc[d]);
           }
         }
       }
@@ -197,57 +198,58 @@ __global__ void attn7_generic_kernel(
     __syncthreads();
 
     if (tid < attn_heads * 7) {
-      const float* row_qkv = qkv + b * (7LL * qkv_stride);
-      const float* q_ptr =
-          row_qkv + static_cast<int64_t>(qi) * qkv_stride + static_cast<int64_t>(h) * hd;
-
-      float q_reg[kMaxHeadDim];
-      for (int d = 0; d < head_dim; ++d) {
-        q_reg[d] = q_ptr[d];
-      }
-
-      float scores[7];
-      float max_s = -INFINITY;
-      #pragma unroll
-      for (int ki = 0; ki < 7; ++ki) {
-        if (sv[ki]) {
-          const float* k_ptr = row_qkv + static_cast<int64_t>(ki) * qkv_stride + ed +
-                               static_cast<int64_t>(h) * hd;
-          float dot = 0.0f;
-          for (int d = 0; d < head_dim; ++d) {
-            dot = fmaf(q_reg[d], k_ptr[d], dot);
-          }
-          const float s = dot * scale;
-          scores[ki] = s;
-          if (s > max_s) max_s = s;
-        } else {
-          scores[ki] = -INFINITY;
-        }
-      }
-
-      float sum = 0.0f;
-      #pragma unroll
-      for (int ki = 0; ki < 7; ++ki) {
-        const float e = sv[ki] ? expf(scores[ki] - max_s) : 0.0f;
-        scores[ki] = e;
-        sum += e;
-      }
-
+      const bool any_valid = (sv[0] | sv[1] | sv[2] | sv[3] | sv[4] | sv[5] | sv[6]) != 0;
       float acc[kMaxHeadDim];
       for (int d = 0; d < head_dim; ++d) {
         acc[d] = 0.0f;
       }
-      if (sum > 0.0f) {
+
+      if (any_valid) {
+        const float* row_qkv = qkv + b * (7LL * qkv_stride);
+        const float* q_ptr =
+            row_qkv + static_cast<int64_t>(qi) * qkv_stride + static_cast<int64_t>(h) * hd;
+
+        float q_reg[kMaxHeadDim];
+        for (int d = 0; d < head_dim; ++d) {
+          q_reg[d] = q_ptr[d];
+        }
+
+        float scores[7];
+        float max_s = -INFINITY;
+        #pragma unroll
+        for (int ki = 0; ki < 7; ++ki) {
+          float s;
+          if (sv[ki]) {
+            const float* k_ptr = row_qkv + static_cast<int64_t>(ki) * qkv_stride + ed +
+                                 static_cast<int64_t>(h) * hd;
+            float dot = 0.0f;
+            for (int d = 0; d < head_dim; ++d) {
+              dot = fmaf(q_reg[d], k_ptr[d], dot);
+            }
+            s = dot * scale;
+          } else {
+            s = kNegMask;
+          }
+          scores[ki] = s;
+          if (s > max_s) max_s = s;
+        }
+
+        float sum = 0.0f;
+        #pragma unroll
+        for (int ki = 0; ki < 7; ++ki) {
+          const float e = expf(scores[ki] - max_s);
+          scores[ki] = e;
+          sum += e;
+        }
+
         const float inv_sum = 1.0f / sum;
         #pragma unroll
         for (int ki = 0; ki < 7; ++ki) {
-          if (sv[ki]) {
-            const float w = scores[ki] * inv_sum;
-            const float* v_ptr = row_qkv + static_cast<int64_t>(ki) * qkv_stride + 2LL * ed +
-                                 static_cast<int64_t>(h) * hd;
-            for (int d = 0; d < head_dim; ++d) {
-              acc[d] = fmaf(w, v_ptr[d], acc[d]);
-            }
+          const float w = scores[ki] * inv_sum;
+          const float* v_ptr = row_qkv + static_cast<int64_t>(ki) * qkv_stride + 2LL * ed +
+                               static_cast<int64_t>(h) * hd;
+          for (int d = 0; d < head_dim; ++d) {
+            acc[d] = fmaf(w, v_ptr[d], acc[d]);
           }
         }
       }
@@ -287,6 +289,31 @@ __global__ void residual_mask_kernel(
   }
 }
 
+__device__ __forceinline__ void pool3_mean_max(
+    const float* row_tok,
+    const uint8_t* valid,
+    int64_t ed,
+    int64_t d,
+    float* out_mean,
+    float* out_max) {
+  int cnt = 0;
+  float sum = 0.0f;
+  float mx = -INFINITY;
+  #pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    if (valid[i]) {
+      const float v = row_tok[static_cast<int64_t>(i) * ed + d];
+      cnt += 1;
+      sum += v;
+      mx = fmaxf(mx, v);
+    } else {
+      mx = fmaxf(mx, kNegMask);
+    }
+  }
+  *out_mean = cnt > 0 ? (sum / static_cast<float>(cnt)) : 0.0f;
+  *out_max = cnt > 0 ? mx : 0.0f;
+}
+
 __global__ void entity_pool_cat_kernel(
     const float* __restrict__ obs,
     const float* __restrict__ tokens,
@@ -312,36 +339,20 @@ __global__ void entity_pool_cat_kernel(
     const float* row_tok = tokens + b * (7LL * ed);
     for (int64_t d = tid; d < ed; d += blockDim.x) {
       dst[kGlobalDim + d] = row_tok[d];
-
-      int sc = 0;
-      float ss = 0.0f;
-      float sm = -INFINITY;
-      #pragma unroll
-      for (int s = 0; s < 3; ++s) {
-        if (sv[1 + s]) {
-          float v = row_tok[static_cast<int64_t>(1 + s) * ed + d];
-          sc += 1;
-          ss += v;
-          if (v > sm) sm = v;
-        }
-      }
-      dst[kGlobalDim + ed + d] = sc > 0 ? (ss / static_cast<float>(sc)) : 0.0f;
-      dst[kGlobalDim + 2LL * ed + d] = sc > 0 ? sm : 0.0f;
-
-      int oc = 0;
-      float os = 0.0f;
-      float om = -INFINITY;
-      #pragma unroll
-      for (int o = 0; o < 3; ++o) {
-        if (sv[4 + o]) {
-          float v = row_tok[static_cast<int64_t>(4 + o) * ed + d];
-          oc += 1;
-          os += v;
-          if (v > om) om = v;
-        }
-      }
-      dst[kGlobalDim + 3LL * ed + d] = oc > 0 ? (os / static_cast<float>(oc)) : 0.0f;
-      dst[kGlobalDim + 4LL * ed + d] = oc > 0 ? om : 0.0f;
+      pool3_mean_max(
+          row_tok + ed,
+          sv + 1,
+          ed,
+          d,
+          &dst[kGlobalDim + ed + d],
+          &dst[kGlobalDim + 2LL * ed + d]);
+      pool3_mean_max(
+          row_tok + 4LL * ed,
+          sv + 4,
+          ed,
+          d,
+          &dst[kGlobalDim + 3LL * ed + d],
+          &dst[kGlobalDim + 4LL * ed + d]);
     }
     __syncthreads();
   }
