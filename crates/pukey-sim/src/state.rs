@@ -2581,6 +2581,7 @@ impl ChallengeState {
         let earned = ((reward_base.max(0) as f32) * mult).floor() as i32;
         self.coins = (self.coins + earned).clamp(0, data.max_coins);
         self.apply_victory_battle_xp(data);
+        self.clear_turn_local_state();
 
         if self.round >= data.challenge.rounds.len() {
             self.phase = Phase::Terminal { cleared: true };
@@ -2593,7 +2594,6 @@ impl ChallengeState {
         self.pending_fam_base_cost = 0;
         self.fam_change_count = 0;
         self.hand.clear();
-        self.clear_turn_local_state();
         self.turn_in_round = 0;
         self.fam_rule_gauge = 0;
         self.free_changes_left = 0;
@@ -2620,6 +2620,7 @@ impl ChallengeState {
 
     fn handle_player_bust(&mut self, data: &GameData) {
         self.total_busts = self.total_busts.saturating_add(1);
+        self.clear_turn_local_state();
         if self.lp <= 0 {
             self.phase = Phase::Terminal { cleared: false };
             return;
@@ -2637,7 +2638,6 @@ impl ChallengeState {
         self.clear_pending_fam_rules();
         self.pending_fam_base_cost = 0;
         self.fam_change_count = 0;
-        self.clear_turn_local_state();
         self.cool_off_uses = 0;
         self.reroll_count = 0;
         self.turn_in_round = 0;
@@ -6319,5 +6319,117 @@ mod tests {
             ChallengeState::from_json_bounded(&serde_json::to_vec(&st_empty_win).unwrap(), &data)
                 .unwrap();
         assert_eq!(restored_win, st_empty_win);
+    }
+
+    #[test]
+    fn final_round_terminal_victories_clear_turn_local_state_and_roundtrip_bounded() {
+        let data = GameData::load_embedded().unwrap();
+        let hell = data.hellspirytus_idx as u8;
+        let final_round = data.challenge.rounds.len();
+
+        let assert_turn_local_clean = |st: &ChallengeState| {
+            assert_eq!(st.double_fist_remaining, 0);
+            assert_eq!(st.double_fist_proc_pct, 0);
+            assert_eq!(st.first_player_pick, None);
+            assert!(!st.bell_of_confusion_active);
+            assert_eq!(st.bell_proc_pct, 0);
+            assert!(!st.skip_player_pick);
+            assert!(!st.pukey_kiss_active);
+            assert_eq!(st.pukey_kiss_keep_checks, 0);
+            assert_eq!(st.pending_draw_checks, 0);
+            assert_eq!(st.pending_doping_casts, [0; 4]);
+            assert_eq!(st.locked_trick_type, None);
+            assert_eq!(st.req_alcohol_addition, 0);
+            assert_eq!(st.trick_coin_cost, 0);
+        };
+
+        let assert_legal_step = |st: &mut ChallengeState, act: Action| -> StepResult {
+            let mut mask = [false; NUM_ACTIONS];
+            st.legal_action_mask(&data, &mut mask);
+            let idx = act.to_index();
+            assert!(
+                mask[idx],
+                "expected action {act:?} to be legal in {:?}",
+                st.phase
+            );
+            st.step(&data, idx)
+        };
+
+        // 1. Round 99 Pukey Kiss -> glass selection -> shifted drink triggers solo Fam bust -> Phase::Terminal
+        let mouth = 0u8;
+        let mut st_kiss = ChallengeState::new(&data, 601);
+        st_kiss.round = final_round;
+        st_kiss.fam_alcohol_max = data.challenge_fam_alcohol_max(final_round);
+        let mouth_alc = st_kiss.preview_fam_drink_delta(data.drink(mouth as usize), 1, 1);
+        let hell_alc = st_kiss.preview_fam_drink_delta(data.drink(hell as usize), 1, 1);
+        assert!(hell_alc > mouth_alc);
+        st_kiss.fam_alcohol = (st_kiss.fam_alcohol_max - mouth_alc - 1).max(0);
+        st_kiss.player_alcohol = (st_kiss.player_alcohol_max - 1).max(0);
+        st_kiss.glass_drinks = [hell, mouth, mouth];
+        st_kiss.glass_opened = [false; 3];
+        st_kiss.belief = BoardBelief::from_dealt([hell, mouth, mouth]);
+        st_kiss.hand = HandBuf::from_slice(&[active(TRICK_PUKEY_KISS)]);
+        st_kiss.skill_ranks[TRICK_PUKEY_KISS] = 2;
+        st_kiss.validate(&data).unwrap();
+
+        assert_legal_step(&mut st_kiss, Action::AcceptBoard);
+        assert_eq!(st_kiss.phase, Phase::TrickPhase);
+
+        assert_legal_step(&mut st_kiss, Action::UsePukeyKiss);
+        assert_eq!(st_kiss.phase, Phase::SelectGlass);
+        assert!(st_kiss.pukey_kiss_active);
+        assert!(st_kiss.pukey_kiss_keep_checks > 0);
+
+        let res_kiss = assert_legal_step(&mut st_kiss, Action::SelectGlass(0));
+        assert!(res_kiss.done);
+        assert!(res_kiss.cleared);
+        assert_eq!(st_kiss.phase, Phase::Terminal { cleared: true });
+        assert_turn_local_clean(&st_kiss);
+        st_kiss.validate(&data).unwrap();
+
+        let bytes_kiss = serde_json::to_vec(&st_kiss).unwrap();
+        let restored_kiss = ChallengeState::from_json_bounded(&bytes_kiss, &data).unwrap();
+        assert_eq!(restored_kiss, st_kiss);
+
+        // 2. Round 99 Breakthrough proc -> Fam glass selection -> solo Fam bust -> Phase::Terminal
+        let mut st_bt = (602u64..800)
+            .map(|seed| {
+                let mut st = ChallengeState::new(&data, seed);
+                st.round = final_round;
+                st.fam_alcohol_max = data.challenge_fam_alcohol_max(final_round);
+                st.fam_alcohol = st.fam_alcohol_max - 1;
+                st.skill_ranks[TRICK_BREAKTHROUGH] = 1;
+                st.player_alcohol = st.effective_threshold(&data, TRICK_BREAKTHROUGH, 1);
+                assert!(st.player_alcohol < st.player_alcohol_max);
+                st.glass_drinks = [hell, hell, hell];
+                st.glass_opened = [false; 3];
+                st.belief = BoardBelief::from_dealt([hell, hell, hell]);
+                st.hand = HandBuf::from_slice(&[active(TRICK_BREAKTHROUGH)]);
+                st.step(&data, Action::AcceptBoard.to_index());
+                st
+            })
+            .find(|st| {
+                let eff = st.effective_rank(&data, TRICK_BREAKTHROUGH) as usize;
+                let def = &data.active_tricks[TRICK_BREAKTHROUGH];
+                let mut probe = st.rng;
+                eff >= 1
+                    && def.secondary_value[eff] > 0
+                    && probe.chance_percent(def.proc_percent[eff])
+            })
+            .expect("expected a seed where Breakthrough procs");
+
+        assert_eq!(st_bt.phase, Phase::TrickPhase);
+        st_bt.validate(&data).unwrap();
+
+        let res_bt = assert_legal_step(&mut st_bt, Action::UseBreakthrough(0));
+        assert!(res_bt.done);
+        assert!(res_bt.cleared);
+        assert_eq!(st_bt.phase, Phase::Terminal { cleared: true });
+        assert_turn_local_clean(&st_bt);
+        st_bt.validate(&data).unwrap();
+
+        let bytes_bt = serde_json::to_vec(&st_bt).unwrap();
+        let restored_bt = ChallengeState::from_json_bounded(&bytes_bt, &data).unwrap();
+        assert_eq!(restored_bt, st_bt);
     }
 }
