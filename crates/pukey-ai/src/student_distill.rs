@@ -1179,42 +1179,59 @@ fn eval_track_b_and_write(
     Ok(Some(summary))
 }
 
-fn normalize_path_for_overlap(path: &Path) -> Result<PathBuf> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut resolved = PathBuf::new();
-    for comp in abs.components() {
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+fn resolve_path_components(base: PathBuf, path: &Path, depth: usize) -> Result<PathBuf> {
+    if depth > MAX_SYMLINK_DEPTH {
+        bail!(
+            "too many levels of symbolic links resolving {}",
+            path.display()
+        );
+    }
+    let mut cur = base;
+    for comp in path.components() {
         match comp {
-            std::path::Component::Prefix(p) => resolved.push(p.as_os_str()),
-            std::path::Component::RootDir => resolved.push(std::path::MAIN_SEPARATOR_STR),
+            std::path::Component::Prefix(p) => {
+                cur = PathBuf::from(p.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                cur.push(std::path::Component::RootDir);
+            }
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                resolved.pop();
+                cur.pop();
             }
-            std::path::Component::Normal(s) => resolved.push(s),
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                } else if std::fs::symlink_metadata(&cur)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    let target = std::fs::read_link(&cur)?;
+                    cur.pop();
+                    let next_base = if target.is_absolute() {
+                        PathBuf::new()
+                    } else {
+                        cur
+                    };
+                    cur = resolve_path_components(next_base, &target, depth + 1)?;
+                }
+            }
         }
     }
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur: &Path = &resolved;
-    loop {
-        if let Ok(canon) = std::fs::canonicalize(cur) {
-            let mut out = canon;
-            for part in suffix.into_iter().rev() {
-                out.push(part);
-            }
-            return Ok(out);
-        }
-        match (cur.file_name(), cur.parent()) {
-            (Some(name), Some(parent)) => {
-                suffix.push(name.to_os_string());
-                cur = parent;
-            }
-            _ => return Ok(resolved),
-        }
-    }
+    Ok(cur)
+}
+
+fn normalize_path_for_overlap(path: &Path) -> Result<PathBuf> {
+    let start = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        let cwd = std::env::current_dir()?;
+        std::fs::canonicalize(&cwd).unwrap_or(cwd)
+    };
+    resolve_path_components(start, path, 0)
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> Result<bool> {
@@ -2072,6 +2089,41 @@ mod tests {
         validate_config(&c).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn distill_student_rejects_symlink_parent_overlap() {
+        let data = GameData::load_default().unwrap();
+        let tmp = TestTempDir::new("symlink_overlap");
+        let real_dir = tmp.path().join("real_dir");
+        let real_sub = real_dir.join("sub");
+        let alias_dir = tmp.path().join("alias_dir");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::fs::create_dir_all(&alias_dir).unwrap();
+
+        let real_latest = real_dir.join("latest.ot");
+        tch::manual_seed(405);
+        let valid_teacher = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        valid_teacher.save(&real_latest).unwrap();
+        let orig_bytes = std::fs::read(&real_latest).unwrap();
+
+        let link_path = alias_dir.join("link");
+        std::os::unix::fs::symlink(&real_sub, &link_path).unwrap();
+
+        let expect_overlap = |teacher_path: PathBuf, out_dir: PathBuf| {
+            let cfg = base_test_cfg(teacher_path, out_dir, Device::Cpu);
+            let err = run_student_distillation(&data, &cfg).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("overlap"),
+                "expected overlap error, got: {msg}"
+            );
+            assert_eq!(std::fs::read(&real_latest).unwrap(), orig_bytes);
+        };
+
+        expect_overlap(real_latest.clone(), link_path.join(".."));
+        expect_overlap(link_path.join("..").join("latest.ot"), real_dir.clone());
+    }
+
     #[test]
     fn distill_student_cuda_graph_matches_eager() {
         if !pukey_cuda::is_available() {
@@ -2093,18 +2145,20 @@ mod tests {
         type VarSnap = Vec<(String, Tensor)>;
         let snap_vars = |net: &PolicyValueNet| -> (VarSnap, VarSnap) {
             tch::no_grad(|| {
-                let act = net
+                let mut act: VarSnap = net
                     .actor_vs
                     .variables()
                     .into_iter()
                     .map(|(k, v)| (k, v.to_device(Device::Cpu).copy()))
                     .collect();
-                let crit = net
+                let mut crit: VarSnap = net
                     .critic_vs
                     .variables()
                     .into_iter()
                     .map(|(k, v)| (k, v.to_device(Device::Cpu).copy()))
                     .collect();
+                act.sort_by(|a, b| a.0.cmp(&b.0));
+                crit.sort_by(|a, b| a.0.cmp(&b.0));
                 (act, crit)
             })
         };
@@ -2227,6 +2281,18 @@ mod tests {
             eager_metrics.iter().zip(graph_metrics.iter()).enumerate()
         {
             assert!(
+                e_kl.is_finite() && g_kl.is_finite(),
+                "epoch {ep} non-finite actor KL: eager={e_kl}, graph={g_kl}"
+            );
+            assert!(
+                e_top1.is_finite() && g_top1.is_finite(),
+                "epoch {ep} non-finite actor top1: eager={e_top1}, graph={g_top1}"
+            );
+            assert!(
+                e_crit.is_finite() && g_crit.is_finite(),
+                "epoch {ep} non-finite critic loss: eager={e_crit}, graph={g_crit}"
+            );
+            assert!(
                 (e_kl - g_kl).abs() < 1e-4,
                 "epoch {ep} actor KL mismatch: eager={e_kl}, graph={g_kl}"
             );
@@ -2245,7 +2311,16 @@ mod tests {
             let mut m = 0.0f64;
             for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
                 assert_eq!(ka, kb);
+                assert!(
+                    bool::try_from(&va.isfinite().all()).unwrap(),
+                    "non-finite tensor {ka} (a)"
+                );
+                assert!(
+                    bool::try_from(&vb.isfinite().all()).unwrap(),
+                    "non-finite tensor {kb} (b)"
+                );
                 let d = f64::try_from(&(va - vb).abs().max()).unwrap();
+                assert!(d.is_finite(), "non-finite max diff for {ka}");
                 m = m.max(d);
             }
             m
