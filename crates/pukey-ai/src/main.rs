@@ -12,13 +12,21 @@ use clap::{Parser, Subcommand, ValueEnum};
 use pukey_engine::cpu_infer::CpuNet;
 use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Rng};
 use rayon::prelude::*;
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tch::{Device, Tensor};
 
 use crate::distill::{DistillConfig, run_distillation};
-use crate::eval::{AgentMode, diagnose_model, eval_agent};
-use crate::model::{ModelArch, PolicyValueNet, cpu_net_from_model, select_device};
+use crate::eval::{
+    AgentMode, diagnose_model, eval_agent, eval_cliff_snapshots, format_cliff_summary,
+};
+use crate::model::{
+    ModelArch, PolicyValueNet, cpu_net_from_model, select_device, select_greedy_action,
+};
+use crate::snapshot_bank::{
+    SnapshotMode, generate_explore_random, load_cliff_bench_jsonl, save_cliff_bench_jsonl,
+};
 use crate::train::{TrainConfig, run_training};
 
 #[derive(Parser)]
@@ -117,6 +125,12 @@ enum Command {
         resume: PathBuf,
         #[arg(long, default_value = "checkpoints/challenge_dagger")]
         out_dir: PathBuf,
+        #[arg(long, value_enum, default_value_t = SnapshotMode::V9)]
+        snapshot_mode: SnapshotMode,
+        #[arg(long)]
+        snapshot_bank: Option<PathBuf>,
+        #[arg(long)]
+        cliff_bench: Option<PathBuf>,
     },
     /// Evaluate Random, Policy, Belief Expectimax Search, and/or Belief MCTS agents over fixed seeds.
     Eval {
@@ -136,6 +150,8 @@ enum Command {
         autopsy: bool,
         #[arg(long)]
         trace_from_round: Option<usize>,
+        #[arg(long)]
+        cliff_bench: Option<PathBuf>,
     },
     /// Run Critic calibration and Policy-vs-Search disagreement diagnostics.
     Diagnose {
@@ -156,6 +172,19 @@ enum Command {
         model: PathBuf,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Generate a deterministic validated JSONL Track-B Cliff Benchmark suite.
+    BuildCliffBench {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        count: usize,
+        #[arg(long, default_value_t = 9_200_001)]
+        seed: u64,
+        #[arg(long)]
+        model: Option<PathBuf>,
+        #[arg(long, default_value = "auto")]
+        device: String,
     },
 }
 
@@ -456,10 +485,24 @@ fn main() -> Result<()> {
             seed,
             resume,
             out_dir,
+            snapshot_mode,
+            snapshot_bank,
+            cliff_bench,
         } => {
             let dev = select_device(&device)?;
+            let cliff_states = if let Some(ref p) = cliff_bench {
+                let states = load_cliff_bench_jsonl(p, &data)?;
+                println!(
+                    "Loaded {} Track-B cliff bench states from {}",
+                    states.len(),
+                    p.display()
+                );
+                states
+            } else {
+                Vec::new()
+            };
             println!(
-                "Starting AlphaZero PVI distillation on {dev:?}: Challenge Lv.1->20, iters={iters}, pol_eps={policy_episodes}, anchor_eps={anchor_episodes}, epochs={epochs}, resume={}",
+                "Starting AlphaZero PVI distillation on {dev:?}: Challenge Lv.1->20, iters={iters}, pol_eps={policy_episodes}, anchor_eps={anchor_episodes}, epochs={epochs}, snapshot_mode={snapshot_mode:?}, resume={}",
                 resume.display()
             );
             let cfg = DistillConfig {
@@ -473,6 +516,9 @@ fn main() -> Result<()> {
                 eval_episodes,
                 seed,
                 out_dir,
+                snapshot_mode,
+                snapshot_bank_path: snapshot_bank,
+                cliff_states,
             };
             run_distillation(&data, &cfg, &resume)?;
         }
@@ -485,12 +531,24 @@ fn main() -> Result<()> {
             seed,
             autopsy,
             trace_from_round,
+            cliff_bench,
         } => {
             let dev = select_device(&device)?;
             let net_opt = if let Some(path) = &model {
                 let net = PolicyValueNet::load_from_path(path, dev, None)?;
                 eprintln!("Loaded {} ({:?})", path.display(), net.arch());
                 Some(net)
+            } else {
+                None
+            };
+            let cliff_states = if let Some(ref p) = cliff_bench {
+                let states = load_cliff_bench_jsonl(p, &data)?;
+                eprintln!(
+                    "Loaded {} Track-B cliff bench states from {}",
+                    states.len(),
+                    p.display()
+                );
+                Some(states)
             } else {
                 None
             };
@@ -521,6 +579,11 @@ fn main() -> Result<()> {
                     trace_from_round,
                 );
                 println!("{}", serde_json::to_string_pretty(&s)?);
+                if let Some(ref cstates) = cliff_states {
+                    let cs = eval_cliff_snapshots(&data, net_opt.as_ref(), cstates, m, seed);
+                    eprintln!("{}", format_cliff_summary(&cs));
+                    println!("{}", serde_json::to_string_pretty(&cs)?);
+                }
             }
         }
         Command::Diagnose {
@@ -584,7 +647,185 @@ fn main() -> Result<()> {
                 out.display()
             );
         }
+        Command::BuildCliffBench {
+            out,
+            count,
+            seed,
+            model,
+            device,
+        } => {
+            build_cliff_bench(&data, &out, count, seed, model.as_deref(), &device)?;
+        }
     }
+    Ok(())
+}
+
+fn fill_explore_random(
+    data: &GameData,
+    states: &mut Vec<ChallengeState>,
+    target: usize,
+    seed: u64,
+) {
+    let mut attempt = 0u64;
+    while states.len() < target && attempt < 16 {
+        let need = target - states.len();
+        let batch_seed = seed.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let extra = generate_explore_random(data, need, batch_seed);
+        if extra.is_empty() {
+            break;
+        }
+        states.extend(extra.into_iter().take(need));
+        attempt += 1;
+    }
+}
+
+fn build_cliff_bench(
+    data: &GameData,
+    out: &Path,
+    count: usize,
+    seed: u64,
+    model_path: Option<&Path>,
+    device_str: &str,
+) -> Result<()> {
+    if count == 0 {
+        bail!("cliff bench count must be >= 1");
+    }
+
+    let mut collected: Vec<ChallengeState> = Vec::with_capacity(count);
+    if let Some(path) = model_path {
+        let dev = select_device(device_str)?;
+        let net = PolicyValueNet::load_from_path(path, dev, None)?;
+        let cpu_net = cpu_net_from_model(&net);
+        let rewind_cap = count / 2;
+        let crisis_cap = count / 4;
+        let max_episodes = (count * 4).clamp(64, 1024);
+        let chunk_size = 64usize;
+
+        let mut rewinds: Vec<ChallengeState> = Vec::new();
+        let mut crises: Vec<ChallengeState> = Vec::new();
+        let mut ep_start = 0usize;
+        while ep_start < max_episodes && (rewinds.len() < rewind_cap || crises.len() < crisis_cap) {
+            let ep_end = (ep_start + chunk_size).min(max_episodes);
+            let batch_out: Vec<(Vec<ChallengeState>, Vec<ChallengeState>)> = (ep_start..ep_end)
+                .into_par_iter()
+                .map(|ep_idx| {
+                    let mut st = ChallengeState::new(data, seed.wrapping_add(ep_idx as u64));
+                    let mut round_history: VecDeque<ChallengeState> = VecDeque::with_capacity(16);
+                    round_history.push_back(st.clone());
+                    let mut round_start_snap = st.clone();
+                    let mut ep_rewinds = Vec::new();
+                    let mut ep_crises = Vec::new();
+                    let mut obs = [0.0f32; OBS_DIM];
+                    let mut mask = [false; NUM_ACTIONS];
+                    let mut lp = [0.0f32; NUM_ACTIONS];
+
+                    while !st.is_terminal() {
+                        st.legal_action_mask(data, &mut mask);
+                        let mut legal_cnt = 0usize;
+                        let mut first_act = 0usize;
+                        for (i, &ok) in mask.iter().enumerate() {
+                            if ok {
+                                if legal_cnt == 0 {
+                                    first_act = i;
+                                }
+                                legal_cnt += 1;
+                                if legal_cnt > 1 {
+                                    break;
+                                }
+                            }
+                        }
+                        let act = if legal_cnt <= 1 {
+                            first_act
+                        } else {
+                            st.write_obs(data, &mut obs);
+                            cpu_net.infer_actor_one_tls(&obs, &mask, &mut lp);
+                            select_greedy_action(&lp, &mask)
+                        };
+                        let cur_round = st.round;
+                        let res = st.step(data, act);
+                        if res.player_busted {
+                            let mut picked: Option<&ChallengeState> = None;
+                            for snap in &round_history {
+                                let delta = cur_round.saturating_sub(snap.round);
+                                if !snap.is_terminal() && (3..=15).contains(&delta) {
+                                    picked = Some(snap);
+                                }
+                            }
+                            if let Some(rw) = picked {
+                                ep_rewinds.push(rw.clone());
+                            }
+                            if (10..=98).contains(&round_start_snap.round)
+                                && !round_start_snap.is_terminal()
+                            {
+                                ep_crises.push(round_start_snap.clone());
+                            }
+                            round_start_snap = st.clone();
+                        } else if res.round_advanced {
+                            round_start_snap = st.clone();
+                            if !st.is_terminal() {
+                                if round_history.len() >= 16 {
+                                    round_history.pop_front();
+                                }
+                                round_history.push_back(st.clone());
+                                if (10..=98).contains(&st.round) && st.lp == 0 {
+                                    ep_crises.push(st.clone());
+                                }
+                            }
+                        }
+                    }
+                    (ep_rewinds, ep_crises)
+                })
+                .collect();
+
+            for (rw, cr) in batch_out {
+                for s in rw {
+                    if rewinds.len() < rewind_cap {
+                        rewinds.push(s);
+                    }
+                }
+                for s in cr {
+                    if crises.len() < crisis_cap {
+                        crises.push(s);
+                    }
+                }
+            }
+            ep_start = ep_end;
+        }
+
+        collected.extend(rewinds.into_iter().take(rewind_cap));
+        let rem_for_crisis = count.saturating_sub(collected.len()).min(crisis_cap);
+        collected.extend(crises.into_iter().take(rem_for_crisis));
+        fill_explore_random(data, &mut collected, count, seed);
+    } else {
+        fill_explore_random(data, &mut collected, count, seed);
+    }
+
+    for (idx, st) in collected.iter().enumerate() {
+        if st.is_terminal() {
+            bail!("cliff bench state at index {idx} is terminal");
+        }
+        st.validate(data)?;
+    }
+
+    save_cliff_bench_jsonl(&collected, out)?;
+    let mut b = [0usize; 4];
+    for st in &collected {
+        match st.round {
+            1..=9 => b[0] += 1,
+            10..=25 => b[1] += 1,
+            26..=55 => b[2] += 1,
+            _ => b[3] += 1,
+        }
+    }
+    println!(
+        "Saved {} Track-B cliff bench states to {} [R1-9={}, R10-25={}, R26-55={}, R56-98={}]",
+        collected.len(),
+        out.display(),
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+    );
     Ok(())
 }
 
@@ -986,11 +1227,15 @@ mod tests {
             eval_episodes: 2,
             seed: 42,
             out_dir: tmp.clone(),
+            snapshot_mode: SnapshotMode::V9,
+            snapshot_bank_path: None,
+            cliff_states: Vec::new(),
         };
         run_distillation(&data, &cfg, &resume).unwrap();
         assert!(tmp.join("latest.ot").exists());
         assert!(tmp.join("best.ot").exists());
         assert!(tmp.join("best_metrics.json").exists());
+        assert!(tmp.join("snapshot_bank.jsonl").exists());
 
         let mut after_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         after_net.load(&tmp.join("latest.ot")).unwrap();
@@ -1001,6 +1246,115 @@ mod tests {
         assert!(bool::try_from(&r.isfinite().all()).unwrap());
         assert!(bool::try_from(&c.isfinite().all()).unwrap());
         assert!(bool::try_from(&nd.isfinite().all()).unwrap());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn distill_v9_snapshot_bank_crn_and_cliff_eval() {
+        let data = GameData::load_default().unwrap();
+        let tmp = std::env::temp_dir().join("pukey_distill_v9_cliff_smoke");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let resume = tmp.join("init.ot");
+        init_net.save(&resume).unwrap();
+
+        let cliff_states = generate_explore_random(&data, 4, 777_001);
+        assert_eq!(cliff_states.len(), 4);
+
+        let cfg = DistillConfig {
+            iters: 1,
+            policy_episodes: 4,
+            anchor_episodes: 1,
+            epochs: 1,
+            batch_size: 64,
+            device: Device::Cpu,
+            lr: 1.5e-4,
+            eval_episodes: 2,
+            seed: 99,
+            out_dir: tmp.clone(),
+            snapshot_mode: SnapshotMode::V9,
+            snapshot_bank_path: None,
+            cliff_states,
+        };
+        run_distillation(&data, &cfg, &resume).unwrap();
+
+        let bank_path = tmp.join("snapshot_bank.jsonl");
+        assert!(bank_path.exists());
+        let loaded_bank =
+            crate::snapshot_bank::SnapshotBank::load_jsonl(&bank_path, &data).unwrap();
+        assert!(loaded_bank.explore_random_len() >= 128);
+
+        let cliff_metrics_path = tmp.join("cliff_metrics.json");
+        assert!(cliff_metrics_path.exists());
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cliff_metrics_path).unwrap()).unwrap();
+        assert_eq!(json["agent"].as_str(), Some("policy"));
+        assert_eq!(json["snapshots"].as_u64(), Some(4));
+        for key in [
+            "rescue_clear_rate",
+            "clean_rescue_rate",
+            "round_survival_rate",
+            "mean_rounds_gained",
+            "mean_turns_per_round",
+            "wall_secs",
+        ] {
+            let val = json[key].as_f64().unwrap();
+            assert!(val.is_finite(), "cliff metric {key} is not finite: {val}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_cliff_bench_roundtrip_and_eval() {
+        let data = GameData::load_default().unwrap();
+        let tmp = std::env::temp_dir().join("pukey_build_cliff_bench_smoke");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let bench_path = tmp.join("cliff_bench.jsonl");
+        build_cliff_bench(&data, &bench_path, 8, 9_200_001, None, "cpu").unwrap();
+        let loaded = load_cliff_bench_jsonl(&bench_path, &data).unwrap();
+        assert_eq!(loaded.len(), 8);
+        for st in &loaded {
+            assert!(!st.is_terminal());
+            st.validate(&data).unwrap();
+        }
+
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let rand_sum = eval_cliff_snapshots(&data, None, &loaded, AgentMode::Random, 42);
+        let pol_sum = eval_cliff_snapshots(&data, Some(&net), &loaded, AgentMode::Policy, 42);
+        for s in [&rand_sum, &pol_sum] {
+            assert_eq!(s.snapshots, 8);
+            assert!(s.rescue_clear_rate.is_finite());
+            assert!(s.clean_rescue_rate.is_finite());
+            assert!(s.round_survival_rate.is_finite());
+            assert!(s.mean_rounds_gained.is_finite());
+            assert!(s.mean_turns_per_round.is_finite());
+        }
+
+        // Also exercise model-guided build_cliff_bench path.
+        let model_path = tmp.join("init.ot");
+        net.save(&model_path).unwrap();
+        let model_bench_path = tmp.join("cliff_bench_model.jsonl");
+        build_cliff_bench(
+            &data,
+            &model_bench_path,
+            6,
+            9_200_002,
+            Some(&model_path),
+            "cpu",
+        )
+        .unwrap();
+        let loaded_model = load_cliff_bench_jsonl(&model_bench_path, &data).unwrap();
+        assert_eq!(loaded_model.len(), 6);
+        for st in &loaded_model {
+            assert!(!st.is_terminal());
+            st.validate(&data).unwrap();
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

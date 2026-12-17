@@ -4,19 +4,24 @@ use pukey_sim::{
     Action, ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA, Rng,
 };
 use rayon::prelude::*;
+use std::collections::VecDeque;
 use std::f64::consts::SQRT_2;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tch::{Device, Kind, Tensor};
 
-use crate::eval::{eval_greedy_policy, eval_greedy_policy_gpu, is_better_eval, write_metrics_json};
+use crate::eval::{
+    AgentMode, eval_cliff_snapshots, eval_cliff_snapshots_gpu, eval_greedy_policy,
+    eval_greedy_policy_gpu, format_cliff_summary, is_better_eval, write_metrics_json,
+};
 use crate::gpu_eval::{CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
 use crate::model::{
     PolicyValueNet, cpu_net_from_model, hl_gauss_targets, make_value_bin_edges,
     select_greedy_action,
 };
 use crate::optim::FlatAdamW;
+use crate::snapshot_bank::{SnapshotBank, SnapshotMode, SnapshotSource, generate_explore_random};
 use pukey_engine::search::{
     LeafCache, board_bust_risk, select_action_for_distill_cached,
     select_action_for_distill_precomputed, symmetric_class_prob,
@@ -52,6 +57,9 @@ pub struct DistillConfig {
     pub eval_episodes: usize,
     pub seed: u64,
     pub out_dir: PathBuf,
+    pub snapshot_mode: SnapshotMode,
+    pub snapshot_bank_path: Option<PathBuf>,
+    pub cliff_states: Vec<ChallengeState>,
 }
 
 #[derive(Default, Clone)]
@@ -233,14 +241,19 @@ struct ExplorePlan {
 struct PolEpState {
     st: ChallengeState,
     round_start_snap: ChallengeState,
+    round_history: VecDeque<ChallengeState>,
     round_actions: Vec<usize>,
     prev_win_shops: Vec<ChallengeState>,
     cur_win_shops: Vec<ChallengeState>,
     bust_rounds: Vec<usize>,
     harvested: Vec<ChallengeState>,
+    bank_crisis: Vec<ChallengeState>,
+    bank_rewinds: Vec<ChallengeState>,
+    bank_survivals: Vec<ChallengeState>,
     mc_obs: Vec<f32>,
     mc_trace: Vec<McTraceStep>,
     explore: Option<ExplorePlan>,
+    is_bank: bool,
     step_count: usize,
     round_step_count: usize,
     cleared: bool,
@@ -252,17 +265,52 @@ struct PolEpState {
 impl PolEpState {
     fn new(data: &GameData, seed: u64, explore: Option<ExplorePlan>) -> Self {
         let st = ChallengeState::new(data, seed);
+        let mut round_history = VecDeque::with_capacity(16);
+        if explore.is_none() {
+            round_history.push_back(st.clone());
+        }
         Self {
             round_start_snap: st.clone(),
             st,
+            round_history,
             round_actions: Vec::with_capacity(64),
             prev_win_shops: Vec::new(),
             cur_win_shops: Vec::new(),
             bust_rounds: Vec::with_capacity(4),
             harvested: Vec::new(),
+            bank_crisis: Vec::new(),
+            bank_rewinds: Vec::new(),
+            bank_survivals: Vec::new(),
             mc_obs: Vec::new(),
             mc_trace: Vec::with_capacity(256),
             explore,
+            is_bank: false,
+            step_count: 0,
+            round_step_count: 0,
+            cleared: false,
+            step_obs: [0.0; OBS_DIM],
+            step_mask: [false; NUM_ACTIONS],
+            legal_count: 0,
+        }
+    }
+
+    fn new_bank(st: ChallengeState) -> Self {
+        Self {
+            round_start_snap: st.clone(),
+            st,
+            round_history: VecDeque::new(),
+            round_actions: Vec::with_capacity(64),
+            prev_win_shops: Vec::new(),
+            cur_win_shops: Vec::new(),
+            bust_rounds: Vec::with_capacity(4),
+            harvested: Vec::new(),
+            bank_crisis: Vec::new(),
+            bank_rewinds: Vec::new(),
+            bank_survivals: Vec::new(),
+            mc_obs: Vec::new(),
+            mc_trace: Vec::with_capacity(256),
+            explore: None,
+            is_bank: true,
             step_count: 0,
             round_step_count: 0,
             cleared: false,
@@ -390,6 +438,30 @@ impl McDataset {
         self.ret.len()
     }
 
+    fn extend(&mut self, other: McDataset) {
+        let chunk_offset = self.obs_chunks.len() as u32;
+        self.obs_chunks.extend(other.obs_chunks);
+        self.obs_loc.extend(
+            other
+                .obs_loc
+                .into_iter()
+                .map(|(ci, si)| (ci + chunk_offset, si)),
+        );
+        self.ret.extend(other.ret);
+        self.round_win.extend(other.round_win);
+        self.run_clear.extend(other.run_clear);
+        self.run_nd.extend(other.run_nd);
+        self.round.extend(other.round);
+        for (dst, src) in self
+            .bust_round_counts
+            .iter_mut()
+            .zip(other.bust_round_counts)
+        {
+            *dst += src;
+        }
+        self.fail_rounds.extend(other.fail_rounds);
+    }
+
     /// Empirical 75th-percentile Game-Over failure round (`None` if zero failures occurred),
     /// keeping cliff anchors laser-focused on actual death rounds rather than late non-fatal busts.
     fn p75_fail_round(&self) -> Option<usize> {
@@ -400,6 +472,32 @@ impl McDataset {
         sorted.sort_unstable();
         let idx = ((sorted.len() * 3) / 4).min(sorted.len() - 1);
         Some(sorted[idx])
+    }
+}
+
+fn collect_rewind_snapshots(
+    history: &VecDeque<ChallengeState>,
+    cur_round: usize,
+    out: &mut Vec<ChallengeState>,
+) {
+    let mut near: Option<&ChallengeState> = None;
+    let mut far: Option<&ChallengeState> = None;
+    for snap in history {
+        let delta = cur_round.saturating_sub(snap.round);
+        if !snap.is_terminal() && (3..=15).contains(&delta) {
+            if far.is_none() {
+                far = Some(snap);
+            }
+            near = Some(snap);
+        }
+    }
+    if let Some(s) = near {
+        out.push(s.clone());
+    }
+    if let Some(s) = far
+        && near.is_none_or(|n| n.round != s.round)
+    {
+        out.push(s.clone());
     }
 }
 
@@ -441,7 +539,8 @@ fn step_pol_ep(
     let win_turn = ep.st.turn_in_round;
     let rounds_cleared = ep.st.rounds_cleared() as u8;
     let busts_so_far = ep.st.total_busts;
-    let is_clean = ep.explore.is_none();
+    let is_unperturbed = ep.explore.is_none();
+    let is_clean_fresh = !ep.is_bank && ep.explore.is_none();
 
     let capture_mc = should_capture_mc(ep, mc_stride, is_perturb_step);
     let obs_slot = if capture_mc {
@@ -452,7 +551,7 @@ fn step_pol_ep(
         None
     };
 
-    if is_clean {
+    if is_unperturbed {
         if ep.legal_count > 1
             && ep.st.phase == Phase::TrickPhase
             && ep.st.cool_off_uses + 1 >= cool_limit
@@ -477,7 +576,8 @@ fn step_pol_ep(
         plan.post_steps += 1;
     }
 
-    let record_trace = is_clean || ep.explore.is_some_and(|p| p.perturbed && !is_perturb_step);
+    let record_trace =
+        is_unperturbed || ep.explore.is_some_and(|p| p.perturbed && !is_perturb_step);
     if record_trace {
         ep.mc_trace.push(McTraceStep {
             obs_slot,
@@ -494,8 +594,19 @@ fn step_pol_ep(
     }
 
     if res.player_busted {
-        if is_clean {
+        if is_unperturbed {
             ep.bust_rounds.push(cur_round.min(99));
+            if is_clean_fresh {
+                if !ep.round_start_snap.is_terminal() {
+                    ep.bank_crisis.push(ep.round_start_snap.clone());
+                }
+                if let Some(shop_st) = ep.prev_win_shops.last()
+                    && !shop_st.is_terminal()
+                {
+                    ep.bank_crisis.push(shop_st.clone());
+                }
+                collect_rewind_snapshots(&ep.round_history, cur_round, &mut ep.bank_rewinds);
+            }
             ep.harvested.append(&mut ep.prev_win_shops);
             replay_round_tail_on_bust(
                 data,
@@ -510,11 +621,20 @@ fn step_pol_ep(
         }
         ep.round_step_count = 0;
     } else if res.round_advanced {
-        if is_clean {
+        if is_unperturbed {
             std::mem::swap(&mut ep.prev_win_shops, &mut ep.cur_win_shops);
             ep.cur_win_shops.clear();
             ep.round_start_snap = ep.st.clone();
             ep.round_actions.clear();
+            if is_clean_fresh && !ep.st.is_terminal() {
+                if ep.round_history.len() >= 16 {
+                    ep.round_history.pop_front();
+                }
+                ep.round_history.push_back(ep.st.clone());
+                if ep.st.round >= 5 && (ep.st.round.is_multiple_of(10) || ep.st.lp == 0) {
+                    ep.bank_survivals.push(ep.st.clone());
+                }
+            }
         }
         ep.round_step_count = 0;
     }
@@ -563,24 +683,30 @@ struct CollectedPolData {
     pol_col_clr: f64,
     pol_col_nd: f64,
     explore_eps: usize,
+    bank_crisis: Vec<ChallengeState>,
+    bank_rewinds: Vec<ChallengeState>,
+    bank_survivals: Vec<ChallengeState>,
 }
 
 fn finalize_pol_episodes(mut indexed_eps: Vec<(usize, PolEpState)>) -> CollectedPolData {
     indexed_eps.sort_unstable_by_key(|(idx, _)| *idx);
     let eps: Vec<PolEpState> = indexed_eps.into_iter().map(|(_, ep)| ep).collect();
 
-    let clean_cnt = eps.iter().filter(|ep| ep.explore.is_none()).count();
+    let clean_cnt = eps
+        .iter()
+        .filter(|ep| !ep.is_bank && ep.explore.is_none())
+        .count();
     let explore_eps = eps
         .iter()
-        .filter(|ep| ep.explore.is_some_and(|p| p.perturbed))
+        .filter(|ep| !ep.is_bank && ep.explore.is_some_and(|p| p.perturbed))
         .count();
     let cleared_cnt = eps
         .iter()
-        .filter(|ep| ep.explore.is_none() && ep.cleared)
+        .filter(|ep| !ep.is_bank && ep.explore.is_none() && ep.cleared)
         .count();
     let zero_deaths = eps
         .iter()
-        .filter(|ep| ep.explore.is_none() && ep.cleared && ep.st.total_busts == 0)
+        .filter(|ep| !ep.is_bank && ep.explore.is_none() && ep.cleared && ep.st.total_busts == 0)
         .count();
     let pol_col_clr = (cleared_cnt as f64) * 100.0 / (clean_cnt.max(1) as f64);
     let pol_col_nd = (zero_deaths as f64) * 100.0 / (clean_cnt.max(1) as f64);
@@ -596,13 +722,16 @@ fn finalize_pol_episodes(mut indexed_eps: Vec<(usize, PolEpState)>) -> Collected
         run_nd: Vec<f32>,
         round: Vec<u8>,
         harvested: Vec<ChallengeState>,
+        bank_crisis: Vec<ChallengeState>,
+        bank_rewinds: Vec<ChallengeState>,
+        bank_survivals: Vec<ChallengeState>,
         bust_rounds: Vec<usize>,
         fail_round: Option<usize>,
     }
     let parts: Vec<EpMcPart> = eps
         .into_par_iter()
         .map(|ep| {
-            let is_clean = ep.explore.is_none();
+            let is_clean_fresh = !ep.is_bank && ep.explore.is_none();
             let n = ep.mc_obs.len() / OBS_DIM;
             let mut obs_slots = Vec::with_capacity(n);
             let mut ret = Vec::with_capacity(n);
@@ -650,8 +779,11 @@ fn finalize_pol_episodes(mut indexed_eps: Vec<(usize, PolEpState)>) -> Collected
                 run_nd,
                 round,
                 harvested: ep.harvested,
+                bank_crisis: ep.bank_crisis,
+                bank_rewinds: ep.bank_rewinds,
+                bank_survivals: ep.bank_survivals,
                 bust_rounds: ep.bust_rounds,
-                fail_round: (is_clean && !ep.cleared).then(|| ep.st.round.min(99)),
+                fail_round: (is_clean_fresh && !ep.cleared).then(|| ep.st.round.min(99)),
             }
         })
         .collect();
@@ -659,6 +791,9 @@ fn finalize_pol_episodes(mut indexed_eps: Vec<(usize, PolEpState)>) -> Collected
     let total_mc: usize = parts.iter().map(|p| p.ret.len()).sum();
     let total_harv: usize = parts.iter().map(|p| p.harvested.len()).sum();
     let mut all_harvested = Vec::with_capacity(total_harv);
+    let mut bank_crisis = Vec::new();
+    let mut bank_rewinds = Vec::new();
+    let mut bank_survivals = Vec::new();
     let mut mc = McDataset::default();
     mc.obs_chunks.reserve_exact(parts.len());
     mc.obs_loc.reserve_exact(total_mc);
@@ -682,6 +817,9 @@ fn finalize_pol_episodes(mut indexed_eps: Vec<(usize, PolEpState)>) -> Collected
             mc.round.extend_from_slice(&p.round);
         }
         all_harvested.extend(p.harvested);
+        bank_crisis.extend(p.bank_crisis);
+        bank_rewinds.extend(p.bank_rewinds);
+        bank_survivals.extend(p.bank_survivals);
         for br in p.bust_rounds {
             if br < mc.bust_round_counts.len() {
                 mc.bust_round_counts[br] += 1;
@@ -698,6 +836,38 @@ fn finalize_pol_episodes(mut indexed_eps: Vec<(usize, PolEpState)>) -> Collected
         pol_col_clr,
         pol_col_nd,
         explore_eps,
+        bank_crisis,
+        bank_rewinds,
+        bank_survivals,
+    }
+}
+
+enum RolloutBatchSpec<'a> {
+    Fresh { episodes: usize, base_seed: u64 },
+    Bank(&'a [(ChallengeState, u64)]),
+}
+
+impl RolloutBatchSpec<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Fresh { episodes, .. } => *episodes,
+            Self::Bank(states) => states.len(),
+        }
+    }
+
+    fn make_ep(&self, data: &GameData, idx: usize) -> PolEpState {
+        match self {
+            Self::Fresh {
+                episodes,
+                base_seed,
+            } => {
+                let n_explore = if *episodes >= 10 { *episodes / 5 } else { 0 };
+                let n_clean = *episodes - n_explore;
+                let plan = make_explore_plan(idx, n_clean, *base_seed);
+                PolEpState::new(data, *base_seed + idx as u64, plan)
+            }
+            Self::Bank(states) => PolEpState::new_bank(states[idx].0.clone()),
+        }
     }
 }
 
@@ -706,9 +876,9 @@ fn finalize_pol_episodes(mut indexed_eps: Vec<(usize, PolEpState)>) -> Collected
 fn collect_policy_episodes_gpu(
     data: &GameData,
     server: &mut GpuEvalServer,
-    episodes: usize,
-    base_seed: u64,
+    spec: RolloutBatchSpec<'_>,
 ) -> CollectedPolData {
+    let episodes = spec.len();
     if episodes == 0 {
         return CollectedPolData {
             harvested: Vec::new(),
@@ -716,10 +886,11 @@ fn collect_policy_episodes_gpu(
             pol_col_clr: 0.0,
             pol_col_nd: 0.0,
             explore_eps: 0,
+            bank_crisis: Vec::new(),
+            bank_rewinds: Vec::new(),
+            bank_survivals: Vec::new(),
         };
     }
-    let n_explore = if episodes >= 10 { episodes / 5 } else { 0 };
-    let n_clean = episodes - n_explore;
     let cool_act = Action::UseCoolOff.to_index();
     let cool_limit = data.self_destruct_use_count;
     let mc_stride = if episodes <= 64 { 1 } else { 8 };
@@ -735,8 +906,7 @@ fn collect_policy_episodes_gpu(
         while act.len() < slot_cap && *next < episodes {
             let idx = *next;
             *next += 1;
-            let plan = make_explore_plan(idx, n_clean, base_seed);
-            let mut ep = PolEpState::new(data, base_seed + idx as u64, plan);
+            let mut ep = spec.make_ep(data, idx);
             fast_forward_pol_ep(data, &mut ep, cool_act, cool_limit, mc_stride);
             if ep.st.is_terminal() {
                 fin.push((idx, ep));
@@ -764,8 +934,7 @@ fn collect_policy_episodes_gpu(
     while active.len() < slot_cap && next_ep < episodes {
         let idx = next_ep;
         next_ep += 1;
-        let plan = make_explore_plan(idx, n_clean, base_seed);
-        active.push((idx, PolEpState::new(data, base_seed + idx as u64, plan)));
+        active.push((idx, spec.make_ep(data, idx)));
     }
     active.par_iter_mut().with_min_len(128).for_each(|(_, ep)| {
         fast_forward_pol_ep(data, ep, cool_act, cool_limit, mc_stride);
@@ -827,9 +996,9 @@ fn collect_policy_episodes_gpu(
 fn collect_policy_episodes_batched(
     data: &GameData,
     backend: EvalBackend<'_>,
-    episodes: usize,
-    base_seed: u64,
+    spec: RolloutBatchSpec<'_>,
 ) -> CollectedPolData {
+    let episodes = spec.len();
     if episodes == 0 {
         return CollectedPolData {
             harvested: Vec::new(),
@@ -837,10 +1006,11 @@ fn collect_policy_episodes_batched(
             pol_col_clr: 0.0,
             pol_col_nd: 0.0,
             explore_eps: 0,
+            bank_crisis: Vec::new(),
+            bank_rewinds: Vec::new(),
+            bank_survivals: Vec::new(),
         };
     }
-    let n_explore = if episodes >= 10 { episodes / 5 } else { 0 };
-    let n_clean = episodes - n_explore;
     let cool_act = Action::UseCoolOff.to_index();
     let cool_limit = data.self_destruct_use_count;
     let mc_stride = if episodes <= 64 { 1 } else { 8 };
@@ -865,8 +1035,7 @@ fn collect_policy_episodes_batched(
                 if idx >= episodes {
                     break;
                 }
-                let plan = make_explore_plan(idx, n_clean, base_seed);
-                act.push((idx, PolEpState::new(data, base_seed + idx as u64, plan)));
+                act.push((idx, spec.make_ep(data, idx)));
             }
         };
 
@@ -1268,6 +1437,43 @@ impl DistillCudaGraphs {
     }
 }
 
+fn eval_and_record_cliff(
+    data: &GameData,
+    gpu_eval: &mut Option<GpuEvalServer>,
+    net: &PolicyValueNet,
+    cliff_states: &[ChallengeState],
+    out_dir: &Path,
+) -> Result<()> {
+    if cliff_states.is_empty() {
+        return Ok(());
+    }
+    let cliff_sum = if let Some(srv) = gpu_eval.as_mut() {
+        srv.serve_while(|client| {
+            eval_cliff_snapshots_gpu(
+                data,
+                EvalBackend::Gpu(client),
+                cliff_states,
+                AgentMode::Policy,
+                DISTILL_VAL_SEED,
+            )
+        })
+    } else {
+        eval_cliff_snapshots(
+            data,
+            Some(net),
+            cliff_states,
+            AgentMode::Policy,
+            DISTILL_VAL_SEED,
+        )
+    };
+    println!("  {}", format_cliff_summary(&cliff_sum));
+    std::fs::write(
+        out_dir.join("cliff_metrics.json"),
+        serde_json::to_string_pretty(&cliff_sum)?,
+    )?;
+    Ok(())
+}
+
 /// Runs AlphaZero Policy+Value Iteration (PVI):
 /// batched GPU/CPU episode collection + bust action-replay DAgger + Greedy/ES MC Critic refit,
 /// stratified 3-pool actor updates with decayed DAgger weights and grouped `AdamW`.
@@ -1281,6 +1487,22 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         net.arch()
     );
     net.save(&cfg.out_dir.join("best.ot"))?;
+
+    let mut bank = if let Some(ref p) = cfg.snapshot_bank_path {
+        SnapshotBank::load_jsonl(p, data)?
+    } else {
+        SnapshotBank::new()
+    };
+    if cfg.snapshot_mode == SnapshotMode::V9 && bank.explore_random_len() < 128 {
+        let seeded = generate_explore_random(
+            data,
+            128 - bank.explore_random_len(),
+            cfg.seed ^ 0x61a9_7700,
+        );
+        for st in seeded {
+            bank.push_explore(st, 0);
+        }
+    }
 
     let mut actor_opt = FlatAdamW::new(&net.actor_vs, 1.0e-4);
     let mut critic_opt = FlatAdamW::new(&net.critic_vs, 1.0e-4);
@@ -1350,6 +1572,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         base_sum.mean_final_level,
         base_sum.mean_round,
     );
+    eval_and_record_cliff(data, &mut gpu_eval, &net, &cfg.cliff_states, &cfg.out_dir)?;
 
     for iter in 0..cfg.iters {
         let t_pol = Instant::now();
@@ -1379,18 +1602,21 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
                 kept
             };
 
+        let pol_cpu_net = gpu_eval.is_none().then(|| cpu_net_from_model(&net));
+        let fresh_spec = RolloutBatchSpec::Fresh {
+            episodes: cfg.policy_episodes,
+            base_seed: pol_seed,
+        };
         let collected = if let Some(ref mut srv) = gpu_eval {
-            collect_policy_episodes_gpu(data, srv, cfg.policy_episodes, pol_seed)
+            collect_policy_episodes_gpu(data, srv, fresh_spec)
         } else {
-            let pol_cpu_net = cpu_net_from_model(&net);
             collect_policy_episodes_batched(
                 data,
-                EvalBackend::Cpu(&pol_cpu_net),
-                cfg.policy_episodes,
-                pol_seed,
+                EvalBackend::Cpu(pol_cpu_net.as_ref().unwrap()),
+                fresh_spec,
             )
         };
-        let mc_data = collected.mc;
+        let mut mc_data = collected.mc;
         let pol_col_clr = collected.pol_col_clr;
         let pol_col_nd = collected.pol_col_nd;
         let explore_eps = collected.explore_eps;
@@ -1407,6 +1633,40 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         let combat_cap = MAX_HARVESTED_PER_ITER.saturating_sub(shop_harvested.len());
         let mut harvested = sample_ordered_cap(combat_harvested, combat_cap, &mut rng);
         harvested.extend(shop_harvested);
+
+        if cfg.snapshot_mode == SnapshotMode::V9 {
+            for st in collected.bank_crisis {
+                bank.push_crisis(st, iter);
+            }
+            for st in collected.bank_rewinds {
+                bank.push_milestone(st, SnapshotSource::MilestoneRewind, iter);
+            }
+            for st in collected.bank_survivals {
+                bank.push_milestone(st, SnapshotSource::MilestoneSurvival, iter);
+            }
+            if !bank.is_empty() {
+                let bank_eps = (cfg.policy_episodes / 4).max(16);
+                let bank_states =
+                    bank.sample_bank_states(data, bank_eps, 0.35, &mut rng, pol_seed ^ 0x4444_8888);
+                let bank_spec = RolloutBatchSpec::Bank(&bank_states);
+                let bank_collected = if let Some(ref mut srv) = gpu_eval {
+                    collect_policy_episodes_gpu(data, srv, bank_spec)
+                } else {
+                    collect_policy_episodes_batched(
+                        data,
+                        EvalBackend::Cpu(pol_cpu_net.as_ref().unwrap()),
+                        bank_spec,
+                    )
+                };
+                mc_data.extend(bank_collected.mc);
+                let bank_harv = sample_ordered_cap(
+                    bank_collected.harvested,
+                    MAX_HARVESTED_PER_ITER / 2,
+                    &mut rng,
+                );
+                harvested.extend(bank_harv);
+            }
+        }
         let dt_pol = t_pol.elapsed().as_secs_f64();
 
         let cliff_round = mc_data.p75_fail_round();
@@ -2157,6 +2417,10 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             best_summary = summary.clone();
             net.save(&cfg.out_dir.join("best.ot"))?;
             write_metrics_json(&cfg.out_dir.join("best_metrics.json"), &summary)?;
+        }
+        eval_and_record_cliff(data, &mut gpu_eval, &net, &cfg.cliff_states, &cfg.out_dir)?;
+        if !bank.is_empty() {
+            bank.save_jsonl(&cfg.out_dir.join("snapshot_bank.jsonl"))?;
         }
     }
 

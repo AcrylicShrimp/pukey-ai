@@ -28,7 +28,7 @@ const EXPLORE_MAX_ROUND: usize = 80;
 const EXPLORE_MAX_STEPS_PER_EPISODE: usize = 4096;
 
 /// Snapshot replay scheduling mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum SnapshotMode {
     Baseline,
     #[default]
