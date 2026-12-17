@@ -113,10 +113,9 @@ __global__ void attn7_kernel(
       }
 
       float scores[7];
-      float max_s = -1.0e30f;
+      float max_s = -INFINITY;
       #pragma unroll
       for (int ki = 0; ki < 7; ++ki) {
-        float s;
         if (sv[ki]) {
           const float* k_ptr = row_qkv + static_cast<int64_t>(ki) * QkvStride + Ed64 +
                                static_cast<int64_t>(h * HeadDim);
@@ -125,36 +124,40 @@ __global__ void attn7_kernel(
           for (int d = 0; d < HeadDim; ++d) {
             dot = fmaf(q_reg[d], k_ptr[d], dot);
           }
-          s = dot * scale;
+          const float s = dot * scale;
+          scores[ki] = s;
+          if (s > max_s) max_s = s;
         } else {
-          s = kNegMask;
+          scores[ki] = -INFINITY;
         }
-        scores[ki] = s;
-        if (s > max_s) max_s = s;
       }
 
       float sum = 0.0f;
       #pragma unroll
       for (int ki = 0; ki < 7; ++ki) {
-        float e = expf(scores[ki] - max_s);
+        const float e = sv[ki] ? expf(scores[ki] - max_s) : 0.0f;
         scores[ki] = e;
         sum += e;
       }
-      const float inv_sum = 1.0f / sum;
 
       float acc[HeadDim];
       #pragma unroll
       for (int d = 0; d < HeadDim; ++d) {
         acc[d] = 0.0f;
       }
-      #pragma unroll
-      for (int ki = 0; ki < 7; ++ki) {
-        const float w = scores[ki] * inv_sum;
-        const float* v_ptr = row_qkv + static_cast<int64_t>(ki) * QkvStride + 2LL * Ed64 +
-                             static_cast<int64_t>(h * HeadDim);
+      if (sum > 0.0f) {
+        const float inv_sum = 1.0f / sum;
         #pragma unroll
-        for (int d = 0; d < HeadDim; ++d) {
-          acc[d] = fmaf(w, v_ptr[d], acc[d]);
+        for (int ki = 0; ki < 7; ++ki) {
+          if (sv[ki]) {
+            const float w = scores[ki] * inv_sum;
+            const float* v_ptr = row_qkv + static_cast<int64_t>(ki) * QkvStride + 2LL * Ed64 +
+                                 static_cast<int64_t>(h * HeadDim);
+            #pragma unroll
+            for (int d = 0; d < HeadDim; ++d) {
+              acc[d] = fmaf(w, v_ptr[d], acc[d]);
+            }
+          }
         }
       }
 
@@ -204,10 +207,9 @@ __global__ void attn7_generic_kernel(
       }
 
       float scores[7];
-      float max_s = -1.0e30f;
+      float max_s = -INFINITY;
       #pragma unroll
       for (int ki = 0; ki < 7; ++ki) {
-        float s;
         if (sv[ki]) {
           const float* k_ptr = row_qkv + static_cast<int64_t>(ki) * qkv_stride + ed +
                                static_cast<int64_t>(h) * hd;
@@ -215,34 +217,38 @@ __global__ void attn7_generic_kernel(
           for (int d = 0; d < head_dim; ++d) {
             dot = fmaf(q_reg[d], k_ptr[d], dot);
           }
-          s = dot * scale;
+          const float s = dot * scale;
+          scores[ki] = s;
+          if (s > max_s) max_s = s;
         } else {
-          s = kNegMask;
+          scores[ki] = -INFINITY;
         }
-        scores[ki] = s;
-        if (s > max_s) max_s = s;
       }
 
       float sum = 0.0f;
       #pragma unroll
       for (int ki = 0; ki < 7; ++ki) {
-        float e = expf(scores[ki] - max_s);
+        const float e = sv[ki] ? expf(scores[ki] - max_s) : 0.0f;
         scores[ki] = e;
         sum += e;
       }
-      const float inv_sum = 1.0f / sum;
 
       float acc[kMaxHeadDim];
       for (int d = 0; d < head_dim; ++d) {
         acc[d] = 0.0f;
       }
-      #pragma unroll
-      for (int ki = 0; ki < 7; ++ki) {
-        const float w = scores[ki] * inv_sum;
-        const float* v_ptr = row_qkv + static_cast<int64_t>(ki) * qkv_stride + 2LL * ed +
-                             static_cast<int64_t>(h) * hd;
-        for (int d = 0; d < head_dim; ++d) {
-          acc[d] = fmaf(w, v_ptr[d], acc[d]);
+      if (sum > 0.0f) {
+        const float inv_sum = 1.0f / sum;
+        #pragma unroll
+        for (int ki = 0; ki < 7; ++ki) {
+          if (sv[ki]) {
+            const float w = scores[ki] * inv_sum;
+            const float* v_ptr = row_qkv + static_cast<int64_t>(ki) * qkv_stride + 2LL * ed +
+                                 static_cast<int64_t>(h) * hd;
+            for (int d = 0; d < head_dim; ++d) {
+              acc[d] = fmaf(w, v_ptr[d], acc[d]);
+            }
+          }
         }
       }
 
@@ -309,7 +315,7 @@ __global__ void entity_pool_cat_kernel(
 
       int sc = 0;
       float ss = 0.0f;
-      float sm = kNegMask;
+      float sm = -INFINITY;
       #pragma unroll
       for (int s = 0; s < 3; ++s) {
         if (sv[1 + s]) {
@@ -324,7 +330,7 @@ __global__ void entity_pool_cat_kernel(
 
       int oc = 0;
       float os = 0.0f;
-      float om = kNegMask;
+      float om = -INFINITY;
       #pragma unroll
       for (int o = 0; o < 3; ++o) {
         if (sv[4 + o]) {
@@ -396,7 +402,7 @@ __device__ __forceinline__ void masked_lsm_small(
     const uint8_t* m,
     int n,
     float* dst) {
-  float mx = -1.0e30f;
+  float mx = -INFINITY;
   for (int i = 0; i < n; ++i) {
     float v = m[i] ? logits[i] : kNegMask;
     if (v > mx) mx = v;

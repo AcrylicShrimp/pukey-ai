@@ -723,9 +723,17 @@ impl Drop for CudaGraph {
 }
 
 #[cfg(has_cuda_graph)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DmaSyncState {
+    Idle,
+    PendingEvent,
+    UnconfirmedStream(usize),
+}
+
+#[cfg(has_cuda_graph)]
 struct DmaEventSlot {
     ev: RefCell<Option<CudaEvent>>,
-    pending: Cell<bool>,
+    state: Cell<DmaSyncState>,
 }
 
 #[cfg(has_cuda_graph)]
@@ -733,16 +741,31 @@ impl DmaEventSlot {
     fn new() -> Self {
         Self {
             ev: RefCell::new(None),
-            pending: Cell::new(false),
+            state: Cell::new(DmaSyncState::Idle),
         }
     }
 
     #[inline]
     fn wait(&self) {
-        if self.pending.replace(false)
-            && let Some(ref ev) = *self.ev.borrow()
-        {
-            ev.synchronize();
+        match self.state.get() {
+            DmaSyncState::Idle => {}
+            DmaSyncState::PendingEvent => {
+                // Keep PendingEvent until synchronize() succeeds so failures stay fail-closed.
+                let slot = self.ev.borrow();
+                let ev = slot.as_ref().expect("dma_ev missing in PendingEvent");
+                ev.synchronize();
+                self.state.set(DmaSyncState::Idle);
+            }
+            DmaSyncState::UnconfirmedStream(dev_idx) => {
+                let idx = i32::try_from(dev_idx).expect("dev_idx fits i32");
+                #[allow(unsafe_code)]
+                let rc = unsafe { ffi::pukey_cuda_stream_sync_current(idx) };
+                assert_eq!(
+                    rc, 0,
+                    "pukey_cuda_stream_sync_current(dev={dev_idx}) failed (rc={rc})"
+                );
+                self.state.set(DmaSyncState::Idle);
+            }
         }
     }
 
@@ -754,6 +777,11 @@ impl DmaEventSlot {
         if needs_new {
             *slot = Some(CudaEvent::new(dev_idx));
         }
+    }
+
+    #[inline]
+    fn mark_unconfirmed(&self, dev_idx: usize) {
+        self.state.set(DmaSyncState::UnconfirmedStream(dev_idx));
     }
 
     #[inline]
@@ -769,11 +797,14 @@ impl DmaEventSlot {
             // SAFETY: Async DMA was already enqueued on `dev_idx`'s current stream; drain it
             // before unwinding so host pinned memory cannot race with Drop/subsequent reads.
             let sync_rc = unsafe { ffi::pukey_cuda_stream_sync_current(idx) };
+            if sync_rc != 0 {
+                self.state.set(DmaSyncState::UnconfirmedStream(dev_idx));
+            }
             panic!(
                 "pukey_cuda_event_record_current(dev={dev_idx}) failed (rc={rc}, stream_sync_rc={sync_rc})"
             );
         }
-        self.pending.set(true);
+        self.state.set(DmaSyncState::PendingEvent);
     }
 }
 
@@ -1046,7 +1077,10 @@ impl PinnedF32Buf {
                     idx,
                 )
             };
-            assert_eq!(rc, 0, "pukey_cuda_memcpy_d2h_sync failed");
+            if rc != 0 {
+                self.dma.mark_unconfirmed(dev_idx);
+                panic!("pukey_cuda_memcpy_d2h_sync failed");
+            }
         }
         #[cfg(not(has_cuda_graph))]
         {
@@ -1948,7 +1982,7 @@ mod tests {
         assert!(std::panic::catch_unwind(|| validate_moe_dims(512, 4, 100)).is_err());
     }
 
-    #[cfg(has_cuda_kernels)]
+    #[allow(clippy::too_many_arguments)]
     fn eager_actor_heads_lsm_ref(
         raw_b: &Tensor,
         raw_tf: &Tensor,
@@ -1961,6 +1995,12 @@ mod tests {
     ) -> Tensor {
         const NEG: f64 = -1.0e9;
         let b = mask.size()[0];
+        let b_usize = usize::try_from(b).expect("batch fits usize");
+        assert_eq!(
+            raw_off.numel(),
+            checked_mul_usize(b_usize, 3, "eager_actor_heads_lsm_ref raw_off"),
+            "eager_actor_heads_lsm_ref raw_off numel mismatch"
+        );
         let lsm = |logits: &Tensor, m: &Tensor| -> Tensor {
             logits
                 .where_scalarother(m, NEG)
@@ -1995,7 +2035,8 @@ mod tests {
         let m_shop_done = mask.narrow(1, 47, 1);
         let m_sd = Tensor::cat(&[&m_shop_buy, &m_shop_done], 1);
         let lp_sd = lsm(raw_sd, &m_sd);
-        let lp_off = (lp_sd.narrow(1, 0, 1) + lsm(raw_off, &m_off)).where_scalarother(&m_off, NEG);
+        let lp_off = (lp_sd.narrow(1, 0, 1) + lsm(&raw_off.view([b, 3]), &m_off))
+            .where_scalarother(&m_off, NEG);
         let lp_done = lp_sd.narrow(1, 1, 1).where_scalarother(&m_shop_done, NEG);
 
         Tensor::cat(
@@ -2320,45 +2361,271 @@ mod tests {
 
     #[test]
     fn actor_heads_lsm_large_offset_normalization() {
-        #[cfg(has_cuda_kernels)]
-        {
-            if !has_fused_kernels() {
-                return;
-            }
-            let dev = Device::Cuda(0);
-            let batch = 3i64;
-            let shift = 16_777_216.0_f64;
-            let raw_b = Tensor::full([batch, 2], shift, (Kind::Float, dev));
-            let raw_tf = Tensor::full([batch, 12], shift, (Kind::Float, dev));
-            let raw_slot = Tensor::full([batch * 3, 6], shift, (Kind::Float, dev));
-            let raw_disc = Tensor::full([batch, 15], shift, (Kind::Float, dev));
-            let raw_fr = Tensor::full([batch, 2], shift, (Kind::Float, dev));
-            let raw_sd = Tensor::full([batch, 2], shift, (Kind::Float, dev));
-            let raw_off = Tensor::full([batch * 3, 1], shift, (Kind::Float, dev));
-            let mask = Tensor::ones([batch, 48], (Kind::Bool, dev));
-            let out_lp = Tensor::zeros([batch, 48], (Kind::Float, dev));
+        if !has_fused_kernels() {
+            return;
+        }
+        let dev = Device::Cuda(0);
+        let batch = 3i64;
+        let shift = 16_777_216.0_f64;
+        let raw_b = Tensor::full([batch, 2], shift, (Kind::Float, dev));
+        let raw_tf = Tensor::full([batch, 12], shift, (Kind::Float, dev));
+        let raw_slot = Tensor::full([batch * 3, 6], shift, (Kind::Float, dev));
+        let raw_disc = Tensor::full([batch, 15], shift, (Kind::Float, dev));
+        let raw_fr = Tensor::full([batch, 2], shift, (Kind::Float, dev));
+        let raw_sd = Tensor::full([batch, 2], shift, (Kind::Float, dev));
+        let raw_off = Tensor::full([batch * 3, 1], shift, (Kind::Float, dev));
+        let mask = Tensor::ones([batch, 48], (Kind::Bool, dev));
+        let out_lp = Tensor::zeros([batch, 48], (Kind::Float, dev));
 
-            fused_actor_heads_lsm(
-                &raw_b, &raw_tf, &raw_slot, &raw_disc, &raw_fr, &raw_sd, &raw_off, &mask, &out_lp,
-            );
+        fused_actor_heads_lsm(
+            &raw_b, &raw_tf, &raw_slot, &raw_disc, &raw_fr, &raw_sd, &raw_off, &mask, &out_lp,
+        );
 
-            let ref_lp = eager_actor_heads_lsm_ref(
-                &raw_b, &raw_tf, &raw_slot, &raw_disc, &raw_fr, &raw_sd, &raw_off, &mask,
-            );
-            let diff = (&out_lp - &ref_lp).abs().max().double_value(&[]);
+        let ref_lp = eager_actor_heads_lsm_ref(
+            &raw_b, &raw_tf, &raw_slot, &raw_disc, &raw_fr, &raw_sd, &raw_off, &mask,
+        );
+        let diff = (&out_lp - &ref_lp).abs().max().double_value(&[]);
+        assert!(
+            diff < 1.0e-5,
+            "large-offset actor_heads_lsm mismatch vs eager: {diff}"
+        );
+
+        // Verify BoardReroll probabilities sum to 1.0 (not 2.0).
+        let board_sum =
+            out_lp
+                .narrow(1, 0, 2)
+                .exp()
+                .sum_dim_intlist([1].as_slice(), false, Kind::Float);
+        let sum_err = (&board_sum - 1.0).abs().max().double_value(&[]);
+        assert!(sum_err < 1.0e-5, "board probability sum error: {sum_err}");
+    }
+
+    #[test]
+    fn actor_heads_lsm_extreme_negative_logits_parity() {
+        if !has_fused_kernels() {
+            return;
+        }
+        let dev = Device::Cuda(0);
+        let batch = 2i64;
+        let extreme = -1.0e31_f64;
+
+        let raw_b = Tensor::full([batch, 2], extreme, (Kind::Float, dev));
+        let raw_tf = Tensor::full([batch, 12], extreme, (Kind::Float, dev));
+        let raw_slot = Tensor::full([batch * 3, 6], extreme, (Kind::Float, dev));
+        let raw_disc = Tensor::full([batch, 15], extreme, (Kind::Float, dev));
+        let raw_fr = Tensor::full([batch, 2], extreme, (Kind::Float, dev));
+        let raw_sd = Tensor::full([batch, 2], extreme, (Kind::Float, dev));
+        let raw_off = Tensor::full([batch * 3, 1], extreme, (Kind::Float, dev));
+
+        // Row 0: all actions valid; Row 1: partial masks across heads (masked entries get -1e9
+        // before and after log_softmax, matching eager masked_log_softmax).
+        let mut mask_vec = vec![true; (batch * 48) as usize];
+        mask_vec[48 + 1] = false;
+        mask_vec[48 + 2] = false;
+        mask_vec[48 + 10] = false;
+        mask_vec[48 + 11] = false;
+        mask_vec[48 + 25] = false;
+        for a in 28..42 {
+            mask_vec[48 + a] = false;
+        }
+        mask_vec[48 + 43] = false;
+        mask_vec[48 + 45] = false;
+        mask_vec[48 + 46] = false;
+        let mask = Tensor::from_slice(&mask_vec)
+            .view([batch, 48])
+            .to_device(dev);
+        let out_lp = Tensor::zeros([batch, 48], (Kind::Float, dev));
+
+        fused_actor_heads_lsm(
+            &raw_b, &raw_tf, &raw_slot, &raw_disc, &raw_fr, &raw_sd, &raw_off, &mask, &out_lp,
+        );
+
+        assert!(
+            !bool::try_from(out_lp.isnan().any()).unwrap()
+                && !bool::try_from(out_lp.isinf().any()).unwrap(),
+            "extreme-negative actor_heads_lsm produced NaN or Inf"
+        );
+
+        let ref_lp = eager_actor_heads_lsm_ref(
+            &raw_b, &raw_tf, &raw_slot, &raw_disc, &raw_fr, &raw_sd, &raw_off, &mask,
+        );
+        let expected_board = -(2.0_f64.ln());
+        let board_err = (&out_lp.select(0, 0).narrow(0, 0, 2) - expected_board)
+            .abs()
+            .max()
+            .double_value(&[]);
+        assert!(
+            board_err < 1.0e-5,
+            "all-valid -1e31 board log_softmax error vs -ln(2): {board_err}"
+        );
+
+        let row0_diff = (&out_lp.select(0, 0) - &ref_lp.select(0, 0))
+            .abs()
+            .max()
+            .double_value(&[]);
+        assert!(
+            row0_diff < 1.0e-5,
+            "all-valid -1e31 actor_heads_lsm mismatch vs eager: {row0_diff}"
+        );
+
+        let ref_vec = Vec::<f32>::try_from(&ref_lp.to_device(Device::Cpu).flatten(0, -1)).unwrap();
+        let out_vec = Vec::<f32>::try_from(&out_lp.to_device(Device::Cpu).flatten(0, -1)).unwrap();
+        for (i, (&got, &exp)) in out_vec.iter().zip(ref_vec.iter()).enumerate() {
+            assert!(got.is_finite(), "non-finite output at {i}: {got}");
+            let tol = 1.0e-5 * exp.abs().max(1.0);
             assert!(
-                diff < 1.0e-5,
-                "large-offset actor_heads_lsm mismatch vs eager: {diff}"
+                (got - exp).abs() <= tol,
+                "actor_heads_lsm mismatch at {i}: got={got}, exp={exp}"
             );
+            if !mask_vec[i] {
+                assert_eq!(got, -1.0e9_f32, "masked action {i} not -1e9: {got}");
+            }
+        }
+    }
 
-            // Verify BoardReroll probabilities sum to 1.0 (not 2.0).
-            let board_sum =
-                out_lp
-                    .narrow(1, 0, 2)
-                    .exp()
-                    .sum_dim_intlist([1].as_slice(), false, Kind::Float);
-            let sum_err = (&board_sum - 1.0).abs().max().double_value(&[]);
-            assert!(sum_err < 1.0e-5, "board probability sum error: {sum_err}");
+    #[test]
+    fn attn7_extreme_negative_scores_and_empty_mask_parity() {
+        if !has_fused_kernels() {
+            return;
+        }
+        let dev = Device::Cuda(0);
+        for (entity_dim, attn_heads) in [(64usize, 4usize), (320usize, 10usize)] {
+            let head_dim = entity_dim / attn_heads;
+            let batch = 3usize;
+            let qkv_stride = 3 * entity_dim;
+            let mut qkv_vec = vec![0.0_f32; batch * 7 * qkv_stride];
+            let k_neg = -(head_dim as f32).sqrt() * 1.0e15_f32;
+
+            for b in 0..batch {
+                for t in 0..7 {
+                    let base = (b * 7 + t) * qkv_stride;
+                    for h in 0..attn_heads {
+                        qkv_vec[base + h * head_dim] = 1.0e16_f32;
+                        qkv_vec[base + entity_dim + h * head_dim] =
+                            if b == 2 && t > 0 { 1.0_f32 } else { k_neg };
+                    }
+                    for d in 0..entity_dim {
+                        qkv_vec[base + 2 * entity_dim + d] = (t as f32 + 1.0) + 0.01 * (d as f32);
+                    }
+                }
+            }
+
+            let valid_vec = vec![
+                true, true, true, true, true, true, true, // row 0: all valid, scores == -1e31
+                false, false, false, false, false, false, false, // row 1: 0 valid keys -> 0.0
+                true, false, false, false, false, false,
+                false, // row 2: only key 0 valid (-1e31)
+            ];
+            let qkv = Tensor::from_slice(&qkv_vec)
+                .view([batch as i64, 7, qkv_stride as i64])
+                .to_device(dev);
+            let tok_valid = Tensor::from_slice(&valid_vec)
+                .view([batch as i64, 7])
+                .to_device(dev);
+
+            let ctx = fused_attn7(&qkv, &tok_valid, attn_heads as i64);
+            let ctx_vec = Vec::<f32>::try_from(&ctx.to_device(Device::Cpu).flatten(0, -1)).unwrap();
+            for &v in &ctx_vec {
+                assert!(
+                    v.is_finite(),
+                    "non-finite fused_attn7 output ({entity_dim}, {attn_heads}): {v}"
+                );
+            }
+
+            let ctx_at = |row: usize, qi: usize, d: usize| ctx_vec[(row * 7 + qi) * entity_dim + d];
+            for qi in 0..7 {
+                for d in 0..entity_dim {
+                    // Row 0: uniform 1/7 weights across V[t] = (t + 1) + 0.01*d => mean = 4.0 + 0.01*d
+                    let got0 = ctx_at(0, qi, d);
+                    let exp0 = 4.0_f32 + 0.01 * (d as f32);
+                    assert!(
+                        (got0 - exp0).abs() < 1.0e-4,
+                        "row 0 ({entity_dim},{attn_heads}) qi={qi} d={d}: got={got0}, exp={exp0}"
+                    );
+
+                    // Row 1: 0 valid keys => fallback 0.0
+                    let got1 = ctx_at(1, qi, d);
+                    assert_eq!(
+                        got1, 0.0_f32,
+                        "row 1 empty keys ({entity_dim},{attn_heads}) expected 0.0, got {got1}"
+                    );
+
+                    // Row 2: only key 0 valid => V[0] = 1.0 + 0.01*d
+                    let got2 = ctx_at(2, qi, d);
+                    let exp2 = 1.0_f32 + 0.01 * (d as f32);
+                    assert!(
+                        (got2 - exp2).abs() < 1.0e-4,
+                        "row 2 ({entity_dim},{attn_heads}) qi={qi} d={d}: got={got2}, exp={exp2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entity_pool_cat_extreme_negative_and_masking_parity() {
+        if !has_fused_kernels() {
+            return;
+        }
+        let dev = Device::Cuda(0);
+        for entity_dim in [64usize, 320usize] {
+            let batch = 4usize;
+            let obs = Tensor::zeros([batch as i64, 398], (Kind::Float, dev));
+            let mut tok_vec = vec![0.0_f32; batch * 7 * entity_dim];
+            let valid_vec = vec![
+                true, true, true, true, true, true, true, // row 0: all valid at -2e9..-3e9
+                true, true, false, true, false, true, false, // row 1: partial valid
+                true, false, false, false, false, false, false, // row 2: empty slots & offers
+                true, true, true, true, false, false, false, // row 3: slots-only valid
+            ];
+
+            let row_tok_vals: [[f32; 7]; 4] = [
+                // Row 0: all valid slots & offers in [-3e9, -2e9]
+                [1.5, -2.0e9, -2.5e9, -3.0e9, -2.0e9, -2.5e9, -3.0e9],
+                // Row 1: partial valid; invalid entries hold +999.0 / 100.0 which must be ignored
+                [-1.0, -2.0e9, 999.0, -3.0e9, 999.0, -0.5, 100.0],
+                // Row 2: empty slots & offers; invalid entries hold -5.0 which must yield 0.0
+                [2.0, -5.0, -5.0, -5.0, -5.0, -5.0, -5.0],
+                // Row 3: slots valid at -2e9, offers empty
+                [3.0, -2.0e9, -2.0e9, -2.0e9, 42.0, 42.0, 42.0],
+            ];
+            for (b, vals) in row_tok_vals.iter().enumerate() {
+                for (t, &val) in vals.iter().enumerate() {
+                    let start = (b * 7 + t) * entity_dim;
+                    tok_vec[start..start + entity_dim].fill(val);
+                }
+            }
+
+            let tokens = Tensor::from_slice(&tok_vec)
+                .view([batch as i64, 7, entity_dim as i64])
+                .to_device(dev);
+            let tok_valid = Tensor::from_slice(&valid_vec)
+                .view([batch as i64, 7])
+                .to_device(dev);
+            let cat = fused_entity_pool_cat(&obs, &tokens, &tok_valid);
+            let cat_vec = Vec::<f32>::try_from(&cat.to_device(Device::Cpu).flatten(0, -1)).unwrap();
+
+            let cat_dim = 182 + 5 * entity_dim;
+            let expected_rows: [[f32; 5]; 4] = [
+                [1.5, -2.5e9, -2.0e9, -2.5e9, -2.0e9],
+                [-1.0, -2.5e9, -2.0e9, -0.5, -0.5],
+                [2.0, 0.0, 0.0, 0.0, 0.0],
+                [3.0, -2.0e9, -2.0e9, 0.0, 0.0],
+            ];
+            for b in 0..batch {
+                let row = &cat_vec[b * cat_dim..(b + 1) * cat_dim];
+                assert!(row[..182].iter().all(|&x| x == 0.0));
+                for (seg, &exp) in expected_rows[b].iter().enumerate() {
+                    let slice = &row[182 + seg * entity_dim..182 + (seg + 1) * entity_dim];
+                    let tol = 1.0e-5 * exp.abs().max(1.0);
+                    for (d, &got) in slice.iter().enumerate() {
+                        assert!(
+                            (got - exp).abs() <= tol,
+                            "pool_cat ed={entity_dim} row={b} seg={seg} d={d}: got={got}, exp={exp}"
+                        );
+                    }
+                }
+            }
         }
     }
 
