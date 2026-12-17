@@ -164,6 +164,7 @@ mod ffi {
         pub fn pukey_cuda_stream_guard_enter(s: *mut c_void) -> *mut c_void;
         pub fn pukey_cuda_stream_guard_exit(g: *mut c_void);
         pub fn pukey_cuda_stream_sync_current(dev_idx: i32) -> i32;
+        pub fn pukey_cuda_device_synchronize(dev_idx: i32) -> i32;
         pub fn pukey_cuda_event_create(dev_idx: i32, out_ev: *mut *mut c_void) -> i32;
         pub fn pukey_cuda_event_drop(e: *mut c_void);
         pub fn pukey_cuda_event_record_current(e: *mut c_void, dev_idx: i32) -> i32;
@@ -308,6 +309,186 @@ pub fn enable_tf32() {
         unsafe {
             ffi::pukey_cuda_enable_tf32();
         }
+    }
+}
+
+#[cfg(all(test, has_cuda_graph))]
+mod test_faults {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_EVENT_RECORD: Cell<bool> = const { Cell::new(false) };
+        static FAIL_STREAM_SYNC: Cell<bool> = const { Cell::new(false) };
+        static FAIL_D2H_SYNC: Cell<bool> = const { Cell::new(false) };
+        static FAIL_DEVICE_SYNC: Cell<bool> = const { Cell::new(false) };
+        static DEVICE_SYNC_CALLS: Cell<usize> = const { Cell::new(0) };
+        static STREAM_SYNC_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub struct FaultGuard;
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            clear_all();
+        }
+    }
+
+    pub fn arm_guard() -> FaultGuard {
+        clear_all();
+        reset_counts();
+        FaultGuard
+    }
+
+    pub fn clear_all() {
+        FAIL_EVENT_RECORD.with(|c| c.set(false));
+        FAIL_STREAM_SYNC.with(|c| c.set(false));
+        FAIL_D2H_SYNC.with(|c| c.set(false));
+        FAIL_DEVICE_SYNC.with(|c| c.set(false));
+    }
+
+    pub fn reset_counts() {
+        DEVICE_SYNC_CALLS.with(|c| c.set(0));
+        STREAM_SYNC_CALLS.with(|c| c.set(0));
+    }
+
+    pub fn set_fail_event_record(v: bool) {
+        FAIL_EVENT_RECORD.with(|c| c.set(v));
+    }
+
+    pub fn set_fail_stream_sync(v: bool) {
+        FAIL_STREAM_SYNC.with(|c| c.set(v));
+    }
+
+    pub fn set_fail_d2h_sync(v: bool) {
+        FAIL_D2H_SYNC.with(|c| c.set(v));
+    }
+
+    pub fn set_fail_device_sync(v: bool) {
+        FAIL_DEVICE_SYNC.with(|c| c.set(v));
+    }
+
+    pub fn fail_event_record() -> bool {
+        FAIL_EVENT_RECORD.with(|c| c.get())
+    }
+
+    pub fn fail_stream_sync() -> bool {
+        FAIL_STREAM_SYNC.with(|c| c.get())
+    }
+
+    pub fn fail_d2h_sync() -> bool {
+        FAIL_D2H_SYNC.with(|c| c.get())
+    }
+
+    pub fn fail_device_sync() -> bool {
+        FAIL_DEVICE_SYNC.with(|c| c.get())
+    }
+
+    pub fn record_device_sync_call() {
+        DEVICE_SYNC_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn record_stream_sync_call() {
+        STREAM_SYNC_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub fn device_sync_calls() -> usize {
+        DEVICE_SYNC_CALLS.with(|c| c.get())
+    }
+
+    pub fn stream_sync_calls() -> usize {
+        STREAM_SYNC_CALLS.with(|c| c.get())
+    }
+}
+
+#[cfg(has_cuda_graph)]
+#[inline]
+fn try_device_synchronize(dev_idx: usize) -> i32 {
+    #[cfg(test)]
+    {
+        test_faults::record_device_sync_call();
+        if test_faults::fail_device_sync() {
+            return 1;
+        }
+    }
+    let idx = i32::try_from(dev_idx).expect("dev_idx fits i32");
+    #[allow(unsafe_code)]
+    // SAFETY: Synchronizes CUDA device `dev_idx` after setting `CUDAGuard`.
+    unsafe {
+        ffi::pukey_cuda_device_synchronize(idx)
+    }
+}
+
+#[cfg(has_cuda_graph)]
+#[inline]
+fn record_event_current_raw(ev_raw: *mut std::ffi::c_void, idx: i32) -> i32 {
+    #[cfg(test)]
+    if test_faults::fail_event_record() {
+        return 1;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `ev_raw` is a live `PukeyEvent` bound to device `idx`.
+    unsafe {
+        ffi::pukey_cuda_event_record_current(ev_raw, idx)
+    }
+}
+
+#[cfg(has_cuda_graph)]
+#[inline]
+fn sync_current_stream_raw(idx: i32) -> i32 {
+    #[cfg(test)]
+    {
+        test_faults::record_stream_sync_call();
+        if test_faults::fail_stream_sync() {
+            return 1;
+        }
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Synchronizes LibTorch's current CUDA stream on device `idx`.
+    unsafe {
+        ffi::pukey_cuda_stream_sync_current(idx)
+    }
+}
+
+#[cfg(has_cuda_graph)]
+#[inline]
+fn memcpy_d2h_sync_raw(
+    dst_host: *mut std::ffi::c_void,
+    src_gpu: *const std::ffi::c_void,
+    bytes: usize,
+    idx: i32,
+) -> i32 {
+    #[cfg(test)]
+    if test_faults::fail_d2h_sync() {
+        #[allow(unsafe_code)]
+        // SAFETY: Caller verified bounds, dtype, contiguity, and CUDA device `idx`.
+        let async_rc = unsafe { ffi::pukey_cuda_memcpy_d2h_async(dst_host, src_gpu, bytes, idx) };
+        assert_eq!(
+            async_rc, 0,
+            "pukey_cuda_memcpy_d2h_async during fault injection failed"
+        );
+        return 1;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Caller verified bounds, dtype, contiguity, and CUDA device `idx`.
+    unsafe {
+        ffi::pukey_cuda_memcpy_d2h_sync(dst_host, src_gpu, bytes, idx)
+    }
+}
+
+/// Synchronizes all streams on CUDA device `dev_idx`.
+pub fn device_synchronize(dev_idx: usize) {
+    #[cfg(has_cuda_graph)]
+    {
+        let rc = try_device_synchronize(dev_idx);
+        assert_eq!(
+            rc, 0,
+            "pukey_cuda_device_synchronize(dev={dev_idx}) failed (rc={rc})"
+        );
+    }
+    #[cfg(not(has_cuda_graph))]
+    {
+        let _ = dev_idx;
+        panic!("device_synchronize called without CUDA Graph support")
     }
 }
 
@@ -723,7 +904,7 @@ impl Drop for CudaGraph {
 }
 
 #[cfg(has_cuda_graph)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DmaSyncState {
     Idle,
     PendingEvent,
@@ -757,12 +938,12 @@ impl DmaEventSlot {
                 self.state.set(DmaSyncState::Idle);
             }
             DmaSyncState::UnconfirmedStream(dev_idx) => {
-                let idx = i32::try_from(dev_idx).expect("dev_idx fits i32");
-                #[allow(unsafe_code)]
-                let rc = unsafe { ffi::pukey_cuda_stream_sync_current(idx) };
+                // Keep UnconfirmedStream until full-device synchronization succeeds: unwinding
+                // through `CudaStream::with_current` may have changed the thread's current stream.
+                let rc = try_device_synchronize(dev_idx);
                 assert_eq!(
                     rc, 0,
-                    "pukey_cuda_stream_sync_current(dev={dev_idx}) failed (rc={rc})"
+                    "pukey_cuda_device_synchronize(dev={dev_idx}) failed (rc={rc})"
                 );
                 self.state.set(DmaSyncState::Idle);
             }
@@ -790,13 +971,11 @@ impl DmaEventSlot {
         let slot = self.ev.borrow();
         let ev = slot.as_ref().expect("dma_ev prepared");
         assert_eq!(ev.device_index(), dev_idx);
-        #[allow(unsafe_code)]
-        let rc = unsafe { ffi::pukey_cuda_event_record_current(ev.raw, idx) };
+        let rc = record_event_current_raw(ev.raw, idx);
         if rc != 0 {
-            #[allow(unsafe_code)]
-            // SAFETY: Async DMA was already enqueued on `dev_idx`'s current stream; drain it
-            // before unwinding so host pinned memory cannot race with Drop/subsequent reads.
-            let sync_rc = unsafe { ffi::pukey_cuda_stream_sync_current(idx) };
+            // Async DMA was already enqueued on `dev_idx`'s current stream; drain it before
+            // unwinding so host pinned memory cannot race with Drop/subsequent reads.
+            let sync_rc = sync_current_stream_raw(idx);
             if sync_rc != 0 {
                 self.state.set(DmaSyncState::UnconfirmedStream(dev_idx));
             }
@@ -1067,16 +1246,12 @@ impl PinnedF32Buf {
                 PinnedF32Storage::Cuda(ptr, _) => (*ptr).cast::<std::ffi::c_void>(),
                 PinnedF32Storage::Heap(v) => v.as_mut_ptr().cast::<std::ffi::c_void>(),
             };
-            #[allow(unsafe_code)]
-            // SAFETY: Bounds, dtype (`Float`), contiguity, and CUDA device verified above.
-            let rc = unsafe {
-                ffi::pukey_cuda_memcpy_d2h_sync(
-                    dst_ptr,
-                    src.data_ptr() as *const std::ffi::c_void,
-                    bytes,
-                    idx,
-                )
-            };
+            let rc = memcpy_d2h_sync_raw(
+                dst_ptr,
+                src.data_ptr() as *const std::ffi::c_void,
+                bytes,
+                idx,
+            );
             if rc != 0 {
                 self.dma.mark_unconfirmed(dev_idx);
                 panic!("pukey_cuda_memcpy_d2h_sync failed");
@@ -2532,7 +2707,25 @@ mod tests {
                 );
             }
 
+            let qkv_v = qkv.view([batch as i64, 7, 3, attn_heads as i64, head_dim as i64]);
+            let q = qkv_v.select(2, 0).transpose(1, 2);
+            let k = qkv_v.select(2, 1).transpose(1, 2);
+            let v = qkv_v.select(2, 2).transpose(1, 2);
+            let scores = q.matmul(&k.transpose(-2, -1)) * (head_dim as f64).sqrt().recip();
+            let key_mask = tok_valid.unsqueeze(1).unsqueeze(2);
+            let attn_ref = scores
+                .where_scalarother(&key_mask, -1.0e9)
+                .softmax(-1, Kind::Float);
+            let ctx_ref =
+                attn_ref
+                    .matmul(&v)
+                    .transpose(1, 2)
+                    .reshape([batch as i64, 7, entity_dim as i64]);
+            let ref_vec =
+                Vec::<f32>::try_from(&ctx_ref.to_device(Device::Cpu).flatten(0, -1)).unwrap();
+
             let ctx_at = |row: usize, qi: usize, d: usize| ctx_vec[(row * 7 + qi) * entity_dim + d];
+            let ref_at = |row: usize, qi: usize, d: usize| ref_vec[(row * 7 + qi) * entity_dim + d];
             for qi in 0..7 {
                 for d in 0..entity_dim {
                     // Row 0: uniform 1/7 weights across V[t] = (t + 1) + 0.01*d => mean = 4.0 + 0.01*d
@@ -2542,6 +2735,11 @@ mod tests {
                         (got0 - exp0).abs() < 1.0e-4,
                         "row 0 ({entity_dim},{attn_heads}) qi={qi} d={d}: got={got0}, exp={exp0}"
                     );
+                    assert!(
+                        (got0 - ref_at(0, qi, d)).abs() < 1.0e-4,
+                        "row 0 eager parity ({entity_dim},{attn_heads}) qi={qi} d={d}: got={got0}, ref={}",
+                        ref_at(0, qi, d)
+                    );
 
                     // Row 1: 0 valid keys => fallback 0.0
                     let got1 = ctx_at(1, qi, d);
@@ -2550,12 +2748,12 @@ mod tests {
                         "row 1 empty keys ({entity_dim},{attn_heads}) expected 0.0, got {got1}"
                     );
 
-                    // Row 2: only key 0 valid => V[0] = 1.0 + 0.01*d
+                    // Row 2: partial mask (key 0 valid at -1e31, keys 1..6 masked at -1e9) matches eager
                     let got2 = ctx_at(2, qi, d);
-                    let exp2 = 1.0_f32 + 0.01 * (d as f32);
+                    let exp2 = ref_at(2, qi, d);
                     assert!(
                         (got2 - exp2).abs() < 1.0e-4,
-                        "row 2 ({entity_dim},{attn_heads}) qi={qi} d={d}: got={got2}, exp={exp2}"
+                        "row 2 eager parity ({entity_dim},{attn_heads}) qi={qi} d={d}: got={got2}, exp={exp2}"
                     );
                 }
             }
@@ -2569,25 +2767,30 @@ mod tests {
         }
         let dev = Device::Cuda(0);
         for entity_dim in [64usize, 320usize] {
-            let batch = 4usize;
+            let batch = 5usize;
             let obs = Tensor::zeros([batch as i64, 398], (Kind::Float, dev));
             let mut tok_vec = vec![0.0_f32; batch * 7 * entity_dim];
             let valid_vec = vec![
                 true, true, true, true, true, true, true, // row 0: all valid at -2e9..-3e9
-                true, true, false, true, false, true, false, // row 1: partial valid
+                true, true, false, true, false, true,
+                false, // row 1: partial slots <-1e9, partial offers >-1e9
                 true, false, false, false, false, false, false, // row 2: empty slots & offers
                 true, true, true, true, false, false, false, // row 3: slots-only valid
+                true, false, true, false, true, false,
+                true, // row 4: partial slots >-1e9, partial offers <-1e9
             ];
 
-            let row_tok_vals: [[f32; 7]; 4] = [
+            let row_tok_vals: [[f32; 7]; 5] = [
                 // Row 0: all valid slots & offers in [-3e9, -2e9]
                 [1.5, -2.0e9, -2.5e9, -3.0e9, -2.0e9, -2.5e9, -3.0e9],
-                // Row 1: partial valid; invalid entries hold +999.0 / 100.0 which must be ignored
+                // Row 1: partial slots (max(-2e9, -1e9, -3e9) == -1e9), partial offers (-0.5)
                 [-1.0, -2.0e9, 999.0, -3.0e9, 999.0, -0.5, 100.0],
                 // Row 2: empty slots & offers; invalid entries hold -5.0 which must yield 0.0
                 [2.0, -5.0, -5.0, -5.0, -5.0, -5.0, -5.0],
                 // Row 3: slots valid at -2e9, offers empty
                 [3.0, -2.0e9, -2.0e9, -2.0e9, 42.0, 42.0, 42.0],
+                // Row 4: partial slots (-0.25), partial offers (max(-2e9, -1e9, -3e9) == -1e9)
+                [4.0, 999.0, -0.25, 100.0, -2.0e9, 100.0, -3.0e9],
             ];
             for (b, vals) in row_tok_vals.iter().enumerate() {
                 for (t, &val) in vals.iter().enumerate() {
@@ -2605,25 +2808,51 @@ mod tests {
             let cat = fused_entity_pool_cat(&obs, &tokens, &tok_valid);
             let cat_vec = Vec::<f32>::try_from(&cat.to_device(Device::Cpu).flatten(0, -1)).unwrap();
 
+            let g_obs = obs.narrow(1, 0, 182);
+            let g_tok = tokens.select(1, 0);
+            let s_valid = tok_valid.narrow(1, 1, 3);
+            let o_valid = tok_valid.narrow(1, 4, 3);
+            let s_tok = tokens.narrow(1, 1, 3) * s_valid.to_kind(Kind::Float).unsqueeze(-1);
+            let o_tok = tokens.narrow(1, 4, 3) * o_valid.to_kind(Kind::Float).unsqueeze(-1);
+            let s_cnt = s_valid
+                .to_kind(Kind::Float)
+                .sum_dim_intlist([1].as_slice(), false, Kind::Float)
+                .clamp_min(1.0)
+                .unsqueeze(-1);
+            let o_cnt = o_valid
+                .to_kind(Kind::Float)
+                .sum_dim_intlist([1].as_slice(), false, Kind::Float)
+                .clamp_min(1.0)
+                .unsqueeze(-1);
+            let s_mean = s_tok.sum_dim_intlist([1].as_slice(), false, Kind::Float) / &s_cnt;
+            let o_mean = o_tok.sum_dim_intlist([1].as_slice(), false, Kind::Float) / &o_cnt;
+            let s_max = s_tok
+                .where_scalarother(&s_valid.unsqueeze(-1), -1.0e9)
+                .max_dim(1, false)
+                .0
+                * s_valid.any_dim(1, true).to_kind(Kind::Float);
+            let o_max = o_tok
+                .where_scalarother(&o_valid.unsqueeze(-1), -1.0e9)
+                .max_dim(1, false)
+                .0
+                * o_valid.any_dim(1, true).to_kind(Kind::Float);
+            let cat_ref = Tensor::cat(&[&g_obs, &g_tok, &s_mean, &s_max, &o_mean, &o_max], 1);
+            let ref_vec =
+                Vec::<f32>::try_from(&cat_ref.to_device(Device::Cpu).flatten(0, -1)).unwrap();
+
             let cat_dim = 182 + 5 * entity_dim;
-            let expected_rows: [[f32; 5]; 4] = [
-                [1.5, -2.5e9, -2.0e9, -2.5e9, -2.0e9],
-                [-1.0, -2.5e9, -2.0e9, -0.5, -0.5],
-                [2.0, 0.0, 0.0, 0.0, 0.0],
-                [3.0, -2.0e9, -2.0e9, 0.0, 0.0],
-            ];
             for b in 0..batch {
                 let row = &cat_vec[b * cat_dim..(b + 1) * cat_dim];
+                let exp_row = &ref_vec[b * cat_dim..(b + 1) * cat_dim];
                 assert!(row[..182].iter().all(|&x| x == 0.0));
-                for (seg, &exp) in expected_rows[b].iter().enumerate() {
-                    let slice = &row[182 + seg * entity_dim..182 + (seg + 1) * entity_dim];
+                for d in 182..cat_dim {
+                    let got = row[d];
+                    let exp = exp_row[d];
                     let tol = 1.0e-5 * exp.abs().max(1.0);
-                    for (d, &got) in slice.iter().enumerate() {
-                        assert!(
-                            (got - exp).abs() <= tol,
-                            "pool_cat ed={entity_dim} row={b} seg={seg} d={d}: got={got}, exp={exp}"
-                        );
-                    }
+                    assert!(
+                        (got - exp).abs() <= tol,
+                        "pool_cat ed={entity_dim} row={b} col={d}: got={got}, exp={exp}"
+                    );
                 }
             }
         }
@@ -2647,6 +2876,115 @@ mod tests {
             assert_eq!(x.matmul(&w).kind(), Kind::BFloat16);
         }
         assert_eq!(x.matmul(&w).kind(), Kind::Float);
+    }
+
+    #[test]
+    fn unconfirmed_stream_requires_device_sync_across_stream_unwind() {
+        #[cfg(has_cuda_graph)]
+        {
+            if !is_available() {
+                return;
+            }
+            let _faults = test_faults::arm_guard();
+            let dev = Device::Cuda(0);
+            let stream_a = CudaStream::new(0);
+            let stream_b = CudaStream::new(0);
+
+            stream_b.with_current(|| {
+                // Case 1: Async H2D fails event record and stream sync inside stream_a.with_current,
+                // then unwinds back to unrelated stream_b.
+                let dst = Tensor::zeros([16], (Kind::Float, dev));
+                let mut buf = PinnedF32Buf::new(16);
+                buf.as_mut_slice().fill(2.5);
+
+                test_faults::set_fail_event_record(true);
+                test_faults::set_fail_stream_sync(true);
+                let res_async = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    stream_a.with_current(|| {
+                        buf.copy_to_tensor_async(&dst, 16);
+                    });
+                }));
+                test_faults::set_fail_event_record(false);
+                test_faults::set_fail_stream_sync(false);
+                assert!(res_async.is_err());
+                assert_eq!(buf.dma.state.get(), DmaSyncState::UnconfirmedStream(0));
+                assert_eq!(test_faults::stream_sync_calls(), 1);
+                assert_eq!(test_faults::device_sync_calls(), 0);
+
+                // Synchronizing unrelated stream_b succeeds, yet must not clear UnconfirmedStream.
+                #[allow(unsafe_code)]
+                let rc_b = unsafe { ffi::pukey_cuda_stream_sync_current(0) };
+                assert_eq!(rc_b, 0);
+                assert_eq!(buf.dma.state.get(), DmaSyncState::UnconfirmedStream(0));
+
+                // If device sync fails, UnconfirmedStream stays set and host access remains blocked.
+                test_faults::set_fail_device_sync(true);
+                let blocked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = buf.as_slice();
+                }));
+                test_faults::set_fail_device_sync(false);
+                assert!(blocked.is_err());
+                assert_eq!(test_faults::device_sync_calls(), 1);
+                assert_eq!(test_faults::stream_sync_calls(), 1);
+                assert_eq!(buf.dma.state.get(), DmaSyncState::UnconfirmedStream(0));
+
+                // Full device sync on original device 0 succeeds, clears state, and allows host access.
+                assert!(buf.as_slice().iter().all(|&v| (v - 2.5).abs() < 1.0e-6));
+                assert_eq!(test_faults::device_sync_calls(), 2);
+                assert_eq!(test_faults::stream_sync_calls(), 1);
+                assert_eq!(buf.dma.state.get(), DmaSyncState::Idle);
+
+                // Case 2: Sync D2H failure inside stream_a.with_current enters UnconfirmedStream(0)
+                // and unwinds back to stream_b.
+                let src = Tensor::full([16], 7.25, (Kind::Float, dev));
+                device_synchronize(0);
+                let dev_sync_before_case2 = test_faults::device_sync_calls();
+                buf.as_mut_slice().fill(0.0);
+                test_faults::set_fail_d2h_sync(true);
+                let res_sync = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    stream_a.with_current(|| {
+                        buf.copy_from_tensor_sync(&src, 16);
+                    });
+                }));
+                test_faults::set_fail_d2h_sync(false);
+                assert!(res_sync.is_err());
+                assert_eq!(buf.dma.state.get(), DmaSyncState::UnconfirmedStream(0));
+
+                #[allow(unsafe_code)]
+                let rc_b2 = unsafe { ffi::pukey_cuda_stream_sync_current(0) };
+                assert_eq!(rc_b2, 0);
+                assert_eq!(buf.dma.state.get(), DmaSyncState::UnconfirmedStream(0));
+
+                test_faults::set_fail_device_sync(true);
+                let blocked2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = buf.as_mut_slice();
+                }));
+                test_faults::set_fail_device_sync(false);
+                assert!(blocked2.is_err());
+                assert_eq!(test_faults::device_sync_calls(), dev_sync_before_case2 + 1);
+                assert_eq!(buf.dma.state.get(), DmaSyncState::UnconfirmedStream(0));
+
+                assert!(buf.as_slice().iter().all(|&v| (v - 7.25).abs() < 1.0e-6));
+                assert_eq!(test_faults::device_sync_calls(), dev_sync_before_case2 + 2);
+                assert_eq!(buf.dma.state.get(), DmaSyncState::Idle);
+
+                // Case 3: Dropping a buffer in UnconfirmedStream(0) on stream_b syncs device 0.
+                let drop_buf = PinnedF32Buf::new(16);
+                test_faults::set_fail_event_record(true);
+                test_faults::set_fail_stream_sync(true);
+                let res_drop_arm = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    stream_a.with_current(|| {
+                        drop_buf.copy_to_tensor_async(&dst, 16);
+                    });
+                }));
+                test_faults::set_fail_event_record(false);
+                test_faults::set_fail_stream_sync(false);
+                assert!(res_drop_arm.is_err());
+                assert_eq!(drop_buf.dma.state.get(), DmaSyncState::UnconfirmedStream(0));
+                drop(drop_buf);
+                assert_eq!(test_faults::device_sync_calls(), dev_sync_before_case2 + 3);
+            });
+        }
     }
 
     #[test]
