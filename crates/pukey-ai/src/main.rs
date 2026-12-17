@@ -17,7 +17,7 @@ use tch::{Device, Tensor};
 
 use crate::distill::{DistillConfig, run_distillation};
 use crate::eval::{AgentMode, diagnose_model, eval_agent};
-use crate::model::{PolicyValueNet, cpu_net_from_model, select_device};
+use crate::model::{ModelArch, PolicyValueNet, cpu_net_from_model, select_device};
 use crate::train::{TrainConfig, run_training};
 
 #[derive(Parser)]
@@ -39,12 +39,29 @@ enum EvalModeArg {
     All,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ArchArg {
+    Student,
+    Teacher,
+}
+
+impl From<ArchArg> for ModelArch {
+    fn from(arg: ArchArg) -> Self {
+        match arg {
+            ArchArg::Student => ModelArch::STUDENT_256,
+            ArchArg::Teacher => ModelArch::TEACHER_512,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Benchmark simulator speed and CPU vs MPS network inference throughput.
     Bench {
         #[arg(long, default_value_t = 500)]
         episodes: usize,
+        #[arg(long, value_enum, default_value = "student")]
+        arch: ArchArg,
     },
     /// Train the PPO policy+value network in 99-round Challenge Mode (starting Lv.1).
     Train {
@@ -68,6 +85,8 @@ enum Command {
         eval_episodes: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        #[arg(long, value_enum)]
+        arch: Option<ArchArg>,
         #[arg(long)]
         resume: Option<PathBuf>,
         #[arg(long, default_value = "checkpoints/challenge")]
@@ -144,7 +163,12 @@ fn main() -> Result<()> {
     let data = GameData::load_default()?;
 
     match cli.cmd {
-        Command::Bench { episodes } => {
+        Command::Bench { episodes, arch } => {
+            let model_arch: ModelArch = arch.into();
+            println!(
+                "NN bench arch: {arch:?} (hidden={}, entity={}, heads={})",
+                model_arch.hidden_dim, model_arch.entity_dim, model_arch.attn_heads
+            );
             let start = Instant::now();
             let stats: Vec<(usize, usize)> = (0..episodes)
                 .into_par_iter()
@@ -200,7 +224,7 @@ fn main() -> Result<()> {
             }
 
             {
-                let net = PolicyValueNet::new(Device::Cpu);
+                let net = PolicyValueNet::new_with_arch(Device::Cpu, model_arch);
                 let cpu_net = cpu_net_from_model(&net);
                 let mut lp_out = vec![0.0f32; batch * NUM_ACTIONS];
                 let mut v_out = vec![0.0f32; batch];
@@ -302,7 +326,7 @@ fn main() -> Result<()> {
                 if dev == Device::Mps && !tch::utils::has_mps() {
                     continue;
                 }
-                let net = PolicyValueNet::new(dev);
+                let net = PolicyValueNet::new_with_arch(dev, model_arch);
                 let obs = Tensor::from_slice(&bench_obs)
                     .view([batch as i64, OBS_DIM as i64])
                     .to_device(dev);
@@ -388,12 +412,14 @@ fn main() -> Result<()> {
             eval_every,
             eval_episodes,
             seed,
+            arch,
             resume,
             out_dir,
         } => {
             let dev = select_device(&device)?;
+            let model_arch = arch.map(ModelArch::from);
             println!(
-                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}"
+                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}, arch={arch:?}"
             );
             let cfg = TrainConfig {
                 total_steps: steps,
@@ -412,6 +438,7 @@ fn main() -> Result<()> {
                 eval_every_updates: eval_every,
                 eval_episodes,
                 seed,
+                arch: model_arch,
                 out_dir,
             };
             run_training(&data, &cfg, resume.as_deref())?;
@@ -460,8 +487,14 @@ fn main() -> Result<()> {
         } => {
             let dev = select_device(&device)?;
             let net_opt = if let Some(path) = &model {
-                let mut net = PolicyValueNet::new(dev);
-                net.load(path)?;
+                let net = PolicyValueNet::load_auto(path, dev)?;
+                eprintln!(
+                    "Loaded {} (arch: hidden={}, entity={}, heads={})",
+                    path.display(),
+                    net.arch.hidden_dim,
+                    net.arch.entity_dim,
+                    net.arch.attn_heads
+                );
                 Some(net)
             } else {
                 None
@@ -503,13 +536,25 @@ fn main() -> Result<()> {
             seed,
         } => {
             let dev = select_device(&device)?;
-            let mut net = PolicyValueNet::new(dev);
-            net.load(&model)?;
+            let net = PolicyValueNet::load_auto(&model, dev)?;
+            println!(
+                "Loaded {} (arch: hidden={}, entity={}, heads={})",
+                model.display(),
+                net.arch.hidden_dim,
+                net.arch.entity_dim,
+                net.arch.attn_heads
+            );
             diagnose_model(&data, &net, episodes, search_episodes, seed);
         }
         Command::ExportWeights { model, out } => {
-            let mut net = PolicyValueNet::new(Device::Cpu);
-            net.load(&model)?;
+            let net = PolicyValueNet::load_auto(&model, Device::Cpu)?;
+            println!(
+                "Loaded {} (arch: hidden={}, entity={}, heads={})",
+                model.display(),
+                net.arch.hidden_dim,
+                net.arch.entity_dim,
+                net.arch.attn_heads
+            );
             let cpu_net = cpu_net_from_model(&net);
             if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
@@ -708,6 +753,7 @@ mod tests {
             eval_every_updates: 1,
             eval_episodes: 2,
             seed: 77,
+            arch: None,
             out_dir: tmp_dir.clone(),
         };
         run_training(&data, &cfg, None).expect("ppo smoke training completes");
@@ -2064,5 +2110,174 @@ mod tests {
         assert!(f32::try_from(&(nd1 - nd2).abs().max()).unwrap() < 1e-6);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn teacher_512_cpu_net_parity_and_pukey_interleaved_tls() {
+        let data = GameData::load_default().unwrap();
+        let tmp_dir = std::env::temp_dir().join("pukey_512_parity_tls");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let student = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let teacher = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
+        let s_cpu = cpu_net_from_model(&student);
+        let t_cpu = cpu_net_from_model(&teacher);
+        assert_eq!(s_cpu.arch, ModelArch::STUDENT_256);
+        assert_eq!(t_cpu.arch, ModelArch::TEACHER_512);
+
+        let n = 12usize;
+        let mut obs_flat = vec![0.0f32; n * OBS_DIM];
+        let mut mask_flat = vec![false; n * NUM_ACTIONS];
+        let mut rng = Rng::new(2026);
+        let mut st = ChallengeState::new(&data, 99);
+        for i in 0..n {
+            if st.is_terminal() {
+                st = ChallengeState::new(&data, 100 + i as u64);
+            }
+            st.write_obs(&data, &mut obs_flat[i * OBS_DIM..(i + 1) * OBS_DIM]);
+            st.legal_action_mask(
+                &data,
+                &mut mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+            );
+            let legal: Vec<usize> = mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]
+                .iter()
+                .enumerate()
+                .filter_map(|(a, &ok)| ok.then_some(a))
+                .collect();
+            st.step(&data, legal[rng.gen_range(legal.len())]);
+        }
+
+        // 1. TEACHER_512 CpuNet vs PolicyValueNet parity (< 1e-4).
+        let (tch_lp, tch_v, tch_r, tch_c, tch_nd) =
+            teacher.infer_batch_full(&obs_flat, &mask_flat, n);
+        let mut t_lp = vec![0.0f32; n * NUM_ACTIONS];
+        let mut t_v = vec![0.0f32; n];
+        let mut t_r = vec![0.0f32; n];
+        let mut t_c = vec![0.0f32; n];
+        let mut t_nd = vec![0.0f32; n];
+        t_cpu.infer_batch_full(
+            &obs_flat, &mask_flat, n, &mut t_lp, &mut t_v, &mut t_r, &mut t_c, &mut t_nd,
+        );
+        for i in 0..n {
+            assert!((tch_v[i] - t_v[i]).abs() < 1e-4);
+            assert!((tch_r[i] - t_r[i]).abs() < 1e-4);
+            assert!((tch_c[i] - t_c[i]).abs() < 1e-4);
+            assert!((tch_nd[i] - t_nd[i]).abs() < 1e-4);
+            for a in 0..NUM_ACTIONS {
+                let idx = i * NUM_ACTIONS + a;
+                if mask_flat[idx] {
+                    assert!((tch_lp[idx] - t_lp[idx]).abs() < 1e-4);
+                } else {
+                    assert_eq!(t_lp[idx], -1.0e9);
+                }
+            }
+        }
+
+        // 2. `.pukey` round-trip for both STUDENT_256 and TEACHER_512.
+        let s_pukey = tmp_dir.join("student.pukey");
+        let t_pukey = tmp_dir.join("teacher.pukey");
+        s_cpu.save_pukey(&s_pukey).unwrap();
+        t_cpu.save_pukey(&t_pukey).unwrap();
+        let s_reloaded = CpuNet::load_pukey(&s_pukey).unwrap();
+        let t_reloaded = CpuNet::load_pukey(&t_pukey).unwrap();
+        assert_eq!(s_reloaded.arch, ModelArch::STUDENT_256);
+        assert_eq!(t_reloaded.arch, ModelArch::TEACHER_512);
+
+        // 3. Isolated vs same-thread interleaved STUDENT_256 / TEACHER_512 TLS inference parity (< 1e-5).
+        let mut iso_s_lp = vec![0.0f32; n * NUM_ACTIONS];
+        let mut iso_s_v = vec![0.0f32; n];
+        let mut iso_s_r = vec![0.0f32; n];
+        let mut iso_s_c = vec![0.0f32; n];
+        let mut iso_s_nd = vec![0.0f32; n];
+        s_cpu.infer_batch_full(
+            &obs_flat,
+            &mask_flat,
+            n,
+            &mut iso_s_lp,
+            &mut iso_s_v,
+            &mut iso_s_r,
+            &mut iso_s_c,
+            &mut iso_s_nd,
+        );
+        let mut iso_s_one = vec![0.0f32; NUM_ACTIONS];
+        let mut iso_t_one = vec![0.0f32; NUM_ACTIONS];
+        s_cpu.infer_actor_one_tls(
+            &obs_flat[..OBS_DIM],
+            &mask_flat[..NUM_ACTIONS],
+            &mut iso_s_one,
+        );
+        t_cpu.infer_actor_one_tls(
+            &obs_flat[..OBS_DIM],
+            &mask_flat[..NUM_ACTIONS],
+            &mut iso_t_one,
+        );
+
+        let mut int_s_lp = vec![0.0f32; n * NUM_ACTIONS];
+        let mut int_s_v = vec![0.0f32; n];
+        let mut int_s_r = vec![0.0f32; n];
+        let mut int_s_c = vec![0.0f32; n];
+        let mut int_s_nd = vec![0.0f32; n];
+        let mut int_t_lp = vec![0.0f32; n * NUM_ACTIONS];
+        let mut int_t_v = vec![0.0f32; n];
+        let mut int_t_r = vec![0.0f32; n];
+        let mut int_t_c = vec![0.0f32; n];
+        let mut int_t_nd = vec![0.0f32; n];
+        let mut int_s_one = vec![0.0f32; NUM_ACTIONS];
+        let mut int_t_one = vec![0.0f32; NUM_ACTIONS];
+
+        s_reloaded.infer_actor_one_tls(
+            &obs_flat[..OBS_DIM],
+            &mask_flat[..NUM_ACTIONS],
+            &mut int_s_one,
+        );
+        t_reloaded.infer_batch_full(
+            &obs_flat,
+            &mask_flat,
+            n,
+            &mut int_t_lp,
+            &mut int_t_v,
+            &mut int_t_r,
+            &mut int_t_c,
+            &mut int_t_nd,
+        );
+        s_reloaded.infer_batch_full(
+            &obs_flat,
+            &mask_flat,
+            n,
+            &mut int_s_lp,
+            &mut int_s_v,
+            &mut int_s_r,
+            &mut int_s_c,
+            &mut int_s_nd,
+        );
+        t_reloaded.infer_actor_one_tls(
+            &obs_flat[..OBS_DIM],
+            &mask_flat[..NUM_ACTIONS],
+            &mut int_t_one,
+        );
+
+        let check_slice = |a: &[f32], b: &[f32], label: &str| {
+            let max_d = a
+                .iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_d < 1e-5, "{label} max_diff={max_d}");
+        };
+        check_slice(&iso_s_one, &int_s_one, "student tls one");
+        check_slice(&iso_t_one, &int_t_one, "teacher tls one");
+        check_slice(&iso_s_lp, &int_s_lp, "student batch lp");
+        check_slice(&iso_s_v, &int_s_v, "student batch v");
+        check_slice(&iso_s_r, &int_s_r, "student batch pr");
+        check_slice(&iso_s_c, &int_s_c, "student batch pc");
+        check_slice(&iso_s_nd, &int_s_nd, "student batch pnd");
+        check_slice(&t_lp, &int_t_lp, "teacher batch lp");
+        check_slice(&t_v, &int_t_v, "teacher batch v");
+        check_slice(&t_r, &int_t_r, "teacher batch pr");
+        check_slice(&t_c, &int_t_c, "teacher batch pc");
+        check_slice(&t_nd, &int_t_nd, "teacher batch pnd");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

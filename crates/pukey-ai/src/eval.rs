@@ -25,7 +25,7 @@ use pukey_engine::search::{
 
 use crate::gpu_eval::{CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
 use crate::mcts::select_action_mcts;
-use crate::model::{MOE_EXPERTS, PolicyValueNet, cpu_net_from_model, select_greedy_action};
+use crate::model::{PolicyValueNet, cpu_net_from_model, select_greedy_action};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EvalSummary {
@@ -1737,11 +1737,11 @@ pub fn diagnose_model(
         let mut pc_vec = Vec::new();
         let mut pnd_vec = Vec::new();
         let mut bins: Vec<CalibAgg> = vec![CalibAgg::default(); 9];
-        const N_EXP: usize = MOE_EXPERTS as usize;
-        let mut actor_moe1_bins = [[0.0f64; N_EXP]; 10];
-        let mut actor_moe2_bins = [[0.0f64; N_EXP]; 10];
-        let mut critic_moe1_bins = [[0.0f64; N_EXP]; 10];
-        let mut critic_moe2_bins = [[0.0f64; N_EXP]; 10];
+        let n_exp = cpu_net.arch.moe_experts as usize;
+        let mut actor_moe1_bins: [Vec<f64>; 10] = std::array::from_fn(|_| vec![0.0f64; n_exp]);
+        let mut actor_moe2_bins: [Vec<f64>; 10] = std::array::from_fn(|_| vec![0.0f64; n_exp]);
+        let mut critic_moe1_bins: [Vec<f64>; 10] = std::array::from_fn(|_| vec![0.0f64; n_exp]);
+        let mut critic_moe2_bins: [Vec<f64>; 10] = std::array::from_fn(|_| vec![0.0f64; n_exp]);
         let mut moe_counts = [0usize; 10];
         let mut route_scratch = CpuScratch::new();
         let mut cleared_cnt = 0usize;
@@ -1785,7 +1785,7 @@ pub fn diagnose_model(
                 let rounds_cleared = st.rounds_cleared();
                 let busts_so_far = st.total_busts;
                 if ep_idx < 32 && traces[ep_idx].len().is_multiple_of(4) {
-                    let (a1, a2, c1, c2) = cpu_net.routing_probs_one(
+                    let [a1, a2, c1, c2] = cpu_net.routing_probs_one(
                         &obs_buf[row * OBS_DIM..(row + 1) * OBS_DIM],
                         &mut route_scratch,
                     );
@@ -1805,7 +1805,7 @@ pub fn diagnose_model(
                         moe_counts[8] += 1;
                     }
                     moe_counts[9] += 1;
-                    let record = |table: &mut [[f64; N_EXP]; 10], probs: [f32; N_EXP]| {
+                    let record = |table: &mut [Vec<f64>; 10], probs: &[f32]| {
                         for (e, &p) in probs.iter().enumerate() {
                             let pf = p as f64;
                             table[r_bin][e] += pf;
@@ -1816,10 +1816,10 @@ pub fn diagnose_model(
                             table[9][e] += pf;
                         }
                     };
-                    record(&mut actor_moe1_bins, a1);
-                    record(&mut actor_moe2_bins, a2);
-                    record(&mut critic_moe1_bins, c1);
-                    record(&mut critic_moe2_bins, c2);
+                    record(&mut actor_moe1_bins, &a1);
+                    record(&mut actor_moe2_bins, &a2);
+                    record(&mut critic_moe1_bins, &c1);
+                    record(&mut critic_moe2_bins, &c2);
                 }
                 let act = select_greedy_action(
                     &lp_vec[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS],
@@ -1913,7 +1913,7 @@ pub fn diagnose_model(
         ];
         println!(
             "=== SHARED+SOFT MOE SPECIALIST WEIGHT % (E0..E{}, sampled eps=32) ===",
-            N_EXP - 1
+            n_exp - 1
         );
         for (title, table) in [
             ("Actor  B1", &actor_moe1_bins),

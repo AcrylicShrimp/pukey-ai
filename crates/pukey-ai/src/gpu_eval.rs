@@ -1027,14 +1027,13 @@ mod tests {
     use crate::optim::FlatAdamW;
     use pukey_sim::{ChallengeState, GameData, Rng};
 
-    #[test]
-    fn gpu_eval_server_matches_cpu_net_and_sees_inplace_updates() {
+    fn run_gpu_eval_server_parity(arch: pukey_engine::ModelArch) {
         if !pukey_cuda::is_available() {
             return;
         }
         let dev = Device::Cuda(0);
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new(dev);
+        let net = PolicyValueNet::new_with_arch(dev, arch);
         let mut actor_opt = FlatAdamW::new(&net.actor_vs, 1.0e-4);
         let mut critic_opt = FlatAdamW::new(&net.critic_vs, 1.0e-4);
         let mut server = GpuEvalServer::capture(0, &net, CaptureMode::WithFull(128));
@@ -1244,5 +1243,15 @@ mod tests {
                 critic_opt.backward_step(&c_loss, 5.0e-2, 1.0);
             }
         }
+    }
+
+    #[test]
+    fn gpu_eval_server_matches_cpu_net_and_sees_inplace_updates() {
+        run_gpu_eval_server_parity(pukey_engine::ModelArch::STUDENT_256);
+    }
+
+    #[test]
+    fn gpu_eval_server_teacher_512_matches_cpu_net_and_sees_inplace_updates() {
+        run_gpu_eval_server_parity(pukey_engine::ModelArch::TEACHER_512);
     }
 }

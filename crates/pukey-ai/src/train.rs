@@ -14,7 +14,8 @@ use crate::gpu_eval::{
     CRITIC_OUT_STRIDE, CaptureMode, EvalBackend, FULL_OUT_STRIDE, GpuEvalServer, MAX_GPU_BATCH,
 };
 use crate::model::{
-    NUM_VALUE_BINS, PolicyValueNet, cpu_net_from_model, hl_gauss_targets, make_value_bin_edges,
+    ModelArch, NUM_VALUE_BINS, PolicyValueNet, cpu_net_from_model, hl_gauss_targets,
+    make_value_bin_edges,
 };
 use crate::optim::FlatAdamW;
 
@@ -60,6 +61,7 @@ pub struct TrainConfig {
     pub eval_every_updates: usize,
     pub eval_episodes: usize,
     pub seed: u64,
+    pub arch: Option<ModelArch>,
     pub out_dir: std::path::PathBuf,
 }
 
@@ -1239,11 +1241,34 @@ fn run_rollout_workers_cpu(
 pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Path>) -> Result<()> {
     std::fs::create_dir_all(&cfg.out_dir)?;
     tch::manual_seed(cfg.seed as i64);
-    let mut net = PolicyValueNet::new(cfg.device);
-    if let Some(p) = resume_path {
-        net.load(p)?;
-        println!("Resumed weights from {}", p.display());
-    }
+    let net = match (resume_path, cfg.arch) {
+        (Some(p), None) => {
+            let net = PolicyValueNet::load_auto(p, cfg.device)?;
+            println!(
+                "Resumed weights from {} (arch: hidden={}, entity={}, heads={})",
+                p.display(),
+                net.arch.hidden_dim,
+                net.arch.entity_dim,
+                net.arch.attn_heads
+            );
+            net
+        }
+        (Some(p), Some(arch)) => {
+            let mut net = PolicyValueNet::new_with_arch(cfg.device, arch);
+            net.load(p)?;
+            println!(
+                "Resumed weights from {} (arch: hidden={}, entity={}, heads={})",
+                p.display(),
+                net.arch.hidden_dim,
+                net.arch.entity_dim,
+                net.arch.attn_heads
+            );
+            net
+        }
+        (None, arch_opt) => {
+            PolicyValueNet::new_with_arch(cfg.device, arch_opt.unwrap_or(ModelArch::STUDENT_256))
+        }
+    };
 
     let mut actor_opt = FlatAdamW::new(&net.actor_vs, 1.0e-4);
     let mut critic_opt = FlatAdamW::new(&net.critic_vs, 1.0e-4);

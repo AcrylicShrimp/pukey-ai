@@ -1,9 +1,8 @@
 use anyhow::{Context, Result};
 use pukey_engine::cpu_infer::{CpuMoeBlock, CpuNet, CpuTrunk, LayerNormW, LinearW};
 pub use pukey_engine::{
-    ATTN_HEADS, BIN_WIDTH, CRITIC_HEAD_HIDDEN, ENTITY_DIM, ENTITY_HEAD_HIDDEN, HEAD_DIM,
-    HIDDEN_DIM, HL_GAUSS_SIGMA, MOE_EXPERT_DIM, MOE_EXPERTS, MOE_TOTAL_DIM, NUM_VALUE_BINS,
-    TOKEN_FFN_DIM, TRUNK_IN_DIM, VALUE_MAX, VALUE_MIN, select_greedy_action,
+    BIN_WIDTH, HL_GAUSS_SIGMA, ModelArch, NUM_VALUE_BINS, VALUE_MAX, VALUE_MIN,
+    select_greedy_action,
 };
 use pukey_sim::{GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET};
 use std::collections::HashMap;
@@ -132,11 +131,12 @@ pub fn hl_gauss_targets(targets: &Tensor, bin_edges: &Tensor) -> Tensor {
 }
 
 /// Pre-Norm Shared + Soft Residual MoE Block (DeepSeek-style):
-/// always-on `HIDDEN_DIM` (`256`) shared path fused with `MOE_EXPERTS = 4` x `64`-dim
-/// continuous L2-normalized softmax specialists (`MOE_TOTAL_DIM = 512`), guaranteeing full
-/// shared tactical transfer and >= 320 active width with zero auxiliary-loss conflict.
+/// always-on `hidden_dim` shared path fused with `moe_experts` x `moe_expert_dim`-dim
+/// continuous L2-normalized softmax specialists (`moe_total_dim`), guaranteeing full
+/// shared tactical transfer with zero auxiliary-loss conflict.
 #[derive(Debug)]
 pub(crate) struct MoeResBlock {
+    pub(crate) arch: ModelArch,
     pub(crate) ln: nn::LayerNorm,
     pub(crate) router: nn::Linear,
     pub(crate) fc1: nn::Linear,
@@ -144,18 +144,23 @@ pub(crate) struct MoeResBlock {
 }
 
 impl MoeResBlock {
-    fn new(p: &nn::Path, out_gain: f64) -> Self {
-        // Fused `fc1: 256 -> 512` = `[shared 256; 4 x specialist 64]`, independently orthogonalized.
-        let mut fc1_blocks = Vec::with_capacity(1 + MOE_EXPERTS as usize);
+    fn new(p: &nn::Path, arch: ModelArch, out_gain: f64) -> Self {
+        let hd = arch.hidden_dim;
+        let n_exp = arch.moe_experts;
+        let exp_d = arch.moe_expert_dim;
+        let moe_tot = arch.moe_total_dim();
+
+        // Fused `fc1: hidden_dim -> moe_total_dim` = `[shared; experts]`, independently orthogonalized.
+        let mut fc1_blocks = Vec::with_capacity(1 + n_exp as usize);
         fc1_blocks.push(nn::init(
             nn::Init::Orthogonal { gain: SQRT_2 },
-            &[HIDDEN_DIM, HIDDEN_DIM],
+            &[hd, hd],
             Device::Cpu,
         ));
-        for _ in 0..MOE_EXPERTS {
+        for _ in 0..n_exp {
             fc1_blocks.push(nn::init(
                 nn::Init::Orthogonal { gain: SQRT_2 },
-                &[MOE_EXPERT_DIM, HIDDEN_DIM],
+                &[exp_d, hd],
                 Device::Cpu,
             ));
         }
@@ -165,26 +170,26 @@ impl MoeResBlock {
             ws: fc1_p
                 .set_group(GROUP_DECAY)
                 .var_copy("weight", &fc1_w_cpu.to_device(fc1_p.device())),
-            bs: Some(fc1_p.set_group(GROUP_NO_DECAY).var(
-                "bias",
-                &[MOE_TOTAL_DIM],
-                nn::Init::Const(0.0),
-            )),
+            bs: Some(
+                fc1_p
+                    .set_group(GROUP_NO_DECAY)
+                    .var("bias", &[moe_tot], nn::Init::Const(0.0)),
+            ),
         };
 
-        // Fused `fc2: 512 -> 256`: shared path matches Dense ResBlock (`out_gain = 0.5`);
-        // each 64-dim specialist starts at 0.25x residual amplitude (non-zero router grad from step 1).
-        let spec_gain = 0.25 * out_gain * ((HIDDEN_DIM as f64) / (MOE_EXPERT_DIM as f64)).sqrt();
-        let mut fc2_blocks = Vec::with_capacity(1 + MOE_EXPERTS as usize);
+        // Fused `fc2: moe_total_dim -> hidden_dim`: shared path matches Dense ResBlock (`out_gain = 0.5`);
+        // each specialist starts at 0.25x residual amplitude (non-zero router grad from step 1).
+        let spec_gain = 0.25 * out_gain * ((hd as f64) / (exp_d as f64)).sqrt();
+        let mut fc2_blocks = Vec::with_capacity(1 + n_exp as usize);
         fc2_blocks.push(nn::init(
             nn::Init::Orthogonal { gain: out_gain },
-            &[HIDDEN_DIM, HIDDEN_DIM],
+            &[hd, hd],
             Device::Cpu,
         ));
-        for _ in 0..MOE_EXPERTS {
+        for _ in 0..n_exp {
             fc2_blocks.push(nn::init(
                 nn::Init::Orthogonal { gain: spec_gain },
-                &[HIDDEN_DIM, MOE_EXPERT_DIM],
+                &[hd, exp_d],
                 Device::Cpu,
             ));
         }
@@ -194,23 +199,27 @@ impl MoeResBlock {
             ws: fc2_p
                 .set_group(GROUP_DECAY)
                 .var_copy("weight", &fc2_w_cpu.to_device(fc2_p.device())),
-            bs: Some(fc2_p.set_group(GROUP_NO_DECAY).var(
-                "bias",
-                &[HIDDEN_DIM],
-                nn::Init::Const(0.0),
-            )),
+            bs: Some(
+                fc2_p
+                    .set_group(GROUP_NO_DECAY)
+                    .var("bias", &[hd], nn::Init::Const(0.0)),
+            ),
         };
         Self {
-            ln: no_decay_ln(&(p / "ln"), HIDDEN_DIM),
-            router: ortho_linear(&(p / "router"), HIDDEN_DIM, MOE_EXPERTS, 0.2),
+            arch,
+            ln: no_decay_ln(&(p / "ln"), hd),
+            router: ortho_linear(&(p / "router"), hd, n_exp, 0.2),
             fc1,
             fc2,
         }
     }
 
-    /// Returns `h_next: [B, HIDDEN_DIM]`.
+    /// Returns `h_next: [B, hidden_dim]`.
     fn forward(&self, h: &Tensor) -> Tensor {
         let b = h.size()[0];
+        let hd = self.arch.hidden_dim;
+        let exp_d = self.arch.moe_expert_dim;
+        let moe_tot = self.arch.moe_total_dim();
         let xn = self.ln.forward(h);
         let probs = self.router.forward(&xn).softmax(-1, Kind::Float);
         let l2 = (&probs * &probs)
@@ -221,18 +230,16 @@ impl MoeResBlock {
 
         let act = self.fc1.forward(&xn).silu();
         let act_kind = act.kind();
-        // Multiply `[B, 8, 64]` by `[B, 8, 1]` gates (`[1, 1, 1, 1, g0..g3]`), avoiding a full
-        // `[B, 512]` tensor concatenation copy and keeping activations in `act_kind` (BF16 under
-        // autocast) without promoting to FP32.
+        // Multiply `[B, moe_tot / exp_d, exp_d]` by `[B, moe_tot / exp_d, 1]` gates, avoiding
+        // a full `[B, moe_tot]` tensor concatenation copy and keeping activations in `act_kind`.
         let gates_k = if gates.kind() == act_kind {
             gates
         } else {
             gates.to_kind(act_kind)
         };
-        let shared_ones = Tensor::ones([b, HIDDEN_DIM / MOE_EXPERT_DIM], (act_kind, act.device()));
+        let shared_ones = Tensor::ones([b, hd / exp_d], (act_kind, act.device()));
         let full_gates = Tensor::cat(&[&shared_ones, &gates_k], 1).unsqueeze(-1);
-        let combined = (act.view([b, MOE_TOTAL_DIM / MOE_EXPERT_DIM, MOE_EXPERT_DIM]) * full_gates)
-            .view([b, MOE_TOTAL_DIM]);
+        let combined = (act.view([b, moe_tot / exp_d, exp_d]) * full_gates).view([b, moe_tot]);
         h + self.fc2.forward(&combined)
     }
 }
@@ -240,6 +247,7 @@ impl MoeResBlock {
 /// 7-Token Masked Pre-Norm Entity Attention + Token FFN + 2-Block Pre-Norm Soft MoE Trunk.
 #[derive(Debug)]
 pub(crate) struct EquivariantTrunk {
+    pub(crate) arch: ModelArch,
     pub(crate) global_enc: nn::Linear,
     pub(crate) slot_enc: nn::Linear,
     pub(crate) offer_enc: nn::Linear,
@@ -256,28 +264,27 @@ pub(crate) struct EquivariantTrunk {
 }
 
 impl EquivariantTrunk {
-    fn new(p: &nn::Path) -> Self {
+    fn new(p: &nn::Path, arch: ModelArch) -> Self {
+        let ed = arch.entity_dim;
+        let hd = arch.hidden_dim;
+        let ffn_d = arch.token_ffn_dim;
         let res_tok_out_gain = 1.0 / SQRT_2;
         let res_trunk_out_gain = 0.5;
         Self {
-            global_enc: ortho_linear(&(p / "global_enc"), GLOBAL_DIM as i64, ENTITY_DIM, 1.0),
-            slot_enc: ortho_linear(&(p / "slot_enc"), SLOT_DIM as i64, ENTITY_DIM, 1.0),
-            offer_enc: ortho_linear(&(p / "offer_enc"), OFFER_DIM as i64, ENTITY_DIM, 1.0),
-            attn_ln: no_decay_ln(&(p / "attn_ln"), ENTITY_DIM),
-            attn_qkv: ortho_linear(&(p / "attn_qkv"), ENTITY_DIM, 3 * ENTITY_DIM, 1.0),
-            attn_out: ortho_linear(&(p / "attn_out"), ENTITY_DIM, ENTITY_DIM, res_tok_out_gain),
-            tok_ffn_ln: no_decay_ln(&(p / "tok_ffn_ln"), ENTITY_DIM),
-            tok_ffn1: ortho_linear(&(p / "tok_ffn1"), ENTITY_DIM, TOKEN_FFN_DIM, SQRT_2),
-            tok_ffn2: ortho_linear(
-                &(p / "tok_ffn2"),
-                TOKEN_FFN_DIM,
-                ENTITY_DIM,
-                res_tok_out_gain,
-            ),
-            in_proj: ortho_linear(&(p / "in_proj"), TRUNK_IN_DIM, HIDDEN_DIM, 1.0),
-            moe1: MoeResBlock::new(&(p / "moe1"), res_trunk_out_gain),
-            moe2: MoeResBlock::new(&(p / "moe2"), res_trunk_out_gain),
-            final_ln: no_decay_ln(&(p / "final_ln"), HIDDEN_DIM),
+            arch,
+            global_enc: ortho_linear(&(p / "global_enc"), GLOBAL_DIM as i64, ed, 1.0),
+            slot_enc: ortho_linear(&(p / "slot_enc"), SLOT_DIM as i64, ed, 1.0),
+            offer_enc: ortho_linear(&(p / "offer_enc"), OFFER_DIM as i64, ed, 1.0),
+            attn_ln: no_decay_ln(&(p / "attn_ln"), ed),
+            attn_qkv: ortho_linear(&(p / "attn_qkv"), ed, 3 * ed, 1.0),
+            attn_out: ortho_linear(&(p / "attn_out"), ed, ed, res_tok_out_gain),
+            tok_ffn_ln: no_decay_ln(&(p / "tok_ffn_ln"), ed),
+            tok_ffn1: ortho_linear(&(p / "tok_ffn1"), ed, ffn_d, SQRT_2),
+            tok_ffn2: ortho_linear(&(p / "tok_ffn2"), ffn_d, ed, res_tok_out_gain),
+            in_proj: ortho_linear(&(p / "in_proj"), arch.trunk_in_dim(), hd, 1.0),
+            moe1: MoeResBlock::new(&(p / "moe1"), arch, res_trunk_out_gain),
+            moe2: MoeResBlock::new(&(p / "moe2"), arch, res_trunk_out_gain),
+            final_ln: no_decay_ln(&(p / "final_ln"), hd),
         }
     }
 
@@ -289,6 +296,9 @@ impl EquivariantTrunk {
     ) -> (Tensor, Tensor, Tensor) {
         let b = global.size()[0];
         let dev = global.device();
+        let ed = self.arch.entity_dim;
+        let heads = self.arch.attn_heads;
+        let head_d = self.arch.head_dim();
 
         let tok_g = self.global_enc.forward(global).unsqueeze(1);
         let act_kind = tok_g.kind();
@@ -304,21 +314,21 @@ impl EquivariantTrunk {
         let tok_o = linear_3d(&self.offer_enc, offers) * &offer_valid_f;
         let tokens = Tensor::cat(&[&tok_g, &tok_s, &tok_o], 1);
 
-        // Masked Pre-Norm Multi-Head Self-Attention (4 heads x 16 dim).
+        // Masked Pre-Norm Multi-Head Self-Attention.
         // Manual tiny-L=7 attention is 4-5x faster than PyTorch SDPA on RTX 4090 (18us vs 78us @ B=512).
         let xn = self.attn_ln.forward(&tokens);
-        let qkv = linear_3d(&self.attn_qkv, &xn).view([b, 7, 3, ATTN_HEADS, HEAD_DIM]);
+        let qkv = linear_3d(&self.attn_qkv, &xn).view([b, 7, 3, heads, head_d]);
         let q = qkv.select(2, 0).transpose(1, 2);
         let k = qkv.select(2, 1).transpose(1, 2);
         let v = qkv.select(2, 2).transpose(1, 2);
-        let scale = (HEAD_DIM as f64).sqrt().recip();
+        let scale = (head_d as f64).sqrt().recip();
         let scores = q.matmul(&k.transpose(-2, -1)) * scale;
         let key_mask = tok_valid.unsqueeze(1).unsqueeze(2);
         let attn = scores
             .where_scalarother(&key_mask, NEG_MASK_VAL)
             .softmax(-1, Kind::Float)
             .to_kind(q.kind());
-        let ctx = attn.matmul(&v).transpose(1, 2).reshape([b, 7, ENTITY_DIM]);
+        let ctx = attn.matmul(&v).transpose(1, 2).reshape([b, 7, ed]);
         let tokens = (&tokens + linear_3d(&self.attn_out, &ctx)) * &tok_valid_f;
 
         // Pre-Norm Token FFN, re-zeroing invalid tokens so LayerNorm bias never leaks.
@@ -382,15 +392,13 @@ impl EquivariantTrunk {
                 && OFFER_DIM == 48
                 && OFFER_PRESENT_OFFSET == 0
                 && pukey_sim::NUM_ACTIONS == 48
-                && NUM_VALUE_BINS == 65
-                && ENTITY_DIM == 64
-                && TRUNK_IN_DIM == 502
-                && HIDDEN_DIM == 256
-                && MOE_TOTAL_DIM == 512
-                && MOE_EXPERT_DIM == 64,
+                && NUM_VALUE_BINS == 65,
             "pukey-cuda kernels.cu layout constants must match pukey-sim / model.rs"
         );
         let b = obs.size()[0];
+        let ed = self.arch.entity_dim;
+        let hd = self.arch.hidden_dim;
+        let exp_d = self.arch.moe_expert_dim;
         let global = obs.narrow(1, 0, GLOBAL_DIM as i64).contiguous();
         let slots = obs
             .narrow(1, GLOBAL_DIM as i64, (3 * SLOT_DIM) as i64)
@@ -411,18 +419,18 @@ impl EquivariantTrunk {
         let xn = self.attn_ln.forward(&tokens);
         let qkv = self
             .attn_qkv
-            .forward(&xn.view([b * 7, ENTITY_DIM]))
-            .view([b, 7, 3 * ENTITY_DIM]);
-        let ctx = pukey_cuda::fused_attn7(&qkv, &tok_valid);
+            .forward(&xn.view([b * 7, ed]))
+            .view([b, 7, 3 * ed]);
+        let ctx = pukey_cuda::fused_attn7(&qkv, &tok_valid, self.arch.attn_heads);
         let attn_out = self
             .attn_out
-            .forward(&ctx.view([b * 7, ENTITY_DIM]))
-            .view([b, 7, ENTITY_DIM]);
+            .forward(&ctx.view([b * 7, ed]))
+            .view([b, 7, ed]);
         let tokens = pukey_cuda::fused_residual_mask(&tokens, &attn_out, &tok_valid);
 
-        let ffn_in = self.tok_ffn_ln.forward(&tokens).view([b * 7, ENTITY_DIM]);
+        let ffn_in = self.tok_ffn_ln.forward(&tokens).view([b * 7, ed]);
         let ffn_h = self.tok_ffn1.forward(&ffn_in).silu();
-        let ffn_out = self.tok_ffn2.forward(&ffn_h).view([b, 7, ENTITY_DIM]);
+        let ffn_out = self.tok_ffn2.forward(&ffn_h).view([b, 7, ed]);
         let tokens = pukey_cuda::fused_residual_mask(&tokens, &ffn_out, &tok_valid);
 
         let cat = pukey_cuda::fused_entity_pool_cat(obs, &tokens, &tok_valid);
@@ -432,6 +440,8 @@ impl EquivariantTrunk {
         let comb1 = pukey_cuda::fused_moe_gate_silu(
             &self.moe1.router.forward(&xn1),
             &self.moe1.fc1.forward(&xn1),
+            hd,
+            exp_d,
         );
         let h1 = &h0 + self.moe1.fc2.forward(&comb1);
 
@@ -439,6 +449,8 @@ impl EquivariantTrunk {
         let comb2 = pukey_cuda::fused_moe_gate_silu(
             &self.moe2.router.forward(&xn2),
             &self.moe2.fc1.forward(&xn2),
+            hd,
+            exp_d,
         );
         let h2 = &h1 + self.moe2.fc2.forward(&comb2);
 
@@ -449,10 +461,127 @@ impl EquivariantTrunk {
     }
 }
 
+const ARCH_TENSOR_NAME: &str = "__arch__";
+
+fn load_checkpoint_map(path: &Path) -> Result<HashMap<String, Tensor>> {
+    Ok(Tensor::load_multi_with_device(path, Device::Cpu)
+        .with_context(|| format!("Failed loading model checkpoint from {}", path.display()))?
+        .into_iter()
+        .collect())
+}
+
+fn detect_arch_from_map(loaded: &HashMap<String, Tensor>, path: &Path) -> Result<ModelArch> {
+    if let Some(arch_t) = loaded.get(ARCH_TENSOR_NAME) {
+        let sz = arch_t.size();
+        if sz != [8] {
+            anyhow::bail!(
+                "Invalid '{ARCH_TENSOR_NAME}' shape {sz:?} in checkpoint {} (expected [8])",
+                path.display()
+            );
+        }
+        let vals = Vec::<i64>::try_from(&arch_t.to_kind(Kind::Int64)).with_context(|| {
+            format!(
+                "Failed reading '{ARCH_TENSOR_NAME}' values from {}",
+                path.display()
+            )
+        })?;
+        let arch = ModelArch {
+            hidden_dim: vals[0],
+            entity_dim: vals[1],
+            attn_heads: vals[2],
+            token_ffn_dim: vals[3],
+            entity_head_hidden: vals[4],
+            critic_head_hidden: vals[5],
+            moe_experts: vals[6],
+            moe_expert_dim: vals[7],
+        };
+        arch.validate().with_context(|| {
+            format!(
+                "Invalid '{ARCH_TENSOR_NAME}' metadata in {}",
+                path.display()
+            )
+        })?;
+        return Ok(arch);
+    }
+
+    let dim0 = |name: &str| -> Result<i64> {
+        let t = loaded.get(name).with_context(|| {
+            format!(
+                "Missing tensor '{name}' while detecting architecture of {}",
+                path.display()
+            )
+        })?;
+        let sz = t.size();
+        if sz.len() != 2 {
+            anyhow::bail!(
+                "Expected 2D weight '{name}' in {}, got shape {sz:?}",
+                path.display()
+            );
+        }
+        Ok(sz[0])
+    };
+
+    let hidden_dim = dim0("actor.trunk.in_proj.weight")?;
+    let entity_dim = dim0("actor.trunk.global_enc.weight")?;
+    let token_ffn_dim = dim0("actor.trunk.tok_ffn1.weight")?;
+    let entity_head_hidden = dim0("actor.slot_fc1.weight")?;
+    let critic_head_hidden = dim0("critic.value_fc1.weight")?;
+    let moe_experts = dim0("actor.trunk.moe1.router.weight")?;
+    let moe_total_dim = dim0("actor.trunk.moe1.fc1.weight")?;
+    let spec_total = moe_total_dim - hidden_dim;
+    if moe_experts <= 0 || spec_total <= 0 || spec_total % moe_experts != 0 {
+        anyhow::bail!(
+            "Cannot infer moe_expert_dim in {}: hidden_dim={hidden_dim}, moe_experts={moe_experts}, moe_total_dim={moe_total_dim}",
+            path.display()
+        );
+    }
+    let moe_expert_dim = spec_total / moe_experts;
+    let attn_heads = match entity_dim {
+        64 => 4,
+        128 => 8,
+        other => anyhow::bail!(
+            "Cannot infer attn_heads for legacy checkpoint {} with entity_dim={other} (missing '{ARCH_TENSOR_NAME}')",
+            path.display()
+        ),
+    };
+    let arch = ModelArch {
+        hidden_dim,
+        entity_dim,
+        attn_heads,
+        token_ffn_dim,
+        entity_head_hidden,
+        critic_head_hidden,
+        moe_experts,
+        moe_expert_dim,
+    };
+    arch.validate()
+        .with_context(|| format!("Inferred invalid ModelArch from {}", path.display()))?;
+    Ok(arch)
+}
+
+#[inline]
+fn project_entity_head(
+    fc1: &nn::Linear,
+    h: &Tensor,
+    toks: &Tensor,
+    b: i64,
+    arch: ModelArch,
+) -> Tensor {
+    let wh = fc1.ws.narrow(1, 0, arch.hidden_dim);
+    let wt = fc1.ws.narrow(1, arch.hidden_dim, arch.entity_dim);
+    (h.linear(&wh, fc1.bs.as_ref()).unsqueeze(1)
+        + toks
+            .reshape([b * 3, arch.entity_dim])
+            .linear::<Tensor>(&wt, None)
+            .view([b, 3, arch.entity_head_hidden]))
+    .silu()
+}
+
 /// Split Actor/Critic Network with 7-Token Masked Entity Attention, Hierarchical Factorized
 /// Policy Heads, and an Inner/Outer Critic (HL-Gauss `v_rounds` + `v_round` + `p_clear` + `p_nd`).
 #[derive(Debug)]
 pub struct PolicyValueNet {
+    pub arch: ModelArch,
     pub actor_vs: nn::VarStore,
     pub critic_vs: nn::VarStore,
     pub(crate) actor_trunk: EquivariantTrunk,
@@ -474,39 +603,41 @@ pub struct PolicyValueNet {
 }
 
 impl PolicyValueNet {
+    #[allow(dead_code)]
     pub fn new(device: Device) -> Self {
+        Self::new_with_arch(device, ModelArch::STUDENT_256)
+    }
+
+    pub fn new_with_arch(device: Device, arch: ModelArch) -> Self {
+        arch.validate().expect("invalid ModelArch");
+        let hd = arch.hidden_dim;
+        let ed = arch.entity_dim;
+        let eh = arch.entity_head_hidden;
+        let ch = arch.critic_head_hidden;
+        let ent_in = hd + ed;
+
         let actor_vs = nn::VarStore::new(device);
         let critic_vs = nn::VarStore::new(device);
         let ar = actor_vs.root() / "actor";
         let cr = critic_vs.root() / "critic";
-        let ent_in = HIDDEN_DIM + ENTITY_DIM;
 
         Self {
-            actor_trunk: EquivariantTrunk::new(&(&ar / "trunk")),
-            actor_board: ortho_linear(&(&ar / "board"), HIDDEN_DIM, 2, 0.01),
-            actor_trick_family: ortho_linear(&(&ar / "trick_family"), HIDDEN_DIM, 12, 0.01),
-            actor_slot_fc1: ortho_linear(&(&ar / "slot_fc1"), ent_in, ENTITY_HEAD_HIDDEN, SQRT_2),
-            actor_slot_fc2: ortho_linear(&(&ar / "slot_fc2"), ENTITY_HEAD_HIDDEN, 6, 0.01),
-            actor_discard: ortho_linear(&(&ar / "discard"), HIDDEN_DIM, 15, 0.01),
-            actor_fam_rule: ortho_linear(&(&ar / "fam_rule"), HIDDEN_DIM, 2, 0.01),
-            actor_shop_decision: ortho_linear(&(&ar / "shop_decision"), HIDDEN_DIM, 2, 0.01),
-            actor_offer_fc1: ortho_linear(&(&ar / "offer_fc1"), ent_in, ENTITY_HEAD_HIDDEN, SQRT_2),
-            actor_offer_fc2: ortho_linear(&(&ar / "offer_fc2"), ENTITY_HEAD_HIDDEN, 1, 0.01),
-            critic_trunk: EquivariantTrunk::new(&(&cr / "trunk")),
-            value_fc1: ortho_linear(&(&cr / "value_fc1"), HIDDEN_DIM, CRITIC_HEAD_HIDDEN, SQRT_2),
-            value_fc2: ortho_linear(
-                &(&cr / "value_fc2"),
-                CRITIC_HEAD_HIDDEN,
-                NUM_VALUE_BINS,
-                0.01,
-            ),
-            survival_fc1: ortho_linear(
-                &(&cr / "survival_fc1"),
-                HIDDEN_DIM,
-                CRITIC_HEAD_HIDDEN,
-                SQRT_2,
-            ),
-            survival_fc2: ortho_linear(&(&cr / "survival_fc2"), CRITIC_HEAD_HIDDEN, 3, 0.01),
+            arch,
+            actor_trunk: EquivariantTrunk::new(&(&ar / "trunk"), arch),
+            actor_board: ortho_linear(&(&ar / "board"), hd, 2, 0.01),
+            actor_trick_family: ortho_linear(&(&ar / "trick_family"), hd, 12, 0.01),
+            actor_slot_fc1: ortho_linear(&(&ar / "slot_fc1"), ent_in, eh, SQRT_2),
+            actor_slot_fc2: ortho_linear(&(&ar / "slot_fc2"), eh, 6, 0.01),
+            actor_discard: ortho_linear(&(&ar / "discard"), hd, 15, 0.01),
+            actor_fam_rule: ortho_linear(&(&ar / "fam_rule"), hd, 2, 0.01),
+            actor_shop_decision: ortho_linear(&(&ar / "shop_decision"), hd, 2, 0.01),
+            actor_offer_fc1: ortho_linear(&(&ar / "offer_fc1"), ent_in, eh, SQRT_2),
+            actor_offer_fc2: ortho_linear(&(&ar / "offer_fc2"), eh, 1, 0.01),
+            critic_trunk: EquivariantTrunk::new(&(&cr / "trunk"), arch),
+            value_fc1: ortho_linear(&(&cr / "value_fc1"), hd, ch, SQRT_2),
+            value_fc2: ortho_linear(&(&cr / "value_fc2"), ch, NUM_VALUE_BINS, 0.01),
+            survival_fc1: ortho_linear(&(&cr / "survival_fc1"), hd, ch, SQRT_2),
+            survival_fc2: ortho_linear(&(&cr / "survival_fc2"), ch, 3, 0.01),
             bin_centers: make_value_bin_centers(device),
             actor_vs,
             critic_vs,
@@ -515,6 +646,20 @@ impl PolicyValueNet {
 
     pub fn device(&self) -> Device {
         self.actor_vs.device()
+    }
+
+    #[allow(dead_code)]
+    pub fn detect_checkpoint_arch(path: &Path) -> Result<ModelArch> {
+        let loaded = load_checkpoint_map(path)?;
+        detect_arch_from_map(&loaded, path)
+    }
+
+    pub fn load_auto(path: &Path, device: Device) -> Result<Self> {
+        let loaded = load_checkpoint_map(path)?;
+        let arch = detect_arch_from_map(&loaded, path)?;
+        let mut net = Self::new_with_arch(device, arch);
+        net.load_from_map(&loaded, path)?;
+        Ok(net)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -530,17 +675,33 @@ impl PolicyValueNet {
         for (name, t) in self.critic_vs.variables() {
             owned.push((name, t.to_device(Device::Cpu)));
         }
+        let arch_vals = [
+            self.arch.hidden_dim,
+            self.arch.entity_dim,
+            self.arch.attn_heads,
+            self.arch.token_ffn_dim,
+            self.arch.entity_head_hidden,
+            self.arch.critic_head_hidden,
+            self.arch.moe_experts,
+            self.arch.moe_expert_dim,
+        ];
+        owned.push((ARCH_TENSOR_NAME.to_string(), Tensor::from_slice(&arch_vals)));
         owned.sort_by(|a, b| a.0.cmp(&b.0));
         let refs: Vec<(&str, &Tensor)> = owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
         Tensor::save_multi(&refs, path)
             .with_context(|| format!("Failed saving model checkpoint to {}", path.display()))
     }
 
-    pub fn load(&mut self, path: &Path) -> Result<()> {
-        let loaded: HashMap<String, Tensor> = Tensor::load_multi_with_device(path, Device::Cpu)
-            .with_context(|| format!("Failed loading model checkpoint from {}", path.display()))?
-            .into_iter()
-            .collect();
+    fn load_from_map(&mut self, loaded: &HashMap<String, Tensor>, path: &Path) -> Result<()> {
+        let ckpt_arch = detect_arch_from_map(loaded, path)?;
+        if ckpt_arch != self.arch {
+            anyhow::bail!(
+                "Checkpoint {} architecture mismatch: checkpoint has {:?}, network expects {:?}",
+                path.display(),
+                ckpt_arch,
+                self.arch
+            );
+        }
         for vs in [&mut self.actor_vs, &mut self.critic_vs] {
             let dev = vs.device();
             let mut vars = vs.variables_.lock().unwrap();
@@ -548,6 +709,14 @@ impl PolicyValueNet {
                 let src = loaded.get(name).with_context(|| {
                     format!("Missing tensor '{name}' in checkpoint {}", path.display())
                 })?;
+                if src.size() != var.size() {
+                    anyhow::bail!(
+                        "Shape mismatch for tensor '{name}' in {}: checkpoint {:?}, expected {:?}",
+                        path.display(),
+                        src.size(),
+                        var.size()
+                    );
+                }
                 tch::no_grad(|| {
                     var.set_data(&var.to_kind(src.kind()));
                     var.f_copy_(&src.to_device(dev))
@@ -558,6 +727,11 @@ impl PolicyValueNet {
             }
         }
         Ok(())
+    }
+
+    pub fn load(&mut self, path: &Path) -> Result<()> {
+        let loaded = load_checkpoint_map(path)?;
+        self.load_from_map(&loaded, path)
     }
 
     fn split_obs(obs: &Tensor) -> (Tensor, Tensor, Tensor) {
@@ -587,18 +761,9 @@ impl PolicyValueNet {
             masked_log_softmax(&self.actor_board.forward(&h_a), &mask_bool.narrow(1, 0, 2));
 
         // Nonlinear context-conditioned slot logits shared between TrickPhase (0..5) and SelectGlass (5).
-        // Project `h_a` once (`[B, 256] -> [B, 64]`) and broadcast-add to token projection (avoids
-        // `[B, 3, 320]` expand+cat copy and cuts `h_a` matmul FLOPs 3x).
-        let slot_wh = self.actor_slot_fc1.ws.narrow(1, 0, HIDDEN_DIM);
-        let slot_wt = self.actor_slot_fc1.ws.narrow(1, HIDDEN_DIM, ENTITY_DIM);
-        let slot_h = (h_a
-            .linear(&slot_wh, self.actor_slot_fc1.bs.as_ref())
-            .unsqueeze(1)
-            + slot_toks
-                .reshape([b * 3, ENTITY_DIM])
-                .linear::<Tensor>(&slot_wt, None)
-                .view([b, 3, ENTITY_HEAD_HIDDEN]))
-        .silu();
+        // Project `h_a` once and broadcast-add to token projection (avoids `[B, 3, hidden+entity]`
+        // expand+cat copy and cuts `h_a` matmul FLOPs 3x).
+        let slot_h = project_entity_head(&self.actor_slot_fc1, &h_a, &slot_toks, b, self.arch);
         let slot_all = linear_3d(&self.actor_slot_fc2, &slot_h).transpose(1, 2);
 
         // 2. TrickPhase (2..24): log P(family) + log P(slot | family)
@@ -629,16 +794,7 @@ impl PolicyValueNet {
         );
 
         // 6. SoulShop (44..48): log P(Buy/Leave) + log P(offer | Buy)
-        let offer_wh = self.actor_offer_fc1.ws.narrow(1, 0, HIDDEN_DIM);
-        let offer_wt = self.actor_offer_fc1.ws.narrow(1, HIDDEN_DIM, ENTITY_DIM);
-        let offer_h = (h_a
-            .linear(&offer_wh, self.actor_offer_fc1.bs.as_ref())
-            .unsqueeze(1)
-            + offer_toks
-                .reshape([b * 3, ENTITY_DIM])
-                .linear::<Tensor>(&offer_wt, None)
-                .view([b, 3, ENTITY_HEAD_HIDDEN]))
-        .silu();
+        let offer_h = project_entity_head(&self.actor_offer_fc1, &h_a, &offer_toks, b, self.arch);
         let offer_logits = linear_3d(&self.actor_offer_fc2, &offer_h).squeeze_dim(-1);
         let mask_offers = mask_bool.narrow(1, 44, 3);
         let any_buy = mask_offers.any_dim(1, true);
@@ -682,33 +838,15 @@ impl PolicyValueNet {
         let raw_fr = self.actor_fam_rule.forward(&h_a);
         let raw_sd = self.actor_shop_decision.forward(&h_a);
 
-        let slot_wh = self.actor_slot_fc1.ws.narrow(1, 0, HIDDEN_DIM);
-        let slot_wt = self.actor_slot_fc1.ws.narrow(1, HIDDEN_DIM, ENTITY_DIM);
-        let slot_h = (h_a
-            .linear(&slot_wh, self.actor_slot_fc1.bs.as_ref())
-            .unsqueeze(1)
-            + slot_toks
-                .reshape([b * 3, ENTITY_DIM])
-                .linear::<Tensor>(&slot_wt, None)
-                .view([b, 3, ENTITY_HEAD_HIDDEN]))
-        .silu();
+        let slot_h = project_entity_head(&self.actor_slot_fc1, &h_a, &slot_toks, b, self.arch);
         let raw_slot = self
             .actor_slot_fc2
-            .forward(&slot_h.view([b * 3, ENTITY_HEAD_HIDDEN]));
+            .forward(&slot_h.view([b * 3, self.arch.entity_head_hidden]));
 
-        let offer_wh = self.actor_offer_fc1.ws.narrow(1, 0, HIDDEN_DIM);
-        let offer_wt = self.actor_offer_fc1.ws.narrow(1, HIDDEN_DIM, ENTITY_DIM);
-        let offer_h = (h_a
-            .linear(&offer_wh, self.actor_offer_fc1.bs.as_ref())
-            .unsqueeze(1)
-            + offer_toks
-                .reshape([b * 3, ENTITY_DIM])
-                .linear::<Tensor>(&offer_wt, None)
-                .view([b, 3, ENTITY_HEAD_HIDDEN]))
-        .silu();
+        let offer_h = project_entity_head(&self.actor_offer_fc1, &h_a, &offer_toks, b, self.arch);
         let raw_off = self
             .actor_offer_fc2
-            .forward(&offer_h.view([b * 3, ENTITY_HEAD_HIDDEN]));
+            .forward(&offer_h.view([b * 3, self.arch.entity_head_hidden]));
 
         pukey_cuda::fused_actor_heads_lsm(
             &raw_b, &raw_tf, &raw_slot, &raw_disc, &raw_fr, &raw_sd, &raw_off, mask_bool, out_lp,
@@ -867,6 +1005,7 @@ fn moe_from_tch(m: &MoeResBlock) -> CpuMoeBlock {
         linear_from_tch(&m.router),
         linear_from_tch(&m.fc1),
         linear_from_tch(&m.fc2),
+        m.arch,
     )
     .expect("valid tch moe block")
 }
@@ -886,6 +1025,7 @@ fn trunk_from_tch(t: &EquivariantTrunk) -> CpuTrunk {
         moe_from_tch(&t.moe1),
         moe_from_tch(&t.moe2),
         ln_from_tch(&t.final_ln),
+        t.arch,
     )
     .expect("valid tch trunk")
 }
@@ -908,6 +1048,147 @@ pub fn cpu_net_from_model(net: &PolicyValueNet) -> CpuNet {
         linear_from_tch(&net.value_fc2),
         linear_from_tch(&net.survival_fc1),
         linear_from_tch(&net.survival_fc2),
+        net.arch,
     )
     .expect("valid PolicyValueNet shapes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pukey_sim::{NUM_ACTIONS, OBS_DIM, action::Action};
+
+    #[test]
+    fn teacher_512_forward_shapes_finite_and_fused_fallback() {
+        tch::manual_seed(101);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
+        assert_eq!(net.arch, ModelArch::TEACHER_512);
+
+        let obs = Tensor::randn([4, OBS_DIM as i64], (Kind::Float, Device::Cpu));
+        let mut mask_raw = [false; 4 * NUM_ACTIONS];
+        mask_raw[0] = true;
+        mask_raw[1] = true;
+        mask_raw[NUM_ACTIONS + 2] = true;
+        mask_raw[NUM_ACTIONS + 9] = true;
+        mask_raw[2 * NUM_ACTIONS + Action::LeaveSoulShop.to_index()] = true;
+        mask_raw[3 * NUM_ACTIONS + 24] = true;
+        mask_raw[3 * NUM_ACTIONS + 25] = true;
+        let mask_t = Tensor::from_slice(&mask_raw).view([4, NUM_ACTIONS as i64]);
+
+        let (lp, v_logits, vals, rnd_l, clr_l, nd_l) =
+            tch::no_grad(|| net.forward_all(&obs, &mask_t));
+        assert_eq!(lp.size(), [4, NUM_ACTIONS as i64]);
+        assert_eq!(v_logits.size(), [4, NUM_VALUE_BINS]);
+        assert_eq!(vals.size(), [4]);
+        assert_eq!(rnd_l.size(), [4]);
+        assert_eq!(clr_l.size(), [4]);
+        assert_eq!(nd_l.size(), [4]);
+        for t in [&lp, &v_logits, &vals, &rnd_l, &clr_l, &nd_l] {
+            assert!(bool::try_from(&t.isfinite().all()).unwrap());
+        }
+        let row_sums = Vec::<f32>::try_from(&lp.exp().sum_dim_intlist(
+            [-1].as_slice(),
+            false,
+            Kind::Float,
+        ))
+        .unwrap();
+        for s in row_sums {
+            assert!((s - 1.0).abs() < 1e-5, "row prob sum={s}");
+        }
+
+        let out_lp = Tensor::zeros([4, NUM_ACTIONS as i64], (Kind::Float, Device::Cpu));
+        let out_crit = Tensor::zeros([4, 4], (Kind::Float, Device::Cpu));
+        tch::no_grad(|| {
+            net.forward_actor_fused_into(&obs, &mask_t, &out_lp);
+            net.forward_critic_fused_into(&obs, &out_crit);
+        });
+        assert!(f32::try_from(&(&lp - &out_lp).abs().max()).unwrap() < 1e-5);
+        let expected_crit = Tensor::stack(
+            &[&vals, &rnd_l.sigmoid(), &clr_l.sigmoid(), &nd_l.sigmoid()],
+            -1,
+        );
+        assert!(f32::try_from(&(&expected_crit - &out_crit).abs().max()).unwrap() < 1e-5);
+    }
+
+    #[test]
+    fn checkpoint_save_load_auto_and_legacy_shape_inference() {
+        let tmp_dir = std::env::temp_dir().join("pukey_model_arch_roundtrip");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let assert_params_exact = |a: &PolicyValueNet, b: &PolicyValueNet| {
+            let mut max_diff = 0.0f32;
+            let a_vars: HashMap<String, Tensor> = a
+                .actor_vs
+                .variables()
+                .into_iter()
+                .chain(a.critic_vs.variables())
+                .collect();
+            let b_vars: HashMap<String, Tensor> = b
+                .actor_vs
+                .variables()
+                .into_iter()
+                .chain(b.critic_vs.variables())
+                .collect();
+            assert_eq!(a_vars.len(), b_vars.len());
+            for (name, ta) in &a_vars {
+                let tb = b_vars.get(name).expect("matching variable");
+                let d = f32::try_from(&(ta - tb).abs().max()).unwrap();
+                max_diff = max_diff.max(d);
+            }
+            assert_eq!(max_diff, 0.0, "expected exact parameter match");
+        };
+
+        let student_ckpt = tmp_dir.join("student.ot");
+        let teacher_ckpt = tmp_dir.join("teacher.ot");
+
+        for (tag, arch, ckpt_path) in [
+            ("student", ModelArch::STUDENT_256, &student_ckpt),
+            ("teacher", ModelArch::TEACHER_512, &teacher_ckpt),
+        ] {
+            tch::manual_seed(if tag == "student" { 201 } else { 202 });
+            let net = PolicyValueNet::new_with_arch(Device::Cpu, arch);
+            net.save(ckpt_path).unwrap();
+
+            assert_eq!(
+                PolicyValueNet::detect_checkpoint_arch(ckpt_path).unwrap(),
+                arch
+            );
+            let loaded = PolicyValueNet::load_auto(ckpt_path, Device::Cpu).unwrap();
+            assert_eq!(loaded.arch, arch);
+            assert_params_exact(&net, &loaded);
+
+            // Legacy checkpoint without `__arch__`: strip metadata and re-save.
+            let legacy_path = tmp_dir.join(format!("{tag}_legacy.ot"));
+            let mut map = Tensor::load_multi_with_device(ckpt_path, Device::Cpu).unwrap();
+            assert!(map.iter().any(|(k, _)| k == ARCH_TENSOR_NAME));
+            map.retain(|(k, _)| k != ARCH_TENSOR_NAME);
+            let refs: Vec<(&str, &Tensor)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            Tensor::save_multi(&refs, &legacy_path).unwrap();
+
+            assert_eq!(
+                PolicyValueNet::detect_checkpoint_arch(&legacy_path).unwrap(),
+                arch
+            );
+            let loaded_legacy = PolicyValueNet::load_auto(&legacy_path, Device::Cpu).unwrap();
+            assert_eq!(loaded_legacy.arch, arch);
+            assert_params_exact(&net, &loaded_legacy);
+        }
+
+        let mut teacher_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
+        let err_t = teacher_net.load(&student_ckpt).unwrap_err().to_string();
+        assert!(
+            err_t.contains("architecture mismatch"),
+            "unexpected error for teacher<-student: {err_t}"
+        );
+
+        let mut student_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let err_s = student_net.load(&teacher_ckpt).unwrap_err().to_string();
+        assert!(
+            err_s.contains("architecture mismatch"),
+            "unexpected error for student<-teacher: {err_s}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

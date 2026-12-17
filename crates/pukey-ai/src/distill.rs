@@ -1274,8 +1274,14 @@ impl DistillCudaGraphs {
 pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path) -> Result<()> {
     std::fs::create_dir_all(&cfg.out_dir)?;
     tch::manual_seed(cfg.seed as i64);
-    let mut net = PolicyValueNet::new(cfg.device);
-    net.load(resume_path)?;
+    let net = PolicyValueNet::load_auto(resume_path, cfg.device)?;
+    println!(
+        "Loaded distillation checkpoint {} (arch: hidden={}, entity={}, heads={})",
+        resume_path.display(),
+        net.arch.hidden_dim,
+        net.arch.entity_dim,
+        net.arch.attn_heads
+    );
     net.save(&cfg.out_dir.join("best.ot"))?;
 
     let mut actor_opt = FlatAdamW::new(&net.actor_vs, 1.0e-4);
