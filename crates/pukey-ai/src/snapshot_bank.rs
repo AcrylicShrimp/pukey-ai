@@ -20,6 +20,8 @@ pub const MAX_BANK_JSONL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_BANK_ENTRIES_SAVED: usize = 4608;
 /// Default TTL (in updates / iterations) for short-horizon recent crisis snapshots.
 pub const RECENT_CRISIS_TTL: usize = 20;
+/// Maximum `age` accepted when reloading a snapshot bank JSONL, guaranteeing massive clock headroom.
+pub const MAX_LOADED_SNAPSHOT_AGE: usize = 1_000_000;
 
 const SNAPSHOT_RNG_MIX: u64 = 0xa5a5_5a5a_1122_3344;
 const BASELINE_CRISIS_MIN_POOL: usize = 16;
@@ -414,6 +416,13 @@ impl SnapshotBank {
                 continue;
             }
             let rec: BankRecordIn = serde_json::from_slice(&line)?;
+            if rec.age > MAX_LOADED_SNAPSHOT_AGE {
+                bail!(
+                    "snapshot bank JSONL record age {} exceeds maximum {}",
+                    rec.age,
+                    MAX_LOADED_SNAPSHOT_AGE
+                );
+            }
             let state_bytes = serde_json::to_vec(&rec.state)?;
             let state = ChallengeState::from_json_bounded(&state_bytes, data)?;
             if state.is_terminal() {
@@ -1413,6 +1422,68 @@ mod tests {
                 .map(|e| &e.state)
                 .collect();
         assert_eq!(mem_exp, disk_exp);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_jsonl_rejects_extreme_age_and_preserves_headroom_at_max() {
+        let data = GameData::load_embedded().unwrap();
+        let dir = test_temp_dir("extreme_age");
+        let bank_path = dir.join("bank.jsonl");
+
+        let mut bank = SnapshotBank::new();
+        bank.push_milestone(
+            state_at_round(&data, 12, 15),
+            SnapshotSource::MilestoneSurvival,
+        );
+        bank.save_jsonl(&bank_path).unwrap();
+
+        let original_line = std::fs::read_to_string(&bank_path).unwrap();
+        assert!(original_line.contains("\"age\":0"));
+
+        let usize_max_path = dir.join("usize_max.jsonl");
+        std::fs::write(
+            &usize_max_path,
+            original_line.replacen("\"age\":0", &format!("\"age\":{}", usize::MAX), 1),
+        )
+        .unwrap();
+        let err_usize_max = SnapshotBank::load_jsonl(&usize_max_path, &data).unwrap_err();
+        assert!(err_usize_max.to_string().contains("age"));
+
+        let over_max_path = dir.join("over_max.jsonl");
+        std::fs::write(
+            &over_max_path,
+            original_line.replacen(
+                "\"age\":0",
+                &format!("\"age\":{}", MAX_LOADED_SNAPSHOT_AGE + 1),
+                1,
+            ),
+        )
+        .unwrap();
+        let err_over_max = SnapshotBank::load_jsonl(&over_max_path, &data).unwrap_err();
+        assert!(err_over_max.to_string().contains("age"));
+
+        let max_path = dir.join("at_max.jsonl");
+        std::fs::write(
+            &max_path,
+            original_line.replacen(
+                "\"age\":0",
+                &format!("\"age\":{MAX_LOADED_SNAPSHOT_AGE}"),
+                1,
+            ),
+        )
+        .unwrap();
+        let mut reloaded = SnapshotBank::load_jsonl(&max_path, &data).unwrap();
+
+        reloaded.push_crisis(state_at_round(&data, 99, 20));
+        assert_eq!(reloaded.recent_crisis_len(), 1);
+        for _ in 0..20 {
+            reloaded.advance_clock_and_expire(RECENT_CRISIS_TTL);
+        }
+        assert_eq!(reloaded.recent_crisis_len(), 1);
+        reloaded.advance_clock_and_expire(RECENT_CRISIS_TTL);
+        assert_eq!(reloaded.recent_crisis_len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
