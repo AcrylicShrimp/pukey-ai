@@ -1447,7 +1447,7 @@ mod tests {
             "unexpected error for wrong-kind weight in load_from_path: {err_load_new}"
         );
 
-        let before_board_w = student_net.actor_board.ws.shallow_clone();
+        let before_board_w = tch::no_grad(|| student_net.actor_board.ws.copy());
         let err_load_in_place = student_net.load(&bad_kind_path).unwrap_err().to_string();
         assert!(
             err_load_in_place.contains("Kind mismatch")
@@ -1497,7 +1497,7 @@ mod tests {
         );
 
         let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
-        let before_board_w = net.actor_board.ws.shallow_clone();
+        let before_board_w = tch::no_grad(|| net.actor_board.ws.copy());
         let err_in_place = net.load(&bad_shape_path).unwrap_err().to_string();
         assert!(
             err_in_place.contains(ARCH_TENSOR_NAME)
@@ -1525,7 +1525,7 @@ mod tests {
         src_net.save(&valid_ckpt).unwrap();
 
         let mut dst_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
-        let before_board_w = dst_net.actor_board.ws.shallow_clone();
+        let before_board_w = tch::no_grad(|| dst_net.actor_board.ws.copy());
 
         // 1. Missing late parameter `critic.survival_fc2.bias` (while shifting an earlier weight).
         let missing_late_path = tmp_dir.join("missing_survival_bias.ot");
