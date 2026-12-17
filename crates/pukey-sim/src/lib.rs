@@ -7,7 +7,7 @@ pub mod state;
 
 pub use action::{Action, NUM_ACTIONS, NUM_CARD_TYPES};
 pub use belief::{BoardBelief, WeightedWorlds};
-pub use data::GameData;
+pub use data::{GameData, SoulTechTree};
 pub use obs::{
     GLOBAL_DIM, OBS_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_FIRST_PICK_OFFSET,
     SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,

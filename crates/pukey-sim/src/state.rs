@@ -2,12 +2,12 @@ use crate::action::{Action, CardKind, NUM_ACTIONS};
 use crate::belief::BoardBelief;
 use crate::data::{
     GameData, NUM_ACTIVE_TRICKS, NUM_DRINKS, NUM_FAM_SKILLS, SoulAppearOn, SoulCategory,
-    WeightScaling,
+    SoulTechTree, WeightScaling,
 };
 use crate::rng::Rng;
 use std::ops::{Index, IndexMut};
 
-pub const ROUND_TURN_GAMMA: f32 = 0.995;
+pub const ROUND_TURN_GAMMA: f32 = 0.99;
 pub const FEMME_BLESSING_MAX_PENALTY: i32 = 10;
 
 const HAND_INLINE_CAP: usize = 16;
@@ -88,7 +88,7 @@ pub const TRICK_RESETTING_SHOT: usize = 9;
 const MAX_TURNS_PER_ROUND: u16 = 80;
 const MAX_FAM_CHANGES_PER_TRIGGER: u8 = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Phase {
     BoardReroll,
     TrickPhase,
@@ -99,7 +99,7 @@ pub enum Phase {
     Terminal { cleared: bool },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HandCard {
     pub kind: CardKind,
     pub remain_turns: i8,
@@ -314,7 +314,34 @@ impl From<Vec<HandCard>> for HandBuf {
     }
 }
 
-#[derive(Debug, Clone)]
+impl PartialEq for HandBuf {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for HandBuf {}
+
+impl serde::Serialize for HandBuf {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for HandBuf {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let cards = Vec::<HandCard>::deserialize(deserializer)?;
+        Ok(Self::from(cards))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ChallengeState {
     pub rng: Rng,
     pub player_level: usize,
@@ -2225,6 +2252,60 @@ impl ChallengeState {
                 self.next_round_drink_boosts[d_idx] *= mult;
             }
         }
+    }
+
+    pub fn apply_unique_soul(&mut self, data: &GameData, s_idx: usize) -> bool {
+        if self.is_terminal() || s_idx >= data.souls.len() {
+            return false;
+        }
+        let soul = &data.souls[s_idx];
+        if !soul.is_enabled
+            || soul.has_grant_key_items
+            || soul.category != SoulCategory::Unique
+            || self.owns_soul(s_idx)
+            || soul.required_souls.iter().any(|&req| !self.owns_soul(req))
+        {
+            return false;
+        }
+        self.apply_bought_soul(data, s_idx);
+        if self.phase == Phase::BoardReroll && soul.passive_free_change_bonus != 0 {
+            self.free_changes_left += soul.passive_free_change_bonus;
+        }
+        if self.phase == Phase::SoulShop {
+            for slot in 0..3 {
+                if let Some(offer_idx) = self.shop_offers[slot]
+                    && !self.soul_eligible(data, offer_idx, self.shop_is_lose)
+                {
+                    self.shop_offers[slot] = None;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn apply_tech_tree_prefix(
+        &mut self,
+        data: &GameData,
+        tree: &SoulTechTree,
+        depth: usize,
+    ) -> usize {
+        if self.is_terminal() || depth == 0 {
+            return 0;
+        }
+        let mut max_d = depth.min(tree.soul_indices.len());
+        if tree.appear_on == SoulAppearOn::Lose {
+            max_d = max_d.min((self.max_lp - self.lp).max(0) as usize);
+        }
+        let mut applied = 0usize;
+        for &s_idx in &tree.soul_indices[..max_d] {
+            if self.owns_soul(s_idx) {
+                continue;
+            }
+            if self.apply_unique_soul(data, s_idx) {
+                applied += 1;
+            }
+        }
+        applied
     }
 
     fn finish_shop_phase(&mut self, data: &GameData) {
@@ -4840,5 +4921,265 @@ mod tests {
         assert_eq!(ov_branches[0].1.glass_mult[1], expected_mult);
         assert_eq!(ov_branches[0].1.belief.overridden, [None, Some(2), None]);
         assert_eq!(ov_branches[0].1.belief.valid_mask, 0b0011_1111);
+    }
+
+    #[test]
+    fn round_turn_gamma_is_0_99() {
+        assert_eq!(ROUND_TURN_GAMMA, 0.99);
+    }
+
+    #[test]
+    fn challenge_state_serde_roundtrip_ordinary_and_hand_overflow() {
+        let data = GameData::load_embedded().unwrap();
+
+        // Ordinary mid-board / shop state round-trip
+        let mut st_board = ChallengeState::new(&data, 77);
+        st_board.apply_action(&data, Action::AcceptBoard);
+        let mut st_mod = st_board.clone();
+        // Remove a card so dead inline padding beyond inline_len differs if unchecked.
+        if !st_mod.hand.is_empty() {
+            let last_idx = st_mod.hand.len() - 1;
+            let last_card = st_mod.hand[last_idx];
+            st_mod.hand.remove(last_idx);
+            st_mod.hand.push(last_card);
+        }
+        let json_board = serde_json::to_string(&st_mod).unwrap();
+        let restored_board: ChallengeState = serde_json::from_str(&json_board).unwrap();
+        assert_eq!(restored_board, st_mod);
+        let mut obs_orig = [0.0f32; OBS_DIM];
+        let mut obs_rest = [0.0f32; OBS_DIM];
+        st_mod.write_obs(&data, &mut obs_orig);
+        restored_board.write_obs(&data, &mut obs_rest);
+        assert_eq!(obs_orig, obs_rest);
+
+        // Shop state round-trip
+        let mut st_shop = ChallengeState::new(&data, 88);
+        st_shop.phase = Phase::SoulShop;
+        st_shop.shop_is_lose = false;
+        st_shop.shop_searches_left = 2;
+        st_shop.shop_offers = [
+            data.find_soul_index_by_id("SOULS_UNIQUE_LUST01"),
+            data.find_soul_index_by_id("SOULS_COMMON_BLESSED01"),
+            None,
+        ];
+        let json_shop = serde_json::to_string(&st_shop).unwrap();
+        let restored_shop: ChallengeState = serde_json::from_str(&json_shop).unwrap();
+        assert_eq!(restored_shop, st_shop);
+        st_shop.write_obs(&data, &mut obs_orig);
+        restored_shop.write_obs(&data, &mut obs_rest);
+        assert_eq!(obs_orig, obs_rest);
+
+        // HandBuf overflow (> 16 cards) round-trip
+        let mut st_overflow = ChallengeState::new(&data, 99);
+        st_overflow.hand.clear();
+        for i in 0..20usize {
+            let kind = CardKind::from_type_index(i % crate::action::NUM_CARD_TYPES).unwrap();
+            st_overflow.hand.push(HandCard {
+                kind,
+                remain_turns: if matches!(kind, CardKind::Active(_)) {
+                    -1
+                } else {
+                    2
+                },
+                sealed: i % 3 == 0,
+            });
+        }
+        assert_eq!(st_overflow.hand.len(), 20);
+        let json_overflow = serde_json::to_string(&st_overflow).unwrap();
+        let restored_overflow: ChallengeState = serde_json::from_str(&json_overflow).unwrap();
+        assert_eq!(restored_overflow.hand.len(), 20);
+        assert_eq!(restored_overflow, st_overflow);
+        st_overflow.write_obs(&data, &mut obs_orig);
+        restored_overflow.write_obs(&data, &mut obs_rest);
+        assert_eq!(obs_orig, obs_rest);
+    }
+
+    #[test]
+    fn soul_tech_trees_match_exact_embedded_chains() {
+        let data = GameData::load_embedded().unwrap();
+        assert_eq!(data.soul_tech_trees.len(), 9);
+
+        let actual: Vec<(SoulAppearOn, Vec<&str>)> = data
+            .soul_tech_trees
+            .iter()
+            .map(|t| {
+                (
+                    t.appear_on,
+                    t.soul_indices
+                        .iter()
+                        .map(|&idx| data.souls[idx].soul_id.as_str())
+                        .collect(),
+                )
+            })
+            .collect();
+
+        let expected = vec![
+            (
+                SoulAppearOn::Win,
+                vec![
+                    "SOULS_UNIQUE_DAREKA01",
+                    "SOULS_UNIQUE_DAREKA02",
+                    "SOULS_UNIQUE_DAREKA03",
+                ],
+            ),
+            (
+                SoulAppearOn::Win,
+                vec![
+                    "SOULS_UNIQUE_ENVY01",
+                    "SOULS_UNIQUE_ENVY02",
+                    "SOULS_UNIQUE_ENVY03",
+                    "SOULS_UNIQUE_ENVY04",
+                ],
+            ),
+            (
+                SoulAppearOn::Win,
+                vec![
+                    "SOULS_UNIQUE_GLUTTONY01",
+                    "SOULS_UNIQUE_GLUTTONY02",
+                    "SOULS_UNIQUE_GLUTTONY03",
+                    "SOULS_UNIQUE_GLUTTONY04",
+                ],
+            ),
+            (
+                SoulAppearOn::Win,
+                vec![
+                    "SOULS_UNIQUE_GREED01",
+                    "SOULS_UNIQUE_GREED02",
+                    "SOULS_UNIQUE_GREED03",
+                    "SOULS_UNIQUE_GREED04",
+                ],
+            ),
+            (
+                SoulAppearOn::Lose,
+                vec![
+                    "SOULS_UNIQUE_ICE01",
+                    "SOULS_UNIQUE_ICE02",
+                    "SOULS_UNIQUE_ICE03",
+                ],
+            ),
+            (
+                SoulAppearOn::Win,
+                vec![
+                    "SOULS_UNIQUE_LUST01",
+                    "SOULS_UNIQUE_LUST02",
+                    "SOULS_UNIQUE_LUST03",
+                    "SOULS_UNIQUE_LUST04",
+                ],
+            ),
+            (
+                SoulAppearOn::Win,
+                vec![
+                    "SOULS_UNIQUE_PRIDE01",
+                    "SOULS_UNIQUE_PRIDE02",
+                    "SOULS_UNIQUE_PRIDE03",
+                    "SOULS_UNIQUE_PRIDE04",
+                ],
+            ),
+            (
+                SoulAppearOn::Win,
+                vec![
+                    "SOULS_UNIQUE_SLOTH01",
+                    "SOULS_UNIQUE_SLOTH02",
+                    "SOULS_UNIQUE_SLOTH03",
+                    "SOULS_UNIQUE_SLOTH04",
+                ],
+            ),
+            (
+                SoulAppearOn::Win,
+                vec![
+                    "SOULS_UNIQUE_WRATH01",
+                    "SOULS_UNIQUE_WRATH02",
+                    "SOULS_UNIQUE_WRATH03",
+                    "SOULS_UNIQUE_WRATH04",
+                ],
+            ),
+        ];
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn unique_soul_injection_and_tech_tree_prefix_helpers() {
+        let data = GameData::load_embedded().unwrap();
+        let lust01 = data.find_soul_index_by_id("SOULS_UNIQUE_LUST01").unwrap();
+        let lust02 = data.find_soul_index_by_id("SOULS_UNIQUE_LUST02").unwrap();
+        let lust03 = data.find_soul_index_by_id("SOULS_UNIQUE_LUST03").unwrap();
+        let lust04 = data.find_soul_index_by_id("SOULS_UNIQUE_LUST04").unwrap();
+        let blessed = data
+            .find_soul_index_by_id("SOULS_COMMON_BLESSED01")
+            .unwrap();
+        let gold = data.find_soul_index_by_id("SOULS_SPECIAL_GOLD01").unwrap();
+        let charity = data
+            .find_soul_index_by_id("SOULS_UNIQUE_CHARITY01")
+            .unwrap();
+        let ice01 = data.find_soul_index_by_id("SOULS_UNIQUE_ICE01").unwrap();
+        let ice02 = data.find_soul_index_by_id("SOULS_UNIQUE_ICE02").unwrap();
+
+        let lust_tree = data
+            .soul_tech_trees
+            .iter()
+            .find(|t| t.soul_indices[0] == lust01)
+            .unwrap();
+        let ice_tree = data
+            .soul_tech_trees
+            .iter()
+            .find(|t| t.soul_indices[0] == ice01)
+            .unwrap();
+
+        // 1. Prerequisite enforcement & rejection of Common / Special / out-of-range
+        let mut st = ChallengeState::new(&data, 123);
+        assert!(!st.apply_unique_soul(&data, lust02));
+        assert!(!st.apply_unique_soul(&data, blessed));
+        assert!(!st.apply_unique_soul(&data, gold));
+        assert!(!st.apply_unique_soul(&data, data.souls.len()));
+        assert!(st.apply_unique_soul(&data, lust01));
+        assert!(st.apply_unique_soul(&data, lust02));
+        assert!(!st.apply_unique_soul(&data, lust01));
+
+        // 2. Prefix idempotency & no passive double-count
+        let applied = st.apply_tech_tree_prefix(&data, lust_tree, 4);
+        assert_eq!(applied, 2);
+        assert!(st.owns_soul(lust03) && st.owns_soul(lust04));
+        assert_eq!(st.apply_tech_tree_prefix(&data, lust_tree, 4), 0);
+
+        let alc_before = st.passive_alcohol_max_bonus;
+        assert!(st.apply_unique_soul(&data, charity));
+        assert_eq!(st.passive_alcohol_max_bonus, alc_before + 5);
+        assert!(!st.apply_unique_soul(&data, charity));
+        assert_eq!(st.passive_alcohol_max_bonus, alc_before + 5);
+
+        // 3. BoardReroll ICE sync & LP clamping
+        let mut st_ice = ChallengeState::new(&data, 456);
+        assert_eq!(st_ice.phase, Phase::BoardReroll);
+        let init_free = st_ice.free_changes_left;
+        // lp == max_lp -> Lose tree prefix applies 0
+        assert_eq!(st_ice.lp, st_ice.max_lp);
+        assert_eq!(st_ice.apply_tech_tree_prefix(&data, ice_tree, 3), 0);
+        assert!(!st_ice.owns_soul(ice01));
+
+        // max_lp - lp == 1 -> applies only ICE01 and updates free_changes_left in BoardReroll
+        st_ice.lp = st_ice.max_lp - 1;
+        assert_eq!(st_ice.apply_tech_tree_prefix(&data, ice_tree, 3), 1);
+        assert!(st_ice.owns_soul(ice01));
+        assert!(!st_ice.owns_soul(ice02));
+        assert_eq!(st_ice.free_changes_left, init_free + 1);
+        assert_eq!(st_ice.passive_free_change_bonus, 1);
+
+        // Terminal state rejects injection
+        st_ice.phase = Phase::Terminal { cleared: false };
+        assert!(!st_ice.apply_unique_soul(&data, charity));
+        assert_eq!(st_ice.apply_tech_tree_prefix(&data, lust_tree, 4), 0);
+
+        // 4. SoulShop sanitization removes newly owned offer while preserving LeaveSoulShop
+        let mut st_shop = ChallengeState::new(&data, 789);
+        st_shop.phase = Phase::SoulShop;
+        st_shop.shop_is_lose = false;
+        st_shop.shop_searches_left = 1;
+        st_shop.shop_offers = [Some(lust01), Some(blessed), None];
+        assert!(st_shop.apply_unique_soul(&data, lust01));
+        assert_eq!(st_shop.shop_offers, [None, Some(blessed), None]);
+        let mut mask = [false; NUM_ACTIONS];
+        st_shop.legal_action_mask(&data, &mut mask);
+        assert!(!mask[Action::BuySoulOffer(0).to_index()]);
+        assert!(mask[Action::LeaveSoulShop.to_index()]);
     }
 }

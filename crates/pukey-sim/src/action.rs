@@ -5,7 +5,7 @@ pub const NUM_ACTIONS: usize = 48;
 
 /// Card categories carried in player's hand. `BuffDebuff` variants (`DemonsLiver`, `BadBuzz`)
 /// occupy hand slots and auto-expire after 2 turns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum CardKind {
     /// Active trick index `0..10` (`SkillItemID 1..=10`).
     Active(u8),

@@ -1,5 +1,5 @@
 /// Fast deterministic SplitMix64 PRNG for simulation and belief rollouts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Rng {
     state: u64,
 }

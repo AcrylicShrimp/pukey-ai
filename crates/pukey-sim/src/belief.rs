@@ -29,7 +29,7 @@ impl WeightedWorlds {
 
 /// Tracks the exact belief state over the 6 shuffle permutations of the 3 dealt glasses,
 /// plus any slot overrides applied by Heaven or Hell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BoardBelief {
     /// Sorted multiset of the 3 canonical drink indices dealt before shuffling.
     pub multiset_drinks: [u8; 3],

@@ -179,6 +179,12 @@ pub enum SoulAppearOn {
     Always,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoulTechTree {
+    pub appear_on: SoulAppearOn,
+    pub soul_indices: Vec<usize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SoulDef {
     pub index: usize,
@@ -220,6 +226,7 @@ pub struct GameData {
     pub challenge: ChallengeDef,
     pub player_levels: Vec<PlayerLevelDef>,
     pub souls: Vec<SoulDef>,
+    pub soul_tech_trees: Vec<SoulTechTree>,
     pub base_drink_min_rate: i32,
     pub challenge_initial_coins: i32,
     pub fam_rule_gauge_max: i32,
@@ -667,6 +674,7 @@ impl GameData {
             fam_tables,
             challenge,
             player_levels,
+            soul_tech_trees: derive_soul_tech_trees(&souls),
             souls,
             base_drink_min_rate: mgr.base_drink_min_rate,
             challenge_initial_coins: mgr.challenge_initial_coins,
@@ -737,6 +745,70 @@ impl GameData {
         let clamped = level.clamp(1, self.xp_bounds_by_level.len());
         self.xp_bounds_by_level[clamped - 1]
     }
+}
+
+fn derive_soul_tech_trees(souls: &[SoulDef]) -> Vec<SoulTechTree> {
+    fn dfs(
+        node: usize,
+        souls: &[SoulDef],
+        children: &[Vec<usize>],
+        path: &mut Vec<usize>,
+        on_path: &mut [bool],
+        trees: &mut Vec<SoulTechTree>,
+    ) {
+        on_path[node] = true;
+        path.push(node);
+
+        let mut extended = false;
+        for &child in &children[node] {
+            if !on_path[child] {
+                extended = true;
+                dfs(child, souls, children, path, on_path, trees);
+            }
+        }
+        if !extended && path.len() >= 2 {
+            trees.push(SoulTechTree {
+                appear_on: souls[path[0]].appear_on,
+                soul_indices: path.clone(),
+            });
+        }
+
+        path.pop();
+        on_path[node] = false;
+    }
+
+    let n = souls.len();
+    let is_upgradable: Vec<bool> = souls
+        .iter()
+        .map(|s| s.is_enabled && !s.has_grant_key_items && s.category == SoulCategory::Unique)
+        .collect();
+    let mut children = vec![Vec::<usize>::new(); n];
+    let mut has_parent = vec![false; n];
+    for (child_idx, soul) in souls.iter().enumerate() {
+        if !is_upgradable[child_idx] {
+            continue;
+        }
+        for &req in &soul.required_souls {
+            if req < n && is_upgradable[req] {
+                children[req].push(child_idx);
+                has_parent[child_idx] = true;
+            }
+        }
+    }
+    for adj in &mut children {
+        adj.sort_unstable();
+        adj.dedup();
+    }
+
+    let mut trees = Vec::new();
+    let mut path = Vec::new();
+    let mut on_path = vec![false; n];
+    for root in 0..n {
+        if is_upgradable[root] && !has_parent[root] {
+            dfs(root, souls, &children, &mut path, &mut on_path, &mut trees);
+        }
+    }
+    trees
 }
 
 #[inline]
