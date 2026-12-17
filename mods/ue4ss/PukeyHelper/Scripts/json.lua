@@ -12,6 +12,28 @@ function json.object(t)
     return setmetatable(t or {}, json.object_mt)
 end
 
+function json.is_object(v)
+    return type(v) == "table" and getmetatable(v) == json.object_mt
+end
+
+function json.is_array(v)
+    if type(v) ~= "table" or v == json.null or getmetatable(v) ~= nil then
+        return false
+    end
+    local count = 0
+    local max_idx = 0
+    for k, _ in pairs(v) do
+        if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
+            return false
+        end
+        if k > max_idx then
+            max_idx = k
+        end
+        count = count + 1
+    end
+    return count == max_idx
+end
+
 local escape_char_map = {
     ["\\"] = "\\\\",
     ["\""] = "\\\"",
@@ -31,24 +53,6 @@ local function encode_string(s)
 end
 
 local encode_val
-
-local function is_array(t)
-    if getmetatable(t) == json.object_mt then
-        return false
-    end
-    local count = 0
-    local max_idx = 0
-    for k, _ in pairs(t) do
-        if type(k) ~= "number" or k < 1 or math.floor(k) ~= k then
-            return false
-        end
-        if k > max_idx then
-            max_idx = k
-        end
-        count = count + 1
-    end
-    return count == max_idx
-end
 
 local function encode_array(t, stack)
     if stack[t] then
@@ -113,7 +117,7 @@ encode_val = function(v, stack)
     elseif tv == "string" then
         return encode_string(v)
     elseif tv == "table" then
-        if is_array(v) then
+        if json.is_array(v) then
             return encode_array(v, stack)
         else
             return encode_object(v, stack)
@@ -162,10 +166,52 @@ local function encode_utf8(cp)
     end
 end
 
+local function is_cont(b)
+    return b ~= nil and b >= 0x80 and b <= 0xBF
+end
+
+local function validate_utf8(str)
+    local len = #str
+    local i = 1
+    while i <= len do
+        local b1 = string.byte(str, i)
+        if b1 <= 0x7F then
+            i = i + 1
+        elseif b1 >= 0xC2 and b1 <= 0xDF then
+            local b2 = string.byte(str, i + 1)
+            if not is_cont(b2) then
+                error("invalid UTF-8 sequence at byte " .. i)
+            end
+            i = i + 2
+        elseif b1 >= 0xE0 and b1 <= 0xEF then
+            local b2, b3 = string.byte(str, i + 1, i + 2)
+            if not is_cont(b2) or not is_cont(b3) then
+                error("invalid UTF-8 sequence at byte " .. i)
+            end
+            if (b1 == 0xE0 and b2 < 0xA0) or (b1 == 0xED and b2 > 0x9F) then
+                error("invalid UTF-8 sequence at byte " .. i)
+            end
+            i = i + 3
+        elseif b1 >= 0xF0 and b1 <= 0xF4 then
+            local b2, b3, b4 = string.byte(str, i + 1, i + 3)
+            if not is_cont(b2) or not is_cont(b3) or not is_cont(b4) then
+                error("invalid UTF-8 sequence at byte " .. i)
+            end
+            if (b1 == 0xF0 and b2 < 0x90) or (b1 == 0xF4 and b2 > 0x8F) then
+                error("invalid UTF-8 sequence at byte " .. i)
+            end
+            i = i + 4
+        else
+            error("invalid UTF-8 byte at byte " .. i)
+        end
+    end
+end
+
 function json.decode(str)
     if type(str) ~= "string" then
         error("expected string for json.decode")
     end
+    validate_utf8(str)
     local len = #str
     local pos = 1
 

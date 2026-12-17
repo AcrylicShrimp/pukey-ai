@@ -2670,16 +2670,22 @@ pcall(function()
             local resolve_fail_summary = "none"
             if resolve_diag_raw and resolve_diag_raw ~= "" then
                 local ok_d, d = pcall(json.decode, resolve_diag_raw)
-                if not ok_d or type(d) ~= "table" or type(d.failures) ~= "table" then
+                if not ok_d or not json.is_object(d) or not json.is_array(d.failures) then
                     resolve_fail_summary = "parse_error"
                 elseif #d.failures == 0 then
                     resolve_fail_summary = "0"
                 else
                     local parts = {}
-                    for _, fl in ipairs(d.failures) do
-                        parts[#parts + 1] = string.format("%s:%s", tostring(fl.field), tostring(fl.guard))
+                    local valid = true
+                    for i = 1, #d.failures do
+                        local fl = d.failures[i]
+                        if not json.is_object(fl) or type(fl.field) ~= "string" or type(fl.guard) ~= "string" then
+                            valid = false
+                            break
+                        end
+                        parts[#parts + 1] = string.format("%s:%s", fl.field, fl.guard)
                     end
-                    resolve_fail_summary = string.format("%d(%s)", #d.failures, table.concat(parts, ","))
+                    resolve_fail_summary = valid and string.format("%d(%s)", #d.failures, table.concat(parts, ",")) or "parse_error"
                 end
             end
             local diag_extra = string.format(
