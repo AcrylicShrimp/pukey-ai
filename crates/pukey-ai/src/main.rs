@@ -4,6 +4,7 @@ mod gpu_eval;
 mod mcts;
 mod model;
 mod optim;
+mod snapshot_bank;
 mod train;
 
 use anyhow::{Result, bail};
