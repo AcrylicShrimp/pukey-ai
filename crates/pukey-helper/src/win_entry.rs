@@ -3,7 +3,8 @@
 use crate::{
     canvas::{Bounds, Canvas, Color},
     overlay::*,
-    screen::{ClientScale, ScreenHandCard, ScreenRect, ScreenRequest},
+    resolve::{ClientBounds, MIN_USER_ADDR, ResolveDiag, resolve_screen_request},
+    screen::{ClientScale, ScreenRequest},
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString, c_void};
@@ -62,17 +63,6 @@ const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 const PAGE_GUARD: u32 = 0x100;
-
-// Offsets verified against Shipping.exe UWidget/SWidget/FGeometry disassembly.
-const MIN_USER_ADDR: usize = 0x1_0000;
-const UWIDGET_CACHED_WIDGET_OFFSET: usize = 0x118;
-const UWIDGET_SHARED_CTRL_OFFSET: usize = 0x120;
-const SHARED_CTRL_STRONG_COUNT_OFFSET: usize = 0x08;
-const SWIDGET_FLAGS_OFFSET: usize = 0x31;
-const SWIDGET_RENDERED_MASK: u8 = 0x19;
-const SWIDGET_OPACITY_OFFSET: usize = 0x1a4;
-const SWIDGET_GEOMETRY_OFFSET: usize = 0xC8;
-const FGEOM_TRANSFORM_OFFSET: usize = 0x1c;
 
 #[repr(C)]
 struct MemoryBasicInformation {
@@ -302,12 +292,12 @@ static OVERLAY_REV: AtomicU64 = AtomicU64::new(0);
 static MOD_ROOT: OnceLock<PathBuf> = OnceLock::new();
 static RESOLVER_STATE: Mutex<WidgetResolveCache> = Mutex::new(WidgetResolveCache::new());
 
-#[derive(Default)]
 struct WidgetResolveCache {
     last_req_seq: u64,
     last_req_bytes: Vec<u8>,
     req: Option<ScreenRequest>,
     last_out_json: String,
+    last_diag_key: String,
 }
 
 impl WidgetResolveCache {
@@ -317,6 +307,7 @@ impl WidgetResolveCache {
             last_req_bytes: Vec::new(),
             req: None,
             last_out_json: String::new(),
+            last_diag_key: String::new(),
         }
     }
 }
@@ -414,7 +405,7 @@ fn resolved_mod_root() -> Option<PathBuf> {
 }
 
 fn is_readable_range(addr: usize, len: usize) -> bool {
-    if len == 0 || addr < MIN_USER_ADDR {
+    if len == 0 || addr < MIN_USER_ADDR as usize {
         return false;
     }
     let Some(end) = addr.checked_add(len) else {
@@ -455,115 +446,17 @@ fn is_readable_range(addr: usize, len: usize) -> bool {
     true
 }
 
-fn read_checked_u8(addr: usize) -> Option<u8> {
-    is_readable_range(addr, size_of::<u8>())
-        .then(|| unsafe { with_exposed_provenance::<u8>(addr).read_volatile() })
-}
-
-fn read_checked_i32(addr: usize) -> Option<i32> {
-    (addr.is_multiple_of(4) && is_readable_range(addr, size_of::<i32>()))
-        .then(|| unsafe { with_exposed_provenance::<i32>(addr).read_volatile() })
-}
-
-fn read_checked_f32(addr: usize) -> Option<f32> {
-    (addr.is_multiple_of(4) && is_readable_range(addr, size_of::<f32>()))
-        .then(|| unsafe { with_exposed_provenance::<f32>(addr).read_volatile() })
-}
-
-fn read_checked_usize(addr: usize) -> Option<usize> {
-    (addr.is_multiple_of(size_of::<usize>()) && is_readable_range(addr, size_of::<usize>()))
-        .then(|| unsafe { with_exposed_provenance::<usize>(addr).read_volatile() })
-}
-
-fn read_checked_f32_array<const N: usize>(addr: usize) -> Option<[f32; N]> {
-    (addr.is_multiple_of(4) && is_readable_range(addr, size_of::<[f32; N]>()))
-        .then(|| unsafe { with_exposed_provenance::<[f32; N]>(addr).read_volatile() })
-}
-
-fn resolve_uwidget_rect(
-    uwidget_addr: u64,
-    client_rc: Rect,
-    vp_w: i32,
-    vp_h: i32,
-) -> Option<ScreenRect> {
-    let uw = usize::try_from(uwidget_addr).ok()?;
-    if uw < MIN_USER_ADDR || !uw.is_multiple_of(size_of::<usize>()) {
-        return None;
-    }
-    let sw = read_checked_usize(uw.checked_add(UWIDGET_CACHED_WIDGET_OFFSET)?)?;
-    let ref_ctrl = read_checked_usize(uw.checked_add(UWIDGET_SHARED_CTRL_OFFSET)?)?;
-    if sw < MIN_USER_ADDR
-        || !sw.is_multiple_of(size_of::<usize>())
-        || ref_ctrl < MIN_USER_ADDR
-        || !ref_ctrl.is_multiple_of(size_of::<usize>())
-    {
-        return None;
-    }
-    if read_checked_i32(ref_ctrl.checked_add(SHARED_CTRL_STRONG_COUNT_OFFSET)?)? <= 0 {
-        return None;
-    }
-    if (read_checked_u8(sw.checked_add(SWIDGET_FLAGS_OFFSET)?)? & SWIDGET_RENDERED_MASK) == 0 {
-        return None;
-    }
-    let render_alpha = read_checked_f32(sw.checked_add(SWIDGET_OPACITY_OFFSET)?)?;
-    if !render_alpha.is_finite() || render_alpha <= 0.0 {
-        return None;
-    }
-    let geom = sw.checked_add(SWIDGET_GEOMETRY_OFFSET)?;
-    let size = read_checked_f32_array::<2>(geom)?;
-    let (sx, sy) = (size[0], size[1]);
-    if !sx.is_finite() || !sy.is_finite() || sx <= 1.0 || sy <= 1.0 {
-        return None;
-    }
-    let xf = read_checked_f32_array::<6>(geom.checked_add(FGEOM_TRANSFORM_OFFSET)?)?;
-    if !xf.iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let client_w = (client_rc.right - client_rc.left) as f32;
-    let client_h = (client_rc.bottom - client_rc.top) as f32;
-    let scale_x = if vp_w > 0 && client_w > 0.0 {
-        vp_w as f32 / client_w
-    } else {
-        1.0
+fn read_process_bytes(addr: u64, dst: &mut [u8]) -> bool {
+    let Ok(start) = usize::try_from(addr) else {
+        return false;
     };
-    let scale_y = if vp_h > 0 && client_h > 0.0 {
-        vp_h as f32 / client_h
-    } else {
-        1.0
-    };
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for (lx, ly) in [(0.0f32, 0.0f32), (sx, 0.0), (0.0, sy), (sx, sy)] {
-        let abs_x = lx * xf[0] + ly * xf[2] + xf[4];
-        let abs_y = lx * xf[1] + ly * xf[3] + xf[5];
-        let cx = (abs_x - client_rc.left as f32) * scale_x;
-        let cy = (abs_y - client_rc.top as f32) * scale_y;
-        min_x = min_x.min(cx);
-        min_y = min_y.min(cy);
-        max_x = max_x.max(cx);
-        max_y = max_y.max(cy);
+    if !is_readable_range(start, dst.len()) {
+        return false;
     }
-    let q2 = |v: f32| (v * 0.5).round() * 2.0;
-    let rect = ScreenRect {
-        x0: q2(min_x),
-        y0: q2(min_y),
-        x1: q2(max_x),
-        y1: q2(max_y),
-    };
-    if !rect.is_valid() || rect.x1 - rect.x0 <= 2.0 || rect.y1 - rect.y0 <= 2.0 {
-        return None;
+    for (i, slot) in dst.iter_mut().enumerate() {
+        *slot = unsafe { with_exposed_provenance::<u8>(start + i).read_volatile() };
     }
-    let bound_w = if vp_w > 0 { vp_w as f32 } else { client_w };
-    let bound_h = if vp_h > 0 { vp_h as f32 } else { client_h };
-    if bound_w > 0.0 && (rect.x1 <= 0.0 || rect.x0 >= bound_w) {
-        return None;
-    }
-    if bound_h > 0.0 && (rect.y1 <= 0.0 || rect.y0 >= bound_h) {
-        return None;
-    }
-    Some(rect)
+    true
 }
 
 struct EnumSearch {
@@ -847,47 +740,57 @@ pub extern "C" fn pukey_resolve_widgets(_lua_state: *mut c_void) -> i32 {
             || ptrs.shop_confirm_yes.is_some()
             || ptrs.shop_confirm_no.is_some()
             || !ptrs.hand_cards.is_empty();
-        let mut layout = req.layout.clone();
-        layout.hand_cards.clear();
-        if has_ptrs {
+        let bounds = if has_ptrs {
             let overlay_hwnd =
                 without_provenance_mut::<c_void>(OVERLAY_HWND.load(Ordering::Acquire));
-            let client_rc = find_game_window_rect(overlay_hwnd)
-                .map(|(rc, _)| rc)
-                .unwrap_or(Rect {
+            find_game_window_rect(overlay_hwnd)
+                .map(|(rc, _)| ClientBounds {
+                    left: rc.left,
+                    top: rc.top,
+                    right: rc.right,
+                    bottom: rc.bottom,
+                })
+                .unwrap_or(ClientBounds {
                     left: 0,
                     top: 0,
-                    right: layout.viewport_w,
-                    bottom: layout.viewport_h,
-                });
-            let (vp_w, vp_h) = (layout.viewport_w, layout.viewport_h);
-            if let Some(addr) = ptrs.choice_left {
-                layout.choice_left = resolve_uwidget_rect(addr, client_rc, vp_w, vp_h);
+                    right: req.layout.viewport_w,
+                    bottom: req.layout.viewport_h,
+                })
+        } else {
+            ClientBounds {
+                left: 0,
+                top: 0,
+                right: req.layout.viewport_w,
+                bottom: req.layout.viewport_h,
             }
-            if let Some(addr) = ptrs.choice_right {
-                layout.choice_right = resolve_uwidget_rect(addr, client_rc, vp_w, vp_h);
-            }
-            if let Some(addr) = ptrs.right_button {
-                layout.right_button = resolve_uwidget_rect(addr, client_rc, vp_w, vp_h);
-            }
-            if let Some(addr) = ptrs.shop_confirm_yes {
-                layout.shop_confirm_yes = resolve_uwidget_rect(addr, client_rc, vp_w, vp_h);
-            }
-            if let Some(addr) = ptrs.shop_confirm_no {
-                layout.shop_confirm_no = resolve_uwidget_rect(addr, client_rc, vp_w, vp_h);
-            }
-            for card in &ptrs.hand_cards {
-                if let Some(rect) = resolve_uwidget_rect(card.addr, client_rc, vp_w, vp_h) {
-                    layout.hand_cards.push(ScreenHandCard {
-                        slot: card.slot,
-                        skill_id: card.skill_id,
-                        sealed: card.sealed,
-                        selected: card.selected,
-                        rect,
-                    });
+        };
+        let (layout, failures) = resolve_screen_request(req, bounds, &read_process_bytes);
+        let diag_key = if failures.is_empty() {
+            "ok".to_string()
+        } else {
+            serde_json::to_string(&(
+                &failures,
+                [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            ))
+            .unwrap_or_default()
+        };
+        if diag_key != cache.last_diag_key {
+            let diag = ResolveDiag {
+                req_seq: req.req_seq,
+                viewport_w: layout.viewport_w,
+                viewport_h: layout.viewport_h,
+                client_rect: [bounds.left, bounds.top, bounds.right, bounds.bottom],
+                failures,
+            };
+            if let Ok(diag_json) = serde_json::to_string(&diag) {
+                let diag_tmp = runtime_dir.join("resolve_diag.tmp");
+                let diag_path = runtime_dir.join("resolve_diag.json");
+                if fs::write(&diag_tmp, diag_json.as_bytes()).is_ok()
+                    && replace_file_atomic(&diag_tmp, &diag_path).is_ok()
+                {
+                    cache.last_diag_key = diag_key;
                 }
             }
-            layout.hand_cards.sort_by_key(|c| c.slot);
         }
         let Ok(out_json) = serde_json::to_string(&layout) else {
             return;

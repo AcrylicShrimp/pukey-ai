@@ -105,7 +105,7 @@ impl HudPanel {
 
 fn hud(advice: &AdviceOutput) -> HudPanel {
     let title = format!(
-        "PUKEY AI v8 | R{} {} ({:.1}ms)",
+        "PUKEY AI | R{} {} ({:.1}ms)",
         advice.round, advice.phase, advice.search_ms
     );
     let mut lines = Vec::new();

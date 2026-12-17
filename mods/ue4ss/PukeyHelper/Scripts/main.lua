@@ -29,6 +29,7 @@ local SCREEN_PATH = RUNTIME_DIR .. "screen.json"
 local SCREEN_REQ_PATH = RUNTIME_DIR .. "screen_req.json"
 local SCREEN_REQ_TMP_PATH = RUNTIME_DIR .. "screen_req.tmp"
 local ADVICE_PATH = RUNTIME_DIR .. "advice.json"
+local RESOLVE_DIAG_PATH = RUNTIME_DIR .. "resolve_diag.json"
 local DIAG_PATH = RUNTIME_DIR .. "lua_diag.log"
 local DIAG_FALLBACK_PATH = MOD_ROOT .. "lua_diag.log"
 
@@ -2178,14 +2179,15 @@ local function find_child_widget(widget, name)
     end
 end
 
-local function button_ptr(button)
-    return widget_ptr(safe_get(button, "NavButton")) or widget_ptr(button)
-end
-
 local function measure_hand(screen, widget_ptrs, main_sub)
     local hand = safe_get(safe_get(main_sub, "MainGameDirector"), "HandCardsWidget")
     local right = find_child_widget(hand, "WB_ChoiseHandItem_Right")
-    widget_ptrs.right_button = button_ptr(right)
+    if is_valid_uobj(right) and safe_call(right, "IsVisible") ~= false then
+        local right_root = safe_get(right, "Root_Hand_Right")
+        if is_valid_uobj(right_root) and safe_call(right_root, "IsVisible") ~= false then
+            widget_ptrs.right_button = widget_ptr(find_child_widget(right, "WidgetSwitcher_Image_Right")) or json.null
+        end
+    end
     screen.discard_mode = safe_get(hand, "bDiscardMode") == true
     local sel = safe_get(hand, "DiscardSelection")
     if is_valid_uobj(sel) then
@@ -2210,7 +2212,7 @@ local function measure_hand(screen, widget_ptrs, main_sub)
         local skill_uobj = safe_get(widget, "SkillData") or safe_get(widget, "SkillItemData")
         local addr = safe_call(skill_uobj, "GetAddress")
         local entry = by_address[addr]
-        local ptr = entry and widget_ptr(widget)
+        local ptr = entry and widget_ptr(find_child_widget(widget, "Image"))
         if ptr then
             widget_ptrs.hand_cards[#widget_ptrs.hand_cards + 1] = json.object({
                 slot = entry.slot, skill_id = entry.skill_id, sealed = entry.sealed,
@@ -2441,10 +2443,16 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
         for _, widget in ipairs(roots) do
             if is_valid_uobj(widget) and safe_call(widget, "IsVisible") ~= false then
                 if widget_ptrs.choice_left == json.null then
-                    widget_ptrs.choice_left = button_ptr(find_child_widget(widget, "NavButtonLeft")) or json.null
+                    local left_root = safe_get(widget, "Root_Hand_Left")
+                    if is_valid_uobj(left_root) and safe_call(left_root, "IsVisible") ~= false then
+                        widget_ptrs.choice_left = widget_ptr(find_child_widget(widget, "Root_Hand_Left_text")) or json.null
+                    end
                 end
                 if widget_ptrs.choice_right == json.null then
-                    widget_ptrs.choice_right = button_ptr(find_child_widget(widget, "NavButtonRight")) or json.null
+                    local right_root = safe_get(widget, "Root_Hand_Right")
+                    if is_valid_uobj(right_root) and safe_call(right_root, "IsVisible") ~= false then
+                        widget_ptrs.choice_right = widget_ptr(find_child_widget(widget, "Root_Hand_text_Right")) or json.null
+                    end
                 end
             end
         end
@@ -2465,10 +2473,10 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
                 if #buttons >= 2 then
                     screen.shop_popup_open = true
                     if widget_ptrs.shop_confirm_yes == json.null then
-                        widget_ptrs.shop_confirm_yes = button_ptr(buttons[1]) or json.null
+                        widget_ptrs.shop_confirm_yes = widget_ptr(buttons[1]) or json.null
                     end
                     if widget_ptrs.shop_confirm_no == json.null then
-                        widget_ptrs.shop_confirm_no = button_ptr(buttons[2]) or json.null
+                        widget_ptrs.shop_confirm_no = widget_ptr(buttons[2]) or json.null
                     end
                     if widget_ptrs.shop_confirm_yes ~= json.null
                         and widget_ptrs.shop_confirm_no ~= json.null
@@ -2633,13 +2641,15 @@ pcall(function()
             if #bad_hooks > 0 then
                 log_diag("Hook failures: " .. table.concat(bad_hooks, "; "))
             end
+            local resolve_diag_raw = nil
             pcall(function()
-                for label, path in pairs({ advice = ADVICE_PATH, screen = SCREEN_PATH }) do
+                for label, path in pairs({ advice = ADVICE_PATH, screen = SCREEN_PATH, resolve_diag = RESOLVE_DIAG_PATH }) do
                     local f = io.open(path, "rb")
                     if f then
                         local raw = f:read("*a")
                         f:close()
                         if raw and raw ~= "" then
+                            if label == "resolve_diag" then resolve_diag_raw = raw end
                             log_diag("Current " .. label .. ".json: " .. raw)
                         end
                     end
@@ -2654,9 +2664,25 @@ pcall(function()
             local nav_diag = safe_get(pc_diag, "UINavPC")
             local act_w = safe_call(nav_diag, "GetActiveWidget")
             local sub_w = safe_call(nav_diag, "GetActiveSubWidget")
+            local resolve_fail_summary = "none"
+            if resolve_diag_raw then
+                local ok_d, d = pcall(json.decode, resolve_diag_raw)
+                if ok_d and type(d) == "table" and type(d.failures) == "table" then
+                    if #d.failures == 0 then
+                        resolve_fail_summary = "0"
+                    else
+                        local parts = {}
+                        for _, fl in ipairs(d.failures) do
+                            parts[#parts + 1] = string.format("%s:%s", tostring(fl.field), tostring(fl.guard))
+                        end
+                        resolve_fail_summary = string.format("%d(%s)", #d.failures, table.concat(parts, ","))
+                    end
+                end
+            end
             local diag_extra = string.format(
-                "Diag extra: resolve_fn=%s ab_rerolls=%s ui_cost=%s free_left=%s active_w=%s sub_w=%s",
+                "Diag extra: resolve_fn=%s resolve_fail=%s ab_rerolls=%s ui_cost=%s free_left=%s active_w=%s sub_w=%s",
                 tostring(resolve_widgets_fn ~= nil),
+                resolve_fail_summary,
                 tostring(ab_rerolls),
                 tostring(snap.ui_reroll_cost),
                 tostring(snap.free_changes_left),
