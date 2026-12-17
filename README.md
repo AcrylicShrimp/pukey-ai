@@ -14,16 +14,20 @@ Trained from scratch on a single RTX 4090 (~2.5 hours total) using PPO followed 
 
 | Seed | Agent | Episodes | Clear Rate | Zero-Death | Mean Round | Mean LP | Turns / Round |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `9200000` | Policy-only | 2,048 | **95.02%** | **72.71%** | 94.64 | 2.60 | 13.73 |
-| `9200000` | Belief Search | 64 | **96.88%** | **78.13%** | 96.19 | 2.72 | 13.79 |
-| `20000` | Policy-only | 2,000 | **94.10%** | **73.00%** | 93.78 | 2.59 | 13.74 |
-| `20000` | Belief Search | 64 | **98.44%** | **75.00%** | 97.58 | 2.67 | 13.92 |
+| `9200000` (`v8`) | Policy-only | 2,048 | **95.02%** | **72.71%** | 94.64 | 2.60 | 13.73 |
+| `9200000` (`v8`) | Belief Search | 64 | **96.88%** | **78.13%** | 96.19 | 2.72 | 13.79 |
+| `20000` (`v8`) | Policy-only | 2,000 | **94.10%** | **73.00%** | 93.78 | 2.59 | 13.74 |
+| `20000` (`v8`) | Belief Search | 64 | **98.44%** | **75.00%** | 97.58 | 2.67 | 13.92 |
+| `20000` (`v9-student`) | Policy-only | 2,000 | **89.95%** | **68.60%** | 89.72 | 2.47 | **11.95** |
+| `20000` (`v9-student`) | Track-B Cliff Rescue | 512 | **85.35%** (`57.42%` clean) | — | — | — | 14.32 |
+| `20000` (`v9-student`) | Belief Search | 64 | **96.88%** | **79.69%** | 96.00 | **2.73** | 12.05 |
 
 - **Policy-Search Convergence**: Policy-only matches Belief Search on **99.1%** of decisions and clears **99.84%** of runs that reach Round 27 (`100%` past Round 8 with Search).
-- **Emergent Strategy**: Without hand-crafted rules or turn-count reward shaping, the agent discovered high-tempo burst combos (`~13.7` turns/round, stacking `Blessing`, `Bell of Confusion`, `Heaven or Hell`, and `Double-Fist`) alongside a `Doping` + `Demon's Liver` discard coin engine to fund late-game rerolls.
+- **`v9-student` Teacher→Student Distillation**: Trained `TEACHER_512` (`120M` PPO + `48` PVI iters with separated `SnapshotBank` & 9-tree CRN counterfactual twins) and distilled into compact `STUDENT_256` (`85.35%` Track-B Cliff Rescue, `79.69%` Search zero-death, `11.95 t/R`, `20.5%` lower inference latency than Teacher).
+- **Emergent Strategy**: Without hand-crafted rules or turn-count reward shaping, the agent discovered high-tempo burst combos (`~11.95–13.7` turns/round, stacking `Blessing`, `Bell of Confusion`, `Heaven or Hell`, and `Double-Fist`) alongside a `Doping` + `Demon's Liver` discard coin engine to fund late-game rerolls.
 
 See **[docs/training-recipe.md](docs/training-recipe.md)** for the full architecture, multi-stage training schedule, calibration diagnostics, and ablations.
-Pretrained **v8-champion** weights (`best.ot` and LibTorch-free `model.pukey`) are available on **[GitHub Releases (`v8-champion`)](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v8-champion)**.
+Pretrained **`v9-student`** weights (`best.ot` and LibTorch-free `model.pukey`) are available on **[GitHub Releases (`v9-student`)](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v9-student)** (previous release: **[`v8-champion`](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v8-champion)**).
 
 ---
 
