@@ -6,12 +6,14 @@ use pukey_sim::{
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use crate::{BIN_WIDTH, MAX_PUKEY_BYTES, ModelArch, NUM_VALUE_BINS, VALUE_MIN};
 
 const PUK_MAGIC: &[u8; 8] = b"PUKEYWT1";
 const PUK_VERSION: u32 = 1;
+const PUKEY_HEADER_BYTES: usize = 8 + 4 + 14 * 4;
 
 const NEG_MASK_F32: f32 = -1.0e9;
 const MIN_PAR_CHUNK: usize = 16;
@@ -88,10 +90,10 @@ impl LayerNormW {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuMoeBlock {
     arch: ModelArch,
-    pub ln: LayerNormW,
-    pub router: LinearW,
-    pub fc1: LinearW, // hidden_dim -> moe_total_dim
-    pub fc2: LinearW, // moe_total_dim -> hidden_dim
+    ln: LayerNormW,
+    router: LinearW,
+    fc1: LinearW, // hidden_dim -> moe_total_dim
+    fc2: LinearW, // moe_total_dim -> hidden_dim
 }
 
 impl CpuMoeBlock {
@@ -213,19 +215,19 @@ impl CpuMoeBlock {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuTrunk {
     arch: ModelArch,
-    pub global_enc: LinearW,
-    pub slot_enc: LinearW,
-    pub offer_enc: LinearW,
-    pub attn_ln: LayerNormW,
-    pub attn_qkv: LinearW,
-    pub attn_out: LinearW,
-    pub tok_ffn_ln: LayerNormW,
-    pub tok_ffn1: LinearW,
-    pub tok_ffn2: LinearW,
-    pub in_proj: LinearW,
-    pub moe1: CpuMoeBlock,
-    pub moe2: CpuMoeBlock,
-    pub final_ln: LayerNormW,
+    global_enc: LinearW,
+    slot_enc: LinearW,
+    offer_enc: LinearW,
+    attn_ln: LayerNormW,
+    attn_qkv: LinearW,
+    attn_out: LinearW,
+    tok_ffn_ln: LayerNormW,
+    tok_ffn1: LinearW,
+    tok_ffn2: LinearW,
+    in_proj: LinearW,
+    moe1: CpuMoeBlock,
+    moe2: CpuMoeBlock,
+    final_ln: LayerNormW,
 }
 
 impl CpuTrunk {
@@ -1191,40 +1193,31 @@ impl CpuNet {
 
     /// Loads FP32 weights from a verified `.pukey` file without any LibTorch dependency.
     pub fn load_pukey(path: &Path) -> Result<Self> {
-        let file_len = fs::metadata(path)?.len();
+        let mut file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            bail!("{} is not a regular file", path.display());
+        }
+        let file_len = meta.len();
         if file_len > MAX_PUKEY_BYTES {
             bail!(
                 "{} size {file_len} bytes exceeds max {MAX_PUKEY_BYTES} bytes",
                 path.display()
             );
         }
-        let bytes = fs::read(path)?;
-        if (bytes.len() as u64) > MAX_PUKEY_BYTES {
-            bail!(
-                "{} size {} bytes exceeds max {MAX_PUKEY_BYTES} bytes",
-                path.display(),
-                bytes.len()
-            );
-        }
-        if bytes.len() < 8 + 4 + 14 * 4 + 8 {
+        if file_len < (PUKEY_HEADER_BYTES + 8) as u64 {
             bail!("{} is too small to be a valid .pukey file", path.display());
         }
-        let (payload, csum_bytes) = bytes.split_at(bytes.len() - 8);
-        let expected_csum = u64::from_le_bytes(csum_bytes.try_into().expect("8 bytes"));
-        let actual_csum = fnv1a64(payload);
-        if actual_csum != expected_csum {
-            bail!(
-                "{} checksum mismatch (expected {expected_csum:#018x}, got {actual_csum:#018x})",
-                path.display()
-            );
-        }
 
-        let mut cur = payload;
-        let magic = take_bytes(&mut cur, 8)?;
+        let mut header = [0u8; PUKEY_HEADER_BYTES];
+        file.read_exact(&mut header)?;
+
+        let mut hdr_cur: &[u8] = &header;
+        let magic = take_bytes(&mut hdr_cur, 8)?;
         if magic != PUK_MAGIC {
             bail!("{} has invalid magic header", path.display());
         }
-        let ver = take_u32(&mut cur)?;
+        let ver = take_u32(&mut hdr_cur)?;
         if ver != PUK_VERSION {
             bail!(
                 "{} unsupported .pukey version {ver} (expected {PUK_VERSION})",
@@ -1233,7 +1226,7 @@ impl CpuNet {
         }
         let mut hdr = [0u32; 14];
         for slot in &mut hdr {
-            *slot = take_u32(&mut cur)?;
+            *slot = take_u32(&mut hdr_cur)?;
         }
         let game_checks = [
             (0usize, OBS_DIM as u32),
@@ -1264,14 +1257,46 @@ impl CpuNet {
         };
         arch.validate()?;
         let expected_bytes = arch.expected_pukey_bytes()?;
-        if bytes.len() != expected_bytes {
+        if expected_bytes < PUKEY_HEADER_BYTES + 8 {
             bail!(
-                "{} size mismatch: got {} bytes, expected {expected_bytes} bytes for {arch:?}",
-                path.display(),
-                bytes.len()
+                "internal error: expected .pukey size {expected_bytes} below minimum header+checksum"
+            );
+        }
+        if file_len != expected_bytes as u64 {
+            bail!(
+                "{} size mismatch: file length {file_len} bytes, expected {expected_bytes} bytes for {arch:?}",
+                path.display()
             );
         }
 
+        let mut buf = vec![0u8; expected_bytes];
+        buf[..PUKEY_HEADER_BYTES].copy_from_slice(&header);
+        file.read_exact(&mut buf[PUKEY_HEADER_BYTES..])?;
+
+        let mut extra = [0u8; 1];
+        loop {
+            match file.read(&mut extra) {
+                Ok(0) => break,
+                Ok(_) => bail!(
+                    "{} grew past expected {expected_bytes} bytes during read",
+                    path.display()
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        let (payload, csum_bytes) = buf.split_at(buf.len() - 8);
+        let expected_csum = u64::from_le_bytes(csum_bytes.try_into().expect("8 bytes"));
+        let actual_csum = fnv1a64(payload);
+        if actual_csum != expected_csum {
+            bail!(
+                "{} checksum mismatch (expected {expected_csum:#018x}, got {actual_csum:#018x})",
+                path.display()
+            );
+        }
+
+        let mut cur = &payload[PUKEY_HEADER_BYTES..];
         let actor_trunk = read_trunk(&mut cur, arch)?;
         let actor_board = read_linear(&mut cur)?;
         let actor_trick_family = read_linear(&mut cur)?;
@@ -2970,6 +2995,47 @@ mod tests {
     }
 
     #[test]
+    fn pukey_padded_header_and_directory_rejected() {
+        let dir = std::env::temp_dir().join(format!("pukey_pad_dir_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        // 1. Passing a directory (non-regular file) fails cleanly.
+        assert!(CpuNet::load_pukey(&dir).is_err());
+
+        let base_path = dir.join("student.pukey");
+        let net = CpuNet::new_deterministic_for_test_with_arch(ModelArch::STUDENT_256);
+        net.save_pukey(&base_path).expect("save student");
+        let orig = fs::read(&base_path).expect("read student");
+
+        // 2. Valid student 68-byte header padded with extra trailing bytes (both small and 512 MiB sparse)
+        // is rejected cleanly after reading the header without allocating/hashing the tail.
+        let mut small_padded = orig[..PUKEY_HEADER_BYTES].to_vec();
+        small_padded.extend_from_slice(&[0u8; 256]);
+        let small_padded_path = dir.join("small_padded_hdr.pukey");
+        fs::write(&small_padded_path, &small_padded).expect("write small padded");
+        assert!(CpuNet::load_pukey(&small_padded_path).is_err());
+
+        let mut full_padded = orig.clone();
+        full_padded.extend_from_slice(&[0u8; 64]);
+        let full_padded_path = dir.join("full_padded.pukey");
+        fs::write(&full_padded_path, &full_padded).expect("write full padded");
+        assert!(CpuNet::load_pukey(&full_padded_path).is_err());
+
+        let sparse_hdr_path = dir.join("sparse_padded_hdr.pukey");
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&sparse_hdr_path).expect("create sparse padded");
+            f.write_all(&orig[..PUKEY_HEADER_BYTES])
+                .expect("write 68-byte header");
+            f.set_len(MAX_PUKEY_BYTES).expect("set_len MAX_PUKEY_BYTES");
+        }
+        assert!(CpuNet::load_pukey(&sparse_hdr_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn from_parts_validates_trunks_and_heads() {
         let a1 = ModelArch::STUDENT_256;
         let a2 = ModelArch {
@@ -3025,6 +3091,169 @@ mod tests {
             LinearW::zeros(ch, 3),
         );
         assert!(bad_head.is_err());
+    }
+
+    #[test]
+    fn from_parts_public_api_rejects_mismatched_components() {
+        let pub_linear = |in_d: usize, out_d: usize| {
+            LinearW::new(in_d, out_d, vec![0.0; out_d * in_d], vec![0.0; out_d]).unwrap()
+        };
+        let pub_ln = |dim: usize| LayerNormW::new(dim, vec![1.0; dim], vec![0.0; dim]).unwrap();
+        let pub_moe = |arch: ModelArch| {
+            let hd = arch.hidden_dim as usize;
+            let n_exp = arch.moe_experts as usize;
+            let moe_d = arch.moe_total_dim() as usize;
+            CpuMoeBlock::new(
+                pub_ln(hd),
+                pub_linear(hd, n_exp),
+                pub_linear(hd, moe_d),
+                pub_linear(moe_d, hd),
+                arch,
+            )
+            .unwrap()
+        };
+        let pub_trunk = |arch: ModelArch| {
+            let ed = arch.entity_dim as usize;
+            let ffn_d = arch.token_ffn_dim as usize;
+            let hd = arch.hidden_dim as usize;
+            let cat_d = arch.trunk_in_dim() as usize;
+            CpuTrunk::new(
+                pub_linear(GLOBAL_DIM, ed),
+                pub_linear(SLOT_DIM, ed),
+                pub_linear(OFFER_DIM, ed),
+                pub_ln(ed),
+                pub_linear(ed, 3 * ed),
+                pub_linear(ed, ed),
+                pub_ln(ed),
+                pub_linear(ed, ffn_d),
+                pub_linear(ffn_d, ed),
+                pub_linear(cat_d, hd),
+                pub_moe(arch),
+                pub_moe(arch),
+                pub_ln(hd),
+                arch,
+            )
+            .unwrap()
+        };
+
+        let a1 = ModelArch::STUDENT_256;
+        let a2 = ModelArch {
+            hidden_dim: 256,
+            entity_dim: 128,
+            attn_heads: 8,
+            token_ffn_dim: 384,
+            entity_head_hidden: 96,
+            critic_head_hidden: 192,
+            moe_experts: 8,
+            moe_expert_dim: 32,
+        };
+
+        // 1. CpuMoeBlock::new rejects incompatible layer shape.
+        assert!(
+            CpuMoeBlock::new(
+                pub_ln(a1.hidden_dim as usize),
+                pub_linear(a1.hidden_dim as usize, a2.moe_experts as usize),
+                pub_linear(a1.hidden_dim as usize, a1.moe_total_dim() as usize),
+                pub_linear(a1.moe_total_dim() as usize, a1.hidden_dim as usize),
+                a1,
+            )
+            .is_err()
+        );
+
+        // 2. CpuTrunk::new rejects a MoE block with same hidden_dim but different arch.
+        let ed = a1.entity_dim as usize;
+        let ffn_d = a1.token_ffn_dim as usize;
+        let hd = a1.hidden_dim as usize;
+        let cat_d = a1.trunk_in_dim() as usize;
+        assert!(
+            CpuTrunk::new(
+                pub_linear(GLOBAL_DIM, ed),
+                pub_linear(SLOT_DIM, ed),
+                pub_linear(OFFER_DIM, ed),
+                pub_ln(ed),
+                pub_linear(ed, 3 * ed),
+                pub_linear(ed, ed),
+                pub_ln(ed),
+                pub_linear(ed, ffn_d),
+                pub_linear(ffn_d, ed),
+                pub_linear(cat_d, hd),
+                pub_moe(a1),
+                pub_moe(a2),
+                pub_ln(hd),
+                a1,
+            )
+            .is_err()
+        );
+
+        let eh = a1.entity_head_hidden as usize;
+        let ch = a1.critic_head_hidden as usize;
+        let nb = NUM_VALUE_BINS as usize;
+
+        // 3. CpuNet::from_parts rejects mismatched trunk arches sharing hidden_dim.
+        assert!(
+            CpuNet::from_parts(
+                pub_trunk(a1),
+                pub_linear(hd, 2),
+                pub_linear(hd, 12),
+                pub_linear(hd + ed, eh),
+                pub_linear(eh, 6),
+                pub_linear(hd, 15),
+                pub_linear(hd, 2),
+                pub_linear(hd, 2),
+                pub_linear(hd + ed, eh),
+                pub_linear(eh, 1),
+                pub_trunk(a2),
+                pub_linear(hd, ch),
+                pub_linear(ch, nb),
+                pub_linear(hd, ch),
+                pub_linear(ch, 3),
+            )
+            .is_err()
+        );
+
+        // 4. CpuNet::from_parts rejects heads incompatible with trunk arch.
+        assert!(
+            CpuNet::from_parts(
+                pub_trunk(a1),
+                pub_linear(hd, 2),
+                pub_linear(hd, 12),
+                pub_linear(hd + a2.entity_dim as usize, eh),
+                pub_linear(eh, 6),
+                pub_linear(hd, 15),
+                pub_linear(hd, 2),
+                pub_linear(hd, 2),
+                pub_linear(hd + ed, eh),
+                pub_linear(eh, 1),
+                pub_trunk(a1),
+                pub_linear(hd, ch),
+                pub_linear(ch, nb),
+                pub_linear(hd, ch),
+                pub_linear(ch, 3),
+            )
+            .is_err()
+        );
+
+        // 5. Valid public-API assembly succeeds.
+        assert!(
+            CpuNet::from_parts(
+                pub_trunk(a1),
+                pub_linear(hd, 2),
+                pub_linear(hd, 12),
+                pub_linear(hd + ed, eh),
+                pub_linear(eh, 6),
+                pub_linear(hd, 15),
+                pub_linear(hd, 2),
+                pub_linear(hd, 2),
+                pub_linear(hd + ed, eh),
+                pub_linear(eh, 1),
+                pub_trunk(a1),
+                pub_linear(hd, ch),
+                pub_linear(ch, nb),
+                pub_linear(hd, ch),
+                pub_linear(ch, 3),
+            )
+            .is_ok()
+        );
     }
 
     #[test]
