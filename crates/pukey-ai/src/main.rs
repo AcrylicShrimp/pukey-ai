@@ -5,6 +5,7 @@ mod mcts;
 mod model;
 mod optim;
 mod snapshot_bank;
+mod student_distill;
 mod train;
 
 use anyhow::{Result, bail};
@@ -27,6 +28,7 @@ use crate::model::{
 use crate::snapshot_bank::{
     SnapshotMode, generate_explore_random, load_cliff_bench_jsonl, save_cliff_bench_jsonl,
 };
+use crate::student_distill::{StudentDistillConfig, run_student_distillation};
 use crate::train::{TrainConfig, run_training};
 
 pub(crate) const MAX_CLIFF_BENCH_COUNT: usize = 4096;
@@ -139,6 +141,39 @@ enum Command {
         snapshot_bank: Option<PathBuf>,
         #[arg(long)]
         cliff_bench: Option<PathBuf>,
+    },
+    /// Stationary Teacher -> Student distillation (Stage 3).
+    DistillStudent {
+        #[arg(long)]
+        teacher: PathBuf,
+        #[arg(long, value_enum, default_value = "student")]
+        student_arch: ArchArg,
+        #[arg(long)]
+        resume_student: Option<PathBuf>,
+        #[arg(long, default_value_t = 4)]
+        rounds: usize,
+        #[arg(long, default_value_t = 256)]
+        episodes: usize,
+        #[arg(long, default_value_t = 4)]
+        epochs: usize,
+        #[arg(long, default_value_t = 2048)]
+        batch_size: usize,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value_t = 1e-3)]
+        lr: f64,
+        #[arg(long, default_value_t = 256)]
+        eval_episodes: usize,
+        #[arg(long, default_value_t = 700_000)]
+        seed: u64,
+        #[arg(long, default_value = "checkpoints/student_distill")]
+        out_dir: PathBuf,
+        #[arg(long)]
+        snapshot_bank: Option<PathBuf>,
+        #[arg(long)]
+        cliff_bench: Option<PathBuf>,
+        #[arg(long)]
+        export_pukey: Option<PathBuf>,
     },
     /// Evaluate Random, Policy, Belief Expectimax Search, and/or Belief MCTS agents over fixed seeds.
     Eval {
@@ -541,6 +576,70 @@ fn main() -> Result<()> {
             };
             run_distillation(&data, &cfg, &resume)?;
         }
+        Command::DistillStudent {
+            teacher,
+            student_arch,
+            resume_student,
+            rounds,
+            episodes,
+            epochs,
+            batch_size,
+            device,
+            lr,
+            eval_episodes,
+            seed,
+            out_dir,
+            snapshot_bank,
+            cliff_bench,
+            export_pukey,
+        } => {
+            let dev = select_device(&device)?;
+            let cliff_states = if let Some(ref p) = cliff_bench {
+                let states = load_cliff_bench_jsonl(p, &data)?;
+                println!(
+                    "Loaded {} Track-B cliff bench states from {}",
+                    states.len(),
+                    p.display()
+                );
+                states
+            } else {
+                Vec::new()
+            };
+            let s_arch: ModelArch = student_arch.into();
+            println!(
+                "Starting Stage-3 stationary Student distillation on {dev:?}: rounds={rounds}, episodes={episodes}, epochs={epochs}, batch_size={batch_size}, student_arch={student_arch:?}, teacher={}",
+                teacher.display()
+            );
+            let cfg = StudentDistillConfig {
+                teacher_path: teacher,
+                student_arch: s_arch,
+                resume_student,
+                rounds,
+                episodes,
+                epochs,
+                batch_size,
+                device: dev,
+                lr,
+                eval_episodes,
+                seed,
+                out_dir,
+                snapshot_bank_path: snapshot_bank,
+                cliff_states,
+                export_pukey,
+            };
+            let report = run_student_distillation(&data, &cfg)?;
+            println!(
+                "Student distillation finished: teacher_clr={:.1}% best_stu_clr={:.1}% kl={:.4}->{:.4} crit={:.4}->{:.4} top1={:.1}% dataset={}",
+                report.teacher_eval.clear_rate * 100.0,
+                report.best_student_eval.clear_rate * 100.0,
+                report.initial_actor_kl,
+                report.final_actor_kl,
+                report.initial_critic_loss,
+                report.final_critic_loss,
+                report.final_top1_agree * 100.0,
+                report.dataset_size,
+            );
+        }
         Command::Eval {
             mode,
             model,
@@ -620,47 +719,7 @@ fn main() -> Result<()> {
         Command::ExportWeights { model, out } => {
             let net = PolicyValueNet::load_from_path(&model, Device::Cpu, None)?;
             println!("Loaded {} ({:?})", model.display(), net.arch());
-            let cpu_net = cpu_net_from_model(&net);
-            if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
-            }
-            cpu_net.save_pukey(&out)?;
-            let reloaded = CpuNet::load_pukey(&out)?;
-
-            let st = ChallengeState::new(&data, 1);
-            let mut obs = vec![0.0f32; OBS_DIM];
-            let mut mask = vec![false; NUM_ACTIONS];
-            st.write_obs(&data, &mut obs);
-            st.legal_action_mask(&data, &mut mask);
-
-            let mut lp_orig = vec![0.0f32; NUM_ACTIONS];
-            let mut lp_reloaded = vec![0.0f32; NUM_ACTIONS];
-            cpu_net.infer_actor_one_tls(&obs, &mask, &mut lp_orig);
-            reloaded.infer_actor_one_tls(&obs, &mask, &mut lp_reloaded);
-
-            let (mut v0, mut r0, mut c0, mut n0) =
-                ([0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1]);
-            let (mut v1, mut r1, mut c1, mut n1) =
-                ([0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1]);
-            cpu_net.infer_batch_critic_seq(&obs, 1, &mut v0, &mut r0, &mut c0, &mut n0);
-            reloaded.infer_batch_critic_seq(&obs, 1, &mut v1, &mut r1, &mut c1, &mut n1);
-
-            let mut max_diff = 0.0f32;
-            for (a, b) in lp_orig.iter().zip(lp_reloaded.iter()) {
-                max_diff = max_diff.max((a - b).abs());
-            }
-            for (a, b) in [
-                (v0[0], v1[0]),
-                (r0[0], r1[0]),
-                (c0[0], c1[0]),
-                (n0[0], n1[0]),
-            ] {
-                max_diff = max_diff.max((a - b).abs());
-            }
-            if !max_diff.is_finite() || max_diff > 1e-6 {
-                bail!("Exported .pukey parity check failed: max_diff={max_diff}");
-            }
-            let bytes = std::fs::metadata(&out)?.len();
+            let (bytes, max_diff) = export_and_verify_pukey(&data, &net, &out)?;
             println!(
                 "Exported {} ({bytes} bytes), verified roundtrip parity max_diff={max_diff:.3e}",
                 out.display()
@@ -677,6 +736,59 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn export_and_verify_pukey(
+    data: &GameData,
+    net: &PolicyValueNet,
+    out: &Path,
+) -> Result<(u64, f32)> {
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let cpu_net = cpu_net_from_model(net);
+    cpu_net.save_pukey(out)?;
+    let reloaded = CpuNet::load_pukey(out)?;
+    if reloaded.arch() != net.arch() {
+        bail!(
+            "Exported .pukey arch mismatch: expected {:?}, got {:?}",
+            net.arch(),
+            reloaded.arch()
+        );
+    }
+
+    let st = ChallengeState::new(data, 1);
+    let mut obs = vec![0.0f32; OBS_DIM];
+    let mut mask = vec![false; NUM_ACTIONS];
+    st.write_obs(data, &mut obs);
+    st.legal_action_mask(data, &mut mask);
+
+    let mut lp_orig = vec![0.0f32; NUM_ACTIONS];
+    let mut lp_reloaded = vec![0.0f32; NUM_ACTIONS];
+    cpu_net.infer_actor_one_tls(&obs, &mask, &mut lp_orig);
+    reloaded.infer_actor_one_tls(&obs, &mask, &mut lp_reloaded);
+
+    let (mut v0, mut r0, mut c0, mut n0) = ([0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1]);
+    let (mut v1, mut r1, mut c1, mut n1) = ([0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1]);
+    cpu_net.infer_batch_critic_seq(&obs, 1, &mut v0, &mut r0, &mut c0, &mut n0);
+    reloaded.infer_batch_critic_seq(&obs, 1, &mut v1, &mut r1, &mut c1, &mut n1);
+
+    let mut max_diff = 0.0f32;
+    for (a, b) in lp_orig.iter().zip(lp_reloaded.iter()) {
+        max_diff = max_diff.max((a - b).abs());
+    }
+    for (a, b) in [
+        (v0[0], v1[0]),
+        (r0[0], r1[0]),
+        (c0[0], c1[0]),
+        (n0[0], n1[0]),
+    ] {
+        max_diff = max_diff.max((a - b).abs());
+    }
+    if !max_diff.is_finite() || max_diff > 1e-6 {
+        bail!("Exported .pukey parity check failed: max_diff={max_diff}");
+    }
+    Ok((std::fs::metadata(out)?.len(), max_diff))
 }
 
 fn fill_explore_random(
