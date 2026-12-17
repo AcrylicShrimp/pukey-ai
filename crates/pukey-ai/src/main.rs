@@ -14,7 +14,7 @@ use pukey_engine::cpu_infer::CpuNet;
 use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Rng};
 use rayon::prelude::*;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 use tch::{Device, Tensor};
 
@@ -259,8 +259,205 @@ fn parse_cgroup_v1_cpu_quota(quota_str: &str, period_str: &str) -> Option<usize>
     usize::try_from((quota as u64).div_ceil(period as u64)).ok()
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            match &bytes[i + 1..i + 4] {
+                b"040" => {
+                    out.push(' ');
+                    i += 4;
+                    continue;
+                }
+                b"011" => {
+                    out.push('\t');
+                    i += 4;
+                    continue;
+                }
+                b"012" => {
+                    out.push('\n');
+                    i += 4;
+                    continue;
+                }
+                b"134" => {
+                    out.push('\\');
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_cgroup_v2_path(proc_cgroup: &str) -> Option<&str> {
+    proc_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::").map(str::trim))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_cgroup_v1_cpu_path(proc_cgroup: &str) -> Option<&str> {
+    for line in proc_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(_id), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if controllers.split(',').any(|c| c == "cpu") {
+            return Some(path.trim());
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+type CgroupMount = (String, String);
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_mountinfo_cgroup_mounts(mountinfo: &str) -> (Option<CgroupMount>, Option<CgroupMount>) {
+    let mut v2 = None;
+    let mut v1 = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let left_tokens: Vec<&str> = left.split_ascii_whitespace().collect();
+        let right_tokens: Vec<&str> = right.split_ascii_whitespace().collect();
+        let (Some(&raw_root), Some(&raw_mount_point)) = (left_tokens.get(3), left_tokens.get(4))
+        else {
+            continue;
+        };
+        let (Some(&fs_type), Some(&super_opts)) = (right_tokens.first(), right_tokens.get(2))
+        else {
+            continue;
+        };
+        if fs_type == "cgroup2" && v2.is_none() {
+            v2 = Some((
+                unescape_mountinfo_field(raw_root),
+                unescape_mountinfo_field(raw_mount_point),
+            ));
+        } else if fs_type == "cgroup" && v1.is_none() && super_opts.split(',').any(|o| o == "cpu") {
+            v1 = Some((
+                unescape_mountinfo_field(raw_root),
+                unescape_mountinfo_field(raw_mount_point),
+            ));
+        }
+    }
+    (v2, v1)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn relative_cgroup_subpath<'a>(cgroup_path: &'a str, mount_root: &str) -> Option<&'a str> {
+    if cgroup_path.is_empty()
+        || mount_root.is_empty()
+        || !cgroup_path.starts_with('/')
+        || !mount_root.starts_with('/')
+        || Path::new(cgroup_path)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let mount_root_norm = mount_root.trim_end_matches('/');
+    if mount_root_norm.is_empty() {
+        Some(cgroup_path.trim_start_matches('/'))
+    } else if cgroup_path == mount_root_norm {
+        Some("")
+    } else if let Some(rest) = cgroup_path.strip_prefix(mount_root_norm)
+        && rest.starts_with('/')
+    {
+        Some(rest.trim_start_matches('/'))
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn min_cgroup_limit_in_tree(
+    mount_point: &Path,
+    rel_subpath: &str,
+    read_dir_limit: impl Fn(&Path) -> Option<usize>,
+) -> Option<usize> {
+    let mut segments = Vec::new();
+    for comp in Path::new(rel_subpath).components() {
+        match comp {
+            Component::Normal(seg) => segments.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let mut cur = mount_point.to_path_buf();
+    let mut best = read_dir_limit(&cur);
+    for seg in segments {
+        cur.push(seg);
+        if let Some(lim) = read_dir_limit(&cur) {
+            best = Some(best.map_or(lim, |b| b.min(lim)));
+        }
+    }
+    best
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn min_cgroup_v2_limit_in_tree(mount_point: &Path, rel_subpath: &str) -> Option<usize> {
+    min_cgroup_limit_in_tree(mount_point, rel_subpath, |dir| {
+        let s = std::fs::read_to_string(dir.join("cpu.max")).ok()?;
+        parse_cgroup_v2_cpu_max(&s)
+    })
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn min_cgroup_v1_limit_in_tree(mount_point: &Path, rel_subpath: &str) -> Option<usize> {
+    min_cgroup_limit_in_tree(mount_point, rel_subpath, |dir| {
+        let q = std::fs::read_to_string(dir.join("cpu.cfs_quota_us")).ok()?;
+        let p = std::fs::read_to_string(dir.join("cpu.cfs_period_us")).ok()?;
+        parse_cgroup_v1_cpu_quota(&q, &p)
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn detect_cgroup_cpu_limit() -> Option<usize> {
+    if let (Ok(proc_cg), Ok(mountinfo)) = (
+        std::fs::read_to_string("/proc/self/cgroup"),
+        std::fs::read_to_string("/proc/self/mountinfo"),
+    ) {
+        let (v2_mount, v1_mount) = parse_mountinfo_cgroup_mounts(&mountinfo);
+        let mut matched_mounted_controller = false;
+        let mut best: Option<usize> = None;
+
+        if let (Some(cg_path), Some((mount_root, mount_point))) =
+            (parse_proc_cgroup_v2_path(&proc_cg), v2_mount)
+            && let Some(rel) = relative_cgroup_subpath(cg_path, &mount_root)
+        {
+            matched_mounted_controller = true;
+            if let Some(lim) = min_cgroup_v2_limit_in_tree(Path::new(&mount_point), rel) {
+                best = Some(best.map_or(lim, |b| b.min(lim)));
+            }
+        }
+
+        if let (Some(cg_path), Some((mount_root, mount_point))) =
+            (parse_proc_cgroup_v1_cpu_path(&proc_cg), v1_mount)
+            && let Some(rel) = relative_cgroup_subpath(cg_path, &mount_root)
+        {
+            matched_mounted_controller = true;
+            if let Some(lim) = min_cgroup_v1_limit_in_tree(Path::new(&mount_point), rel) {
+                best = Some(best.map_or(lim, |b| b.min(lim)));
+            }
+        }
+
+        if matched_mounted_controller {
+            return best;
+        }
+    }
+
     if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
         && let Some(limit) = parse_cgroup_v2_cpu_max(&s)
     {
@@ -3151,6 +3348,159 @@ mod tests {
         assert_eq!(parse_cgroup_v1_cpu_quota("-1\n", "100000\n"), None);
         assert_eq!(parse_cgroup_v1_cpu_quota("0", "100000"), None);
         assert_eq!(parse_cgroup_v1_cpu_quota("100000", "0"), None);
+    }
+
+    #[test]
+    fn parse_cgroup_hierarchy_and_mountinfo_cases() {
+        assert_eq!(
+            unescape_mountinfo_field(r"/my\040cg\011sub\012dir\134040"),
+            "/my cg\tsub\ndir\\040"
+        );
+
+        let proc_cg = "\
+11:memory:/kubepods/burstable/pod1
+4:cpu,cpuacct:/kubepods/burstable/pod1/c1
+3:blkio:/kubepods
+0::/user.slice/user-1000.slice/session-1.scope
+";
+        assert_eq!(
+            parse_proc_cgroup_v2_path(proc_cg),
+            Some("/user.slice/user-1000.slice/session-1.scope")
+        );
+        assert_eq!(
+            parse_proc_cgroup_v1_cpu_path(proc_cg),
+            Some("/kubepods/burstable/pod1/c1")
+        );
+        let proc_cg_no_cpu = "4:cpuset,memory:/ignored\n";
+        assert_eq!(parse_proc_cgroup_v1_cpu_path(proc_cg_no_cpu), None);
+
+        let mountinfo = r#"29 22 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw,nsdelegate
+30 22 0:27 /kubepods/burstable /sys/fs/cgroup/cpu\040acct rw,relatime - cgroup cgroup rw,cpu,cpuacct
+31 22 0:28 / /sys/fs/cgroup/memory rw,relatime - cgroup cgroup rw,memory
+32 22 0:29 /other\134040root /sys/fs/cgroup/other rw - cgroup2 cgroup2 rw
+"#;
+        let (v2, v1) = parse_mountinfo_cgroup_mounts(mountinfo);
+        assert_eq!(v2, Some(("/".to_string(), "/sys/fs/cgroup".to_string())));
+        assert_eq!(
+            v1,
+            Some((
+                "/kubepods/burstable".to_string(),
+                "/sys/fs/cgroup/cpu acct".to_string()
+            ))
+        );
+
+        assert_eq!(
+            relative_cgroup_subpath("/kubepods/burstable", "/kubepods/burstable"),
+            Some("")
+        );
+        assert_eq!(
+            relative_cgroup_subpath("/kubepods/burstable/pod1/c1", "/kubepods/burstable"),
+            Some("pod1/c1")
+        );
+        assert_eq!(
+            relative_cgroup_subpath("/user.slice/session-1.scope", "/"),
+            Some("user.slice/session-1.scope")
+        );
+        assert_eq!(
+            relative_cgroup_subpath("/kubepods/burstable_extra", "/kubepods/burstable"),
+            None
+        );
+        assert_eq!(
+            relative_cgroup_subpath("/other\\040root/sub", "/other\\root"),
+            None
+        );
+        assert_eq!(
+            relative_cgroup_subpath("/kubepods/burstable/../escape", "/kubepods/burstable"),
+            None
+        );
+        assert_eq!(relative_cgroup_subpath("relative/path", "/"), None);
+    }
+
+    #[test]
+    fn min_cgroup_limit_walks_nested_v2_and_v1_trees() {
+        let tmp = UniqueTempDir::new("pukey_cgroup_nested_tree");
+
+        // Case 1: unlimited root + limited child -> Some(4)
+        let v2_c1 = tmp.path().join("v2_case1");
+        std::fs::create_dir_all(v2_c1.join("parent/child")).unwrap();
+        std::fs::write(v2_c1.join("cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(v2_c1.join("parent/cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(v2_c1.join("parent/child/cpu.max"), "400000 100000\n").unwrap();
+        assert_eq!(min_cgroup_v2_limit_in_tree(&v2_c1, "parent/child"), Some(4));
+
+        let v1_c1 = tmp.path().join("v1_case1");
+        std::fs::create_dir_all(v1_c1.join("parent/child")).unwrap();
+        std::fs::write(v1_c1.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_c1.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_c1.join("parent/cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_c1.join("parent/cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_c1.join("parent/child/cpu.cfs_quota_us"), "400000\n").unwrap();
+        std::fs::write(v1_c1.join("parent/child/cpu.cfs_period_us"), "100000\n").unwrap();
+        assert_eq!(min_cgroup_v1_limit_in_tree(&v1_c1, "parent/child"), Some(4));
+
+        // Case 2: limited parent (8) + unlimited child -> Some(8)
+        let v2_c2 = tmp.path().join("v2_case2");
+        std::fs::create_dir_all(v2_c2.join("parent/child")).unwrap();
+        std::fs::write(v2_c2.join("cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(v2_c2.join("parent/cpu.max"), "800000 100000\n").unwrap();
+        std::fs::write(v2_c2.join("parent/child/cpu.max"), "max 100000\n").unwrap();
+        assert_eq!(min_cgroup_v2_limit_in_tree(&v2_c2, "parent/child"), Some(8));
+
+        let v1_c2 = tmp.path().join("v1_case2");
+        std::fs::create_dir_all(v1_c2.join("parent/child")).unwrap();
+        std::fs::write(v1_c2.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_c2.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_c2.join("parent/cpu.cfs_quota_us"), "800000\n").unwrap();
+        std::fs::write(v1_c2.join("parent/cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_c2.join("parent/child/cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_c2.join("parent/child/cpu.cfs_period_us"), "100000\n").unwrap();
+        assert_eq!(min_cgroup_v1_limit_in_tree(&v1_c2, "parent/child"), Some(8));
+
+        // Case 3: limited parent (8) + tighter child (2) -> Some(2)
+        let v2_c3 = tmp.path().join("v2_case3");
+        std::fs::create_dir_all(v2_c3.join("parent/child")).unwrap();
+        std::fs::write(v2_c3.join("cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(v2_c3.join("parent/cpu.max"), "800000 100000\n").unwrap();
+        std::fs::write(v2_c3.join("parent/child/cpu.max"), "200000 100000\n").unwrap();
+        assert_eq!(min_cgroup_v2_limit_in_tree(&v2_c3, "parent/child"), Some(2));
+
+        let v1_c3 = tmp.path().join("v1_case3");
+        std::fs::create_dir_all(v1_c3.join("parent/child")).unwrap();
+        std::fs::write(v1_c3.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_c3.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_c3.join("parent/cpu.cfs_quota_us"), "800000\n").unwrap();
+        std::fs::write(v1_c3.join("parent/cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_c3.join("parent/child/cpu.cfs_quota_us"), "200000\n").unwrap();
+        std::fs::write(v1_c3.join("parent/child/cpu.cfs_period_us"), "100000\n").unwrap();
+        assert_eq!(min_cgroup_v1_limit_in_tree(&v1_c3, "parent/child"), Some(2));
+
+        // Case 4: unlimited root + unlimited child -> None
+        let v2_c4 = tmp.path().join("v2_case4");
+        std::fs::create_dir_all(v2_c4.join("parent/child")).unwrap();
+        std::fs::write(v2_c4.join("cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(v2_c4.join("parent/cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(v2_c4.join("parent/child/cpu.max"), "max 100000\n").unwrap();
+        assert_eq!(min_cgroup_v2_limit_in_tree(&v2_c4, "parent/child"), None);
+
+        let v1_c4 = tmp.path().join("v1_case4");
+        std::fs::create_dir_all(v1_c4.join("parent/child")).unwrap();
+        std::fs::write(v1_c4.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_c4.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_c4.join("parent/cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_c4.join("parent/cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_c4.join("parent/child/cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_c4.join("parent/child/cpu.cfs_period_us"), "100000\n").unwrap();
+        assert_eq!(min_cgroup_v1_limit_in_tree(&v1_c4, "parent/child"), None);
+
+        // Traversal with `..` must be rejected.
+        assert_eq!(
+            min_cgroup_v2_limit_in_tree(&v2_c1, "parent/../parent/child"),
+            None
+        );
+        assert_eq!(
+            min_cgroup_v1_limit_in_tree(&v1_c1, "parent/../parent/child"),
+            None
+        );
     }
 
     #[test]

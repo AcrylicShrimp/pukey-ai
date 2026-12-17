@@ -1309,7 +1309,46 @@ fn run_rollout_workers_cpu(
         .collect()
 }
 
+#[cfg(test)]
+struct TrainTestSeed {
+    rnd_obs: Vec<f32>,
+    rnd_y: Vec<f32>,
+    ep_obs: Vec<f32>,
+    ep_vr: Vec<f32>,
+    ep_clr: Vec<f32>,
+    ep_nd: Vec<f32>,
+    ep_round: Vec<u8>,
+    completed_mc_eps: usize,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TrainTestTelemetry {
+    mc_rnd_dma_copies: usize,
+    mc_ep_dma_copies: usize,
+    gpu_eval_updates: Vec<usize>,
+    gpu_cliff_updates: Vec<usize>,
+}
+
 pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Path>) -> Result<()> {
+    run_training_inner(
+        data,
+        cfg,
+        resume_path,
+        #[cfg(test)]
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn run_training_inner(
+    data: &GameData,
+    cfg: &TrainConfig,
+    resume_path: Option<&Path>,
+    #[cfg(test)] test_seed: Option<TrainTestSeed>,
+    #[cfg(test)] mut test_telemetry: Option<&mut TrainTestTelemetry>,
+) -> Result<()> {
     if cfg.num_envs == 0 {
         bail!("num_envs must be >= 1");
     }
@@ -1335,6 +1374,15 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     let batch_mask_elems = batch_n
         .checked_mul(NUM_ACTIONS)
         .ok_or_else(|| anyhow::anyhow!("batch_mask_elems overflow"))?;
+    if std::alloc::Layout::array::<f32>(batch_obs_elems).is_err() {
+        bail!("batch_obs_elems allocation layout overflow");
+    }
+    if std::alloc::Layout::array::<bool>(batch_mask_elems).is_err() {
+        bail!("batch_mask_elems allocation layout overflow");
+    }
+    if std::alloc::Layout::array::<i64>(batch_n).is_err() {
+        bail!("batch_n allocation layout overflow");
+    }
 
     std::fs::create_dir_all(&cfg.out_dir)?;
     tch::manual_seed(cfg.seed as i64);
@@ -1385,6 +1433,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     let mc_obs_elems = mc_batch_n
         .checked_mul(OBS_DIM)
         .ok_or_else(|| anyhow::anyhow!("mc_obs_elems overflow"))?;
+    if std::alloc::Layout::array::<f32>(mc_obs_elems).is_err() {
+        bail!("mc_obs_elems allocation layout overflow");
+    }
 
     let mut gpu_eval = match cfg.device {
         Device::Cuda(dev_idx) if pukey_cuda::is_available() && cfg.num_envs <= MAX_GPU_BATCH => {
@@ -1462,6 +1513,24 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     let mut mc_rnd_y_ring: Vec<f32> = Vec::new();
     let mut mc_rnd_cursor: usize = 0;
     let mut completed_mc_eps: usize = 0;
+    #[cfg(test)]
+    if let Some(seed) = test_seed {
+        assert_eq!(seed.rnd_obs.len(), seed.rnd_y.len() * OBS_DIM);
+        assert_eq!(seed.ep_obs.len(), seed.ep_clr.len() * OBS_DIM);
+        assert_eq!(seed.ep_vr.len(), seed.ep_clr.len());
+        assert_eq!(seed.ep_nd.len(), seed.ep_clr.len());
+        assert_eq!(seed.ep_round.len(), seed.ep_clr.len());
+        mc_rnd_obs_ring = seed.rnd_obs;
+        mc_rnd_y_ring = seed.rnd_y;
+        mc_rnd_cursor = mc_rnd_y_ring.len() % mc_rnd_cap;
+        mc_ep_obs_ring = seed.ep_obs;
+        mc_ep_vr_ring = seed.ep_vr;
+        mc_ep_clr_ring = seed.ep_clr;
+        mc_ep_nd_ring = seed.ep_nd;
+        mc_ep_round_ring = seed.ep_round;
+        mc_ep_cursor = mc_ep_clr_ring.len() % mc_ep_cap;
+        completed_mc_eps = seed.completed_mc_eps;
+    }
 
     let use_cuda_dma = matches!(cfg.device, Device::Cuda(_)) && pukey_cuda::is_available();
     // Drop order invariant: GPU destination tensors MUST be declared before pinned host buffers
@@ -1888,23 +1957,26 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                         });
                     Some(s_y)
                 };
-                let obs_out = if use_cuda_dma {
+                let (obs_out, did_dma) = if use_cuda_dma {
                     let dst_view = mc_rnd_obs_gpu.as_ref().unwrap().narrow(0, 0, take_n as i64);
                     mc_rnd_obs_pin
                         .as_ref()
                         .unwrap()
                         .copy_to_tensor_async(&dst_view, take_n * OBS_DIM);
-                    dst_view
+                    (dst_view, true)
                 } else {
-                    Tensor::from_slice(&mc_rnd_obs_heap.as_ref().unwrap()[..take_n * OBS_DIM])
-                        .view([take_n as i64, OBS_DIM as i64])
-                        .to_device(dev)
+                    (
+                        Tensor::from_slice(&mc_rnd_obs_heap.as_ref().unwrap()[..take_n * OBS_DIM])
+                            .view([take_n as i64, OBS_DIM as i64])
+                            .to_device(dev),
+                        false,
+                    )
                 };
                 let y_out = match s_y_opt {
                     None => Tensor::from_slice(ring_y).to_device(dev),
                     Some(ref s_y) => Tensor::from_slice(s_y).to_device(dev),
                 };
-                (obs_out, y_out, take_n)
+                (obs_out, y_out, take_n, did_dma)
             };
             let mut sample_ep_ring = |rng: &mut Rng| {
                 let n_ring = mc_ep_clr_ring.len();
@@ -1946,17 +2018,20 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     .for_each(|(dst, &idx)| {
                         dst.copy_from_slice(&mc_ep_obs_ring[idx * OBS_DIM..(idx + 1) * OBS_DIM]);
                     });
-                let obs_out = if use_cuda_dma {
+                let (obs_out, did_dma) = if use_cuda_dma {
                     let dst_view = mc_ep_obs_gpu.as_ref().unwrap().narrow(0, 0, take_n as i64);
                     mc_ep_obs_pin
                         .as_ref()
                         .unwrap()
                         .copy_to_tensor_async(&dst_view, take_n * OBS_DIM);
-                    dst_view
+                    (dst_view, true)
                 } else {
-                    Tensor::from_slice(&mc_ep_obs_heap.as_ref().unwrap()[..take_n * OBS_DIM])
-                        .view([take_n as i64, OBS_DIM as i64])
-                        .to_device(dev)
+                    (
+                        Tensor::from_slice(&mc_ep_obs_heap.as_ref().unwrap()[..take_n * OBS_DIM])
+                            .view([take_n as i64, OBS_DIM as i64])
+                            .to_device(dev),
+                        false,
+                    )
                 };
                 let vr_t = Tensor::from_slice(&s_vr).to_device(dev);
                 let vr_probs_t = hl_gauss_targets(&vr_t, &bin_edges_t);
@@ -1966,12 +2041,32 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     Tensor::from_slice(&s_clr).to_device(dev),
                     Tensor::from_slice(&s_nd).to_device(dev),
                     take_n,
+                    did_dma,
                 )
             };
-            let mc_rnd_tensors = (!mc_rnd_y_ring.is_empty())
-                .then(|| sample_rnd_ring(&mc_rnd_obs_ring, &mc_rnd_y_ring, &mut action_rng));
-            let mc_ep_tensors = (completed_mc_eps >= min_mc_eps && !mc_ep_clr_ring.is_empty())
-                .then(|| sample_ep_ring(&mut action_rng));
+            let (mc_rnd_tensors, _mc_rnd_dma) = if !mc_rnd_y_ring.is_empty() {
+                let (o, y, n, dma) =
+                    sample_rnd_ring(&mc_rnd_obs_ring, &mc_rnd_y_ring, &mut action_rng);
+                (Some((o, y, n)), dma)
+            } else {
+                (None, false)
+            };
+            let (mc_ep_tensors, _mc_ep_dma) =
+                if completed_mc_eps >= min_mc_eps && !mc_ep_clr_ring.is_empty() {
+                    let (o, vr, clr, nd, n, dma) = sample_ep_ring(&mut action_rng);
+                    (Some((o, vr, clr, nd, n)), dma)
+                } else {
+                    (None, false)
+                };
+            #[cfg(test)]
+            if let Some(t) = test_telemetry.as_deref_mut() {
+                if _mc_rnd_dma {
+                    t.mc_rnd_dma_copies += 1;
+                }
+                if _mc_ep_dma {
+                    t.mc_ep_dma_copies += 1;
+                }
+            }
 
             let act_t = Tensor::from_slice(&act_buf).to_device(dev);
             let old_lp_t = Tensor::from_slice(&old_lp_buf).to_device(dev);
@@ -2405,6 +2500,10 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 let (summary, cliff_sum) = if let Some(ref mut server) = gpu_eval {
                     let (summary, _) =
                         eval_greedy_policy_gpu(data, server, cfg.eval_episodes, PPO_VAL_SEED, None);
+                    #[cfg(test)]
+                    if let Some(t) = test_telemetry.as_deref_mut() {
+                        t.gpu_eval_updates.push(update + 1);
+                    }
                     let cliff_sum = (!cliff_states.is_empty()).then(|| {
                         server.serve_while(|client| {
                             eval_cliff_snapshots_gpu(
@@ -2416,6 +2515,12 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                             )
                         })
                     });
+                    #[cfg(test)]
+                    if cliff_sum.is_some()
+                        && let Some(t) = test_telemetry.as_deref_mut()
+                    {
+                        t.gpu_cliff_updates.push(update + 1);
+                    }
                     (summary, cliff_sum)
                 } else {
                     let eval_cpu = cpu_net_from_model(&net);
@@ -2776,26 +2881,74 @@ mod tests {
     fn run_training_rejects_invalid_dimensions() {
         let data = GameData::load_default().unwrap();
         let tmp = TempDir::new("pukey_train_invalid_dims");
+        let bad_out = tmp.path.join("must_not_be_created");
 
-        let mut cfg_mb = base_test_train_config(tmp.path.clone());
+        let mut cfg_mb = base_test_train_config(bad_out.clone());
         cfg_mb.minibatch_size = 1;
-        assert!(run_training(&data, &cfg_mb, None).is_err());
+        let err = run_training(&data, &cfg_mb, None).unwrap_err().to_string();
+        assert!(err.contains("minibatch_size"), "unexpected err: {err}");
 
-        let mut cfg_envs = base_test_train_config(tmp.path.clone());
+        let mut cfg_envs = base_test_train_config(bad_out.clone());
         cfg_envs.num_envs = 0;
-        assert!(run_training(&data, &cfg_envs, None).is_err());
+        let err = run_training(&data, &cfg_envs, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("num_envs"), "unexpected err: {err}");
 
-        let mut cfg_roll = base_test_train_config(tmp.path.clone());
+        let mut cfg_roll = base_test_train_config(bad_out.clone());
         cfg_roll.rollout_steps = 0;
-        assert!(run_training(&data, &cfg_roll, None).is_err());
+        let err = run_training(&data, &cfg_roll, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rollout_steps"), "unexpected err: {err}");
 
-        let mut cfg_eval = base_test_train_config(tmp.path.clone());
+        let mut cfg_eval = base_test_train_config(bad_out.clone());
         cfg_eval.eval_every_updates = 0;
-        assert!(run_training(&data, &cfg_eval, None).is_err());
+        let err = run_training(&data, &cfg_eval, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("eval_every_updates"), "unexpected err: {err}");
 
-        let mut cfg_epochs = base_test_train_config(tmp.path.clone());
+        let mut cfg_epochs = base_test_train_config(bad_out.clone());
         cfg_epochs.epochs = 0;
-        assert!(run_training(&data, &cfg_epochs, None).is_err());
+        let err = run_training(&data, &cfg_epochs, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("epochs"), "unexpected err: {err}");
+
+        let mut cfg_batch_ovf = base_test_train_config(bad_out.clone());
+        cfg_batch_ovf.num_envs = usize::MAX;
+        cfg_batch_ovf.rollout_steps = 2;
+        let err = run_training(&data, &cfg_batch_ovf, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("batch_n overflow"), "unexpected err: {err}");
+
+        let mut cfg_obs_ovf = base_test_train_config(bad_out.clone());
+        cfg_obs_ovf.num_envs = 1;
+        cfg_obs_ovf.rollout_steps = usize::MAX / OBS_DIM + 1;
+        let err = run_training(&data, &cfg_obs_ovf, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("batch_obs_elems overflow"),
+            "unexpected err: {err}"
+        );
+
+        let mut cfg_layout_ovf = base_test_train_config(bad_out.clone());
+        cfg_layout_ovf.num_envs = 1;
+        cfg_layout_ovf.rollout_steps =
+            (isize::MAX as usize) / (OBS_DIM * std::mem::size_of::<f32>()) + 1;
+        let err = run_training(&data, &cfg_layout_ovf, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("batch_obs_elems allocation layout overflow"),
+            "unexpected err: {err}"
+        );
+
+        assert!(!bad_out.exists());
+        assert!(!bad_out.join("best.ot").exists());
     }
 
     #[test]
@@ -2809,8 +2962,30 @@ mod tests {
         cfg.device = Device::Cuda(0);
         cfg.cliff_states = generate_explore_random(&data, 4, 9999);
 
-        run_training(&data, &cfg, None).unwrap();
+        let n_seed = 16usize;
+        let seed = TrainTestSeed {
+            rnd_obs: vec![0.0f32; n_seed * OBS_DIM],
+            rnd_y: (0..n_seed)
+                .map(|i| if i % 2 == 0 { 1.0 } else { 0.0 })
+                .collect(),
+            ep_obs: vec![0.0f32; n_seed * OBS_DIM],
+            ep_vr: (0..n_seed).map(|i| (i % 10) as f32).collect(),
+            ep_clr: (0..n_seed)
+                .map(|i| if i % 2 == 0 { 1.0 } else { 0.0 })
+                .collect(),
+            ep_nd: (0..n_seed)
+                .map(|i| if i % 3 == 0 { 1.0 } else { 0.0 })
+                .collect(),
+            ep_round: (10u8..26u8).collect(),
+            completed_mc_eps: n_seed,
+        };
+        let mut telemetry = TrainTestTelemetry::default();
+        run_training_inner(&data, &cfg, None, Some(seed), Some(&mut telemetry)).unwrap();
 
+        assert_eq!(telemetry.mc_rnd_dma_copies, 2);
+        assert_eq!(telemetry.mc_ep_dma_copies, 2);
+        assert_eq!(telemetry.gpu_eval_updates, vec![1, 2]);
+        assert_eq!(telemetry.gpu_cliff_updates, vec![1, 2]);
         assert!(tmp.path.join("best.ot").exists());
         assert!(tmp.path.join("latest.ot").exists());
         assert!(tmp.path.join("best_metrics.json").exists());
