@@ -22,7 +22,8 @@ use crate::model::{
 };
 use crate::optim::FlatAdamW;
 use crate::snapshot_bank::{
-    RECENT_CRISIS_TTL, SnapshotBank, SnapshotMode, SnapshotSource, generate_explore_random,
+    MIN_MILESTONE_REWIND_ROUND, RECENT_CRISIS_TTL, SnapshotBank, SnapshotMode, SnapshotSource,
+    generate_explore_random,
 };
 use pukey_engine::search::{
     LeafCache, board_bust_risk, select_action_for_distill_cached,
@@ -486,7 +487,10 @@ fn collect_rewind_snapshots(
     let mut far: Option<&ChallengeState> = None;
     for snap in history {
         let delta = cur_round.saturating_sub(snap.round);
-        if !snap.is_terminal() && (3..=15).contains(&delta) {
+        if !snap.is_terminal()
+            && snap.round >= MIN_MILESTONE_REWIND_ROUND
+            && (3..=15).contains(&delta)
+        {
             if far.is_none() {
                 far = Some(snap);
             }

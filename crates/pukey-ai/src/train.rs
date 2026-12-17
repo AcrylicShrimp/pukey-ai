@@ -22,8 +22,8 @@ use crate::model::{
 };
 use crate::optim::FlatAdamW;
 use crate::snapshot_bank::{
-    RECENT_CRISIS_TTL, ResetPlan, SnapshotBank, SnapshotMode, SnapshotSource,
-    generate_explore_random,
+    MIN_MILESTONE_REWIND_ROUND, RECENT_CRISIS_TTL, ResetPlan, SnapshotBank, SnapshotMode,
+    SnapshotSource, generate_explore_random,
 };
 
 const TARGET_KL: f64 = 0.02;
@@ -825,7 +825,10 @@ fn step_rollout_env(
         let mut candidates: Vec<&ChallengeState> = Vec::with_capacity(env.round_history.len());
         for snap in &env.round_history {
             let delta = death_round.saturating_sub(snap.round);
-            if !snap.is_terminal() && (3..=15).contains(&delta) {
+            if !snap.is_terminal()
+                && snap.round >= MIN_MILESTONE_REWIND_ROUND
+                && (3..=15).contains(&delta)
+            {
                 candidates.push(snap);
             }
         }
@@ -2658,7 +2661,9 @@ mod tests {
         for (st, src) in &ev.new_milestones {
             assert!(!st.is_terminal());
             match src {
-                SnapshotSource::MilestoneRewind => assert!((1..=99).contains(&st.round)),
+                SnapshotSource::MilestoneRewind => {
+                    assert!((MIN_MILESTONE_REWIND_ROUND..=99).contains(&st.round))
+                }
                 SnapshotSource::MilestoneSurvival => assert!(st.round >= 10),
                 _ => panic!("unexpected milestone source: {src:?}"),
             }
@@ -2678,9 +2683,9 @@ mod tests {
         let mut next_seed = 500u64;
         let mut pending_twin = None;
 
-        // Sample until TwinPair is produced (V9 explore=0.30..0.35, twin=0.35..0.45).
+        // Sample until TwinPair is produced (V9 explore=0.22..0.25, twin=0.25..0.30).
         let mut paired = false;
-        for _ in 0..200 {
+        for _ in 0..400 {
             env_a.reset(
                 &data,
                 &mut rng,
@@ -2714,7 +2719,7 @@ mod tests {
                 break;
             }
         }
-        assert!(paired, "expected TwinPair reset within 200 V9 resets");
+        assert!(paired, "expected TwinPair reset within 400 V9 resets");
     }
 
     fn make_fatal_select_glass_state(data: &GameData, round: usize, seed: u64) -> ChallengeState {
@@ -2828,6 +2833,45 @@ mod tests {
             seen_rounds.insert(rewinds[0]);
         }
         assert!(seen_rounds.contains(&5) && seen_rounds.contains(&17));
+
+        // 3. At death_round = 10 with history [2 (delta 8), 4 (delta 6), 5 (delta 5)]:
+        //    only round 5 is eligible (rounds 2 and 4 excluded by MIN_MILESTONE_REWIND_ROUND).
+        let mut floor_seen = std::collections::BTreeSet::new();
+        for trial in 0..32u64 {
+            let mut env = RolloutEnv::new(&data, 100 + trial);
+            env.st = make_fatal_select_glass_state(&data, 10, 100 + trial);
+            env.is_fresh_ep = true;
+            env.round_history.clear();
+            for r in [2usize, 4, 5] {
+                env.round_history
+                    .push_back(state_at_round(&data, 300 + r as u64, r));
+            }
+            let mut trial_rng = Rng::new(2000 + trial);
+            let mut trial_ev = WorkerEvents::default();
+            let (res, _, _) = step_rollout_env(
+                &mut env,
+                &obs,
+                act,
+                &data,
+                &mut trial_rng,
+                &mut next_seed,
+                &mut pending_twin,
+                &params,
+                &mut trial_ev,
+            );
+            assert!(res.done && !res.cleared);
+            let rewinds: Vec<usize> = trial_ev
+                .new_milestones
+                .iter()
+                .filter_map(|(st, src)| {
+                    (*src == SnapshotSource::MilestoneRewind).then_some(st.round)
+                })
+                .collect();
+            assert_eq!(rewinds, vec![5]);
+            floor_seen.insert(rewinds[0]);
+        }
+        assert_eq!(floor_seen.len(), 1);
+        assert!(floor_seen.contains(&5));
     }
 
     struct TempDir {

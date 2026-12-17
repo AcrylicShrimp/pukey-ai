@@ -20,6 +20,8 @@ pub const MAX_BANK_JSONL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_BANK_ENTRIES_SAVED: usize = 4608;
 /// Default TTL (in updates / iterations) for short-horizon recent crisis snapshots.
 pub const RECENT_CRISIS_TTL: usize = 20;
+/// Minimum round required for a rewind snapshot to be harvested into the milestone bank.
+pub const MIN_MILESTONE_REWIND_ROUND: usize = 5;
 /// Maximum `age` accepted when reloading a snapshot bank JSONL, guaranteeing massive clock headroom.
 pub const MAX_LOADED_SNAPSHOT_AGE: usize = 1_000_000;
 
@@ -255,7 +257,7 @@ impl SnapshotBank {
                 }
             }
             SnapshotMode::V9 => {
-                if u < 0.15 {
+                if u < 0.12 {
                     if !self.recent_crisis.is_empty() {
                         let mut snap = self.sample_crisis(rng);
                         snap.rng = refreshed_rng;
@@ -263,14 +265,14 @@ impl SnapshotBank {
                     } else {
                         ResetPlan::Fresh
                     }
-                } else if u < 0.30 {
+                } else if u < 0.22 {
                     if let Some(mut snap) = self.sample_milestone(rng) {
                         snap.rng = refreshed_rng;
                         ResetPlan::Snapshot(snap)
                     } else {
                         ResetPlan::Fresh
                     }
-                } else if u < 0.35 {
+                } else if u < 0.25 {
                     if !self.explore_random.is_empty() {
                         let mut snap = self.sample_explore(rng);
                         snap.rng = refreshed_rng;
@@ -278,7 +280,7 @@ impl SnapshotBank {
                     } else {
                         ResetPlan::Fresh
                     }
-                } else if u < 0.45 {
+                } else if u < 0.30 {
                     if let Some(mut base) = self.sample_any_base(rng) {
                         if let Some(mut twin) = make_counterfactual_twin(data, &base, rng) {
                             base.rng = refreshed_rng;
@@ -292,6 +294,12 @@ impl SnapshotBank {
                             base.rng = refreshed_rng;
                             ResetPlan::Snapshot(base)
                         }
+                    } else {
+                        ResetPlan::Fresh
+                    }
+                } else if u < 0.50 {
+                    if let Some(target) = cliff_target {
+                        ResetPlan::Prefix(target)
                     } else {
                         ResetPlan::Fresh
                     }
@@ -1101,13 +1109,17 @@ mod tests {
         assert!(saw_baseline_snap && saw_baseline_prefix && saw_baseline_fresh);
 
         let mut saw_v9_fresh = false;
+        let mut saw_v9_prefix = false;
         let mut saw_v9_snap = false;
         let mut saw_v9_twin = false;
         for step in 0..600u64 {
             let next_seed = 20_000 + step;
             match bank.sample_reset(&data, SnapshotMode::V9, &mut rng, next_seed, Some(22)) {
                 ResetPlan::Fresh => saw_v9_fresh = true,
-                ResetPlan::Prefix(_) => panic!("V9 mode must not emit Prefix"),
+                ResetPlan::Prefix(t) => {
+                    assert_eq!(t, 22);
+                    saw_v9_prefix = true;
+                }
                 ResetPlan::Snapshot(s) => {
                     assert!(!s.is_terminal());
                     assert_eq!(s.rng, Rng::new(next_seed ^ SNAPSHOT_RNG_MIX));
@@ -1127,7 +1139,16 @@ mod tests {
                 }
             }
         }
-        assert!(saw_v9_fresh && saw_v9_snap && saw_v9_twin);
+        assert!(saw_v9_fresh && saw_v9_prefix && saw_v9_snap && saw_v9_twin);
+
+        for step in 0..200u64 {
+            let next_seed = 30_000 + step;
+            if let ResetPlan::Prefix(_) =
+                bank.sample_reset(&data, SnapshotMode::V9, &mut rng, next_seed, None)
+            {
+                panic!("V9 mode must not emit Prefix when cliff_target is None");
+            }
+        }
 
         // PVI batch sampler with twin_frac = 1.0 pairs twins with identical seed & RNG state.
         let batch = bank.sample_bank_states(&data, 10, 1.0, &mut rng, 80_000);
