@@ -11,6 +11,12 @@
 
 namespace {
 
+constexpr int kMaxEntityDim = 512;
+constexpr int kMaxHiddenDim = 2048;
+constexpr int kMaxAttnHeads = 16;
+constexpr int kMaxHeadDim = 64;
+constexpr int kMaxMoeExperts = 16;
+
 struct PukeyStreamScope {
   c10::cuda::CUDAGuard dev_guard;
   c10::cuda::CUDAStream prev_stream;
@@ -52,19 +58,32 @@ struct PukeyStreamGuardBox {
 };
 
 struct PukeyEvent {
+  int dev_idx = 0;
   cudaEvent_t ev = nullptr;
-  PukeyEvent() {
+
+  explicit PukeyEvent(int dev_idx_) : dev_idx(dev_idx_) {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     cudaError_t err = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
     if (err != cudaSuccess) {
-      std::fprintf(stderr, "cudaEventCreateWithFlags failed: %s\n", cudaGetErrorString(err));
+      std::fprintf(
+          stderr, "cudaEventCreateWithFlags(dev=%d) failed: %s\n", dev_idx, cudaGetErrorString(err));
       ev = nullptr;
     }
   }
+
   ~PukeyEvent() {
     if (ev) {
-      cudaError_t err = cudaEventDestroy(ev);
-      if (err != cudaSuccess) {
-        std::fprintf(stderr, "cudaEventDestroy failed: %s\n", cudaGetErrorString(err));
+      try {
+        c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+        cudaError_t err = cudaEventDestroy(ev);
+        if (err != cudaSuccess) {
+          std::fprintf(
+              stderr, "cudaEventDestroy(dev=%d) failed: %s\n", dev_idx, cudaGetErrorString(err));
+        }
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "~PukeyEvent failed: %s\n", e.what());
+      } catch (...) {
+        std::fprintf(stderr, "~PukeyEvent failed: unknown C++ exception\n");
       }
     }
   }
@@ -271,21 +290,45 @@ void pukey_cuda_stream_guard_exit(void* g) {
   }
 }
 
-void* pukey_cuda_event_new() {
+int pukey_cuda_stream_sync_current(int dev_idx) {
+  if (dev_idx < 0) return 1;
+  try {
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
+    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
+    cudaError_t err = cudaStreamSynchronize(st.stream());
+    if (err != cudaSuccess) {
+      std::fprintf(
+          stderr, "cudaStreamSynchronize(dev=%d) failed: %s\n", dev_idx, cudaGetErrorString(err));
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_stream_sync_current failed: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_stream_sync_current failed: unknown C++ exception\n");
+    return 1;
+  }
+}
+
+int pukey_cuda_event_create(int dev_idx, void** out_ev) {
+  if (!out_ev || dev_idx < 0) return 1;
+  *out_ev = nullptr;
   try {
     at::globalContext().lazyInitDevice(c10::DeviceType::CUDA);
-    auto* pe = new PukeyEvent();
+    auto* pe = new PukeyEvent(dev_idx);
     if (!pe->ev) {
       delete pe;
-      return nullptr;
+      return 1;
     }
-    return pe;
+    *out_ev = pe;
+    return 0;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "pukey_cuda_event_new failed: %s\n", e.what());
-    return nullptr;
+    std::fprintf(stderr, "pukey_cuda_event_create failed: %s\n", e.what());
+    return 1;
   } catch (...) {
-    std::fprintf(stderr, "pukey_cuda_event_new failed: unknown C++ exception\n");
-    return nullptr;
+    std::fprintf(stderr, "pukey_cuda_event_create failed: unknown C++ exception\n");
+    return 1;
   }
 }
 
@@ -301,10 +344,20 @@ void pukey_cuda_event_drop(void* e) {
 }
 
 int pukey_cuda_event_record_current(void* e, int dev_idx) {
+  if (!e || dev_idx < 0) return 1;
   try {
+    auto* pe = static_cast<PukeyEvent*>(e);
+    if (pe->dev_idx != dev_idx) {
+      std::fprintf(
+          stderr,
+          "pukey_cuda_event_record_current device mismatch: event dev=%d vs record dev=%d\n",
+          pe->dev_idx,
+          dev_idx);
+      return 1;
+    }
     c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
-    cudaError_t err = cudaEventRecord(static_cast<PukeyEvent*>(e)->ev, st.stream());
+    cudaError_t err = cudaEventRecord(pe->ev, st.stream());
     if (err != cudaSuccess) {
       std::fprintf(stderr, "cudaEventRecord failed: %s\n", cudaGetErrorString(err));
       return 1;
@@ -320,6 +373,7 @@ int pukey_cuda_event_record_current(void* e, int dev_idx) {
 }
 
 int pukey_cuda_event_wait_current(void* e, int dev_idx) {
+  if (!e || dev_idx < 0) return 1;
   try {
     c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
@@ -339,8 +393,11 @@ int pukey_cuda_event_wait_current(void* e, int dev_idx) {
 }
 
 int pukey_cuda_event_sync(void* e) {
+  if (!e) return 1;
   try {
-    cudaError_t err = cudaEventSynchronize(static_cast<PukeyEvent*>(e)->ev);
+    auto* pe = static_cast<PukeyEvent*>(e);
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(pe->dev_idx));
+    cudaError_t err = cudaEventSynchronize(pe->ev);
     if (err != cudaSuccess) {
       std::fprintf(stderr, "cudaEventSynchronize failed: %s\n", cudaGetErrorString(err));
       return 1;
@@ -356,8 +413,11 @@ int pukey_cuda_event_sync(void* e) {
 }
 
 int pukey_cuda_event_query(void* e) {
+  if (!e) return -1;
   try {
-    cudaError_t err = cudaEventQuery(static_cast<PukeyEvent*>(e)->ev);
+    auto* pe = static_cast<PukeyEvent*>(e);
+    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(pe->dev_idx));
+    cudaError_t err = cudaEventQuery(pe->ev);
     if (err == cudaSuccess) {
       return 1;
     }
@@ -395,6 +455,30 @@ void pukey_cuda_autocast_bf16_exit(void* g) {
     std::fprintf(stderr, "pukey_cuda_autocast_bf16_exit failed: %s\n", e.what());
   } catch (...) {
     std::fprintf(stderr, "pukey_cuda_autocast_bf16_exit failed: unknown C++ exception\n");
+  }
+}
+
+bool pukey_cuda_autocast_disable_enter() {
+  try {
+    bool prev = at::autocast::is_autocast_enabled(at::kCUDA);
+    at::autocast::set_autocast_enabled(at::kCUDA, false);
+    return prev;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_autocast_disable_enter failed: %s\n", e.what());
+    return false;
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_autocast_disable_enter failed: unknown C++ exception\n");
+    return false;
+  }
+}
+
+void pukey_cuda_autocast_disable_exit(bool prev_enabled) {
+  try {
+    at::autocast::set_autocast_enabled(at::kCUDA, prev_enabled);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "pukey_cuda_autocast_disable_exit failed: %s\n", e.what());
+  } catch (...) {
+    std::fprintf(stderr, "pukey_cuda_autocast_disable_exit failed: unknown C++ exception\n");
   }
 }
 
@@ -485,32 +569,36 @@ int pukey_cuda_memcpy_d2h_sync(void* dst_host, const void* src_gpu, size_t bytes
 #ifdef PUKEY_HAS_CUDA_KERNELS
 cudaError_t pukey_launch_build_tokens(
     const float* obs, const float* tok_g, const float* tok_s, const float* tok_o,
-    float* out_tokens, uint8_t* out_valid, int batch, int entity_dim, cudaStream_t stream);
+    float* out_tokens, uint8_t* out_valid, int64_t batch, int entity_dim, cudaStream_t stream);
 cudaError_t pukey_launch_attn7(
-    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int batch,
+    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int64_t batch,
     int entity_dim, int attn_heads, cudaStream_t stream);
 cudaError_t pukey_launch_residual_mask(
-    const float* a, const float* b_in, const uint8_t* tok_valid, float* out, int batch,
+    const float* a, const float* b_in, const uint8_t* tok_valid, float* out, int64_t batch,
     int entity_dim, cudaStream_t stream);
 cudaError_t pukey_launch_entity_pool_cat(
-    const float* obs, const float* tokens, const uint8_t* tok_valid, float* out_cat, int batch,
+    const float* obs, const float* tokens, const uint8_t* tok_valid, float* out_cat, int64_t batch,
     int entity_dim, cudaStream_t stream);
 cudaError_t pukey_launch_moe_gate_silu(
-    const float* router_logits, const float* fc1_out, float* out_comb, int batch,
+    const float* router_logits, const float* fc1_out, float* out_comb, int64_t batch,
     int hidden_dim, int moe_experts, int moe_expert_dim, cudaStream_t stream);
 cudaError_t pukey_launch_actor_heads_lsm(
     const float* raw_b, const float* raw_tf, const float* raw_slot, const float* raw_disc,
     const float* raw_fr, const float* raw_sd, const float* raw_off, const uint8_t* mask,
-    float* out_lp, int batch, cudaStream_t stream);
+    float* out_lp, int64_t batch, cudaStream_t stream);
 cudaError_t pukey_launch_critic_pack(
     const float* v_logits, const float* bin_centers, const float* surv_logits, float* out_crit,
-    int batch, cudaStream_t stream);
+    int64_t batch, cudaStream_t stream);
 
 int pukey_cuda_build_tokens(
     const float* obs, const float* tok_g, const float* tok_s, const float* tok_o,
-    float* out_tokens, uint8_t* out_valid, int batch, int entity_dim, int dev_idx) {
-  if (batch < 0 || entity_dim <= 0) {
-    std::fprintf(stderr, "pukey_cuda_build_tokens invalid batch=%d entity_dim=%d\n", batch, entity_dim);
+    float* out_tokens, uint8_t* out_valid, int64_t batch, int entity_dim, int dev_idx) {
+  if (batch < 0 || entity_dim <= 0 || entity_dim > kMaxEntityDim) {
+    std::fprintf(
+        stderr,
+        "pukey_cuda_build_tokens invalid batch=%lld entity_dim=%d\n",
+        static_cast<long long>(batch),
+        entity_dim);
     return 1;
   }
   try {
@@ -533,14 +621,15 @@ int pukey_cuda_build_tokens(
 }
 
 int pukey_cuda_attn7(
-    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int batch,
+    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int64_t batch,
     int entity_dim, int attn_heads, int dev_idx) {
-  if (batch < 0 || entity_dim <= 0 || attn_heads <= 0 || attn_heads > 16 ||
-      entity_dim % attn_heads != 0 || (entity_dim / attn_heads) > 64) {
+  if (batch < 0 || entity_dim <= 0 || entity_dim > kMaxEntityDim || attn_heads <= 0 ||
+      attn_heads > kMaxAttnHeads || entity_dim % attn_heads != 0 ||
+      (entity_dim / attn_heads) > kMaxHeadDim) {
     std::fprintf(
         stderr,
-        "pukey_cuda_attn7 invalid batch=%d entity_dim=%d attn_heads=%d\n",
-        batch,
+        "pukey_cuda_attn7 invalid batch=%lld entity_dim=%d attn_heads=%d\n",
+        static_cast<long long>(batch),
         entity_dim,
         attn_heads);
     return 1;
@@ -565,10 +654,14 @@ int pukey_cuda_attn7(
 }
 
 int pukey_cuda_residual_mask(
-    const float* a, const float* b_in, const uint8_t* tok_valid, float* out, int batch,
+    const float* a, const float* b_in, const uint8_t* tok_valid, float* out, int64_t batch,
     int entity_dim, int dev_idx) {
-  if (batch < 0 || entity_dim <= 0) {
-    std::fprintf(stderr, "pukey_cuda_residual_mask invalid batch=%d entity_dim=%d\n", batch, entity_dim);
+  if (batch < 0 || entity_dim <= 0 || entity_dim > kMaxEntityDim) {
+    std::fprintf(
+        stderr,
+        "pukey_cuda_residual_mask invalid batch=%lld entity_dim=%d\n",
+        static_cast<long long>(batch),
+        entity_dim);
     return 1;
   }
   try {
@@ -591,13 +684,13 @@ int pukey_cuda_residual_mask(
 }
 
 int pukey_cuda_entity_pool_cat(
-    const float* obs, const float* tokens, const uint8_t* tok_valid, float* out_cat, int batch,
+    const float* obs, const float* tokens, const uint8_t* tok_valid, float* out_cat, int64_t batch,
     int entity_dim, int dev_idx) {
-  if (batch < 0 || entity_dim <= 0) {
+  if (batch < 0 || entity_dim <= 0 || entity_dim > kMaxEntityDim) {
     std::fprintf(
         stderr,
-        "pukey_cuda_entity_pool_cat invalid batch=%d entity_dim=%d\n",
-        batch,
+        "pukey_cuda_entity_pool_cat invalid batch=%lld entity_dim=%d\n",
+        static_cast<long long>(batch),
         entity_dim);
     return 1;
   }
@@ -621,14 +714,14 @@ int pukey_cuda_entity_pool_cat(
 }
 
 int pukey_cuda_moe_gate_silu(
-    const float* router_logits, const float* fc1_out, float* out_comb, int batch,
+    const float* router_logits, const float* fc1_out, float* out_comb, int64_t batch,
     int hidden_dim, int moe_experts, int moe_expert_dim, int dev_idx) {
-  if (batch < 0 || hidden_dim <= 0 || moe_experts < 1 || moe_experts > 16 ||
-      moe_expert_dim <= 0 || hidden_dim % moe_expert_dim != 0) {
+  if (batch < 0 || hidden_dim <= 0 || hidden_dim > kMaxHiddenDim || moe_experts < 1 ||
+      moe_experts > kMaxMoeExperts || moe_expert_dim <= 0 || hidden_dim % moe_expert_dim != 0) {
     std::fprintf(
         stderr,
-        "pukey_cuda_moe_gate_silu invalid batch=%d hidden_dim=%d moe_experts=%d moe_expert_dim=%d\n",
-        batch,
+        "pukey_cuda_moe_gate_silu invalid batch=%lld hidden_dim=%d moe_experts=%d moe_expert_dim=%d\n",
+        static_cast<long long>(batch),
         hidden_dim,
         moe_experts,
         moe_expert_dim);
@@ -656,7 +749,11 @@ int pukey_cuda_moe_gate_silu(
 int pukey_cuda_actor_heads_lsm(
     const float* raw_b, const float* raw_tf, const float* raw_slot, const float* raw_disc,
     const float* raw_fr, const float* raw_sd, const float* raw_off, const uint8_t* mask,
-    float* out_lp, int batch, int dev_idx) {
+    float* out_lp, int64_t batch, int dev_idx) {
+  if (batch < 0) {
+    std::fprintf(stderr, "pukey_cuda_actor_heads_lsm invalid batch=%lld\n", static_cast<long long>(batch));
+    return 1;
+  }
   try {
     c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
@@ -678,7 +775,11 @@ int pukey_cuda_actor_heads_lsm(
 
 int pukey_cuda_critic_pack(
     const float* v_logits, const float* bin_centers, const float* surv_logits, float* out_crit,
-    int batch, int dev_idx) {
+    int64_t batch, int dev_idx) {
+  if (batch < 0) {
+    std::fprintf(stderr, "pukey_cuda_critic_pack invalid batch=%lld\n", static_cast<long long>(batch));
+    return 1;
+  }
   try {
     c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
