@@ -8,11 +8,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
 
-use crate::{
-    ATTN_HEADS, BIN_WIDTH, CRITIC_HEAD_HIDDEN, ENTITY_DIM, ENTITY_HEAD_HIDDEN, HEAD_DIM,
-    HIDDEN_DIM, MOE_EXPERT_DIM, MOE_EXPERTS, MOE_TOTAL_DIM, NUM_VALUE_BINS, TOKEN_FFN_DIM,
-    TRUNK_IN_DIM, VALUE_MIN,
-};
+use crate::{BIN_WIDTH, ModelArch, NUM_VALUE_BINS, VALUE_MIN};
 
 const PUK_MAGIC: &[u8; 8] = b"PUKEYWT1";
 const PUK_VERSION: u32 = 1;
@@ -20,10 +16,6 @@ const PUK_VERSION: u32 = 1;
 const NEG_MASK_F32: f32 = -1.0e9;
 const MIN_PAR_CHUNK: usize = 16;
 const SEQ_BLAS_TILE: usize = 256;
-const CAT_DIM: usize = GLOBAL_DIM + 5 * ENTITY_DIM as usize;
-const N_EXP: usize = MOE_EXPERTS as usize;
-const EXP_D: usize = MOE_EXPERT_DIM as usize;
-const MOE_D: usize = MOE_TOTAL_DIM as usize;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinearW {
@@ -95,28 +87,51 @@ impl LayerNormW {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuMoeBlock {
+    pub arch: ModelArch,
     pub ln: LayerNormW,
     pub router: LinearW,
-    pub fc1: LinearW, // HIDDEN_DIM -> MOE_TOTAL_DIM
-    pub fc2: LinearW, // MOE_TOTAL_DIM -> HIDDEN_DIM
+    pub fc1: LinearW, // hidden_dim -> moe_total_dim
+    pub fc2: LinearW, // moe_total_dim -> hidden_dim
 }
 
 impl CpuMoeBlock {
-    pub fn new(ln: LayerNormW, router: LinearW, fc1: LinearW, fc2: LinearW) -> Result<Self> {
-        let hd = HIDDEN_DIM as usize;
+    pub fn new(
+        ln: LayerNormW,
+        router: LinearW,
+        fc1: LinearW,
+        fc2: LinearW,
+        arch: ModelArch,
+    ) -> Result<Self> {
+        arch.validate()?;
+        let hd = arch.hidden_dim as usize;
+        let n_exp = arch.moe_experts as usize;
+        let moe_d = arch.moe_total_dim() as usize;
         if ln.dim != hd {
-            bail!("CpuMoeBlock ln dim mismatch");
+            bail!("CpuMoeBlock ln dim mismatch: got {}, expected {hd}", ln.dim);
         }
-        if router.in_dim != hd || router.out_dim != N_EXP {
-            bail!("CpuMoeBlock router shape mismatch");
+        if router.in_dim != hd || router.out_dim != n_exp {
+            bail!(
+                "CpuMoeBlock router shape mismatch: got {}x{}, expected {n_exp}x{hd}",
+                router.out_dim,
+                router.in_dim
+            );
         }
-        if fc1.in_dim != hd || fc1.out_dim != MOE_D {
-            bail!("CpuMoeBlock fc1 shape mismatch");
+        if fc1.in_dim != hd || fc1.out_dim != moe_d {
+            bail!(
+                "CpuMoeBlock fc1 shape mismatch: got {}x{}, expected {moe_d}x{hd}",
+                fc1.out_dim,
+                fc1.in_dim
+            );
         }
-        if fc2.in_dim != MOE_D || fc2.out_dim != hd {
-            bail!("CpuMoeBlock fc2 shape mismatch");
+        if fc2.in_dim != moe_d || fc2.out_dim != hd {
+            bail!(
+                "CpuMoeBlock fc2 shape mismatch: got {}x{}, expected {hd}x{moe_d}",
+                fc2.out_dim,
+                fc2.in_dim
+            );
         }
         Ok(Self {
+            arch,
             ln,
             router,
             fc1,
@@ -124,25 +139,30 @@ impl CpuMoeBlock {
         })
     }
 
-    fn identity_test(hd: usize) -> Self {
+    fn identity_test(arch: ModelArch) -> Self {
+        let hd = arch.hidden_dim as usize;
+        let n_exp = arch.moe_experts as usize;
+        let moe_d = arch.moe_total_dim() as usize;
         Self {
+            arch,
             ln: LayerNormW::ones(hd),
-            router: LinearW::zeros(hd, N_EXP),
-            fc1: LinearW::zeros(hd, MOE_D),
-            fc2: LinearW::zeros(MOE_D, hd),
+            router: LinearW::zeros(hd, n_exp),
+            fc1: LinearW::zeros(hd, moe_d),
+            fc2: LinearW::zeros(moe_d, hd),
         }
     }
 
-    /// Returns `(probs, gates)` where `probs = softmax(logits)` and `gates = probs / ||probs||_2`.
+    /// Writes `probs = softmax(logits)` and `gates = probs / ||probs||_2`.
     #[inline]
-    fn soft_gates(logits: &[f32; N_EXP]) -> ([f32; N_EXP], [f32; N_EXP]) {
+    fn soft_gates(logits: &[f32], probs: &mut [f32], gates: &mut [f32]) {
+        debug_assert_eq!(logits.len(), probs.len());
+        debug_assert_eq!(logits.len(), gates.len());
         let mut max_l = f32::NEG_INFINITY;
         for &v in logits {
             if v > max_l {
                 max_l = v;
             }
         }
-        let mut probs = [0.0f32; N_EXP];
         let mut sum_e = 0.0f32;
         for (dst, &v) in probs.iter_mut().zip(logits.iter()) {
             let e = fast_exp_f32(v - max_l);
@@ -151,45 +171,43 @@ impl CpuMoeBlock {
         }
         let inv_sum = 1.0f32 / sum_e.max(1.0e-12);
         let mut sum_sq = 0.0f32;
-        for p in &mut probs {
+        for p in probs.iter_mut() {
             *p *= inv_sum;
             sum_sq += (*p) * (*p);
         }
         let inv_norm = 1.0f32 / sum_sq.max(1.0e-12).sqrt();
-        let mut gates = [0.0f32; N_EXP];
         for (g, &p) in gates.iter_mut().zip(probs.iter()) {
             *g = p * inv_norm;
         }
-        (probs, gates)
     }
 
-    fn forward_one(
-        &self,
-        h: &mut [f32; HIDDEN_DIM as usize],
-        scratch: &mut CpuScratch,
-    ) -> [f32; N_EXP] {
-        layer_norm_into(h, &self.ln, &mut scratch.h_256_a);
-        let mut r_logits = [0.0f32; N_EXP];
-        matvec_bias(&self.router, &scratch.h_256_a, &mut r_logits);
-        let (probs, gates) = Self::soft_gates(&r_logits);
+    fn forward_one(&self, scratch: &mut CpuScratch) {
+        let hd = self.arch.hidden_dim as usize;
+        let exp_d = self.arch.moe_expert_dim as usize;
+        layer_norm_into(&scratch.h_out, &self.ln, &mut scratch.h_a);
+        matvec_bias(&self.router, &scratch.h_a, &mut scratch.router_logits);
+        Self::soft_gates(
+            &scratch.router_logits,
+            &mut scratch.moe_probs_tmp,
+            &mut scratch.moe_gates,
+        );
 
-        matvec_bias(&self.fc1, &scratch.h_256_a, &mut scratch.moe_h);
+        matvec_bias(&self.fc1, &scratch.h_a, &mut scratch.moe_h);
         silu_inplace(&mut scratch.moe_h);
-        let spec_off = HIDDEN_DIM as usize;
-        for (e, &g) in gates.iter().enumerate() {
-            let chunk = &mut scratch.moe_h[spec_off + e * EXP_D..spec_off + (e + 1) * EXP_D];
+        for (e, &g) in scratch.moe_gates.iter().enumerate() {
+            let chunk = &mut scratch.moe_h[hd + e * exp_d..hd + (e + 1) * exp_d];
             for v in chunk {
                 *v *= g;
             }
         }
-        matvec_bias(&self.fc2, &scratch.moe_h, &mut scratch.h_256_b);
-        add_inplace(h, &scratch.h_256_b);
-        probs
+        matvec_bias(&self.fc2, &scratch.moe_h, &mut scratch.h_b);
+        add_inplace(&mut scratch.h_out, &scratch.h_b);
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuTrunk {
+    pub arch: ModelArch,
     pub global_enc: LinearW,
     pub slot_enc: LinearW,
     pub offer_enc: LinearW,
@@ -221,10 +239,13 @@ impl CpuTrunk {
         moe1: CpuMoeBlock,
         moe2: CpuMoeBlock,
         final_ln: LayerNormW,
+        arch: ModelArch,
     ) -> Result<Self> {
-        let ed = ENTITY_DIM as usize;
-        let ffn_d = TOKEN_FFN_DIM as usize;
-        let hd = HIDDEN_DIM as usize;
+        arch.validate()?;
+        let ed = arch.entity_dim as usize;
+        let ffn_d = arch.token_ffn_dim as usize;
+        let hd = arch.hidden_dim as usize;
+        let cat_d = arch.trunk_in_dim() as usize;
         if global_enc.in_dim != GLOBAL_DIM || global_enc.out_dim != ed {
             bail!("CpuTrunk global_enc shape mismatch");
         }
@@ -249,10 +270,14 @@ impl CpuTrunk {
         if tok_ffn2.in_dim != ffn_d || tok_ffn2.out_dim != ed {
             bail!("CpuTrunk tok_ffn2 shape mismatch");
         }
-        if in_proj.in_dim != TRUNK_IN_DIM as usize || in_proj.out_dim != hd {
+        if in_proj.in_dim != cat_d || in_proj.out_dim != hd {
             bail!("CpuTrunk in_proj shape mismatch");
         }
+        if moe1.arch != arch || moe2.arch != arch {
+            bail!("CpuTrunk MoE block arch mismatch");
+        }
         Ok(Self {
+            arch,
             global_enc,
             slot_enc,
             offer_enc,
@@ -269,11 +294,13 @@ impl CpuTrunk {
         })
     }
 
-    fn zeros_test() -> Self {
-        let ed = ENTITY_DIM as usize;
-        let ffn_d = TOKEN_FFN_DIM as usize;
-        let hd = HIDDEN_DIM as usize;
+    fn zeros_test(arch: ModelArch) -> Self {
+        let ed = arch.entity_dim as usize;
+        let ffn_d = arch.token_ffn_dim as usize;
+        let hd = arch.hidden_dim as usize;
+        let cat_d = arch.trunk_in_dim() as usize;
         Self {
+            arch,
             global_enc: LinearW::zeros(GLOBAL_DIM, ed),
             slot_enc: LinearW::zeros(SLOT_DIM, ed),
             offer_enc: LinearW::zeros(OFFER_DIM, ed),
@@ -283,37 +310,38 @@ impl CpuTrunk {
             tok_ffn_ln: LayerNormW::ones(ed),
             tok_ffn1: LinearW::zeros(ed, ffn_d),
             tok_ffn2: LinearW::zeros(ffn_d, ed),
-            in_proj: LinearW::zeros(TRUNK_IN_DIM as usize, hd),
-            moe1: CpuMoeBlock::identity_test(hd),
-            moe2: CpuMoeBlock::identity_test(hd),
+            in_proj: LinearW::zeros(cat_d, hd),
+            moe1: CpuMoeBlock::identity_test(arch),
+            moe2: CpuMoeBlock::identity_test(arch),
             final_ln: LayerNormW::ones(hd),
         }
     }
 
-    fn forward_one(
-        &self,
-        obs: &[f32],
-        scratch: &mut CpuScratch,
-        h_out: &mut [f32; HIDDEN_DIM as usize],
-    ) -> ([f32; N_EXP], [f32; N_EXP]) {
+    fn forward_one(&self, obs: &[f32], scratch: &mut CpuScratch) {
+        scratch.ensure_arch(self.arch);
+        let ed = self.arch.entity_dim as usize;
+        let n_heads = self.arch.attn_heads as usize;
+        let head_dim = self.arch.head_dim() as usize;
+
         let global = &obs[..GLOBAL_DIM];
         let mut active_indices = [0usize; 7];
         active_indices[0] = 0;
         let mut active_len = 1usize;
 
-        matvec_bias(&self.global_enc, global, &mut scratch.tokens[0]);
+        matvec_bias(&self.global_enc, global, &mut scratch.tokens[..ed]);
 
         let mut slot_valid = [false; 3];
         for (s, valid_flag) in slot_valid.iter_mut().enumerate() {
             let start = GLOBAL_DIM + s * SLOT_DIM;
             let sl = &obs[start..start + SLOT_DIM];
+            let tok_dst = &mut scratch.tokens[(1 + s) * ed..(2 + s) * ed];
             if sl[SLOT_INTACT_OFFSET] > 0.5 {
                 *valid_flag = true;
                 active_indices[active_len] = 1 + s;
                 active_len += 1;
-                matvec_bias(&self.slot_enc, sl, &mut scratch.tokens[1 + s]);
+                matvec_bias(&self.slot_enc, sl, tok_dst);
             } else {
-                scratch.tokens[1 + s].fill(0.0);
+                tok_dst.fill(0.0);
             }
         }
 
@@ -321,68 +349,96 @@ impl CpuTrunk {
         for (k, valid_flag) in offer_valid.iter_mut().enumerate() {
             let start = GLOBAL_DIM + 3 * SLOT_DIM + k * OFFER_DIM;
             let of = &obs[start..start + OFFER_DIM];
+            let tok_dst = &mut scratch.tokens[(4 + k) * ed..(5 + k) * ed];
             if of[OFFER_PRESENT_OFFSET] > 0.5 {
                 *valid_flag = true;
                 active_indices[active_len] = 4 + k;
                 active_len += 1;
-                matvec_bias(&self.offer_enc, of, &mut scratch.tokens[4 + k]);
+                matvec_bias(&self.offer_enc, of, tok_dst);
             } else {
-                scratch.tokens[4 + k].fill(0.0);
+                tok_dst.fill(0.0);
             }
         }
 
         for (a, &tok_idx) in active_indices[..active_len].iter().enumerate() {
-            layer_norm_into(&scratch.tokens[tok_idx], &self.attn_ln, &mut scratch.tok_64);
-            matvec_bias(&self.attn_qkv, &scratch.tok_64, &mut scratch.qkv[a]);
+            layer_norm_into(
+                &scratch.tokens[tok_idx * ed..(tok_idx + 1) * ed],
+                &self.attn_ln,
+                &mut scratch.tok_ed,
+            );
+            matvec_bias(
+                &self.attn_qkv,
+                &scratch.tok_ed,
+                &mut scratch.qkv[a * 3 * ed..(a + 1) * 3 * ed],
+            );
         }
 
-        attention_active_tokens(active_len, &scratch.qkv, &mut scratch.attn_ctx);
+        attention_active_tokens(
+            active_len,
+            ed,
+            n_heads,
+            head_dim,
+            &scratch.qkv,
+            &mut scratch.attn_ctx,
+        );
 
         for (a, &tok_idx) in active_indices[..active_len].iter().enumerate() {
-            matvec_bias(&self.attn_out, &scratch.attn_ctx[a], &mut scratch.tok_64);
-            add_inplace(&mut scratch.tokens[tok_idx], &scratch.tok_64);
+            matvec_bias(
+                &self.attn_out,
+                &scratch.attn_ctx[a * ed..(a + 1) * ed],
+                &mut scratch.tok_ed,
+            );
+            add_inplace(
+                &mut scratch.tokens[tok_idx * ed..(tok_idx + 1) * ed],
+                &scratch.tok_ed,
+            );
 
             layer_norm_into(
-                &scratch.tokens[tok_idx],
+                &scratch.tokens[tok_idx * ed..(tok_idx + 1) * ed],
                 &self.tok_ffn_ln,
-                &mut scratch.tok_64,
+                &mut scratch.tok_ed,
             );
-            matvec_bias(&self.tok_ffn1, &scratch.tok_64, &mut scratch.tok_128);
-            silu_inplace(&mut scratch.tok_128);
-            matvec_bias(&self.tok_ffn2, &scratch.tok_128, &mut scratch.tok_64);
-            add_inplace(&mut scratch.tokens[tok_idx], &scratch.tok_64);
+            matvec_bias(&self.tok_ffn1, &scratch.tok_ed, &mut scratch.tok_ffn);
+            silu_inplace(&mut scratch.tok_ffn);
+            matvec_bias(&self.tok_ffn2, &scratch.tok_ffn, &mut scratch.tok_ed);
+            add_inplace(
+                &mut scratch.tokens[tok_idx * ed..(tok_idx + 1) * ed],
+                &scratch.tok_ed,
+            );
         }
 
-        let ed = ENTITY_DIM as usize;
         let mut off = 0usize;
-        scratch.cat_502[off..off + GLOBAL_DIM].copy_from_slice(global);
+        scratch.cat[off..off + GLOBAL_DIM].copy_from_slice(global);
         off += GLOBAL_DIM;
-        scratch.cat_502[off..off + ed].copy_from_slice(&scratch.tokens[0]);
+        scratch.cat[off..off + ed].copy_from_slice(&scratch.tokens[..ed]);
         off += ed;
 
         pool_entities(
-            &scratch.tokens[1..4],
+            &scratch.tokens[ed..4 * ed],
             &slot_valid,
-            &mut scratch.cat_502[off..off + 2 * ed],
+            ed,
+            &mut scratch.cat[off..off + 2 * ed],
         );
         off += 2 * ed;
         pool_entities(
-            &scratch.tokens[4..7],
+            &scratch.tokens[4 * ed..7 * ed],
             &offer_valid,
-            &mut scratch.cat_502[off..off + 2 * ed],
+            ed,
+            &mut scratch.cat[off..off + 2 * ed],
         );
 
-        matvec_bias(&self.in_proj, &scratch.cat_502, h_out);
-        let p1 = self.moe1.forward_one(h_out, scratch);
-        let p2 = self.moe2.forward_one(h_out, scratch);
+        matvec_bias(&self.in_proj, &scratch.cat, &mut scratch.h_out);
+        self.moe1.forward_one(scratch);
+        scratch.moe_probs1.copy_from_slice(&scratch.moe_probs_tmp);
+        self.moe2.forward_one(scratch);
+        scratch.moe_probs2.copy_from_slice(&scratch.moe_probs_tmp);
 
-        layer_norm_into(h_out, &self.final_ln, &mut scratch.h_256_a);
-        h_out.copy_from_slice(&scratch.h_256_a);
-        (p1, p2)
+        layer_norm_into(&scratch.h_out, &self.final_ln, &mut scratch.h_a);
+        scratch.h_out.copy_from_slice(&scratch.h_a);
     }
 
     /// Row-major batched trunk forward (`batch >= 2`) backed by `pukey-blas` (`Accelerate` M4
-    /// SME/AMX `cblas_sgemm`). Writes `[batch, HIDDEN_DIM]` into `bs.h_out` (and entity tokens
+    /// SME/AMX `cblas_sgemm`). Writes `[batch, hidden_dim]` into `bs.h_out` (and entity tokens
     /// into `bs.slot_toks` / `bs.offer_toks` if requested).
     fn forward_batch_blas(
         &self,
@@ -391,11 +447,17 @@ impl CpuTrunk {
         scatter_entities: bool,
         bs: &mut BlasBatchScratch,
     ) {
-        let ed = ENTITY_DIM as usize;
-        let hd = HIDDEN_DIM as usize;
-        let ffn_d = TOKEN_FFN_DIM as usize;
+        let ed = self.arch.entity_dim as usize;
+        let hd = self.arch.hidden_dim as usize;
+        let ffn_d = self.arch.token_ffn_dim as usize;
+        let n_heads = self.arch.attn_heads as usize;
+        let head_dim = self.arch.head_dim() as usize;
+        let cat_d = self.arch.trunk_in_dim() as usize;
+        let n_exp = self.arch.moe_experts as usize;
+        let exp_d = self.arch.moe_expert_dim as usize;
+        let moe_d = self.arch.moe_total_dim() as usize;
 
-        bs.ensure_capacity(batch);
+        bs.ensure_capacity(batch, self.arch);
 
         // 1. Pack global, active slot, and active offer inputs into contiguous row-major buffers.
         bs.slot_in.clear();
@@ -444,7 +506,7 @@ impl CpuTrunk {
             bs.tok_lens[i] = len;
         }
 
-        // 2. Project active tokens via 3 large BLAS GEMMs and scatter into `all_toks [n_toks, 64]`.
+        // 2. Project active tokens via 3 large BLAS GEMMs and scatter into `all_toks [n_toks, ed]`.
         linear_blas(
             &self.global_enc,
             &bs.global_in[..batch * GLOBAL_DIM],
@@ -492,7 +554,7 @@ impl CpuTrunk {
             }
         }
 
-        // 3. Pre-Norm 4-Head Self-Attention across all active tokens.
+        // 3. Pre-Norm Multi-Head Self-Attention across all active tokens.
         layer_norm_rows(
             &bs.all_toks[..n_toks * ed],
             n_toks,
@@ -505,16 +567,16 @@ impl CpuTrunk {
             n_toks,
             &mut bs.all_qkv[..n_toks * 3 * ed],
         );
-        let mut local_qkv = [[0.0f32; 3 * ENTITY_DIM as usize]; 7];
-        let mut local_ctx = [[0.0f32; ENTITY_DIM as usize]; 7];
         for i in 0..batch {
             let len = bs.tok_lens[i];
-            for (dst, &tid) in local_qkv.iter_mut().zip(bs.tok_ids[i].iter()).take(len) {
-                dst.copy_from_slice(&bs.all_qkv[tid * 3 * ed..(tid + 1) * 3 * ed]);
+            for (a, &tid) in bs.tok_ids[i].iter().take(len).enumerate() {
+                bs.local_qkv[a * 3 * ed..(a + 1) * 3 * ed]
+                    .copy_from_slice(&bs.all_qkv[tid * 3 * ed..(tid + 1) * 3 * ed]);
             }
-            attention_active_tokens(len, &local_qkv, &mut local_ctx);
-            for (src, &tid) in local_ctx.iter().zip(bs.tok_ids[i].iter()).take(len) {
-                bs.all_ctx[tid * ed..(tid + 1) * ed].copy_from_slice(src);
+            attention_active_tokens(len, ed, n_heads, head_dim, &bs.local_qkv, &mut bs.local_ctx);
+            for (a, &tid) in bs.tok_ids[i].iter().take(len).enumerate() {
+                bs.all_ctx[tid * ed..(tid + 1) * ed]
+                    .copy_from_slice(&bs.local_ctx[a * ed..(a + 1) * ed]);
             }
         }
         linear_blas_add(
@@ -545,24 +607,24 @@ impl CpuTrunk {
             &mut bs.all_toks[..n_toks * ed],
         );
 
-        // 5. Pool entity tokens into `cat [batch, CAT_DIM]`.
-        let mut slot_tmp = [[0.0f32; ENTITY_DIM as usize]; 3];
-        let mut offer_tmp = [[0.0f32; ENTITY_DIM as usize]; 3];
+        // 5. Pool entity tokens into `cat [batch, cat_d]`.
         for i in 0..batch {
             let g_tid = bs.tok_ids[i][0];
-            let dst = &mut bs.cat[i * CAT_DIM..(i + 1) * CAT_DIM];
+            let dst = &mut bs.cat[i * cat_d..(i + 1) * cat_d];
             dst[..GLOBAL_DIM].copy_from_slice(&bs.global_in[i * GLOBAL_DIM..(i + 1) * GLOBAL_DIM]);
             dst[GLOBAL_DIM..GLOBAL_DIM + ed]
                 .copy_from_slice(&bs.all_toks[g_tid * ed..(g_tid + 1) * ed]);
 
-            for (dst_s, &tid) in slot_tmp.iter_mut().zip(bs.slot_tok_idx[i].iter()) {
+            for (s, &tid) in bs.slot_tok_idx[i].iter().enumerate() {
+                let dst_s = &mut bs.slot_tmp[s * ed..(s + 1) * ed];
                 if tid != usize::MAX {
                     dst_s.copy_from_slice(&bs.all_toks[tid * ed..(tid + 1) * ed]);
                 } else {
                     dst_s.fill(0.0);
                 }
             }
-            for (dst_o, &tid) in offer_tmp.iter_mut().zip(bs.offer_tok_idx[i].iter()) {
+            for (k, &tid) in bs.offer_tok_idx[i].iter().enumerate() {
+                let dst_o = &mut bs.offer_tmp[k * ed..(k + 1) * ed];
                 if tid != usize::MAX {
                     dst_o.copy_from_slice(&bs.all_toks[tid * ed..(tid + 1) * ed]);
                 } else {
@@ -571,25 +633,27 @@ impl CpuTrunk {
             }
 
             pool_entities(
-                &slot_tmp,
+                &bs.slot_tmp,
                 &bs.slot_valid[i],
+                ed,
                 &mut dst[GLOBAL_DIM + ed..GLOBAL_DIM + 3 * ed],
             );
             pool_entities(
-                &offer_tmp,
+                &bs.offer_tmp,
                 &bs.offer_valid[i],
+                ed,
                 &mut dst[GLOBAL_DIM + 3 * ed..GLOBAL_DIM + 5 * ed],
             );
             if scatter_entities {
-                bs.slot_toks[i] = slot_tmp;
-                bs.offer_toks[i] = offer_tmp;
+                bs.slot_toks[i * 3 * ed..(i + 1) * 3 * ed].copy_from_slice(&bs.slot_tmp);
+                bs.offer_toks[i * 3 * ed..(i + 1) * 3 * ed].copy_from_slice(&bs.offer_tmp);
             }
         }
 
         // 6. `in_proj` + 2-Block Shared+Soft Residual MoE + Final LN via large BLAS GEMMs.
         linear_blas(
             &self.in_proj,
-            &bs.cat[..batch * CAT_DIM],
+            &bs.cat[..batch * cat_d],
             batch,
             &mut bs.h_buf[..batch * hd],
         );
@@ -604,29 +668,31 @@ impl CpuTrunk {
                 &moe.router,
                 &bs.h_norm[..batch * hd],
                 batch,
-                &mut bs.router_out[..batch * N_EXP],
+                &mut bs.router_out[..batch * n_exp],
             );
             linear_blas(
                 &moe.fc1,
                 &bs.h_norm[..batch * hd],
                 batch,
-                &mut bs.moe_h[..batch * MOE_D],
+                &mut bs.moe_h[..batch * moe_d],
             );
-            silu_inplace(&mut bs.moe_h[..batch * MOE_D]);
+            silu_inplace(&mut bs.moe_h[..batch * moe_d]);
             for i in 0..batch {
-                let mut logits = [0.0f32; N_EXP];
-                logits.copy_from_slice(&bs.router_out[i * N_EXP..(i + 1) * N_EXP]);
-                let (_, gates) = CpuMoeBlock::soft_gates(&logits);
-                let row = &mut bs.moe_h[i * MOE_D + hd..(i + 1) * MOE_D];
-                for (e, &g) in gates.iter().enumerate() {
-                    for v in &mut row[e * EXP_D..(e + 1) * EXP_D] {
+                CpuMoeBlock::soft_gates(
+                    &bs.router_out[i * n_exp..(i + 1) * n_exp],
+                    &mut bs.moe_probs,
+                    &mut bs.moe_gates,
+                );
+                let row = &mut bs.moe_h[i * moe_d + hd..(i + 1) * moe_d];
+                for (e, &g) in bs.moe_gates.iter().enumerate() {
+                    for v in &mut row[e * exp_d..(e + 1) * exp_d] {
                         *v *= g;
                     }
                 }
             }
             linear_blas_add(
                 &moe.fc2,
-                &bs.moe_h[..batch * MOE_D],
+                &bs.moe_h[..batch * moe_d],
                 batch,
                 &mut bs.h_buf[..batch * hd],
             );
@@ -643,6 +709,7 @@ impl CpuTrunk {
 /// `Send + Sync` CPU inference snapshot of `PolicyValueNet` backed by `pukey-blas` (`cblas_sgemm`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuNet {
+    pub arch: ModelArch,
     actor_trunk: CpuTrunk,
     actor_board: LinearW,
     actor_trick_family: LinearW,
@@ -664,18 +731,25 @@ pub struct CpuNet {
 /// Reusable zero-allocation scratch buffer for single-sample `CpuNet` calls.
 #[derive(Clone, Debug)]
 pub struct CpuScratch {
-    tokens: [[f32; ENTITY_DIM as usize]; 7],
-    qkv: [[f32; 3 * ENTITY_DIM as usize]; 7],
-    attn_ctx: [[f32; ENTITY_DIM as usize]; 7],
-    tok_64: [f32; ENTITY_DIM as usize],
-    tok_128: [f32; TOKEN_FFN_DIM as usize],
-    cat_502: [f32; CAT_DIM],
-    h_256_a: [f32; HIDDEN_DIM as usize],
-    h_256_b: [f32; HIDDEN_DIM as usize],
-    moe_h: [f32; MOE_D],
-    ent_in: [f32; (HIDDEN_DIM + ENTITY_DIM) as usize],
-    ent_hidden: [f32; ENTITY_HEAD_HIDDEN as usize],
-    critic_hidden: [f32; CRITIC_HEAD_HIDDEN as usize],
+    arch: Option<ModelArch>,
+    tokens: Vec<f32>,
+    qkv: Vec<f32>,
+    attn_ctx: Vec<f32>,
+    tok_ed: Vec<f32>,
+    tok_ffn: Vec<f32>,
+    cat: Vec<f32>,
+    h_out: Vec<f32>,
+    h_a: Vec<f32>,
+    h_b: Vec<f32>,
+    router_logits: Vec<f32>,
+    moe_gates: Vec<f32>,
+    moe_probs_tmp: Vec<f32>,
+    moe_probs1: Vec<f32>,
+    moe_probs2: Vec<f32>,
+    moe_h: Vec<f32>,
+    ent_in: Vec<f32>,
+    ent_hidden: Vec<f32>,
+    critic_hidden: Vec<f32>,
     val_logits: [f32; NUM_VALUE_BINS as usize],
 }
 
@@ -688,20 +762,61 @@ impl Default for CpuScratch {
 impl CpuScratch {
     pub fn new() -> Self {
         Self {
-            tokens: [[0.0; ENTITY_DIM as usize]; 7],
-            qkv: [[0.0; 3 * ENTITY_DIM as usize]; 7],
-            attn_ctx: [[0.0; ENTITY_DIM as usize]; 7],
-            tok_64: [0.0; ENTITY_DIM as usize],
-            tok_128: [0.0; TOKEN_FFN_DIM as usize],
-            cat_502: [0.0; CAT_DIM],
-            h_256_a: [0.0; HIDDEN_DIM as usize],
-            h_256_b: [0.0; HIDDEN_DIM as usize],
-            moe_h: [0.0; MOE_D],
-            ent_in: [0.0; (HIDDEN_DIM + ENTITY_DIM) as usize],
-            ent_hidden: [0.0; ENTITY_HEAD_HIDDEN as usize],
-            critic_hidden: [0.0; CRITIC_HEAD_HIDDEN as usize],
+            arch: None,
+            tokens: Vec::new(),
+            qkv: Vec::new(),
+            attn_ctx: Vec::new(),
+            tok_ed: Vec::new(),
+            tok_ffn: Vec::new(),
+            cat: Vec::new(),
+            h_out: Vec::new(),
+            h_a: Vec::new(),
+            h_b: Vec::new(),
+            router_logits: Vec::new(),
+            moe_gates: Vec::new(),
+            moe_probs_tmp: Vec::new(),
+            moe_probs1: Vec::new(),
+            moe_probs2: Vec::new(),
+            moe_h: Vec::new(),
+            ent_in: Vec::new(),
+            ent_hidden: Vec::new(),
+            critic_hidden: Vec::new(),
             val_logits: [0.0; NUM_VALUE_BINS as usize],
         }
+    }
+
+    fn ensure_arch(&mut self, arch: ModelArch) {
+        if self.arch == Some(arch) {
+            return;
+        }
+        let ed = arch.entity_dim as usize;
+        let ffn_d = arch.token_ffn_dim as usize;
+        let hd = arch.hidden_dim as usize;
+        let n_exp = arch.moe_experts as usize;
+        let moe_d = arch.moe_total_dim() as usize;
+        let eh = arch.entity_head_hidden as usize;
+        let ch = arch.critic_head_hidden as usize;
+        let cat_d = arch.trunk_in_dim() as usize;
+
+        self.arch = Some(arch);
+        self.tokens.resize(7 * ed, 0.0);
+        self.qkv.resize(7 * 3 * ed, 0.0);
+        self.attn_ctx.resize(7 * ed, 0.0);
+        self.tok_ed.resize(ed, 0.0);
+        self.tok_ffn.resize(ffn_d, 0.0);
+        self.cat.resize(cat_d, 0.0);
+        self.h_out.resize(hd, 0.0);
+        self.h_a.resize(hd, 0.0);
+        self.h_b.resize(hd, 0.0);
+        self.router_logits.resize(n_exp, 0.0);
+        self.moe_gates.resize(n_exp, 0.0);
+        self.moe_probs_tmp.resize(n_exp, 0.0);
+        self.moe_probs1.resize(n_exp, 0.0);
+        self.moe_probs2.resize(n_exp, 0.0);
+        self.moe_h.resize(moe_d, 0.0);
+        self.ent_in.resize(hd + ed, 0.0);
+        self.ent_hidden.resize(eh, 0.0);
+        self.critic_hidden.resize(ch, 0.0);
     }
 }
 
@@ -724,6 +839,7 @@ fn adaptive_blas_chunk(batch: usize) -> usize {
 #[derive(Clone, Debug)]
 struct BlasBatchScratch {
     cap: usize,
+    arch: Option<ModelArch>,
     global_in: Vec<f32>,
     slot_in: Vec<f32>,
     offer_in: Vec<f32>,
@@ -735,19 +851,25 @@ struct BlasBatchScratch {
     all_qkv: Vec<f32>,
     all_ctx: Vec<f32>,
     all_ffn: Vec<f32>,
+    local_qkv: Vec<f32>,
+    local_ctx: Vec<f32>,
+    slot_tmp: Vec<f32>,
+    offer_tmp: Vec<f32>,
     tok_ids: Vec<[usize; 7]>,
     tok_lens: Vec<usize>,
     slot_valid: Vec<[bool; 3]>,
     offer_valid: Vec<[bool; 3]>,
     slot_tok_idx: Vec<[usize; 3]>,
     offer_tok_idx: Vec<[usize; 3]>,
-    slot_toks: Vec<[[f32; ENTITY_DIM as usize]; 3]>,
-    offer_toks: Vec<[[f32; ENTITY_DIM as usize]; 3]>,
+    slot_toks: Vec<f32>,
+    offer_toks: Vec<f32>,
     cat: Vec<f32>,
     h_buf: Vec<f32>,
     h_norm: Vec<f32>,
     h_out: Vec<f32>,
     router_out: Vec<f32>,
+    moe_probs: Vec<f32>,
+    moe_gates: Vec<f32>,
     moe_h: Vec<f32>,
     critic_h: Vec<f32>,
     val_logits: Vec<f32>,
@@ -766,6 +888,7 @@ impl BlasBatchScratch {
     fn new() -> Self {
         Self {
             cap: 0,
+            arch: None,
             global_in: Vec::new(),
             slot_in: Vec::new(),
             offer_in: Vec::new(),
@@ -777,6 +900,10 @@ impl BlasBatchScratch {
             all_qkv: Vec::new(),
             all_ctx: Vec::new(),
             all_ffn: Vec::new(),
+            local_qkv: Vec::new(),
+            local_ctx: Vec::new(),
+            slot_tmp: Vec::new(),
+            offer_tmp: Vec::new(),
             tok_ids: Vec::new(),
             tok_lens: Vec::new(),
             slot_valid: Vec::new(),
@@ -790,6 +917,8 @@ impl BlasBatchScratch {
             h_norm: Vec::new(),
             h_out: Vec::new(),
             router_out: Vec::new(),
+            moe_probs: Vec::new(),
+            moe_gates: Vec::new(),
             moe_h: Vec::new(),
             critic_h: Vec::new(),
             val_logits: Vec::new(),
@@ -805,22 +934,29 @@ impl BlasBatchScratch {
         }
     }
 
-    fn ensure_capacity(&mut self, batch: usize) {
-        if batch <= self.cap {
+    fn ensure_capacity(&mut self, batch: usize, arch: ModelArch) {
+        if batch <= self.cap && self.arch == Some(arch) {
             return;
         }
-        let ed = ENTITY_DIM as usize;
-        let hd = HIDDEN_DIM as usize;
-        let ffn_d = TOKEN_FFN_DIM as usize;
+        let alloc_cap = self.cap.max(batch);
+        let ed = arch.entity_dim as usize;
+        let hd = arch.hidden_dim as usize;
+        let ffn_d = arch.token_ffn_dim as usize;
         let ent_in_d = hd + ed;
-        let ent_h_d = ENTITY_HEAD_HIDDEN as usize;
-        let max_toks = batch * 7;
-        let max_ent = batch * 3;
-        self.cap = batch;
-        self.global_in.resize(batch * GLOBAL_DIM, 0.0);
+        let ent_h_d = arch.entity_head_hidden as usize;
+        let ch = arch.critic_head_hidden as usize;
+        let cat_d = arch.trunk_in_dim() as usize;
+        let n_exp = arch.moe_experts as usize;
+        let moe_d = arch.moe_total_dim() as usize;
+        let max_toks = alloc_cap * 7;
+        let max_ent = alloc_cap * 3;
+
+        self.cap = alloc_cap;
+        self.arch = Some(arch);
+        self.global_in.resize(alloc_cap * GLOBAL_DIM, 0.0);
         self.slot_in.reserve(max_ent * SLOT_DIM);
         self.offer_in.reserve(max_ent * OFFER_DIM);
-        self.tok_g.resize(batch * ed, 0.0);
+        self.tok_g.resize(alloc_cap * ed, 0.0);
         self.tok_s.resize(max_ent * ed, 0.0);
         self.tok_o.resize(max_ent * ed, 0.0);
         self.all_toks.resize(max_toks * ed, 0.0);
@@ -828,34 +964,38 @@ impl BlasBatchScratch {
         self.all_qkv.resize(max_toks * 3 * ed, 0.0);
         self.all_ctx.resize(max_toks * ed, 0.0);
         self.all_ffn.resize(max_toks * ffn_d, 0.0);
-        self.tok_ids.resize(batch, [0; 7]);
-        self.tok_lens.resize(batch, 0);
-        self.slot_valid.resize(batch, [false; 3]);
-        self.offer_valid.resize(batch, [false; 3]);
-        self.slot_tok_idx.resize(batch, [usize::MAX; 3]);
-        self.offer_tok_idx.resize(batch, [usize::MAX; 3]);
-        self.slot_toks
-            .resize(batch, [[0.0; ENTITY_DIM as usize]; 3]);
-        self.offer_toks
-            .resize(batch, [[0.0; ENTITY_DIM as usize]; 3]);
-        self.cat.resize(batch * CAT_DIM, 0.0);
-        self.h_buf.resize(batch * hd, 0.0);
-        self.h_norm.resize(batch * hd, 0.0);
-        self.h_out.resize(batch * hd, 0.0);
-        self.router_out.resize(batch * N_EXP, 0.0);
-        self.moe_h.resize(batch * MOE_D, 0.0);
-        self.critic_h
-            .resize(batch * CRITIC_HEAD_HIDDEN as usize, 0.0);
-        self.val_logits.resize(batch * NUM_VALUE_BINS as usize, 0.0);
-        self.surv_logits.resize(batch * 3, 0.0);
+        self.local_qkv.resize(7 * 3 * ed, 0.0);
+        self.local_ctx.resize(7 * ed, 0.0);
+        self.slot_tmp.resize(3 * ed, 0.0);
+        self.offer_tmp.resize(3 * ed, 0.0);
+        self.tok_ids.resize(alloc_cap, [0; 7]);
+        self.tok_lens.resize(alloc_cap, 0);
+        self.slot_valid.resize(alloc_cap, [false; 3]);
+        self.offer_valid.resize(alloc_cap, [false; 3]);
+        self.slot_tok_idx.resize(alloc_cap, [usize::MAX; 3]);
+        self.offer_tok_idx.resize(alloc_cap, [usize::MAX; 3]);
+        self.slot_toks.resize(max_ent * ed, 0.0);
+        self.offer_toks.resize(max_ent * ed, 0.0);
+        self.cat.resize(alloc_cap * cat_d, 0.0);
+        self.h_buf.resize(alloc_cap * hd, 0.0);
+        self.h_norm.resize(alloc_cap * hd, 0.0);
+        self.h_out.resize(alloc_cap * hd, 0.0);
+        self.router_out.resize(alloc_cap * n_exp, 0.0);
+        self.moe_probs.resize(n_exp, 0.0);
+        self.moe_gates.resize(n_exp, 0.0);
+        self.moe_h.resize(alloc_cap * moe_d, 0.0);
+        self.critic_h.resize(alloc_cap * ch, 0.0);
+        self.val_logits
+            .resize(alloc_cap * NUM_VALUE_BINS as usize, 0.0);
+        self.surv_logits.resize(alloc_cap * 3, 0.0);
         self.act_slot_in.reserve(max_ent * ent_in_d);
         self.act_slot_h.resize(max_ent * ent_h_d, 0.0);
         self.act_slot_out.resize(max_ent * 6, 0.0);
-        self.act_slot_idx.resize(batch, [usize::MAX; 3]);
+        self.act_slot_idx.resize(alloc_cap, [usize::MAX; 3]);
         self.act_offer_in.reserve(max_ent * ent_in_d);
         self.act_offer_h.resize(max_ent * ent_h_d, 0.0);
         self.act_offer_out.resize(max_ent, 0.0);
-        self.act_offer_idx.resize(batch, [usize::MAX; 3]);
+        self.act_offer_idx.resize(alloc_cap, [usize::MAX; 3]);
     }
 }
 
@@ -877,11 +1017,16 @@ impl CpuNet {
         value_fc2: LinearW,
         survival_fc1: LinearW,
         survival_fc2: LinearW,
+        arch: ModelArch,
     ) -> Result<Self> {
-        let hd = HIDDEN_DIM as usize;
-        let ed = ENTITY_DIM as usize;
-        let eh = ENTITY_HEAD_HIDDEN as usize;
-        let ch = CRITIC_HEAD_HIDDEN as usize;
+        arch.validate()?;
+        if actor_trunk.arch != arch || critic_trunk.arch != arch {
+            bail!("CpuNet trunk arch mismatch");
+        }
+        let hd = arch.hidden_dim as usize;
+        let ed = arch.entity_dim as usize;
+        let eh = arch.entity_head_hidden as usize;
+        let ch = arch.critic_head_hidden as usize;
         let nb = NUM_VALUE_BINS as usize;
 
         let check = |l: &LinearW, i: usize, o: usize, name: &str| -> Result<()> {
@@ -913,6 +1058,7 @@ impl CpuNet {
             *c = VALUE_MIN + (k as f32) * BIN_WIDTH;
         }
         Ok(Self {
+            arch,
             actor_trunk,
             actor_board,
             actor_trick_family,
@@ -933,14 +1079,15 @@ impl CpuNet {
     }
 
     #[doc(hidden)]
-    pub fn new_deterministic_for_test() -> Self {
-        let hd = HIDDEN_DIM as usize;
-        let ed = ENTITY_DIM as usize;
-        let eh = ENTITY_HEAD_HIDDEN as usize;
-        let ch = CRITIC_HEAD_HIDDEN as usize;
+    pub fn new_deterministic_for_test_with_arch(arch: ModelArch) -> Self {
+        arch.validate().expect("valid test ModelArch");
+        let hd = arch.hidden_dim as usize;
+        let ed = arch.entity_dim as usize;
+        let eh = arch.entity_head_hidden as usize;
+        let ch = arch.critic_head_hidden as usize;
         let nb = NUM_VALUE_BINS as usize;
         let mut net = Self::from_parts(
-            CpuTrunk::zeros_test(),
+            CpuTrunk::zeros_test(arch),
             LinearW::zeros(hd, 2),
             LinearW::zeros(hd, 12),
             LinearW::zeros(hd + ed, eh),
@@ -950,14 +1097,15 @@ impl CpuNet {
             LinearW::zeros(hd, 2),
             LinearW::zeros(hd + ed, eh),
             LinearW::zeros(eh, 1),
-            CpuTrunk::zeros_test(),
+            CpuTrunk::zeros_test(arch),
             LinearW::zeros(hd, ch),
             LinearW::zeros(ch, nb),
             LinearW::zeros(hd, ch),
             LinearW::zeros(ch, 3),
+            arch,
         )
         .expect("deterministic test shapes");
-        // Seed small non-zero weights on output biases/weights so roundtrip tests see distinct bits.
+        // Seed small non-zero weights on output biases so roundtrip tests see distinct bits.
         for (i, v) in net.actor_board.b.iter_mut().enumerate() {
             *v = 0.05 * (i as f32 + 1.0);
         }
@@ -967,13 +1115,23 @@ impl CpuNet {
         net
     }
 
+    #[doc(hidden)]
+    pub fn new_deterministic_for_test() -> Self {
+        Self::new_deterministic_for_test_with_arch(ModelArch::STUDENT_256)
+    }
+
     /// Exports all FP32 actor/critic weights to the LibTorch-free `.pukey` binary format
     /// with exact header metadata and trailing FNV-1a checksum. Returns the checksum.
     pub fn save_pukey(&self, path: &Path) -> Result<u64> {
-        let mut buf = Vec::with_capacity(6_500_000);
+        let hd = self.arch.hidden_dim as usize;
+        let ed = self.arch.entity_dim as usize;
+        let moe_d = self.arch.moe_total_dim() as usize;
+        let ch = self.arch.critic_head_hidden as usize;
+        let est_bytes = 4 * (10 * hd * moe_d + 16 * ed * ed + 4 * hd * ch + 100_000);
+        let mut buf = Vec::with_capacity(est_bytes);
         buf.extend_from_slice(PUK_MAGIC);
         push_u32(&mut buf, PUK_VERSION);
-        for d in pukey_arch_header() {
+        for d in pukey_arch_header(self.arch) {
             push_u32(&mut buf, d);
         }
 
@@ -1043,18 +1201,40 @@ impl CpuNet {
                 path.display()
             );
         }
-        let expected_hdr = pukey_arch_header();
-        for (idx, &exp) in expected_hdr.iter().enumerate() {
-            let got = take_u32(&mut cur)?;
-            if got != exp {
+        let mut hdr = [0u32; 14];
+        for slot in &mut hdr {
+            *slot = take_u32(&mut cur)?;
+        }
+        let game_checks = [
+            (0usize, OBS_DIM as u32),
+            (1usize, GLOBAL_DIM as u32),
+            (2usize, SLOT_DIM as u32),
+            (3usize, OFFER_DIM as u32),
+            (4usize, NUM_ACTIONS as u32),
+            (13usize, NUM_VALUE_BINS as u32),
+        ];
+        for (idx, exp) in game_checks {
+            if hdr[idx] != exp {
                 bail!(
-                    "{} architecture mismatch at header field {idx}: got {got}, expected {exp}",
-                    path.display()
+                    "{} game constant mismatch at header field {idx}: got {}, expected {exp}",
+                    path.display(),
+                    hdr[idx]
                 );
             }
         }
+        let arch = ModelArch {
+            hidden_dim: i64::from(hdr[5]),
+            entity_dim: i64::from(hdr[6]),
+            attn_heads: i64::from(hdr[7]),
+            token_ffn_dim: i64::from(hdr[8]),
+            entity_head_hidden: i64::from(hdr[9]),
+            critic_head_hidden: i64::from(hdr[10]),
+            moe_experts: i64::from(hdr[11]),
+            moe_expert_dim: i64::from(hdr[12]),
+        };
+        arch.validate()?;
 
-        let actor_trunk = read_trunk(&mut cur)?;
+        let actor_trunk = read_trunk(&mut cur, arch)?;
         let actor_board = read_linear(&mut cur)?;
         let actor_trick_family = read_linear(&mut cur)?;
         let actor_slot_fc1 = read_linear(&mut cur)?;
@@ -1065,7 +1245,7 @@ impl CpuNet {
         let actor_offer_fc1 = read_linear(&mut cur)?;
         let actor_offer_fc2 = read_linear(&mut cur)?;
 
-        let critic_trunk = read_trunk(&mut cur)?;
+        let critic_trunk = read_trunk(&mut cur, arch)?;
         let value_fc1 = read_linear(&mut cur)?;
         let value_fc2 = read_linear(&mut cur)?;
         let survival_fc1 = read_linear(&mut cur)?;
@@ -1095,6 +1275,7 @@ impl CpuNet {
             value_fc2,
             survival_fc1,
             survival_fc2,
+            arch,
         )?;
         net.bin_centers.copy_from_slice(&bins);
         Ok(net)
@@ -1104,15 +1285,15 @@ impl CpuNet {
     fn infer_actor_heads(
         &self,
         h_a: &[f32],
-        slot_toks: &[[f32; ENTITY_DIM as usize]; 3],
-        offer_toks: &[[f32; ENTITY_DIM as usize]; 3],
+        slot_toks: &[f32],
+        offer_toks: &[f32],
         mask: &[bool],
         out_lp: &mut [f32],
         ent_in: &mut [f32],
         ent_hidden: &mut [f32],
     ) {
-        let hd = HIDDEN_DIM as usize;
-        let ed = ENTITY_DIM as usize;
+        let hd = self.arch.hidden_dim as usize;
+        let ed = self.arch.entity_dim as usize;
         out_lp.fill(NEG_MASK_F32);
 
         let has_board = mask[0] || mask[1];
@@ -1134,7 +1315,7 @@ impl CpuNet {
         let mut slot_scores = [[0.0f32; 6]; 3];
         if has_trick_slots || has_sg {
             ent_in[..hd].copy_from_slice(h_a);
-            for s in 0..3 {
+            for (s, dst_scores) in slot_scores.iter_mut().enumerate() {
                 let slot_needed = (has_trick_slots
                     && (mask[9 + s]
                         || mask[12 + s]
@@ -1143,10 +1324,10 @@ impl CpuNet {
                         || mask[21 + s]))
                     || mask[24 + s];
                 if slot_needed {
-                    ent_in[hd..hd + ed].copy_from_slice(&slot_toks[s]);
+                    ent_in[hd..hd + ed].copy_from_slice(&slot_toks[s * ed..(s + 1) * ed]);
                     matvec_bias(&self.actor_slot_fc1, ent_in, ent_hidden);
                     silu_inplace(ent_hidden);
-                    matvec_bias(&self.actor_slot_fc2, ent_hidden, &mut slot_scores[s]);
+                    matvec_bias(&self.actor_slot_fc2, ent_hidden, dst_scores);
                 }
             }
         }
@@ -1195,14 +1376,14 @@ impl CpuNet {
             let mut offer_logits = [0.0f32; 3];
             if any_buy {
                 ent_in[..hd].copy_from_slice(h_a);
-                for k in 0..3 {
+                for (k, dst_logit) in offer_logits.iter_mut().enumerate() {
                     if mask[44 + k] {
-                        ent_in[hd..hd + ed].copy_from_slice(&offer_toks[k]);
+                        ent_in[hd..hd + ed].copy_from_slice(&offer_toks[k * ed..(k + 1) * ed]);
                         matvec_bias(&self.actor_offer_fc1, ent_in, ent_hidden);
                         silu_inplace(ent_hidden);
                         let mut one = [0.0f32; 1];
                         matvec_bias(&self.actor_offer_fc2, ent_hidden, &mut one);
-                        offer_logits[k] = one[0];
+                        *dst_logit = one[0];
                     }
                 }
             }
@@ -1227,16 +1408,16 @@ impl CpuNet {
         }
     }
 
-    /// Returns `(actor_moe1_probs, actor_moe2_probs, critic_moe1_probs, critic_moe2_probs)` for MoE diagnostics.
-    pub fn routing_probs_one(
-        &self,
-        obs: &[f32],
-        scratch: &mut CpuScratch,
-    ) -> ([f32; N_EXP], [f32; N_EXP], [f32; N_EXP], [f32; N_EXP]) {
-        let mut h = [0.0f32; HIDDEN_DIM as usize];
-        let (a1, a2) = self.actor_trunk.forward_one(obs, scratch, &mut h);
-        let (c1, c2) = self.critic_trunk.forward_one(obs, scratch, &mut h);
-        (a1, a2, c1, c2)
+    /// Returns `[actor_moe1_probs, actor_moe2_probs, critic_moe1_probs, critic_moe2_probs]` for MoE diagnostics.
+    pub fn routing_probs_one(&self, obs: &[f32], scratch: &mut CpuScratch) -> [Vec<f32>; 4] {
+        scratch.ensure_arch(self.arch);
+        self.actor_trunk.forward_one(obs, scratch);
+        let a1 = scratch.moe_probs1.clone();
+        let a2 = scratch.moe_probs2.clone();
+        self.critic_trunk.forward_one(obs, scratch);
+        let c1 = scratch.moe_probs1.clone();
+        let c2 = scratch.moe_probs2.clone();
+        [a1, a2, c1, c2]
     }
 
     pub fn infer_actor_one(
@@ -1250,16 +1431,13 @@ impl CpuNet {
         debug_assert_eq!(mask.len(), NUM_ACTIONS);
         debug_assert_eq!(out_lp.len(), NUM_ACTIONS);
 
-        let mut h_a = [0.0f32; HIDDEN_DIM as usize];
-        self.actor_trunk.forward_one(obs, scratch, &mut h_a);
-        let mut slots = [[0.0f32; ENTITY_DIM as usize]; 3];
-        let mut offers = [[0.0f32; ENTITY_DIM as usize]; 3];
-        slots.copy_from_slice(&scratch.tokens[1..4]);
-        offers.copy_from_slice(&scratch.tokens[4..7]);
+        scratch.ensure_arch(self.arch);
+        self.actor_trunk.forward_one(obs, scratch);
+        let ed = self.arch.entity_dim as usize;
         self.infer_actor_heads(
-            &h_a,
-            &slots,
-            &offers,
+            &scratch.h_out,
+            &scratch.tokens[ed..4 * ed],
+            &scratch.tokens[4 * ed..7 * ed],
             mask,
             out_lp,
             &mut scratch.ent_in,
@@ -1270,10 +1448,10 @@ impl CpuNet {
     /// Returns `(v_rounds, v_round, p_clear, p_nd)`.
     pub fn infer_critic_one(&self, obs: &[f32], scratch: &mut CpuScratch) -> (f32, f32, f32, f32) {
         debug_assert_eq!(obs.len(), OBS_DIM);
-        let mut h_c = [0.0f32; HIDDEN_DIM as usize];
-        self.critic_trunk.forward_one(obs, scratch, &mut h_c);
+        scratch.ensure_arch(self.arch);
+        self.critic_trunk.forward_one(obs, scratch);
 
-        matvec_bias(&self.value_fc1, &h_c, &mut scratch.critic_hidden);
+        matvec_bias(&self.value_fc1, &scratch.h_out, &mut scratch.critic_hidden);
         silu_inplace(&mut scratch.critic_hidden);
         matvec_bias(
             &self.value_fc2,
@@ -1282,7 +1460,11 @@ impl CpuNet {
         );
         let val = hl_expectation(&scratch.val_logits, &self.bin_centers);
 
-        matvec_bias(&self.survival_fc1, &h_c, &mut scratch.critic_hidden);
+        matvec_bias(
+            &self.survival_fc1,
+            &scratch.h_out,
+            &mut scratch.critic_hidden,
+        );
         silu_inplace(&mut scratch.critic_hidden);
         let mut surv_logits = [0.0f32; 3];
         matvec_bias(&self.survival_fc2, &scratch.critic_hidden, &mut surv_logits);
@@ -1311,8 +1493,9 @@ impl CpuNet {
     }
 
     fn infer_actor_chunk_blas(&self, obs_c: &[f32], mask_c: &[bool], lp_c: &mut [f32]) {
-        let hd = HIDDEN_DIM as usize;
-        let ent_h_d = ENTITY_HEAD_HIDDEN as usize;
+        let hd = self.arch.hidden_dim as usize;
+        let ed = self.arch.entity_dim as usize;
+        let ent_h_d = self.arch.entity_head_hidden as usize;
         let n = lp_c.len() / NUM_ACTIONS;
         BLAS_SCRATCH.with_borrow_mut(|bs| {
             self.actor_trunk.forward_batch_blas(obs_c, n, true, bs);
@@ -1340,7 +1523,9 @@ impl CpuNet {
                         if slot_needed {
                             bs.act_slot_idx[lane][s] = n_slots;
                             bs.act_slot_in.extend_from_slice(h_a);
-                            bs.act_slot_in.extend_from_slice(&bs.slot_toks[lane][s]);
+                            bs.act_slot_in.extend_from_slice(
+                                &bs.slot_toks[(lane * 3 + s) * ed..(lane * 3 + s + 1) * ed],
+                            );
                             n_slots += 1;
                         } else {
                             bs.act_slot_idx[lane][s] = usize::MAX;
@@ -1355,7 +1540,9 @@ impl CpuNet {
                         if mask[44 + k] {
                             bs.act_offer_idx[lane][k] = n_offers;
                             bs.act_offer_in.extend_from_slice(h_a);
-                            bs.act_offer_in.extend_from_slice(&bs.offer_toks[lane][k]);
+                            bs.act_offer_in.extend_from_slice(
+                                &bs.offer_toks[(lane * 3 + k) * ed..(lane * 3 + k + 1) * ed],
+                            );
                             n_offers += 1;
                         } else {
                             bs.act_offer_idx[lane][k] = usize::MAX;
@@ -1596,8 +1783,8 @@ impl CpuNet {
         pc_c: &mut [f32],
         pnd_c: &mut [f32],
     ) {
-        let hd = HIDDEN_DIM as usize;
-        let ch = CRITIC_HEAD_HIDDEN as usize;
+        let hd = self.arch.hidden_dim as usize;
+        let ch = self.arch.critic_head_hidden as usize;
         let nb = NUM_VALUE_BINS as usize;
         let n = v_c.len();
         BLAS_SCRATCH.with_borrow_mut(|bs| {
@@ -1633,9 +1820,7 @@ impl CpuNet {
 
             for lane in 0..n {
                 let v_slice = &bs.val_logits[lane * nb..(lane + 1) * nb];
-                let mut logits = [0.0f32; NUM_VALUE_BINS as usize];
-                logits.copy_from_slice(v_slice);
-                v_c[lane] = hl_expectation(&logits, &self.bin_centers);
+                v_c[lane] = hl_expectation(v_slice, &self.bin_centers);
                 pr_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3]));
                 pc_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3 + 1]));
                 pnd_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3 + 2]));
@@ -1969,22 +2154,24 @@ fn dot_small(a: &[f32], b: &[f32]) -> f32 {
 
 fn attention_active_tokens(
     active_len: usize,
-    qkv: &[[f32; 3 * ENTITY_DIM as usize]],
-    attn_ctx: &mut [[f32; ENTITY_DIM as usize]],
+    ed: usize,
+    n_heads: usize,
+    head_dim: usize,
+    qkv: &[f32],
+    attn_ctx: &mut [f32],
 ) {
-    let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
-    let ed = ENTITY_DIM as usize;
-    let hd = HEAD_DIM as usize;
-    let n_heads = ATTN_HEADS as usize;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let qkv_stride = 3 * ed;
     for qa in 0..active_len {
-        attn_ctx[qa].fill(0.0);
+        let ctx_row = &mut attn_ctx[qa * ed..(qa + 1) * ed];
+        ctx_row.fill(0.0);
         for head in 0..n_heads {
-            let off = head * hd;
-            let q = &qkv[qa][off..off + hd];
+            let off = head * head_dim;
+            let q = &qkv[qa * qkv_stride + off..qa * qkv_stride + off + head_dim];
             let mut scores = [0.0f32; 7];
             let mut max_s = f32::NEG_INFINITY;
             for ka in 0..active_len {
-                let k = &qkv[ka][ed + off..ed + off + hd];
+                let k = &qkv[ka * qkv_stride + ed + off..ka * qkv_stride + ed + off + head_dim];
                 let s = dot_small(q, k) * scale;
                 scores[ka] = s;
                 if s > max_s {
@@ -1998,10 +2185,11 @@ fn attention_active_tokens(
                 sum_w += w;
             }
             let inv_sum = 1.0f32 / sum_w.max(1.0e-12);
-            let out_h = &mut attn_ctx[qa][off..off + hd];
+            let out_h = &mut ctx_row[off..off + head_dim];
             for (ka, &w_raw) in scores[..active_len].iter().enumerate() {
                 let w = w_raw * inv_sum;
-                let v = &qkv[ka][2 * ed + off..2 * ed + off + hd];
+                let v =
+                    &qkv[ka * qkv_stride + 2 * ed + off..ka * qkv_stride + 2 * ed + off + head_dim];
                 for (dst, &vj) in out_h.iter_mut().zip(v.iter()) {
                     *dst += w * vj;
                 }
@@ -2010,10 +2198,8 @@ fn attention_active_tokens(
     }
 }
 
-fn hl_expectation(
-    val_logits: &[f32; NUM_VALUE_BINS as usize],
-    bin_centers: &[f32; NUM_VALUE_BINS as usize],
-) -> f32 {
+fn hl_expectation(val_logits: &[f32], bin_centers: &[f32]) -> f32 {
+    debug_assert_eq!(val_logits.len(), bin_centers.len());
     let mut max_v = f32::NEG_INFINITY;
     for &x in val_logits.iter() {
         if x > max_v {
@@ -2030,16 +2216,16 @@ fn hl_expectation(
     weighted / sum_e.max(1.0e-12)
 }
 
-fn pool_entities(toks: &[[f32; ENTITY_DIM as usize]], valid: &[bool], out_mean_max: &mut [f32]) {
-    let ed = ENTITY_DIM as usize;
+fn pool_entities(toks: &[f32], valid: &[bool], ed: usize, out_mean_max: &mut [f32]) {
     let (mean_out, max_out) = out_mean_max.split_at_mut(ed);
     mean_out.fill(0.0);
     let mut count = 0usize;
     let mut first = true;
-    for (tok, &ok) in toks.iter().zip(valid.iter()) {
+    for (i, &ok) in valid.iter().enumerate() {
         if !ok {
             continue;
         }
+        let tok = &toks[i * ed..(i + 1) * ed];
         count += 1;
         if first {
             first = false;
@@ -2086,21 +2272,21 @@ fn masked_log_softmax_slice(logits: &[f32], mask: &[bool], out: &mut [f32]) {
     }
 }
 
-fn pukey_arch_header() -> [u32; 14] {
+fn pukey_arch_header(arch: ModelArch) -> [u32; 14] {
     [
         OBS_DIM as u32,
         GLOBAL_DIM as u32,
         SLOT_DIM as u32,
         OFFER_DIM as u32,
         NUM_ACTIONS as u32,
-        HIDDEN_DIM as u32,
-        ENTITY_DIM as u32,
-        ATTN_HEADS as u32,
-        TOKEN_FFN_DIM as u32,
-        ENTITY_HEAD_HIDDEN as u32,
-        CRITIC_HEAD_HIDDEN as u32,
-        MOE_EXPERTS as u32,
-        MOE_EXPERT_DIM as u32,
+        arch.hidden_dim as u32,
+        arch.entity_dim as u32,
+        arch.attn_heads as u32,
+        arch.token_ffn_dim as u32,
+        arch.entity_head_hidden as u32,
+        arch.critic_head_hidden as u32,
+        arch.moe_experts as u32,
+        arch.moe_expert_dim as u32,
         NUM_VALUE_BINS as u32,
     ]
 }
@@ -2200,15 +2386,15 @@ fn read_ln(cur: &mut &[u8]) -> Result<LayerNormW> {
     LayerNormW::new(dim, w, b)
 }
 
-fn read_moe(cur: &mut &[u8]) -> Result<CpuMoeBlock> {
+fn read_moe(cur: &mut &[u8], arch: ModelArch) -> Result<CpuMoeBlock> {
     let ln = read_ln(cur)?;
     let router = read_linear(cur)?;
     let fc1 = read_linear(cur)?;
     let fc2 = read_linear(cur)?;
-    CpuMoeBlock::new(ln, router, fc1, fc2)
+    CpuMoeBlock::new(ln, router, fc1, fc2, arch)
 }
 
-fn read_trunk(cur: &mut &[u8]) -> Result<CpuTrunk> {
+fn read_trunk(cur: &mut &[u8], arch: ModelArch) -> Result<CpuTrunk> {
     let global_enc = read_linear(cur)?;
     let slot_enc = read_linear(cur)?;
     let offer_enc = read_linear(cur)?;
@@ -2219,12 +2405,12 @@ fn read_trunk(cur: &mut &[u8]) -> Result<CpuTrunk> {
     let tok_ffn1 = read_linear(cur)?;
     let tok_ffn2 = read_linear(cur)?;
     let in_proj = read_linear(cur)?;
-    let moe1 = read_moe(cur)?;
-    let moe2 = read_moe(cur)?;
+    let moe1 = read_moe(cur, arch)?;
+    let moe2 = read_moe(cur, arch)?;
     let final_ln = read_ln(cur)?;
     CpuTrunk::new(
         global_enc, slot_enc, offer_enc, attn_ln, attn_qkv, attn_out, tok_ffn_ln, tok_ffn1,
-        tok_ffn2, in_proj, moe1, moe2, final_ln,
+        tok_ffn2, in_proj, moe1, moe2, final_ln, arch,
     )
 }
 
@@ -2242,23 +2428,426 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 mod tests {
     use super::*;
 
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn rand_f32(state: &mut u64, scale: f32) -> f32 {
+        let u = ((next_u64(state) >> 40) as f32) / ((1u64 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    }
+
+    fn fill_linear(lw: &mut LinearW, state: &mut u64) {
+        let scale = 0.2 / (lw.in_dim as f32).sqrt();
+        for w in &mut lw.w {
+            *w = rand_f32(state, scale);
+        }
+        for b in &mut lw.b {
+            *b = rand_f32(state, 0.05);
+        }
+    }
+
+    fn fill_ln(ln: &mut LayerNormW, state: &mut u64) {
+        for w in &mut ln.w {
+            *w = 1.0 + rand_f32(state, 0.2);
+        }
+        for b in &mut ln.b {
+            *b = rand_f32(state, 0.1);
+        }
+    }
+
+    fn fill_moe(moe: &mut CpuMoeBlock, state: &mut u64) {
+        fill_ln(&mut moe.ln, state);
+        fill_linear(&mut moe.router, state);
+        fill_linear(&mut moe.fc1, state);
+        fill_linear(&mut moe.fc2, state);
+    }
+
+    fn fill_trunk(trunk: &mut CpuTrunk, state: &mut u64) {
+        fill_linear(&mut trunk.global_enc, state);
+        fill_linear(&mut trunk.slot_enc, state);
+        fill_linear(&mut trunk.offer_enc, state);
+        fill_ln(&mut trunk.attn_ln, state);
+        fill_linear(&mut trunk.attn_qkv, state);
+        fill_linear(&mut trunk.attn_out, state);
+        fill_ln(&mut trunk.tok_ffn_ln, state);
+        fill_linear(&mut trunk.tok_ffn1, state);
+        fill_linear(&mut trunk.tok_ffn2, state);
+        fill_linear(&mut trunk.in_proj, state);
+        fill_moe(&mut trunk.moe1, state);
+        fill_moe(&mut trunk.moe2, state);
+        fill_ln(&mut trunk.final_ln, state);
+    }
+
+    fn nonzero_test_net(arch: ModelArch, mut seed: u64) -> CpuNet {
+        let mut net = CpuNet::new_deterministic_for_test_with_arch(arch);
+        fill_trunk(&mut net.actor_trunk, &mut seed);
+        fill_linear(&mut net.actor_board, &mut seed);
+        fill_linear(&mut net.actor_trick_family, &mut seed);
+        fill_linear(&mut net.actor_slot_fc1, &mut seed);
+        fill_linear(&mut net.actor_slot_fc2, &mut seed);
+        fill_linear(&mut net.actor_discard, &mut seed);
+        fill_linear(&mut net.actor_fam_rule, &mut seed);
+        fill_linear(&mut net.actor_shop_decision, &mut seed);
+        fill_linear(&mut net.actor_offer_fc1, &mut seed);
+        fill_linear(&mut net.actor_offer_fc2, &mut seed);
+        fill_trunk(&mut net.critic_trunk, &mut seed);
+        fill_linear(&mut net.value_fc1, &mut seed);
+        fill_linear(&mut net.value_fc2, &mut seed);
+        fill_linear(&mut net.survival_fc1, &mut seed);
+        fill_linear(&mut net.survival_fc2, &mut seed);
+        net
+    }
+
+    fn make_batch_inputs(batch: usize, mut seed: u64) -> (Vec<f32>, Vec<bool>) {
+        let mut obs = vec![0.0f32; batch * OBS_DIM];
+        let mut mask = vec![false; batch * NUM_ACTIONS];
+        for i in 0..batch {
+            let row = &mut obs[i * OBS_DIM..(i + 1) * OBS_DIM];
+            for v in row.iter_mut() {
+                *v = rand_f32(&mut seed, 1.0);
+            }
+            for s in 0..3 {
+                let sb = GLOBAL_DIM + s * SLOT_DIM;
+                row[sb + SLOT_INTACT_OFFSET] = if (i + s) % 2 == 0 { 1.0 } else { 0.0 };
+            }
+            for k in 0..3 {
+                let ob = GLOBAL_DIM + 3 * SLOT_DIM + k * OFFER_DIM;
+                row[ob + OFFER_PRESENT_OFFSET] = if (i + k) % 3 != 0 { 1.0 } else { 0.0 };
+            }
+            let m = &mut mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
+            match i % 4 {
+                0 => {
+                    m[0] = true;
+                    m[1] = true;
+                }
+                1 => {
+                    m[2] = true;
+                    m[4] = true;
+                    m[9] = true;
+                    m[11] = true;
+                    m[15] = true;
+                    m[16] = true;
+                    m[24] = true;
+                    m[26] = true;
+                }
+                2 => {
+                    m[27] = true;
+                    m[30] = true;
+                    m[41] = true;
+                    m[42] = true;
+                    m[43] = true;
+                }
+                _ => {
+                    m[44] = true;
+                    m[46] = true;
+                    m[47] = true;
+                }
+            }
+        }
+        (obs, mask)
+    }
+
     #[test]
-    fn pukey_save_load_roundtrip_and_checksum_rejection() {
+    fn pukey_save_load_roundtrip_and_checksum_rejection_both_arches() {
         let dir = std::env::temp_dir().join(format!("pukey_wt_test_{}", std::process::id()));
-        let path = dir.join("test.pukey");
-        let net = CpuNet::new_deterministic_for_test();
-        let csum = net.save_pukey(&path).expect("save_pukey");
-        assert_ne!(csum, 0);
+        for (tag, arch) in [
+            ("student_256", ModelArch::STUDENT_256),
+            ("teacher_512", ModelArch::TEACHER_512),
+        ] {
+            let path = dir.join(format!("{tag}.pukey"));
+            let net = nonzero_test_net(arch, 0x1234_5678 + arch.hidden_dim as u64);
+            let csum = net.save_pukey(&path).expect("save_pukey");
+            assert_ne!(csum, 0);
 
-        let loaded = CpuNet::load_pukey(&path).expect("load_pukey");
-        assert_eq!(net, loaded);
+            let loaded = CpuNet::load_pukey(&path).expect("load_pukey");
+            assert_eq!(loaded.arch, arch);
+            assert_eq!(net, loaded);
 
-        // Flip a byte in the middle and verify checksum rejection.
-        let mut corrupted = fs::read(&path).expect("read written file");
-        corrupted[100] ^= 0xFF;
-        fs::write(&path, &corrupted).expect("write corrupted file");
-        assert!(CpuNet::load_pukey(&path).is_err());
-
+            let mut corrupted = fs::read(&path).expect("read written file");
+            corrupted[100] ^= 0xFF;
+            fs::write(&path, &corrupted).expect("write corrupted file");
+            assert!(CpuNet::load_pukey(&path).is_err());
+        }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pukey_header_validation_rejects_invalid_model_arch() {
+        assert_eq!(
+            ModelArch::from_name("student").unwrap(),
+            ModelArch::STUDENT_256
+        );
+        assert_eq!(
+            ModelArch::from_name(" 256 ").unwrap(),
+            ModelArch::STUDENT_256
+        );
+        assert_eq!(
+            ModelArch::from_name("TEACHER").unwrap(),
+            ModelArch::TEACHER_512
+        );
+        assert_eq!(ModelArch::from_name("512").unwrap(), ModelArch::TEACHER_512);
+        assert!(ModelArch::from_name("unknown").is_err());
+
+        let mut bad_div = ModelArch::STUDENT_256;
+        bad_div.attn_heads = 3;
+        assert!(bad_div.validate().is_err());
+
+        let mut bad_exp = ModelArch::STUDENT_256;
+        bad_exp.moe_experts = 17;
+        assert!(bad_exp.validate().is_err());
+
+        let dir = std::env::temp_dir().join(format!("pukey_hdr_test_{}", std::process::id()));
+        let path = dir.join("base.pukey");
+        let net = CpuNet::new_deterministic_for_test_with_arch(ModelArch::STUDENT_256);
+        net.save_pukey(&path).expect("save base");
+        let orig = fs::read(&path).expect("read base");
+
+        for (hdr_idx, bad_val) in [(7usize, 3u32), (11usize, 17u32)] {
+            let mut tampered = orig.clone();
+            let field_off = 8 + 4 + hdr_idx * 4;
+            tampered[field_off..field_off + 4].copy_from_slice(&bad_val.to_le_bytes());
+            let payload_len = tampered.len() - 8;
+            let new_csum = fnv1a64(&tampered[..payload_len]);
+            tampered[payload_len..].copy_from_slice(&new_csum.to_le_bytes());
+            let bad_path = dir.join(format!("bad_{hdr_idx}.pukey"));
+            fs::write(&bad_path, &tampered).expect("write tampered");
+            assert!(
+                CpuNet::load_pukey(&bad_path).is_err(),
+                "expected invalid ModelArch at header index {hdr_idx} to fail load_pukey"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scalar_and_blas_parity_both_arches() {
+        let batch = 24usize;
+        let (obs, mask) = make_batch_inputs(batch, 0x9e37_79b9_7f4a_7c15);
+
+        for arch in [ModelArch::STUDENT_256, ModelArch::TEACHER_512] {
+            let net = nonzero_test_net(arch, 0xfeed_cafe_0001 + arch.hidden_dim as u64);
+            let mut sc = CpuScratch::new();
+
+            let mut scalar_lp = vec![0.0f32; batch * NUM_ACTIONS];
+            let mut scalar_v = vec![0.0f32; batch];
+            let mut scalar_pr = vec![0.0f32; batch];
+            let mut scalar_pc = vec![0.0f32; batch];
+            let mut scalar_pnd = vec![0.0f32; batch];
+            for i in 0..batch {
+                let (v, pr, pc, pnd) = net.infer_full_one(
+                    &obs[i * OBS_DIM..(i + 1) * OBS_DIM],
+                    &mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                    &mut scalar_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                    &mut sc,
+                );
+                scalar_v[i] = v;
+                scalar_pr[i] = pr;
+                scalar_pc[i] = pc;
+                scalar_pnd[i] = pnd;
+            }
+
+            let mut batch_lp = vec![0.0f32; batch * NUM_ACTIONS];
+            let mut batch_v = vec![0.0f32; batch];
+            let mut batch_pr = vec![0.0f32; batch];
+            let mut batch_pc = vec![0.0f32; batch];
+            let mut batch_pnd = vec![0.0f32; batch];
+            net.infer_batch_full(
+                &obs,
+                &mask,
+                batch,
+                &mut batch_lp,
+                &mut batch_v,
+                &mut batch_pr,
+                &mut batch_pc,
+                &mut batch_pnd,
+            );
+
+            let mut seq_v = vec![0.0f32; batch];
+            let mut seq_pr = vec![0.0f32; batch];
+            let mut seq_pc = vec![0.0f32; batch];
+            let mut seq_pnd = vec![0.0f32; batch];
+            net.infer_batch_critic_seq(
+                &obs,
+                batch,
+                &mut seq_v,
+                &mut seq_pr,
+                &mut seq_pc,
+                &mut seq_pnd,
+            );
+
+            for i in 0..batch * NUM_ACTIONS {
+                let d = (scalar_lp[i] - batch_lp[i]).abs();
+                assert!(d <= 1.0e-5, "arch={arch:?} lp[{i}] diff={d}");
+            }
+            for i in 0..batch {
+                assert!(
+                    (scalar_v[i] - batch_v[i]).abs() <= 1.0e-5,
+                    "arch={arch:?} v[{i}] diff={}",
+                    (scalar_v[i] - batch_v[i]).abs()
+                );
+                assert!((scalar_pr[i] - batch_pr[i]).abs() <= 1.0e-5);
+                assert!((scalar_pc[i] - batch_pc[i]).abs() <= 1.0e-5);
+                assert!((scalar_pnd[i] - batch_pnd[i]).abs() <= 1.0e-5);
+                assert!((scalar_v[i] - seq_v[i]).abs() <= 1.0e-5);
+                assert!((scalar_pr[i] - seq_pr[i]).abs() <= 1.0e-5);
+                assert!((scalar_pc[i] - seq_pc[i]).abs() <= 1.0e-5);
+                assert!((scalar_pnd[i] - seq_pnd[i]).abs() <= 1.0e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn same_thread_interleaved_multi_arch_tls_safety() {
+        let student = nonzero_test_net(ModelArch::STUDENT_256, 0x1111_2222_3333_4444);
+        let teacher = nonzero_test_net(ModelArch::TEACHER_512, 0x5555_6666_7777_8888);
+        let (obs, mask) = make_batch_inputs(8, 0xaaaa_bbbb_cccc_dddd);
+
+        // Compute clean per-arch references using fresh local CpuScratch instances.
+        let mut s_ref_sc = CpuScratch::new();
+        let mut t_ref_sc = CpuScratch::new();
+        let mut s_ref_lp1 = vec![0.0f32; NUM_ACTIONS];
+        let mut t_ref_lp1 = vec![0.0f32; NUM_ACTIONS];
+        let s_ref_c1 = student.infer_full_one(
+            &obs[..OBS_DIM],
+            &mask[..NUM_ACTIONS],
+            &mut s_ref_lp1,
+            &mut s_ref_sc,
+        );
+        let t_ref_c1 = teacher.infer_full_one(
+            &obs[..OBS_DIM],
+            &mask[..NUM_ACTIONS],
+            &mut t_ref_lp1,
+            &mut t_ref_sc,
+        );
+        let s_ref_rp = student.routing_probs_one(&obs[..OBS_DIM], &mut s_ref_sc);
+        let t_ref_rp = teacher.routing_probs_one(&obs[..OBS_DIM], &mut t_ref_sc);
+
+        let mut s_ref_lp_b = vec![0.0f32; 8 * NUM_ACTIONS];
+        let mut s_ref_v_b = [0.0f32; 8];
+        let mut s_ref_pr_b = [0.0f32; 8];
+        let mut s_ref_pc_b = [0.0f32; 8];
+        let mut s_ref_pnd_b = [0.0f32; 8];
+        let mut t_ref_lp_b = vec![0.0f32; 8 * NUM_ACTIONS];
+        let mut t_ref_v_b = [0.0f32; 8];
+        let mut t_ref_pr_b = [0.0f32; 8];
+        let mut t_ref_pc_b = [0.0f32; 8];
+        let mut t_ref_pnd_b = [0.0f32; 8];
+        for i in 0..8 {
+            let (v, pr, pc, pnd) = student.infer_full_one(
+                &obs[i * OBS_DIM..(i + 1) * OBS_DIM],
+                &mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                &mut s_ref_lp_b[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                &mut s_ref_sc,
+            );
+            s_ref_v_b[i] = v;
+            s_ref_pr_b[i] = pr;
+            s_ref_pc_b[i] = pc;
+            s_ref_pnd_b[i] = pnd;
+
+            let (v, pr, pc, pnd) = teacher.infer_full_one(
+                &obs[i * OBS_DIM..(i + 1) * OBS_DIM],
+                &mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                &mut t_ref_lp_b[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                &mut t_ref_sc,
+            );
+            t_ref_v_b[i] = v;
+            t_ref_pr_b[i] = pr;
+            t_ref_pc_b[i] = pc;
+            t_ref_pnd_b[i] = pnd;
+        }
+
+        // Interleave STUDENT_256 -> TEACHER_512 -> STUDENT_256 on ONE_SCRATCH (TLS scalar path).
+        let mut lp = vec![0.0f32; NUM_ACTIONS];
+        student.infer_actor_one_tls(&obs[..OBS_DIM], &mask[..NUM_ACTIONS], &mut lp);
+        assert_eq!(lp, s_ref_lp1);
+        teacher.infer_actor_one_tls(&obs[..OBS_DIM], &mask[..NUM_ACTIONS], &mut lp);
+        assert_eq!(lp, t_ref_lp1);
+        student.infer_actor_one_tls(&obs[..OBS_DIM], &mask[..NUM_ACTIONS], &mut lp);
+        assert_eq!(lp, s_ref_lp1);
+
+        // Interleave on a single shared CpuScratch (including routing_probs_one).
+        let mut shared_sc = CpuScratch::new();
+        assert_eq!(
+            student.routing_probs_one(&obs[..OBS_DIM], &mut shared_sc),
+            s_ref_rp
+        );
+        assert_eq!(
+            teacher.routing_probs_one(&obs[..OBS_DIM], &mut shared_sc),
+            t_ref_rp
+        );
+        assert_eq!(
+            student.routing_probs_one(&obs[..OBS_DIM], &mut shared_sc),
+            s_ref_rp
+        );
+        assert_eq!(
+            teacher.infer_critic_one(&obs[..OBS_DIM], &mut shared_sc),
+            t_ref_c1
+        );
+        assert_eq!(
+            student.infer_critic_one(&obs[..OBS_DIM], &mut shared_sc),
+            s_ref_c1
+        );
+
+        // Interleave STUDENT_256 (8) -> TEACHER_512 (4) -> STUDENT_256 (6) on BLAS_SCRATCH (TLS batch path).
+        let mut b_lp = vec![0.0f32; 8 * NUM_ACTIONS];
+        let mut b_v = vec![0.0f32; 8];
+        let mut b_pr = vec![0.0f32; 8];
+        let mut b_pc = vec![0.0f32; 8];
+        let mut b_pnd = vec![0.0f32; 8];
+
+        student.infer_batch_full_seq(
+            &obs, &mask, 8, &mut b_lp, &mut b_v, &mut b_pr, &mut b_pc, &mut b_pnd,
+        );
+        for i in 0..8 * NUM_ACTIONS {
+            assert!((b_lp[i] - s_ref_lp_b[i]).abs() <= 1.0e-5);
+        }
+        for i in 0..8 {
+            assert!((b_v[i] - s_ref_v_b[i]).abs() <= 1.0e-5);
+        }
+
+        // Smaller batch on TEACHER_512 while BLAS_SCRATCH.cap == 8 exercises cap >= batch && arch != Some(arch).
+        teacher.infer_batch_full_seq(
+            &obs[..4 * OBS_DIM],
+            &mask[..4 * NUM_ACTIONS],
+            4,
+            &mut b_lp[..4 * NUM_ACTIONS],
+            &mut b_v[..4],
+            &mut b_pr[..4],
+            &mut b_pc[..4],
+            &mut b_pnd[..4],
+        );
+        for i in 0..4 * NUM_ACTIONS {
+            assert!((b_lp[i] - t_ref_lp_b[i]).abs() <= 1.0e-5);
+        }
+        for i in 0..4 {
+            assert!((b_v[i] - t_ref_v_b[i]).abs() <= 1.0e-5);
+        }
+
+        // Switch back to STUDENT_256 with batch == 6 <= cap (8).
+        student.infer_batch_full_seq(
+            &obs[..6 * OBS_DIM],
+            &mask[..6 * NUM_ACTIONS],
+            6,
+            &mut b_lp[..6 * NUM_ACTIONS],
+            &mut b_v[..6],
+            &mut b_pr[..6],
+            &mut b_pc[..6],
+            &mut b_pnd[..6],
+        );
+        for i in 0..6 * NUM_ACTIONS {
+            assert!((b_lp[i] - s_ref_lp_b[i]).abs() <= 1.0e-5);
+        }
+        for i in 0..6 {
+            assert!((b_v[i] - s_ref_v_b[i]).abs() <= 1.0e-5);
+            assert!((b_pr[i] - s_ref_pr_b[i]).abs() <= 1.0e-5);
+            assert!((b_pc[i] - s_ref_pc_b[i]).abs() <= 1.0e-5);
+            assert!((b_pnd[i] - s_ref_pnd_b[i]).abs() <= 1.0e-5);
+        }
     }
 }

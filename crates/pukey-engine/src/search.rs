@@ -66,7 +66,7 @@ impl SearchBackend for &CpuNet {
 }
 
 // Separated Inner (1-round tactical) + Outer (99-round strategic, gamma = 1.0) utility:
-// - `v_round` (`W_ROUND = 5.0`): 1-round win prob * turn-speed (`0.995^rem_turns`), resets at round end
+// - `v_round` (`W_ROUND = 5.0`): 1-round win prob * turn-speed (`0.99^rem_turns`), resets at round end
 // - `v_rounds` (`W_ROUNDS = 0.5`): undiscounted expected remaining rounds cleared (`0..=99`)
 // - `p_clear` (`W_CLEAR = 25.0`): P(clear Round 99)
 // - `p_nd` (`W_ND = 6.0`): P(clear Round 99 with 0 further busts) — non-saturated across R19..R99
