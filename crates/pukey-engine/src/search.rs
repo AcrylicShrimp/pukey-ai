@@ -222,15 +222,11 @@ impl RootCtx {
 
     #[inline]
     fn leaf_turn_disc(self, st: &ChallengeState) -> f32 {
-        if self.is_win_shop {
-            1.0
-        } else {
-            let dt = st
-                .turn_in_round
-                .saturating_sub(self.root_turn)
-                .max(self.turns_elapsed);
-            ROUND_TURN_GAMMA.powi(dt as i32)
-        }
+        let dt = st
+            .turn_in_round
+            .saturating_sub(self.root_turn)
+            .max(self.turns_elapsed);
+        ROUND_TURN_GAMMA.powi(dt as i32)
     }
 }
 
@@ -3007,5 +3003,163 @@ mod tests {
         );
         assert!((c3[0].unwrap().v_rounds - 4.0).abs() < 1e-6);
         assert!((c3[1].unwrap().v_rounds - 4.0).abs() < 1e-6);
+    }
+
+    #[derive(Clone, Copy)]
+    struct UnitRoundBackend;
+
+    impl SearchBackend for UnitRoundBackend {
+        fn infer_actor_one_tls(self, _obs: &[f32], mask: &[bool], out_lp: &mut [f32]) {
+            let n = mask.iter().filter(|&&b| b).count().max(1) as f32;
+            let lp = -(n.ln());
+            for (&ok, dst) in mask.iter().zip(out_lp.iter_mut()) {
+                *dst = if ok { lp } else { -1.0e9 };
+            }
+        }
+
+        fn infer_batch_actor_seq(
+            self,
+            _obs_flat: &[f32],
+            mask_flat: &[bool],
+            batch: usize,
+            out_lp: &mut [f32],
+        ) {
+            for i in 0..batch {
+                self.infer_actor_one_tls(
+                    &[],
+                    &mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                    &mut out_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                );
+            }
+        }
+
+        fn infer_batch_critic_seq(
+            self,
+            _obs_flat: &[f32],
+            batch: usize,
+            out_v: &mut [f32],
+            out_pr: &mut [f32],
+            out_pc: &mut [f32],
+            out_pnd: &mut [f32],
+        ) {
+            out_v[..batch].fill(10.0);
+            out_pr[..batch].fill(1.0);
+            out_pc[..batch].fill(0.5);
+            out_pnd[..batch].fill(0.5);
+        }
+    }
+
+    #[test]
+    fn win_shop_lose_shop_and_same_turn_combat_win_match_gamma_exponents() {
+        let data = GameData::load_default().unwrap();
+        let offer_idx = data
+            .souls
+            .iter()
+            .position(|s| s.is_enabled && !s.has_grant_key_items && s.required_souls.is_empty())
+            .expect("enabled soul offer");
+        let leave_act = Action::LeaveSoulShop.to_index();
+
+        // 1. Win-shop (effective turn 0) -> LeaveSoulShop -> Round r+1 Turn 1 applies ROUND_TURN_GAMMA^1.
+        let mut win_shop = ChallengeState::new(&data, 404);
+        win_shop.round = 3;
+        win_shop.turn_in_round = 0;
+        win_shop.phase = Phase::SoulShop;
+        win_shop.shop_is_lose = false;
+        win_shop.shop_searches_left = 1;
+        win_shop.coins = data.souls[offer_idx].required_coin + 100;
+        win_shop.shop_offers = [Some(offer_idx), None, None];
+
+        let mut win_next = win_shop.clone();
+        win_next.step(&data, leave_act);
+        assert_eq!(win_next.round, 4);
+        assert_eq!(win_next.turn_in_round, 1);
+        let win_ctx = RootCtx::from_state(&win_shop);
+        assert!((win_ctx.leaf_turn_disc(&win_next) - ROUND_TURN_GAMMA.powi(1)).abs() < 1e-6);
+
+        let mut cache = LeafCache::new();
+        let win_adv = advise_cached(&data, UnitRoundBackend, &win_shop, &mut cache);
+        let win_leave = win_adv
+            .candidates
+            .iter()
+            .find(|c| c.action == leave_act)
+            .expect("LeaveSoulShop candidate in win-shop");
+        assert!(
+            (win_leave.v_round - ROUND_TURN_GAMMA.powi(1)).abs() < 1e-6,
+            "win-shop Leave v_round={} expected {}",
+            win_leave.v_round,
+            ROUND_TURN_GAMMA.powi(1)
+        );
+
+        // 2. Lose-shop (turn t=3) -> LeaveSoulShop -> Round r Turn 4 applies ROUND_TURN_GAMMA^1.
+        let mut lose_shop = ChallengeState::new(&data, 405);
+        lose_shop.round = 3;
+        lose_shop.turn_in_round = 3;
+        lose_shop.lp = 1;
+        lose_shop.max_lp = 1;
+        lose_shop.phase = Phase::SoulShop;
+        lose_shop.shop_is_lose = true;
+        lose_shop.shop_searches_left = 1;
+        lose_shop.coins = data.souls[offer_idx].required_coin + 100;
+        lose_shop.shop_offers = [Some(offer_idx), None, None];
+
+        let mut lose_next = lose_shop.clone();
+        lose_next.step(&data, leave_act);
+        assert_eq!(lose_next.round, 3);
+        assert_eq!(lose_next.turn_in_round, 4);
+        let lose_ctx = RootCtx::from_state(&lose_shop);
+        assert!((lose_ctx.leaf_turn_disc(&lose_next) - ROUND_TURN_GAMMA.powi(1)).abs() < 1e-6);
+
+        let lose_adv = advise_cached(&data, UnitRoundBackend, &lose_shop, &mut cache);
+        let lose_leave = lose_adv
+            .candidates
+            .iter()
+            .find(|c| c.action == leave_act)
+            .expect("LeaveSoulShop candidate in lose-shop");
+        assert!(
+            (lose_leave.v_round - ROUND_TURN_GAMMA.powi(1)).abs() < 1e-6,
+            "lose-shop Leave v_round={} expected {}",
+            lose_leave.v_round,
+            ROUND_TURN_GAMMA.powi(1)
+        );
+
+        // 3. Same-turn combat win (SelectGlass at Turn 2) applies ROUND_TURN_GAMMA^0 = 1.0.
+        let drink_idx = data
+            .drinks
+            .iter()
+            .position(|d| d.alcohol >= 1 && d.alcohol < 50)
+            .expect("moderate drink") as u8;
+        let mut combat = ChallengeState::new(&data, 406);
+        combat.round = 3;
+        combat.turn_in_round = 2;
+        combat.phase = Phase::SelectGlass;
+        combat.player_alcohol = 0;
+        combat.player_alcohol_max = 100;
+        combat.fam_alcohol = combat.fam_alcohol_max - 1;
+        combat.glass_drinks = [drink_idx, drink_idx, drink_idx];
+        combat.glass_opened = [true; 3];
+        combat.glass_intact = [true; 3];
+        combat.belief = BoardBelief::from_dealt([drink_idx, drink_idx, drink_idx]);
+
+        let mut combat_next = combat.clone();
+        combat_next.step(&data, Action::SelectGlass(0).to_index());
+        let combat_ctx = RootCtx::from_state(&combat);
+        assert!(is_round_won(
+            combat_ctx.round,
+            combat_ctx.is_win_shop,
+            &combat_next
+        ));
+        assert!((combat_ctx.win_turn_disc(&combat_next) - ROUND_TURN_GAMMA.powi(0)).abs() < 1e-6);
+
+        let combat_adv = advise_cached(&data, UnitRoundBackend, &combat, &mut cache);
+        let glass0 = combat_adv
+            .candidates
+            .iter()
+            .find(|c| c.action == Action::SelectGlass(0).to_index())
+            .expect("SelectGlass(0) candidate");
+        assert!(
+            (glass0.v_round - ROUND_TURN_GAMMA.powi(0)).abs() < 1e-6,
+            "same-turn win v_round={} expected 1.0",
+            glass0.v_round
+        );
     }
 }

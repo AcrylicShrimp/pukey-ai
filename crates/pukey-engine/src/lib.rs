@@ -3,7 +3,9 @@ pub mod cpu_infer;
 pub mod search;
 
 use anyhow::{Result, bail};
-use pukey_sim::GLOBAL_DIM;
+use pukey_sim::{GLOBAL_DIM, OFFER_DIM, SLOT_DIM};
+
+pub const MAX_PUKEY_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelArch {
@@ -91,6 +93,21 @@ impl ModelArch {
         if self.head_dim() > 64 {
             bail!("head_dim {} exceeds max 64", self.head_dim());
         }
+        if self.token_ffn_dim > 4096 {
+            bail!("token_ffn_dim {} exceeds max 4096", self.token_ffn_dim);
+        }
+        if self.entity_head_hidden > 1024 {
+            bail!(
+                "entity_head_hidden {} exceeds max 1024",
+                self.entity_head_hidden
+            );
+        }
+        if self.critic_head_hidden > 2048 {
+            bail!(
+                "critic_head_hidden {} exceeds max 2048",
+                self.critic_head_hidden
+            );
+        }
         if self.moe_experts > 16 {
             bail!("moe_experts {} exceeds max 16", self.moe_experts);
         }
@@ -104,14 +121,82 @@ impl ModelArch {
         Ok(())
     }
 
-    pub fn from_name(name: &str) -> Result<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "student" | "256" => Ok(Self::STUDENT_256),
-            "teacher" | "512" => Ok(Self::TEACHER_512),
-            other => {
-                bail!("unknown model architecture {other:?} (expected student/256 or teacher/512)")
-            }
+    pub fn expected_pukey_bytes(self) -> Result<usize> {
+        self.validate()?;
+        let total = self
+            .expected_pukey_bytes_u64()
+            .ok_or_else(|| anyhow::anyhow!("expected .pukey size overflow for {self:?}"))?;
+        if total > MAX_PUKEY_BYTES {
+            bail!(
+                "expected .pukey size {total} bytes exceeds max {MAX_PUKEY_BYTES} bytes for {self:?}"
+            );
         }
+        Ok(usize::try_from(total)?)
+    }
+
+    fn expected_pukey_bytes_u64(self) -> Option<u64> {
+        let hd = u64::try_from(self.hidden_dim).ok()?;
+        let ed = u64::try_from(self.entity_dim).ok()?;
+        let ffn_d = u64::try_from(self.token_ffn_dim).ok()?;
+        let eh = u64::try_from(self.entity_head_hidden).ok()?;
+        let ch = u64::try_from(self.critic_head_hidden).ok()?;
+        let n_exp = u64::try_from(self.moe_experts).ok()?;
+        let exp_d = u64::try_from(self.moe_expert_dim).ok()?;
+        let moe_d = n_exp.checked_mul(exp_d).and_then(|s| hd.checked_add(s))?;
+        let cat_d = (GLOBAL_DIM as u64).checked_add(ed.checked_mul(5)?)?;
+        let nb = u64::try_from(NUM_VALUE_BINS).ok()?;
+
+        let linear = |in_d: u64, out_d: u64| -> Option<u64> {
+            let weights = in_d.checked_mul(out_d)?;
+            let elems = weights.checked_add(out_d)?;
+            8u64.checked_add(elems.checked_mul(4)?)
+        };
+        let ln = |d: u64| -> Option<u64> { 4u64.checked_add(d.checked_mul(8)?) };
+
+        let moe_bytes = ln(hd)?
+            .checked_add(linear(hd, n_exp)?)?
+            .checked_add(linear(hd, moe_d)?)?
+            .checked_add(linear(moe_d, hd)?)?;
+
+        let trunk_bytes = linear(GLOBAL_DIM as u64, ed)?
+            .checked_add(linear(SLOT_DIM as u64, ed)?)?
+            .checked_add(linear(OFFER_DIM as u64, ed)?)?
+            .checked_add(ln(ed)?)?
+            .checked_add(linear(ed, ed.checked_mul(3)?)?)?
+            .checked_add(linear(ed, ed)?)?
+            .checked_add(ln(ed)?)?
+            .checked_add(linear(ed, ffn_d)?)?
+            .checked_add(linear(ffn_d, ed)?)?
+            .checked_add(linear(cat_d, hd)?)?
+            .checked_add(moe_bytes.checked_mul(2)?)?
+            .checked_add(ln(hd)?)?;
+
+        let ent_in = hd.checked_add(ed)?;
+        let actor_heads = linear(hd, 2)?
+            .checked_add(linear(hd, 12)?)?
+            .checked_add(linear(ent_in, eh)?)?
+            .checked_add(linear(eh, 6)?)?
+            .checked_add(linear(hd, 15)?)?
+            .checked_add(linear(hd, 2)?)?
+            .checked_add(linear(hd, 2)?)?
+            .checked_add(linear(ent_in, eh)?)?
+            .checked_add(linear(eh, 1)?)?;
+
+        let critic_heads = linear(hd, ch)?
+            .checked_add(linear(ch, nb)?)?
+            .checked_add(linear(hd, ch)?)?
+            .checked_add(linear(ch, 3)?)?;
+
+        let header_bytes = 8u64 + 4 + 14 * 4;
+        let bin_center_bytes = nb.checked_mul(4)?;
+        let csum_bytes = 8u64;
+
+        header_bytes
+            .checked_add(trunk_bytes.checked_mul(2)?)?
+            .checked_add(actor_heads)?
+            .checked_add(critic_heads)?
+            .checked_add(bin_center_bytes)?
+            .checked_add(csum_bytes)
     }
 }
 

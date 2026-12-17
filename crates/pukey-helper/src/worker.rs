@@ -733,7 +733,7 @@ pub fn run_worker_loop(mod_root: PathBuf) {
                 }
                 Err(err) => {
                     let msg = format!(
-                        "Failed to load {}: {err:#}. Replace model.pukey with valid v8_champion.pukey.",
+                        "Failed to load {}: {err:#}. Replace model.pukey with a valid .pukey model file.",
                         model_path.display()
                     );
                     if last_model_err.as_deref() != Some(msg.as_str()) {

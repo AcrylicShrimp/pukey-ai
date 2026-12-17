@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
 
-use crate::{BIN_WIDTH, ModelArch, NUM_VALUE_BINS, VALUE_MIN};
+use crate::{BIN_WIDTH, MAX_PUKEY_BYTES, ModelArch, NUM_VALUE_BINS, VALUE_MIN};
 
 const PUK_MAGIC: &[u8; 8] = b"PUKEYWT1";
 const PUK_VERSION: u32 = 1;
@@ -87,7 +87,7 @@ impl LayerNormW {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuMoeBlock {
-    pub arch: ModelArch,
+    arch: ModelArch,
     pub ln: LayerNormW,
     pub router: LinearW,
     pub fc1: LinearW, // hidden_dim -> moe_total_dim
@@ -95,6 +95,11 @@ pub struct CpuMoeBlock {
 }
 
 impl CpuMoeBlock {
+    #[inline]
+    pub const fn arch(&self) -> ModelArch {
+        self.arch
+    }
+
     pub fn new(
         ln: LayerNormW,
         router: LinearW,
@@ -207,7 +212,7 @@ impl CpuMoeBlock {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuTrunk {
-    pub arch: ModelArch,
+    arch: ModelArch,
     pub global_enc: LinearW,
     pub slot_enc: LinearW,
     pub offer_enc: LinearW,
@@ -224,6 +229,11 @@ pub struct CpuTrunk {
 }
 
 impl CpuTrunk {
+    #[inline]
+    pub const fn arch(&self) -> ModelArch {
+        self.arch
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         global_enc: LinearW,
@@ -273,7 +283,7 @@ impl CpuTrunk {
         if in_proj.in_dim != cat_d || in_proj.out_dim != hd {
             bail!("CpuTrunk in_proj shape mismatch");
         }
-        if moe1.arch != arch || moe2.arch != arch {
+        if moe1.arch() != arch || moe2.arch() != arch {
             bail!("CpuTrunk MoE block arch mismatch");
         }
         Ok(Self {
@@ -709,7 +719,7 @@ impl CpuTrunk {
 /// `Send + Sync` CPU inference snapshot of `PolicyValueNet` backed by `pukey-blas` (`cblas_sgemm`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuNet {
-    pub arch: ModelArch,
+    arch: ModelArch,
     actor_trunk: CpuTrunk,
     actor_board: LinearW,
     actor_trick_family: LinearW,
@@ -1000,6 +1010,11 @@ impl BlasBatchScratch {
 }
 
 impl CpuNet {
+    #[inline]
+    pub const fn arch(&self) -> ModelArch {
+        self.arch
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         actor_trunk: CpuTrunk,
@@ -1017,10 +1032,10 @@ impl CpuNet {
         value_fc2: LinearW,
         survival_fc1: LinearW,
         survival_fc2: LinearW,
-        arch: ModelArch,
     ) -> Result<Self> {
+        let arch = actor_trunk.arch();
         arch.validate()?;
-        if actor_trunk.arch != arch || critic_trunk.arch != arch {
+        if critic_trunk.arch() != arch {
             bail!("CpuNet trunk arch mismatch");
         }
         let hd = arch.hidden_dim as usize;
@@ -1102,7 +1117,6 @@ impl CpuNet {
             LinearW::zeros(ch, nb),
             LinearW::zeros(hd, ch),
             LinearW::zeros(ch, 3),
-            arch,
         )
         .expect("deterministic test shapes");
         // Seed small non-zero weights on output biases so roundtrip tests see distinct bits.
@@ -1123,19 +1137,15 @@ impl CpuNet {
     /// Exports all FP32 actor/critic weights to the LibTorch-free `.pukey` binary format
     /// with exact header metadata and trailing FNV-1a checksum. Returns the checksum.
     pub fn save_pukey(&self, path: &Path) -> Result<u64> {
-        let hd = self.arch.hidden_dim as usize;
-        let ed = self.arch.entity_dim as usize;
-        let moe_d = self.arch.moe_total_dim() as usize;
-        let ch = self.arch.critic_head_hidden as usize;
-        let est_bytes = 4 * (10 * hd * moe_d + 16 * ed * ed + 4 * hd * ch + 100_000);
-        let mut buf = Vec::with_capacity(est_bytes);
+        let expected_bytes = self.arch.expected_pukey_bytes()?;
+        let mut buf = Vec::with_capacity(expected_bytes);
         buf.extend_from_slice(PUK_MAGIC);
         push_u32(&mut buf, PUK_VERSION);
-        for d in pukey_arch_header(self.arch) {
+        for d in pukey_arch_header(self.arch)? {
             push_u32(&mut buf, d);
         }
 
-        write_trunk(&mut buf, &self.actor_trunk);
+        write_trunk(&mut buf, &self.actor_trunk)?;
         for l in [
             &self.actor_board,
             &self.actor_trick_family,
@@ -1147,22 +1157,28 @@ impl CpuNet {
             &self.actor_offer_fc1,
             &self.actor_offer_fc2,
         ] {
-            write_linear(&mut buf, l);
+            write_linear(&mut buf, l)?;
         }
 
-        write_trunk(&mut buf, &self.critic_trunk);
+        write_trunk(&mut buf, &self.critic_trunk)?;
         for l in [
             &self.value_fc1,
             &self.value_fc2,
             &self.survival_fc1,
             &self.survival_fc2,
         ] {
-            write_linear(&mut buf, l);
+            write_linear(&mut buf, l)?;
         }
 
         write_f32s(&mut buf, &self.bin_centers);
         let csum = fnv1a64(&buf);
         buf.extend_from_slice(&csum.to_le_bytes());
+        if buf.len() != expected_bytes {
+            bail!(
+                "internal .pukey size mismatch: wrote {} bytes, expected {expected_bytes}",
+                buf.len()
+            );
+        }
 
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -1175,7 +1191,21 @@ impl CpuNet {
 
     /// Loads FP32 weights from a verified `.pukey` file without any LibTorch dependency.
     pub fn load_pukey(path: &Path) -> Result<Self> {
+        let file_len = fs::metadata(path)?.len();
+        if file_len > MAX_PUKEY_BYTES {
+            bail!(
+                "{} size {file_len} bytes exceeds max {MAX_PUKEY_BYTES} bytes",
+                path.display()
+            );
+        }
         let bytes = fs::read(path)?;
+        if (bytes.len() as u64) > MAX_PUKEY_BYTES {
+            bail!(
+                "{} size {} bytes exceeds max {MAX_PUKEY_BYTES} bytes",
+                path.display(),
+                bytes.len()
+            );
+        }
         if bytes.len() < 8 + 4 + 14 * 4 + 8 {
             bail!("{} is too small to be a valid .pukey file", path.display());
         }
@@ -1233,6 +1263,14 @@ impl CpuNet {
             moe_expert_dim: i64::from(hdr[12]),
         };
         arch.validate()?;
+        let expected_bytes = arch.expected_pukey_bytes()?;
+        if bytes.len() != expected_bytes {
+            bail!(
+                "{} size mismatch: got {} bytes, expected {expected_bytes} bytes for {arch:?}",
+                path.display(),
+                bytes.len()
+            );
+        }
 
         let actor_trunk = read_trunk(&mut cur, arch)?;
         let actor_board = read_linear(&mut cur)?;
@@ -1275,7 +1313,6 @@ impl CpuNet {
             value_fc2,
             survival_fc1,
             survival_fc2,
-            arch,
         )?;
         net.bin_centers.copy_from_slice(&bins);
         Ok(net)
@@ -2272,23 +2309,23 @@ fn masked_log_softmax_slice(logits: &[f32], mask: &[bool], out: &mut [f32]) {
     }
 }
 
-fn pukey_arch_header(arch: ModelArch) -> [u32; 14] {
-    [
-        OBS_DIM as u32,
-        GLOBAL_DIM as u32,
-        SLOT_DIM as u32,
-        OFFER_DIM as u32,
-        NUM_ACTIONS as u32,
-        arch.hidden_dim as u32,
-        arch.entity_dim as u32,
-        arch.attn_heads as u32,
-        arch.token_ffn_dim as u32,
-        arch.entity_head_hidden as u32,
-        arch.critic_head_hidden as u32,
-        arch.moe_experts as u32,
-        arch.moe_expert_dim as u32,
-        NUM_VALUE_BINS as u32,
-    ]
+fn pukey_arch_header(arch: ModelArch) -> Result<[u32; 14]> {
+    Ok([
+        u32::try_from(OBS_DIM)?,
+        u32::try_from(GLOBAL_DIM)?,
+        u32::try_from(SLOT_DIM)?,
+        u32::try_from(OFFER_DIM)?,
+        u32::try_from(NUM_ACTIONS)?,
+        u32::try_from(arch.hidden_dim)?,
+        u32::try_from(arch.entity_dim)?,
+        u32::try_from(arch.attn_heads)?,
+        u32::try_from(arch.token_ffn_dim)?,
+        u32::try_from(arch.entity_head_hidden)?,
+        u32::try_from(arch.critic_head_hidden)?,
+        u32::try_from(arch.moe_experts)?,
+        u32::try_from(arch.moe_expert_dim)?,
+        u32::try_from(NUM_VALUE_BINS)?,
+    ])
 }
 
 #[inline]
@@ -2303,40 +2340,44 @@ fn write_f32s(buf: &mut Vec<u8>, vals: &[f32]) {
     }
 }
 
-fn write_linear(buf: &mut Vec<u8>, l: &LinearW) {
-    push_u32(buf, l.in_dim as u32);
-    push_u32(buf, l.out_dim as u32);
+fn write_linear(buf: &mut Vec<u8>, l: &LinearW) -> Result<()> {
+    push_u32(buf, u32::try_from(l.in_dim)?);
+    push_u32(buf, u32::try_from(l.out_dim)?);
     write_f32s(buf, &l.w);
     write_f32s(buf, &l.b);
+    Ok(())
 }
 
-fn write_ln(buf: &mut Vec<u8>, ln: &LayerNormW) {
-    push_u32(buf, ln.dim as u32);
+fn write_ln(buf: &mut Vec<u8>, ln: &LayerNormW) -> Result<()> {
+    push_u32(buf, u32::try_from(ln.dim)?);
     write_f32s(buf, &ln.w);
     write_f32s(buf, &ln.b);
+    Ok(())
 }
 
-fn write_moe(buf: &mut Vec<u8>, m: &CpuMoeBlock) {
-    write_ln(buf, &m.ln);
-    write_linear(buf, &m.router);
-    write_linear(buf, &m.fc1);
-    write_linear(buf, &m.fc2);
+fn write_moe(buf: &mut Vec<u8>, m: &CpuMoeBlock) -> Result<()> {
+    write_ln(buf, &m.ln)?;
+    write_linear(buf, &m.router)?;
+    write_linear(buf, &m.fc1)?;
+    write_linear(buf, &m.fc2)?;
+    Ok(())
 }
 
-fn write_trunk(buf: &mut Vec<u8>, t: &CpuTrunk) {
-    write_linear(buf, &t.global_enc);
-    write_linear(buf, &t.slot_enc);
-    write_linear(buf, &t.offer_enc);
-    write_ln(buf, &t.attn_ln);
-    write_linear(buf, &t.attn_qkv);
-    write_linear(buf, &t.attn_out);
-    write_ln(buf, &t.tok_ffn_ln);
-    write_linear(buf, &t.tok_ffn1);
-    write_linear(buf, &t.tok_ffn2);
-    write_linear(buf, &t.in_proj);
-    write_moe(buf, &t.moe1);
-    write_moe(buf, &t.moe2);
-    write_ln(buf, &t.final_ln);
+fn write_trunk(buf: &mut Vec<u8>, t: &CpuTrunk) -> Result<()> {
+    write_linear(buf, &t.global_enc)?;
+    write_linear(buf, &t.slot_enc)?;
+    write_linear(buf, &t.offer_enc)?;
+    write_ln(buf, &t.attn_ln)?;
+    write_linear(buf, &t.attn_qkv)?;
+    write_linear(buf, &t.attn_out)?;
+    write_ln(buf, &t.tok_ffn_ln)?;
+    write_linear(buf, &t.tok_ffn1)?;
+    write_linear(buf, &t.tok_ffn2)?;
+    write_linear(buf, &t.in_proj)?;
+    write_moe(buf, &t.moe1)?;
+    write_moe(buf, &t.moe2)?;
+    write_ln(buf, &t.final_ln)?;
+    Ok(())
 }
 
 fn take_bytes<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -2566,7 +2607,9 @@ mod tests {
             assert_ne!(csum, 0);
 
             let loaded = CpuNet::load_pukey(&path).expect("load_pukey");
-            assert_eq!(loaded.arch, arch);
+            assert_eq!(loaded.arch(), arch);
+            assert_eq!(loaded.actor_trunk.arch(), arch);
+            assert_eq!(loaded.actor_trunk.moe1.arch(), arch);
             assert_eq!(net, loaded);
 
             let mut corrupted = fs::read(&path).expect("read written file");
@@ -2579,21 +2622,6 @@ mod tests {
 
     #[test]
     fn pukey_header_validation_rejects_invalid_model_arch() {
-        assert_eq!(
-            ModelArch::from_name("student").unwrap(),
-            ModelArch::STUDENT_256
-        );
-        assert_eq!(
-            ModelArch::from_name(" 256 ").unwrap(),
-            ModelArch::STUDENT_256
-        );
-        assert_eq!(
-            ModelArch::from_name("TEACHER").unwrap(),
-            ModelArch::TEACHER_512
-        );
-        assert_eq!(ModelArch::from_name("512").unwrap(), ModelArch::TEACHER_512);
-        assert!(ModelArch::from_name("unknown").is_err());
-
         let mut bad_div = ModelArch::STUDENT_256;
         bad_div.attn_heads = 3;
         assert!(bad_div.validate().is_err());
@@ -2848,6 +2876,344 @@ mod tests {
             assert!((b_pr[i] - s_ref_pr_b[i]).abs() <= 1.0e-5);
             assert!((b_pc[i] - s_ref_pc_b[i]).abs() <= 1.0e-5);
             assert!((b_pnd[i] - s_ref_pnd_b[i]).abs() <= 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn pukey_bounds_oversized_and_truncated_payloads_rejected() {
+        // 1. validate() rejects oversized token_ffn_dim, entity_head_hidden, critic_head_hidden.
+        for bad_val in [4097, 1_000_000_000] {
+            let mut a = ModelArch::STUDENT_256;
+            a.token_ffn_dim = bad_val;
+            assert!(a.validate().is_err());
+        }
+        for bad_val in [1025, 1_000_000_000] {
+            let mut a = ModelArch::STUDENT_256;
+            a.entity_head_hidden = bad_val;
+            assert!(a.validate().is_err());
+        }
+        for bad_val in [2049, 1_000_000_000] {
+            let mut a = ModelArch::STUDENT_256;
+            a.critic_head_hidden = bad_val;
+            assert!(a.validate().is_err());
+        }
+
+        // 2. Individually-bounded arch whose total parameter bytes exceed MAX_PUKEY_BYTES is rejected.
+        let huge_valid_fields = ModelArch {
+            hidden_dim: 2048,
+            entity_dim: 512,
+            attn_heads: 8,
+            token_ffn_dim: 4096,
+            entity_head_hidden: 1024,
+            critic_head_hidden: 2048,
+            moe_experts: 16,
+            moe_expert_dim: 2048,
+        };
+        assert!(huge_valid_fields.validate().is_ok());
+        assert!(huge_valid_fields.expected_pukey_bytes().is_err());
+
+        // 3. expected_pukey_bytes matches actual saved byte count for STUDENT_256 and TEACHER_512.
+        let dir = std::env::temp_dir().join(format!("pukey_bounds_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        for (tag, arch) in [
+            ("student", ModelArch::STUDENT_256),
+            ("teacher", ModelArch::TEACHER_512),
+        ] {
+            let path = dir.join(format!("{tag}.pukey"));
+            let net = CpuNet::new_deterministic_for_test_with_arch(arch);
+            net.save_pukey(&path).expect("save_pukey");
+            let len = fs::metadata(&path).expect("metadata").len() as usize;
+            assert_eq!(len, arch.expected_pukey_bytes().expect("expected bytes"));
+        }
+
+        // 4. Tampered header with 1_000_000_000 and valid checksum is rejected before allocation.
+        let base_path = dir.join("student.pukey");
+        let orig = fs::read(&base_path).expect("read student");
+        for hdr_idx in [8usize, 9usize, 10usize] {
+            let mut tampered = orig.clone();
+            let field_off = 8 + 4 + hdr_idx * 4;
+            tampered[field_off..field_off + 4].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+            let payload_len = tampered.len() - 8;
+            let new_csum = fnv1a64(&tampered[..payload_len]);
+            tampered[payload_len..].copy_from_slice(&new_csum.to_le_bytes());
+            let bad_path = dir.join(format!("oversized_hdr_{hdr_idx}.pukey"));
+            fs::write(&bad_path, &tampered).expect("write oversized hdr");
+            assert!(
+                CpuNet::load_pukey(&bad_path).is_err(),
+                "expected oversized header field {hdr_idx} to fail"
+            );
+        }
+
+        // 5. Small truncated payloads (both sub-header and checksum-valid truncated body) fail cleanly.
+        let tiny_path = dir.join("tiny.pukey");
+        fs::write(&tiny_path, b"PUKEYWT1short").expect("write tiny");
+        assert!(CpuNet::load_pukey(&tiny_path).is_err());
+
+        let mut trunc = orig[..128].to_vec();
+        let trunc_csum = fnv1a64(&trunc[..120]);
+        trunc[120..128].copy_from_slice(&trunc_csum.to_le_bytes());
+        let trunc_path = dir.join("trunc_valid_csum.pukey");
+        fs::write(&trunc_path, &trunc).expect("write trunc");
+        assert!(CpuNet::load_pukey(&trunc_path).is_err());
+
+        // 6. Metadata file size > MAX_PUKEY_BYTES is rejected before reading.
+        let sparse_path = dir.join("too_big.pukey");
+        {
+            let f = fs::File::create(&sparse_path).expect("create sparse");
+            f.set_len(MAX_PUKEY_BYTES + 1).expect("set_len");
+        }
+        assert!(CpuNet::load_pukey(&sparse_path).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_parts_validates_trunks_and_heads() {
+        let a1 = ModelArch::STUDENT_256;
+        let a2 = ModelArch {
+            hidden_dim: 256,
+            entity_dim: 128,
+            attn_heads: 8,
+            token_ffn_dim: 384,
+            entity_head_hidden: 96,
+            critic_head_hidden: 192,
+            moe_experts: 8,
+            moe_expert_dim: 32,
+        };
+        let hd = a1.hidden_dim as usize;
+        let ed = a1.entity_dim as usize;
+        let eh = a1.entity_head_hidden as usize;
+        let ch = a1.critic_head_hidden as usize;
+        let nb = NUM_VALUE_BINS as usize;
+
+        let bad_trunks = CpuNet::from_parts(
+            CpuTrunk::zeros_test(a1),
+            LinearW::zeros(hd, 2),
+            LinearW::zeros(hd, 12),
+            LinearW::zeros(hd + ed, eh),
+            LinearW::zeros(eh, 6),
+            LinearW::zeros(hd, 15),
+            LinearW::zeros(hd, 2),
+            LinearW::zeros(hd, 2),
+            LinearW::zeros(hd + ed, eh),
+            LinearW::zeros(eh, 1),
+            CpuTrunk::zeros_test(a2),
+            LinearW::zeros(hd, ch),
+            LinearW::zeros(ch, nb),
+            LinearW::zeros(hd, ch),
+            LinearW::zeros(ch, 3),
+        );
+        assert!(bad_trunks.is_err());
+
+        let bad_head = CpuNet::from_parts(
+            CpuTrunk::zeros_test(a1),
+            LinearW::zeros(hd, 3),
+            LinearW::zeros(hd, 12),
+            LinearW::zeros(hd + ed, eh),
+            LinearW::zeros(eh, 6),
+            LinearW::zeros(hd, 15),
+            LinearW::zeros(hd, 2),
+            LinearW::zeros(hd, 2),
+            LinearW::zeros(hd + ed, eh),
+            LinearW::zeros(eh, 1),
+            CpuTrunk::zeros_test(a1),
+            LinearW::zeros(hd, ch),
+            LinearW::zeros(ch, nb),
+            LinearW::zeros(hd, ch),
+            LinearW::zeros(ch, 3),
+        );
+        assert!(bad_head.is_err());
+    }
+
+    #[test]
+    fn same_hidden_dim_varying_widths_tls_safety() {
+        let arch_a = ModelArch::STUDENT_256;
+        let arch_b = ModelArch {
+            hidden_dim: 256,
+            entity_dim: 128,
+            attn_heads: 8,
+            token_ffn_dim: 384,
+            entity_head_hidden: 96,
+            critic_head_hidden: 192,
+            moe_experts: 8,
+            moe_expert_dim: 32,
+        };
+        assert_eq!(arch_a.hidden_dim, arch_b.hidden_dim);
+
+        let net_a = nonzero_test_net(arch_a, 0x1010_2020_3030_4040);
+        let net_b = nonzero_test_net(arch_b, 0x5050_6060_7070_8080);
+        let (obs, mask) = make_batch_inputs(8, 0x9999_8888_7777_6666);
+
+        let mut sc_a = CpuScratch::new();
+        let mut sc_b = CpuScratch::new();
+        let mut ref_a_lp = vec![0.0f32; 8 * NUM_ACTIONS];
+        let mut ref_a_v = [0.0f32; 8];
+        let mut ref_a_pr = [0.0f32; 8];
+        let mut ref_a_pc = [0.0f32; 8];
+        let mut ref_a_pnd = [0.0f32; 8];
+        let mut ref_b_lp = vec![0.0f32; 8 * NUM_ACTIONS];
+        let mut ref_b_v = [0.0f32; 8];
+        let mut ref_b_pr = [0.0f32; 8];
+        let mut ref_b_pc = [0.0f32; 8];
+        let mut ref_b_pnd = [0.0f32; 8];
+
+        for i in 0..8 {
+            let (v, pr, pc, pnd) = net_a.infer_full_one(
+                &obs[i * OBS_DIM..(i + 1) * OBS_DIM],
+                &mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                &mut ref_a_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                &mut sc_a,
+            );
+            ref_a_v[i] = v;
+            ref_a_pr[i] = pr;
+            ref_a_pc[i] = pc;
+            ref_a_pnd[i] = pnd;
+
+            let (v, pr, pc, pnd) = net_b.infer_full_one(
+                &obs[i * OBS_DIM..(i + 1) * OBS_DIM],
+                &mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                &mut ref_b_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                &mut sc_b,
+            );
+            ref_b_v[i] = v;
+            ref_b_pr[i] = pr;
+            ref_b_pc[i] = pc;
+            ref_b_pnd[i] = pnd;
+        }
+        let ref_a_rp = net_a.routing_probs_one(&obs[..OBS_DIM], &mut sc_a);
+        let ref_b_rp = net_b.routing_probs_one(&obs[..OBS_DIM], &mut sc_b);
+        assert!(
+            ref_a_rp
+                .iter()
+                .all(|v| v.len() == arch_a.moe_experts as usize)
+        );
+        assert!(
+            ref_b_rp
+                .iter()
+                .all(|v| v.len() == arch_b.moe_experts as usize)
+        );
+
+        // Interleave on ONE_SCRATCH (TLS scalar path) and shared CpuScratch.
+        let mut lp1 = vec![0.0f32; NUM_ACTIONS];
+        net_a.infer_actor_one_tls(&obs[..OBS_DIM], &mask[..NUM_ACTIONS], &mut lp1);
+        assert_eq!(lp1, ref_a_lp[..NUM_ACTIONS]);
+        net_b.infer_actor_one_tls(&obs[..OBS_DIM], &mask[..NUM_ACTIONS], &mut lp1);
+        assert_eq!(lp1, ref_b_lp[..NUM_ACTIONS]);
+        net_a.infer_actor_one_tls(&obs[..OBS_DIM], &mask[..NUM_ACTIONS], &mut lp1);
+        assert_eq!(lp1, ref_a_lp[..NUM_ACTIONS]);
+
+        let mut shared_sc = CpuScratch::new();
+        assert_eq!(
+            net_b.routing_probs_one(&obs[..OBS_DIM], &mut shared_sc),
+            ref_b_rp
+        );
+        assert_eq!(
+            net_a.routing_probs_one(&obs[..OBS_DIM], &mut shared_sc),
+            ref_a_rp
+        );
+        assert_eq!(
+            net_b.infer_critic_one(&obs[..OBS_DIM], &mut shared_sc),
+            (ref_b_v[0], ref_b_pr[0], ref_b_pc[0], ref_b_pnd[0])
+        );
+        assert_eq!(
+            net_a.infer_critic_one(&obs[..OBS_DIM], &mut shared_sc),
+            (ref_a_v[0], ref_a_pr[0], ref_a_pc[0], ref_a_pnd[0])
+        );
+
+        // Interleave on BLAS_SCRATCH with shrinking batch sizes: A(8) -> B(5) -> A(3) -> B(7) -> A(2).
+        struct BatchRef<'a> {
+            net: &'a CpuNet,
+            bs: usize,
+            lp: &'a [f32],
+            v: &'a [f32],
+            pr: &'a [f32],
+            pc: &'a [f32],
+            pnd: &'a [f32],
+        }
+
+        let mut b_lp = vec![0.0f32; 8 * NUM_ACTIONS];
+        let mut b_v = [0.0f32; 8];
+        let mut b_pr = [0.0f32; 8];
+        let mut b_pc = [0.0f32; 8];
+        let mut b_pnd = [0.0f32; 8];
+
+        let steps = [
+            BatchRef {
+                net: &net_a,
+                bs: 8,
+                lp: &ref_a_lp,
+                v: &ref_a_v,
+                pr: &ref_a_pr,
+                pc: &ref_a_pc,
+                pnd: &ref_a_pnd,
+            },
+            BatchRef {
+                net: &net_b,
+                bs: 5,
+                lp: &ref_b_lp,
+                v: &ref_b_v,
+                pr: &ref_b_pr,
+                pc: &ref_b_pc,
+                pnd: &ref_b_pnd,
+            },
+            BatchRef {
+                net: &net_a,
+                bs: 3,
+                lp: &ref_a_lp,
+                v: &ref_a_v,
+                pr: &ref_a_pr,
+                pc: &ref_a_pc,
+                pnd: &ref_a_pnd,
+            },
+            BatchRef {
+                net: &net_b,
+                bs: 7,
+                lp: &ref_b_lp,
+                v: &ref_b_v,
+                pr: &ref_b_pr,
+                pc: &ref_b_pc,
+                pnd: &ref_b_pnd,
+            },
+            BatchRef {
+                net: &net_a,
+                bs: 2,
+                lp: &ref_a_lp,
+                v: &ref_a_v,
+                pr: &ref_a_pr,
+                pc: &ref_a_pc,
+                pnd: &ref_a_pnd,
+            },
+        ];
+        for s in steps {
+            s.net.infer_batch_full_seq(
+                &obs[..s.bs * OBS_DIM],
+                &mask[..s.bs * NUM_ACTIONS],
+                s.bs,
+                &mut b_lp[..s.bs * NUM_ACTIONS],
+                &mut b_v[..s.bs],
+                &mut b_pr[..s.bs],
+                &mut b_pc[..s.bs],
+                &mut b_pnd[..s.bs],
+            );
+            for i in 0..s.bs * NUM_ACTIONS {
+                assert!((b_lp[i] - s.lp[i]).abs() <= 1.0e-5);
+            }
+            for i in 0..s.bs {
+                assert!(
+                    (b_v[i] - s.v[i]).abs() <= 5.0e-5,
+                    "bs={} i={} b_v={} s_v={} diff={}",
+                    s.bs,
+                    i,
+                    b_v[i],
+                    s.v[i],
+                    (b_v[i] - s.v[i]).abs()
+                );
+                assert!((b_pr[i] - s.pr[i]).abs() <= 1.0e-5);
+                assert!((b_pc[i] - s.pc[i]).abs() <= 1.0e-5);
+                assert!((b_pnd[i] - s.pnd[i]).abs() <= 1.0e-5);
+            }
         }
     }
 }
