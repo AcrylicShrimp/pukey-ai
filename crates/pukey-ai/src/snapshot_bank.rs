@@ -198,10 +198,6 @@ impl SnapshotBank {
         self.milestone.iter().map(Vec::len).sum()
     }
 
-    pub fn milestone_bucket_len(&self, bucket: usize) -> usize {
-        self.milestone.get(bucket).map_or(0, Vec::len)
-    }
-
     pub fn explore_random_len(&self) -> usize {
         self.explore_random.len()
     }
@@ -815,8 +811,8 @@ mod tests {
                 i,
             );
         }
-        for b in 0..NUM_MILESTONE_BUCKETS {
-            assert_eq!(bank.milestone_bucket_len(b), MILESTONE_BUCKET_CAP);
+        for bucket in &bank.milestone {
+            assert_eq!(bucket.len(), MILESTONE_BUCKET_CAP);
         }
         assert_eq!(bank.milestone_len(), 4 * MILESTONE_BUCKET_CAP);
 
