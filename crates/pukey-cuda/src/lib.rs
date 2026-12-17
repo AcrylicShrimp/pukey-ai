@@ -1,10 +1,10 @@
 mod bridge;
 
 pub use bridge::{
-    AutocastBf16Guard, CudaEvent, CudaGraph, CudaStream, GraphPool, PinnedBoolBuf, PinnedF32Buf,
-    enable_tf32, fused_actor_heads_lsm, fused_attn7, fused_build_tokens, fused_critic_pack,
-    fused_entity_pool_cat, fused_moe_gate_silu, fused_residual_mask, has_fused_kernels,
-    is_available,
+    AutocastBf16Guard, CudaAutocastDisableGuard, CudaEvent, CudaGraph, CudaStream, GraphPool,
+    PinnedBoolBuf, PinnedF32Buf, enable_tf32, fused_actor_heads_lsm, fused_attn7,
+    fused_build_tokens, fused_critic_pack, fused_entity_pool_cat, fused_moe_gate_silu,
+    fused_residual_mask, has_fused_kernels, is_available,
 };
 
 #[cfg(test)]
@@ -44,7 +44,7 @@ mod tests {
             *v = ((i as f32) * 0.13).sin();
         }
         let mut host_out = PinnedF32Buf::new(16 * 4);
-        let ev = CudaEvent::new();
+        let ev = CudaEvent::new(0);
 
         host_in.copy_to_tensor_async(&static_in, 16 * 8);
         g.replay();

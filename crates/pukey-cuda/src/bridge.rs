@@ -1,24 +1,140 @@
 //! Isolated FFI bridge to LibTorch `at::cuda::CUDAGraph`, `c10::cuda::CUDAStreamGuard`,
-//! CUDA events, BF16 autocast (cache disabled for graph capture), TF32 flags, and page-locked
-//! (pinned) CUDA host buffers.
+//! CUDA events, BF16 autocast (cache disabled for graph capture), scoped autocast disable for
+//! FP32 fused inference kernels, TF32 flags, and page-locked (pinned) CUDA host buffers.
 
 #[cfg(has_cuda_graph)]
-use std::cell::Cell;
-#[cfg(not(has_cuda_graph))]
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use tch::{Device, Kind, Tensor};
 
-#[cfg(has_cuda_kernels)]
+#[cfg(any(has_cuda_kernels, test))]
 const MAX_KERNEL_BATCH: usize = 1_000_000;
+#[cfg(any(has_cuda_kernels, test))]
+const MAX_ENTITY_DIM: i64 = 512;
+#[cfg(any(has_cuda_kernels, test))]
+const MAX_HIDDEN_DIM: i64 = 2048;
+#[cfg(any(has_cuda_kernels, test))]
+const MAX_ATTN_HEADS: i64 = 16;
+#[cfg(any(has_cuda_kernels, test))]
+const MAX_HEAD_DIM: i64 = 64;
+#[cfg(any(has_cuda_kernels, test))]
+const MAX_MOE_EXPERTS: i64 = 16;
 
-#[cfg(has_cuda_kernels)]
+#[cfg(any(has_cuda_kernels, test))]
 #[inline]
-fn check_kernel_batch(b: usize) -> i32 {
+fn check_kernel_batch(b: usize) -> i64 {
     assert!(
         b <= MAX_KERNEL_BATCH,
         "CUDA kernel batch {b} exceeds MAX_KERNEL_BATCH ({MAX_KERNEL_BATCH})"
     );
-    b as i32
+    i64::try_from(b).expect("batch fits i64")
+}
+
+#[cfg(any(has_cuda_kernels, test))]
+#[inline]
+fn checked_mul_usize(a: usize, b: usize, ctx: &str) -> usize {
+    a.checked_mul(b)
+        .unwrap_or_else(|| panic!("{ctx}: element count overflow ({a} * {b})"))
+}
+
+#[cfg(any(has_cuda_kernels, test))]
+#[inline]
+fn validate_entity_dim(entity_dim: i64, ctx: &str) -> (usize, i32) {
+    assert!(
+        (1..=MAX_ENTITY_DIM).contains(&entity_dim),
+        "{ctx} entity_dim={entity_dim} out of range 1..={MAX_ENTITY_DIM}"
+    );
+    (entity_dim as usize, entity_dim as i32)
+}
+
+#[cfg(any(has_cuda_kernels, test))]
+#[inline]
+fn validate_attn_dims(entity_dim: i64, attn_heads: i64) -> (usize, i32, i32) {
+    let (ed_usize, ed_i32) = validate_entity_dim(entity_dim, "fused_attn7");
+    assert!(
+        (1..=MAX_ATTN_HEADS).contains(&attn_heads),
+        "fused_attn7 attn_heads={attn_heads} out of range 1..={MAX_ATTN_HEADS}"
+    );
+    assert_eq!(
+        entity_dim % attn_heads,
+        0,
+        "fused_attn7 entity_dim={entity_dim} not divisible by attn_heads={attn_heads}"
+    );
+    let head_dim = entity_dim / attn_heads;
+    assert!(
+        (1..=MAX_HEAD_DIM).contains(&head_dim),
+        "fused_attn7 head_dim={head_dim} out of range 1..={MAX_HEAD_DIM}"
+    );
+    (ed_usize, ed_i32, attn_heads as i32)
+}
+
+#[cfg(any(has_cuda_kernels, test))]
+#[inline]
+fn validate_moe_dims(
+    hidden_dim: i64,
+    moe_experts: i64,
+    moe_expert_dim: i64,
+) -> (usize, usize, i32, i32, i32, i64) {
+    assert!(
+        (1..=MAX_HIDDEN_DIM).contains(&hidden_dim),
+        "fused_moe_gate_silu hidden_dim={hidden_dim} out of range 1..={MAX_HIDDEN_DIM}"
+    );
+    assert!(
+        (1..=MAX_MOE_EXPERTS).contains(&moe_experts),
+        "fused_moe_gate_silu moe_experts={moe_experts} out of range 1..={MAX_MOE_EXPERTS}"
+    );
+    assert!(
+        moe_expert_dim > 0,
+        "fused_moe_gate_silu invalid moe_expert_dim={moe_expert_dim}"
+    );
+    assert_eq!(
+        hidden_dim % moe_expert_dim,
+        0,
+        "fused_moe_gate_silu hidden_dim={hidden_dim} not divisible by moe_expert_dim={moe_expert_dim}"
+    );
+    let moe_total_dim = hidden_dim
+        .checked_add(
+            moe_experts
+                .checked_mul(moe_expert_dim)
+                .expect("moe_experts * moe_expert_dim overflow"),
+        )
+        .expect("moe_total_dim overflow");
+    (
+        moe_experts as usize,
+        usize::try_from(moe_total_dim).expect("moe_total_dim fits usize"),
+        hidden_dim as i32,
+        moe_experts as i32,
+        i32::try_from(moe_expert_dim).expect("moe_expert_dim fits i32"),
+        moe_total_dim,
+    )
+}
+
+#[cfg(any(has_cuda_kernels, test))]
+#[inline]
+fn ranges_overlap(a_ptr: usize, a_bytes: usize, b_ptr: usize, b_bytes: usize) -> bool {
+    if a_bytes == 0 || b_bytes == 0 {
+        return false;
+    }
+    let a_end = a_ptr.checked_add(a_bytes).expect("address range overflow");
+    let b_end = b_ptr.checked_add(b_bytes).expect("address range overflow");
+    a_ptr < b_end && b_ptr < a_end
+}
+
+#[cfg(has_cuda_kernels)]
+#[inline]
+fn assert_no_alias(out: &Tensor, out_bytes: usize, input: &Tensor, in_bytes: usize, name: &str) {
+    if out.device() != input.device() {
+        return;
+    }
+    assert!(
+        !ranges_overlap(
+            out.data_ptr() as usize,
+            out_bytes,
+            input.data_ptr() as usize,
+            in_bytes,
+        ),
+        "output tensor aliases input tensor `{name}`"
+    );
 }
 
 #[cfg(has_cuda_graph)]
@@ -47,7 +163,8 @@ mod ffi {
         pub fn pukey_cuda_stream_drop(s: *mut c_void);
         pub fn pukey_cuda_stream_guard_enter(s: *mut c_void) -> *mut c_void;
         pub fn pukey_cuda_stream_guard_exit(g: *mut c_void);
-        pub fn pukey_cuda_event_new() -> *mut c_void;
+        pub fn pukey_cuda_stream_sync_current(dev_idx: i32) -> i32;
+        pub fn pukey_cuda_event_create(dev_idx: i32, out_ev: *mut *mut c_void) -> i32;
         pub fn pukey_cuda_event_drop(e: *mut c_void);
         pub fn pukey_cuda_event_record_current(e: *mut c_void, dev_idx: i32) -> i32;
         pub fn pukey_cuda_event_wait_current(e: *mut c_void, dev_idx: i32) -> i32;
@@ -55,6 +172,8 @@ mod ffi {
         pub fn pukey_cuda_event_query(e: *mut c_void) -> i32;
         pub fn pukey_cuda_autocast_bf16_enter() -> *mut c_void;
         pub fn pukey_cuda_autocast_bf16_exit(g: *mut c_void);
+        pub fn pukey_cuda_autocast_disable_enter() -> bool;
+        pub fn pukey_cuda_autocast_disable_exit(prev_enabled: bool);
         pub fn pukey_cuda_host_alloc_pinned(bytes: usize) -> *mut c_void;
         pub fn pukey_cuda_host_free_pinned(ptr: *mut c_void);
         pub fn pukey_cuda_memcpy_h2d_async(
@@ -83,7 +202,7 @@ mod ffi {
             tok_o: *const f32,
             out_tokens: *mut f32,
             out_valid: *mut u8,
-            batch: i32,
+            batch: i64,
             entity_dim: i32,
             dev_idx: i32,
         ) -> i32;
@@ -92,7 +211,7 @@ mod ffi {
             qkv: *const f32,
             tok_valid: *const u8,
             out_ctx: *mut f32,
-            batch: i32,
+            batch: i64,
             entity_dim: i32,
             attn_heads: i32,
             dev_idx: i32,
@@ -103,7 +222,7 @@ mod ffi {
             b_in: *const f32,
             tok_valid: *const u8,
             out: *mut f32,
-            batch: i32,
+            batch: i64,
             entity_dim: i32,
             dev_idx: i32,
         ) -> i32;
@@ -113,7 +232,7 @@ mod ffi {
             tokens: *const f32,
             tok_valid: *const u8,
             out_cat: *mut f32,
-            batch: i32,
+            batch: i64,
             entity_dim: i32,
             dev_idx: i32,
         ) -> i32;
@@ -122,7 +241,7 @@ mod ffi {
             router_logits: *const f32,
             fc1_out: *const f32,
             out_comb: *mut f32,
-            batch: i32,
+            batch: i64,
             hidden_dim: i32,
             moe_experts: i32,
             moe_expert_dim: i32,
@@ -139,7 +258,7 @@ mod ffi {
             raw_off: *const f32,
             mask: *const u8,
             out_lp: *mut f32,
-            batch: i32,
+            batch: i64,
             dev_idx: i32,
         ) -> i32;
         #[cfg(has_cuda_kernels)]
@@ -148,7 +267,7 @@ mod ffi {
             bin_centers: *const f32,
             surv_logits: *const f32,
             out_crit: *mut f32,
-            batch: i32,
+            batch: i64,
             dev_idx: i32,
         ) -> i32;
     }
@@ -256,41 +375,55 @@ impl Drop for CudaStream {
     }
 }
 
-/// Lightweight timing-disabled CUDA event for stream fork/join and async DMA completion (`!Send + !Sync`).
+/// Lightweight timing-disabled CUDA event bound to a specific CUDA device index (`!Send + !Sync`).
 pub struct CudaEvent {
     #[cfg(has_cuda_graph)]
     raw: *mut std::ffi::c_void,
+    dev_idx: usize,
     #[cfg(not(has_cuda_graph))]
     _nosend: PhantomData<*mut ()>,
 }
 
 impl CudaEvent {
-    pub fn new() -> Self {
+    pub fn new(dev_idx: usize) -> Self {
         #[cfg(has_cuda_graph)]
         {
+            let idx = i32::try_from(dev_idx).expect("dev_idx fits i32");
+            let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
             #[allow(unsafe_code)]
-            let raw = unsafe { ffi::pukey_cuda_event_new() };
-            assert!(!raw.is_null(), "pukey_cuda_event_new failed");
-            Self { raw }
+            // SAFETY: `out_ev` is a valid aligned pointer to `*mut c_void`.
+            let rc = unsafe { ffi::pukey_cuda_event_create(idx, &mut raw) };
+            assert!(
+                rc == 0 && !raw.is_null(),
+                "pukey_cuda_event_create({dev_idx}) failed (rc={rc})"
+            );
+            Self { raw, dev_idx }
         }
         #[cfg(not(has_cuda_graph))]
         {
+            let _ = dev_idx;
             panic!("CudaEvent::new called without CUDA Graph support")
         }
     }
 
     #[inline]
+    pub fn device_index(&self) -> usize {
+        self.dev_idx
+    }
+
+    #[inline]
     pub fn record_current(&self, dev_idx: usize) {
+        assert_eq!(
+            self.dev_idx, dev_idx,
+            "CudaEvent::record_current on device {dev_idx} but event is bound to device {}",
+            self.dev_idx
+        );
         #[cfg(has_cuda_graph)]
         {
             let idx = i32::try_from(dev_idx).expect("dev_idx fits i32");
             #[allow(unsafe_code)]
             let rc = unsafe { ffi::pukey_cuda_event_record_current(self.raw, idx) };
             assert_eq!(rc, 0, "pukey_cuda_event_record_current failed");
-        }
-        #[cfg(not(has_cuda_graph))]
-        {
-            let _ = dev_idx;
         }
     }
 
@@ -336,17 +469,11 @@ impl CudaEvent {
     }
 }
 
-impl Default for CudaEvent {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(has_cuda_graph)]
 impl Drop for CudaEvent {
     fn drop(&mut self) {
         #[allow(unsafe_code)]
-        // SAFETY: Allocated by `pukey_cuda_event_new`, dropped once.
+        // SAFETY: Allocated by `pukey_cuda_event_create`, dropped once.
         unsafe {
             ffi::pukey_cuda_event_drop(self.raw);
         }
@@ -388,6 +515,55 @@ impl Drop for AutocastBf16Guard {
         // SAFETY: Allocated by `pukey_cuda_autocast_bf16_enter`, dropped once.
         unsafe {
             ffi::pukey_cuda_autocast_bf16_exit(self.raw);
+        }
+    }
+}
+
+/// RAII guard temporarily disabling CUDA autocast while preserving its prior enabled state
+/// (`!Send + !Sync`).
+///
+/// # FP32 Contract for Fused Kernels
+/// All fused inference kernels (`fused_build_tokens`, `fused_attn7`, `fused_residual_mask`,
+/// `fused_entity_pool_cat`, `fused_moe_gate_silu`, `fused_actor_heads_lsm`,
+/// `fused_critic_pack`) operate exclusively on contiguous `Kind::Float` (FP32) tensors and
+/// receive raw `float*` pointers without dtype metadata. Callers entering a fused inference
+/// path from an outer BF16/FP16 autocast scope must hold `CudaAutocastDisableGuard::enter()`
+/// across all preceding linear projections and fused kernel launches so intermediate
+/// activations stay FP32, restoring the outer autocast state on drop.
+pub struct CudaAutocastDisableGuard {
+    #[cfg(has_cuda_graph)]
+    prev_enabled: bool,
+    _nosend: PhantomData<*mut ()>,
+}
+
+impl CudaAutocastDisableGuard {
+    pub fn enter() -> Self {
+        #[cfg(has_cuda_graph)]
+        {
+            #[allow(unsafe_code)]
+            let prev_enabled = unsafe { ffi::pukey_cuda_autocast_disable_enter() };
+            Self {
+                prev_enabled,
+                _nosend: PhantomData,
+            }
+        }
+        #[cfg(not(has_cuda_graph))]
+        {
+            Self {
+                _nosend: PhantomData,
+            }
+        }
+    }
+}
+
+#[cfg(has_cuda_graph)]
+impl Drop for CudaAutocastDisableGuard {
+    fn drop(&mut self) {
+        #[allow(unsafe_code)]
+        // SAFETY: Restores the CUDA autocast enabled flag captured by
+        // `pukey_cuda_autocast_disable_enter`.
+        unsafe {
+            ffi::pukey_cuda_autocast_disable_exit(self.prev_enabled);
         }
     }
 }
@@ -547,6 +723,61 @@ impl Drop for CudaGraph {
 }
 
 #[cfg(has_cuda_graph)]
+struct DmaEventSlot {
+    ev: RefCell<Option<CudaEvent>>,
+    pending: Cell<bool>,
+}
+
+#[cfg(has_cuda_graph)]
+impl DmaEventSlot {
+    fn new() -> Self {
+        Self {
+            ev: RefCell::new(None),
+            pending: Cell::new(false),
+        }
+    }
+
+    #[inline]
+    fn wait(&self) {
+        if self.pending.replace(false)
+            && let Some(ref ev) = *self.ev.borrow()
+        {
+            ev.synchronize();
+        }
+    }
+
+    #[inline]
+    fn prepare(&self, dev_idx: usize) {
+        self.wait();
+        let mut slot = self.ev.borrow_mut();
+        let needs_new = slot.as_ref().is_none_or(|ev| ev.device_index() != dev_idx);
+        if needs_new {
+            *slot = Some(CudaEvent::new(dev_idx));
+        }
+    }
+
+    #[inline]
+    fn record_or_sync(&self, dev_idx: usize) {
+        let idx = i32::try_from(dev_idx).expect("dev_idx fits i32");
+        let slot = self.ev.borrow();
+        let ev = slot.as_ref().expect("dma_ev prepared");
+        assert_eq!(ev.device_index(), dev_idx);
+        #[allow(unsafe_code)]
+        let rc = unsafe { ffi::pukey_cuda_event_record_current(ev.raw, idx) };
+        if rc != 0 {
+            #[allow(unsafe_code)]
+            // SAFETY: Async DMA was already enqueued on `dev_idx`'s current stream; drain it
+            // before unwinding so host pinned memory cannot race with Drop/subsequent reads.
+            let sync_rc = unsafe { ffi::pukey_cuda_stream_sync_current(idx) };
+            panic!(
+                "pukey_cuda_event_record_current(dev={dev_idx}) failed (rc={rc}, stream_sync_rc={sync_rc})"
+            );
+        }
+        self.pending.set(true);
+    }
+}
+
+#[cfg(has_cuda_graph)]
 enum PinnedF32Storage {
     Cuda(*mut f32, usize),
     Heap(Vec<f32>),
@@ -554,15 +785,13 @@ enum PinnedF32Storage {
 
 /// Page-locked (pinned) host buffer for fast async DMA transfers with CUDA tensors (`!Send + !Sync`).
 /// Falls back to a normal heap `Vec<f32>` when CUDA is unavailable at compile or runtime.
-/// Tracks an internal CUDA event for every async DMA so safe slice access and `Drop` cannot race
-/// with in-flight host/device copies.
+/// Tracks an internal CUDA event bound to the active tensor's CUDA device for every async DMA so
+/// safe slice access and `Drop` cannot race with in-flight host/device copies.
 pub struct PinnedF32Buf {
     #[cfg(has_cuda_graph)]
     storage: PinnedF32Storage,
     #[cfg(has_cuda_graph)]
-    dma_ev: Option<CudaEvent>,
-    #[cfg(has_cuda_graph)]
-    dma_pending: Cell<bool>,
+    dma: DmaEventSlot,
     #[cfg(not(has_cuda_graph))]
     buf: Vec<f32>,
     #[cfg(not(has_cuda_graph))]
@@ -576,8 +805,7 @@ impl PinnedF32Buf {
             if len == 0 || !is_available() {
                 return Self {
                     storage: PinnedF32Storage::Heap(vec![0.0; len]),
-                    dma_ev: None,
-                    dma_pending: Cell::new(false),
+                    dma: DmaEventSlot::new(),
                 };
             }
             let bytes = len
@@ -597,8 +825,7 @@ impl PinnedF32Buf {
             }
             Self {
                 storage: PinnedF32Storage::Cuda(ptr, len),
-                dma_ev: Some(CudaEvent::new()),
-                dma_pending: Cell::new(false),
+                dma: DmaEventSlot::new(),
             }
         }
         #[cfg(not(has_cuda_graph))]
@@ -614,11 +841,7 @@ impl PinnedF32Buf {
     pub fn wait_dma(&self) {
         #[cfg(has_cuda_graph)]
         {
-            if self.dma_pending.replace(false)
-                && let Some(ref ev) = self.dma_ev
-            {
-                ev.synchronize();
-            }
+            self.dma.wait();
         }
     }
 
@@ -711,7 +934,7 @@ impl PinnedF32Buf {
         };
         #[cfg(has_cuda_graph)]
         {
-            self.wait_dma();
+            self.dma.prepare(dev_idx);
             let bytes = count * std::mem::size_of::<f32>();
             let idx = i32::try_from(dev_idx).expect("dev_idx fits i32");
             let src_ptr = match &self.storage {
@@ -723,10 +946,7 @@ impl PinnedF32Buf {
             let rc =
                 unsafe { ffi::pukey_cuda_memcpy_h2d_async(dst.data_ptr(), src_ptr, bytes, idx) };
             assert_eq!(rc, 0, "pukey_cuda_memcpy_h2d_async failed");
-            if let Some(ref ev) = self.dma_ev {
-                ev.record_current(dev_idx);
-                self.dma_pending.set(true);
-            }
+            self.dma.record_or_sync(dev_idx);
         }
         #[cfg(not(has_cuda_graph))]
         {
@@ -759,7 +979,7 @@ impl PinnedF32Buf {
         };
         #[cfg(has_cuda_graph)]
         {
-            self.wait_dma();
+            self.dma.prepare(dev_idx);
             let bytes = count * std::mem::size_of::<f32>();
             let idx = i32::try_from(dev_idx).expect("dev_idx fits i32");
             let dst_ptr = match &mut self.storage {
@@ -777,10 +997,7 @@ impl PinnedF32Buf {
                 )
             };
             assert_eq!(rc, 0, "pukey_cuda_memcpy_d2h_async failed");
-            if let Some(ref ev) = self.dma_ev {
-                ev.record_current(dev_idx);
-                self.dma_pending.set(true);
-            }
+            self.dma.record_or_sync(dev_idx);
         }
         #[cfg(not(has_cuda_graph))]
         {
@@ -867,9 +1084,7 @@ pub struct PinnedBoolBuf {
     #[cfg(has_cuda_graph)]
     storage: PinnedBoolStorage,
     #[cfg(has_cuda_graph)]
-    dma_ev: Option<CudaEvent>,
-    #[cfg(has_cuda_graph)]
-    dma_pending: Cell<bool>,
+    dma: DmaEventSlot,
     #[cfg(not(has_cuda_graph))]
     buf: Vec<bool>,
     #[cfg(not(has_cuda_graph))]
@@ -883,8 +1098,7 @@ impl PinnedBoolBuf {
             if len == 0 || !is_available() {
                 return Self {
                     storage: PinnedBoolStorage::Heap(vec![false; len]),
-                    dma_ev: None,
-                    dma_pending: Cell::new(false),
+                    dma: DmaEventSlot::new(),
                 };
             }
             #[allow(unsafe_code)]
@@ -898,8 +1112,7 @@ impl PinnedBoolBuf {
             }
             Self {
                 storage: PinnedBoolStorage::Cuda(ptr, len),
-                dma_ev: Some(CudaEvent::new()),
-                dma_pending: Cell::new(false),
+                dma: DmaEventSlot::new(),
             }
         }
         #[cfg(not(has_cuda_graph))]
@@ -915,11 +1128,7 @@ impl PinnedBoolBuf {
     pub fn wait_dma(&self) {
         #[cfg(has_cuda_graph)]
         {
-            if self.dma_pending.replace(false)
-                && let Some(ref ev) = self.dma_ev
-            {
-                ev.synchronize();
-            }
+            self.dma.wait();
         }
     }
 
@@ -1011,7 +1220,7 @@ impl PinnedBoolBuf {
         };
         #[cfg(has_cuda_graph)]
         {
-            self.wait_dma();
+            self.dma.prepare(dev_idx);
             let idx = i32::try_from(dev_idx).expect("dev_idx fits i32");
             let src_ptr = match &self.storage {
                 PinnedBoolStorage::Cuda(ptr, _) => (*ptr).cast::<std::ffi::c_void>(),
@@ -1022,10 +1231,7 @@ impl PinnedBoolBuf {
             let rc =
                 unsafe { ffi::pukey_cuda_memcpy_h2d_async(dst.data_ptr(), src_ptr, count, idx) };
             assert_eq!(rc, 0, "pukey_cuda_memcpy_h2d_async(bool) failed");
-            if let Some(ref ev) = self.dma_ev {
-                ev.record_current(dev_idx);
-                self.dma_pending.set(true);
-            }
+            self.dma.record_or_sync(dev_idx);
         }
         #[cfg(not(has_cuda_graph))]
         {
@@ -1123,41 +1329,55 @@ pub fn fused_build_tokens(
             "fused_build_tokens tok_g batch mismatch: {tok_g_sz:?} vs {b_i64}"
         );
         let entity_dim = tok_g_sz[1];
-        assert!(
-            entity_dim > 0,
-            "fused_build_tokens invalid entity_dim={entity_dim}"
-        );
+        let (ed_usize, ed_i32) = validate_entity_dim(entity_dim, "fused_build_tokens");
+        let b = usize::try_from(b_i64).expect("batch fits usize");
+        let bi = check_kernel_batch(b);
+        let b3_i64 = b_i64.checked_mul(3).expect("batch * 3 overflow");
         let check_tok_shape = |t: &Tensor, name: &str| {
             let sz = t.size();
             assert!(
-                sz == [b_i64 * 3, entity_dim] || sz == [b_i64, 3, entity_dim],
-                "fused_build_tokens {name} shape {sz:?} != [{}, {entity_dim}] or [{b_i64}, 3, {entity_dim}]",
-                b_i64 * 3
+                sz == [b3_i64, entity_dim] || sz == [b_i64, 3, entity_dim],
+                "fused_build_tokens {name} shape {sz:?} != [{b3_i64}, {entity_dim}] or [{b_i64}, 3, {entity_dim}]",
             );
         };
         check_tok_shape(tok_s, "tok_s");
         check_tok_shape(tok_o, "tok_o");
 
-        let b = usize::try_from(b_i64).expect("batch fits usize");
-        let ed_usize = usize::try_from(entity_dim).expect("entity_dim fits usize");
-        let ed_i32 = i32::try_from(entity_dim).expect("entity_dim fits i32");
+        let obs_numel = checked_mul_usize(b, 398, "fused_build_tokens obs");
+        let tok_g_numel = checked_mul_usize(b, ed_usize, "fused_build_tokens tok_g");
+        let tok_3_numel = checked_mul_usize(
+            checked_mul_usize(b, 3, "fused_build_tokens tok_3"),
+            ed_usize,
+            "fused_build_tokens tok_3",
+        );
+        let out_tokens_numel = checked_mul_usize(
+            checked_mul_usize(b, 7, "fused_build_tokens out_tokens"),
+            ed_usize,
+            "fused_build_tokens out_tokens",
+        );
+        let out_valid_numel = checked_mul_usize(b, 7, "fused_build_tokens out_valid");
+
         let Device::Cuda(dev_idx) = obs.device() else {
             panic!("fused_build_tokens requires CUDA tensor");
         };
+        let di = i32::try_from(dev_idx).expect("dev_idx fits i32");
+        let obs_ptr = cuda_f32_ptr(obs, obs_numel, dev_idx);
+        let tok_g_ptr = cuda_f32_ptr(tok_g, tok_g_numel, dev_idx);
+        let tok_s_ptr = cuda_f32_ptr(tok_s, tok_3_numel, dev_idx);
+        let tok_o_ptr = cuda_f32_ptr(tok_o, tok_3_numel, dev_idx);
+
         let dev = Device::Cuda(dev_idx);
         let out_tokens = Tensor::empty([b_i64, 7, entity_dim], (Kind::Float, dev));
         let out_valid = Tensor::empty([b_i64, 7], (Kind::Bool, dev));
-        let bi = check_kernel_batch(b);
-        let di = i32::try_from(dev_idx).expect("dev_idx fits i32");
         #[allow(unsafe_code)]
         let rc = unsafe {
             ffi::pukey_cuda_build_tokens(
-                cuda_f32_ptr(obs, b * 398, dev_idx),
-                cuda_f32_ptr(tok_g, b * ed_usize, dev_idx),
-                cuda_f32_ptr(tok_s, b * 3 * ed_usize, dev_idx),
-                cuda_f32_ptr(tok_o, b * 3 * ed_usize, dev_idx),
-                cuda_f32_mut_ptr(&out_tokens, b * 7 * ed_usize, dev_idx),
-                cuda_bool_mut_ptr(&out_valid, b * 7, dev_idx),
+                obs_ptr,
+                tok_g_ptr,
+                tok_s_ptr,
+                tok_o_ptr,
+                cuda_f32_mut_ptr(&out_tokens, out_tokens_numel, dev_idx),
+                cuda_bool_mut_ptr(&out_valid, out_valid_numel, dev_idx),
                 bi,
                 ed_i32,
                 di,
@@ -1195,20 +1415,7 @@ pub fn fused_attn7(qkv: &Tensor, tok_valid: &Tensor, attn_heads: i64) -> Tensor 
             qkv_sz[2]
         );
         let entity_dim = qkv_sz[2] / 3;
-        assert!(
-            (1..=16).contains(&attn_heads),
-            "fused_attn7 invalid attn_heads={attn_heads}"
-        );
-        assert_eq!(
-            entity_dim % attn_heads,
-            0,
-            "fused_attn7 entity_dim={entity_dim} not divisible by attn_heads={attn_heads}"
-        );
-        assert!(
-            entity_dim / attn_heads <= 64,
-            "fused_attn7 head_dim={} exceeds 64",
-            entity_dim / attn_heads
-        );
+        let (ed_usize, ed_i32, heads_i32) = validate_attn_dims(entity_dim, attn_heads);
         assert_eq!(
             tok_valid.size(),
             [b_i64, 7],
@@ -1217,21 +1424,29 @@ pub fn fused_attn7(qkv: &Tensor, tok_valid: &Tensor, attn_heads: i64) -> Tensor 
         );
 
         let b = usize::try_from(b_i64).expect("batch fits usize");
-        let ed_usize = usize::try_from(entity_dim).expect("entity_dim fits usize");
-        let ed_i32 = i32::try_from(entity_dim).expect("entity_dim fits i32");
-        let heads_i32 = i32::try_from(attn_heads).expect("attn_heads fits i32");
+        let bi = check_kernel_batch(b);
+        let out_numel = checked_mul_usize(
+            checked_mul_usize(b, 7, "fused_attn7 out"),
+            ed_usize,
+            "fused_attn7 out",
+        );
+        let qkv_numel = checked_mul_usize(out_numel, 3, "fused_attn7 qkv");
+        let valid_numel = checked_mul_usize(b, 7, "fused_attn7 tok_valid");
+
         let Device::Cuda(dev_idx) = qkv.device() else {
             panic!("fused_attn7 requires CUDA tensor");
         };
-        let out_ctx = Tensor::empty([b_i64, 7, entity_dim], (Kind::Float, Device::Cuda(dev_idx)));
-        let bi = check_kernel_batch(b);
         let di = i32::try_from(dev_idx).expect("dev_idx fits i32");
+        let qkv_ptr = cuda_f32_ptr(qkv, qkv_numel, dev_idx);
+        let valid_ptr = cuda_bool_ptr(tok_valid, valid_numel, dev_idx);
+
+        let out_ctx = Tensor::empty([b_i64, 7, entity_dim], (Kind::Float, Device::Cuda(dev_idx)));
         #[allow(unsafe_code)]
         let rc = unsafe {
             ffi::pukey_cuda_attn7(
-                cuda_f32_ptr(qkv, b * 7 * 3 * ed_usize, dev_idx),
-                cuda_bool_ptr(tok_valid, b * 7, dev_idx),
-                cuda_f32_mut_ptr(&out_ctx, b * 7 * ed_usize, dev_idx),
+                qkv_ptr,
+                valid_ptr,
+                cuda_f32_mut_ptr(&out_ctx, out_numel, dev_idx),
                 bi,
                 ed_i32,
                 heads_i32,
@@ -1264,10 +1479,7 @@ pub fn fused_residual_mask(a: &Tensor, b_in: &Tensor, tok_valid: &Tensor) -> Ten
             "fused_residual_mask a dim 1 must be 7, got {a_sz:?}"
         );
         let entity_dim = a_sz[2];
-        assert!(
-            entity_dim > 0,
-            "fused_residual_mask invalid entity_dim={entity_dim}"
-        );
+        let (ed_usize, ed_i32) = validate_entity_dim(entity_dim, "fused_residual_mask");
         assert_eq!(
             b_in.size(),
             [b_i64, 7, entity_dim],
@@ -1282,21 +1494,30 @@ pub fn fused_residual_mask(a: &Tensor, b_in: &Tensor, tok_valid: &Tensor) -> Ten
         );
 
         let b = usize::try_from(b_i64).expect("batch fits usize");
-        let ed_usize = usize::try_from(entity_dim).expect("entity_dim fits usize");
-        let ed_i32 = i32::try_from(entity_dim).expect("entity_dim fits i32");
+        let bi = check_kernel_batch(b);
+        let row_numel = checked_mul_usize(
+            checked_mul_usize(b, 7, "fused_residual_mask row"),
+            ed_usize,
+            "fused_residual_mask row",
+        );
+        let valid_numel = checked_mul_usize(b, 7, "fused_residual_mask tok_valid");
+
         let Device::Cuda(dev_idx) = a.device() else {
             panic!("fused_residual_mask requires CUDA tensor");
         };
-        let out = Tensor::empty([b_i64, 7, entity_dim], (Kind::Float, Device::Cuda(dev_idx)));
-        let bi = check_kernel_batch(b);
         let di = i32::try_from(dev_idx).expect("dev_idx fits i32");
+        let a_ptr = cuda_f32_ptr(a, row_numel, dev_idx);
+        let b_ptr = cuda_f32_ptr(b_in, row_numel, dev_idx);
+        let valid_ptr = cuda_bool_ptr(tok_valid, valid_numel, dev_idx);
+
+        let out = Tensor::empty([b_i64, 7, entity_dim], (Kind::Float, Device::Cuda(dev_idx)));
         #[allow(unsafe_code)]
         let rc = unsafe {
             ffi::pukey_cuda_residual_mask(
-                cuda_f32_ptr(a, b * 7 * ed_usize, dev_idx),
-                cuda_f32_ptr(b_in, b * 7 * ed_usize, dev_idx),
-                cuda_bool_ptr(tok_valid, b * 7, dev_idx),
-                cuda_f32_mut_ptr(&out, b * 7 * ed_usize, dev_idx),
+                a_ptr,
+                b_ptr,
+                valid_ptr,
+                cuda_f32_mut_ptr(&out, row_numel, dev_idx),
                 bi,
                 ed_i32,
                 di,
@@ -1343,10 +1564,7 @@ pub fn fused_entity_pool_cat(obs: &Tensor, tokens: &Tensor, tok_valid: &Tensor) 
             "fused_entity_pool_cat tokens dim 1 must be 7, got {tok_sz:?}"
         );
         let entity_dim = tok_sz[2];
-        assert!(
-            entity_dim > 0,
-            "fused_entity_pool_cat invalid entity_dim={entity_dim}"
-        );
+        let (ed_usize, ed_i32) = validate_entity_dim(entity_dim, "fused_entity_pool_cat");
         assert_eq!(
             tok_valid.size(),
             [b_i64, 7],
@@ -1354,24 +1572,37 @@ pub fn fused_entity_pool_cat(obs: &Tensor, tokens: &Tensor, tok_valid: &Tensor) 
             tok_valid.size()
         );
 
-        let cat_dim = 182 + 5 * entity_dim;
+        let cat_dim = 182i64
+            .checked_add(entity_dim.checked_mul(5).expect("5 * entity_dim overflow"))
+            .expect("cat_dim overflow");
         let b = usize::try_from(b_i64).expect("batch fits usize");
-        let ed_usize = usize::try_from(entity_dim).expect("entity_dim fits usize");
+        let bi = check_kernel_batch(b);
         let cat_usize = usize::try_from(cat_dim).expect("cat_dim fits usize");
-        let ed_i32 = i32::try_from(entity_dim).expect("entity_dim fits i32");
+        let obs_numel = checked_mul_usize(b, 398, "fused_entity_pool_cat obs");
+        let tok_numel = checked_mul_usize(
+            checked_mul_usize(b, 7, "fused_entity_pool_cat tokens"),
+            ed_usize,
+            "fused_entity_pool_cat tokens",
+        );
+        let valid_numel = checked_mul_usize(b, 7, "fused_entity_pool_cat tok_valid");
+        let cat_numel = checked_mul_usize(b, cat_usize, "fused_entity_pool_cat out_cat");
+
         let Device::Cuda(dev_idx) = obs.device() else {
             panic!("fused_entity_pool_cat requires CUDA tensor");
         };
-        let out_cat = Tensor::empty([b_i64, cat_dim], (Kind::Float, Device::Cuda(dev_idx)));
-        let bi = check_kernel_batch(b);
         let di = i32::try_from(dev_idx).expect("dev_idx fits i32");
+        let obs_ptr = cuda_f32_ptr(obs, obs_numel, dev_idx);
+        let tok_ptr = cuda_f32_ptr(tokens, tok_numel, dev_idx);
+        let valid_ptr = cuda_bool_ptr(tok_valid, valid_numel, dev_idx);
+
+        let out_cat = Tensor::empty([b_i64, cat_dim], (Kind::Float, Device::Cuda(dev_idx)));
         #[allow(unsafe_code)]
         let rc = unsafe {
             ffi::pukey_cuda_entity_pool_cat(
-                cuda_f32_ptr(obs, b * 398, dev_idx),
-                cuda_f32_ptr(tokens, b * 7 * ed_usize, dev_idx),
-                cuda_bool_ptr(tok_valid, b * 7, dev_idx),
-                cuda_f32_mut_ptr(&out_cat, b * cat_usize, dev_idx),
+                obs_ptr,
+                tok_ptr,
+                valid_ptr,
+                cuda_f32_mut_ptr(&out_cat, cat_numel, dev_idx),
                 bi,
                 ed_i32,
                 di,
@@ -1405,24 +1636,8 @@ pub fn fused_moe_gate_silu(
         );
         let b_i64 = rl_sz[0];
         let moe_experts = rl_sz[1];
-        assert!(
-            (1..=16).contains(&moe_experts),
-            "fused_moe_gate_silu invalid moe_experts={moe_experts}"
-        );
-        assert!(
-            hidden_dim > 0,
-            "fused_moe_gate_silu invalid hidden_dim={hidden_dim}"
-        );
-        assert!(
-            moe_expert_dim > 0,
-            "fused_moe_gate_silu invalid moe_expert_dim={moe_expert_dim}"
-        );
-        assert_eq!(
-            hidden_dim % moe_expert_dim,
-            0,
-            "fused_moe_gate_silu hidden_dim={hidden_dim} not divisible by moe_expert_dim={moe_expert_dim}"
-        );
-        let moe_total_dim = hidden_dim + moe_experts * moe_expert_dim;
+        let (experts_usize, total_usize, hidden_i32, experts_i32, expert_dim_i32, moe_total_dim) =
+            validate_moe_dims(hidden_dim, moe_experts, moe_expert_dim);
         assert_eq!(
             fc1_out.size(),
             [b_i64, moe_total_dim],
@@ -1431,23 +1646,24 @@ pub fn fused_moe_gate_silu(
         );
 
         let b = usize::try_from(b_i64).expect("batch fits usize");
-        let experts_usize = usize::try_from(moe_experts).expect("moe_experts fits usize");
-        let total_usize = usize::try_from(moe_total_dim).expect("moe_total_dim fits usize");
-        let hidden_i32 = i32::try_from(hidden_dim).expect("hidden_dim fits i32");
-        let experts_i32 = i32::try_from(moe_experts).expect("moe_experts fits i32");
-        let expert_dim_i32 = i32::try_from(moe_expert_dim).expect("moe_expert_dim fits i32");
+        let bi = check_kernel_batch(b);
+        let rl_numel = checked_mul_usize(b, experts_usize, "fused_moe_gate_silu router_logits");
+        let fc1_numel = checked_mul_usize(b, total_usize, "fused_moe_gate_silu fc1_out");
+
         let Device::Cuda(dev_idx) = router_logits.device() else {
             panic!("fused_moe_gate_silu requires CUDA tensor");
         };
-        let out_comb = Tensor::empty([b_i64, moe_total_dim], (Kind::Float, Device::Cuda(dev_idx)));
-        let bi = check_kernel_batch(b);
         let di = i32::try_from(dev_idx).expect("dev_idx fits i32");
+        let rl_ptr = cuda_f32_ptr(router_logits, rl_numel, dev_idx);
+        let fc1_ptr = cuda_f32_ptr(fc1_out, fc1_numel, dev_idx);
+
+        let out_comb = Tensor::empty([b_i64, moe_total_dim], (Kind::Float, Device::Cuda(dev_idx)));
         #[allow(unsafe_code)]
         let rc = unsafe {
             ffi::pukey_cuda_moe_gate_silu(
-                cuda_f32_ptr(router_logits, b * experts_usize, dev_idx),
-                cuda_f32_ptr(fc1_out, b * total_usize, dev_idx),
-                cuda_f32_mut_ptr(&out_comb, b * total_usize, dev_idx),
+                rl_ptr,
+                fc1_ptr,
+                cuda_f32_mut_ptr(&out_comb, fc1_numel, dev_idx),
                 bi,
                 hidden_i32,
                 experts_i32,
@@ -1480,24 +1696,112 @@ pub fn fused_actor_heads_lsm(
 ) {
     #[cfg(has_cuda_kernels)]
     {
-        let b = mask.size()[0] as usize;
+        let mask_sz = mask.size();
+        assert_eq!(
+            mask_sz.len(),
+            2,
+            "fused_actor_heads_lsm mask must be 2D, got {mask_sz:?}"
+        );
+        let b_i64 = mask_sz[0];
+        assert_eq!(
+            mask_sz[1], 48,
+            "fused_actor_heads_lsm mask dim 1 must be 48, got {mask_sz:?}"
+        );
+        assert_eq!(
+            out_lp.size(),
+            [b_i64, 48],
+            "fused_actor_heads_lsm out_lp shape mismatch: {:?} vs [{b_i64}, 48]",
+            out_lp.size()
+        );
+        let b = usize::try_from(b_i64).expect("batch fits usize");
+        let bi = check_kernel_batch(b);
         let Device::Cuda(dev_idx) = mask.device() else {
             panic!("fused_actor_heads_lsm requires CUDA tensor");
         };
-        let bi = check_kernel_batch(b);
         let di = i32::try_from(dev_idx).expect("dev_idx fits i32");
+
+        let n2 = checked_mul_usize(b, 2, "fused_actor_heads_lsm *2");
+        let n3 = checked_mul_usize(b, 3, "fused_actor_heads_lsm *3");
+        let n12 = checked_mul_usize(b, 12, "fused_actor_heads_lsm *12");
+        let n15 = checked_mul_usize(b, 15, "fused_actor_heads_lsm *15");
+        let n18 = checked_mul_usize(b, 18, "fused_actor_heads_lsm *18");
+        let n48 = checked_mul_usize(b, 48, "fused_actor_heads_lsm *48");
+
+        let raw_b_ptr = cuda_f32_ptr(raw_b, n2, dev_idx);
+        let raw_tf_ptr = cuda_f32_ptr(raw_tf, n12, dev_idx);
+        let raw_slot_ptr = cuda_f32_ptr(raw_slot, n18, dev_idx);
+        let raw_disc_ptr = cuda_f32_ptr(raw_disc, n15, dev_idx);
+        let raw_fr_ptr = cuda_f32_ptr(raw_fr, n2, dev_idx);
+        let raw_sd_ptr = cuda_f32_ptr(raw_sd, n2, dev_idx);
+        let raw_off_ptr = cuda_f32_ptr(raw_off, n3, dev_idx);
+        let mask_ptr = cuda_bool_ptr(mask, n48, dev_idx);
+        let out_lp_ptr = cuda_f32_mut_ptr(out_lp, n48, dev_idx);
+
+        let f32_bytes = std::mem::size_of::<f32>();
+        let out_bytes = checked_mul_usize(n48, f32_bytes, "out_lp bytes");
+        assert_no_alias(
+            out_lp,
+            out_bytes,
+            raw_b,
+            checked_mul_usize(n2, f32_bytes, "raw_b bytes"),
+            "raw_b",
+        );
+        assert_no_alias(
+            out_lp,
+            out_bytes,
+            raw_tf,
+            checked_mul_usize(n12, f32_bytes, "raw_tf bytes"),
+            "raw_tf",
+        );
+        assert_no_alias(
+            out_lp,
+            out_bytes,
+            raw_slot,
+            checked_mul_usize(n18, f32_bytes, "raw_slot bytes"),
+            "raw_slot",
+        );
+        assert_no_alias(
+            out_lp,
+            out_bytes,
+            raw_disc,
+            checked_mul_usize(n15, f32_bytes, "raw_disc bytes"),
+            "raw_disc",
+        );
+        assert_no_alias(
+            out_lp,
+            out_bytes,
+            raw_fr,
+            checked_mul_usize(n2, f32_bytes, "raw_fr bytes"),
+            "raw_fr",
+        );
+        assert_no_alias(
+            out_lp,
+            out_bytes,
+            raw_sd,
+            checked_mul_usize(n2, f32_bytes, "raw_sd bytes"),
+            "raw_sd",
+        );
+        assert_no_alias(
+            out_lp,
+            out_bytes,
+            raw_off,
+            checked_mul_usize(n3, f32_bytes, "raw_off bytes"),
+            "raw_off",
+        );
+        assert_no_alias(out_lp, out_bytes, mask, n48, "mask");
+
         #[allow(unsafe_code)]
         let rc = unsafe {
             ffi::pukey_cuda_actor_heads_lsm(
-                cuda_f32_ptr(raw_b, b * 2, dev_idx),
-                cuda_f32_ptr(raw_tf, b * 12, dev_idx),
-                cuda_f32_ptr(raw_slot, b * 18, dev_idx),
-                cuda_f32_ptr(raw_disc, b * 15, dev_idx),
-                cuda_f32_ptr(raw_fr, b * 2, dev_idx),
-                cuda_f32_ptr(raw_sd, b * 2, dev_idx),
-                cuda_f32_ptr(raw_off, b * 3, dev_idx),
-                cuda_bool_ptr(mask, b * 48, dev_idx),
-                cuda_f32_mut_ptr(out_lp, b * 48, dev_idx),
+                raw_b_ptr,
+                raw_tf_ptr,
+                raw_slot_ptr,
+                raw_disc_ptr,
+                raw_fr_ptr,
+                raw_sd_ptr,
+                raw_off_ptr,
+                mask_ptr,
+                out_lp_ptr,
                 bi,
                 di,
             )
@@ -1523,23 +1827,71 @@ pub fn fused_critic_pack(
 ) {
     #[cfg(has_cuda_kernels)]
     {
-        let b = v_logits.size()[0] as usize;
+        let v_sz = v_logits.size();
+        assert_eq!(
+            v_sz.len(),
+            2,
+            "fused_critic_pack v_logits must be 2D, got {v_sz:?}"
+        );
+        let b_i64 = v_sz[0];
+        assert_eq!(
+            v_sz[1], 65,
+            "fused_critic_pack v_logits dim 1 must be 65, got {v_sz:?}"
+        );
+        assert_eq!(
+            surv_logits.size(),
+            [b_i64, 3],
+            "fused_critic_pack surv_logits shape mismatch: {:?} vs [{b_i64}, 3]",
+            surv_logits.size()
+        );
+        assert_eq!(
+            out_crit.size(),
+            [b_i64, 4],
+            "fused_critic_pack out_crit shape mismatch: {:?} vs [{b_i64}, 4]",
+            out_crit.size()
+        );
+        let b = usize::try_from(b_i64).expect("batch fits usize");
+        let bi = check_kernel_batch(b);
         let Device::Cuda(dev_idx) = v_logits.device() else {
             panic!("fused_critic_pack requires CUDA tensor");
         };
-        let bi = check_kernel_batch(b);
         let di = i32::try_from(dev_idx).expect("dev_idx fits i32");
+
+        let n65 = checked_mul_usize(b, 65, "fused_critic_pack v_logits");
+        let n3 = checked_mul_usize(b, 3, "fused_critic_pack surv_logits");
+        let n4 = checked_mul_usize(b, 4, "fused_critic_pack out_crit");
+
+        let v_ptr = cuda_f32_ptr(v_logits, n65, dev_idx);
+        let bc_ptr = cuda_f32_ptr(bin_centers, 65, dev_idx);
+        let surv_ptr = cuda_f32_ptr(surv_logits, n3, dev_idx);
+        let out_ptr = cuda_f32_mut_ptr(out_crit, n4, dev_idx);
+
+        let f32_bytes = std::mem::size_of::<f32>();
+        let out_bytes = checked_mul_usize(n4, f32_bytes, "out_crit bytes");
+        assert_no_alias(
+            out_crit,
+            out_bytes,
+            v_logits,
+            checked_mul_usize(n65, f32_bytes, "v_logits bytes"),
+            "v_logits",
+        );
+        assert_no_alias(
+            out_crit,
+            out_bytes,
+            bin_centers,
+            checked_mul_usize(65, f32_bytes, "bin_centers bytes"),
+            "bin_centers",
+        );
+        assert_no_alias(
+            out_crit,
+            out_bytes,
+            surv_logits,
+            checked_mul_usize(n3, f32_bytes, "surv_logits bytes"),
+            "surv_logits",
+        );
+
         #[allow(unsafe_code)]
-        let rc = unsafe {
-            ffi::pukey_cuda_critic_pack(
-                cuda_f32_ptr(v_logits, b * 65, dev_idx),
-                cuda_f32_ptr(bin_centers, 65, dev_idx),
-                cuda_f32_ptr(surv_logits, b * 3, dev_idx),
-                cuda_f32_mut_ptr(out_crit, b * 4, dev_idx),
-                bi,
-                di,
-            )
-        };
+        let rc = unsafe { ffi::pukey_cuda_critic_pack(v_ptr, bc_ptr, surv_ptr, out_ptr, bi, di) };
         assert_eq!(rc, 0, "pukey_cuda_critic_pack failed");
     }
     #[cfg(not(has_cuda_kernels))]
@@ -1553,6 +1905,114 @@ pub fn fused_critic_pack(
 mod tests {
     use super::*;
 
+    #[test]
+    fn ranges_overlap_detects_aliasing_and_adjacent_non_overlapping() {
+        assert!(!ranges_overlap(0x1000, 0, 0x1000, 64));
+        assert!(!ranges_overlap(0x1000, 64, 0x1000, 0));
+        assert!(!ranges_overlap(0x1000, 16, 0x1010, 16));
+        assert!(!ranges_overlap(0x1010, 16, 0x1000, 16));
+        assert!(ranges_overlap(0x1000, 16, 0x1000, 16));
+        assert!(ranges_overlap(0x1000, 32, 0x1010, 4));
+        assert!(ranges_overlap(0x1010, 4, 0x1000, 32));
+        assert!(ranges_overlap(0x1000, 16, 0x100c, 16));
+    }
+
+    #[test]
+    fn dimension_and_batch_validators_enforce_bounds() {
+        assert_eq!(checked_mul_usize(7, 512, "test"), 3584);
+        assert!(std::panic::catch_unwind(|| checked_mul_usize(usize::MAX, 2, "test")).is_err());
+
+        assert_eq!(check_kernel_batch(0), 0);
+        assert_eq!(
+            check_kernel_batch(MAX_KERNEL_BATCH),
+            MAX_KERNEL_BATCH as i64
+        );
+        assert!(std::panic::catch_unwind(|| check_kernel_batch(MAX_KERNEL_BATCH + 1)).is_err());
+
+        assert_eq!(validate_entity_dim(512, "t"), (512, 512));
+        assert!(std::panic::catch_unwind(|| validate_entity_dim(0, "t")).is_err());
+        assert!(std::panic::catch_unwind(|| validate_entity_dim(513, "t")).is_err());
+
+        assert_eq!(validate_attn_dims(512, 16), (512, 512, 16));
+        assert!(std::panic::catch_unwind(|| validate_attn_dims(528, 16)).is_err());
+        assert!(std::panic::catch_unwind(|| validate_attn_dims(512, 17)).is_err());
+        assert!(std::panic::catch_unwind(|| validate_attn_dims(260, 4)).is_err());
+
+        assert_eq!(
+            validate_moe_dims(2048, 16, 128),
+            (16, 4096, 2048, 16, 128, 4096)
+        );
+        assert!(std::panic::catch_unwind(|| validate_moe_dims(2049, 4, 1)).is_err());
+        assert!(std::panic::catch_unwind(|| validate_moe_dims(512, 17, 64)).is_err());
+        assert!(std::panic::catch_unwind(|| validate_moe_dims(512, 4, 0)).is_err());
+        assert!(std::panic::catch_unwind(|| validate_moe_dims(512, 4, 100)).is_err());
+    }
+
+    #[cfg(has_cuda_kernels)]
+    fn eager_actor_heads_lsm_ref(
+        raw_b: &Tensor,
+        raw_tf: &Tensor,
+        raw_slot: &Tensor,
+        raw_disc: &Tensor,
+        raw_fr: &Tensor,
+        raw_sd: &Tensor,
+        raw_off: &Tensor,
+        mask: &Tensor,
+    ) -> Tensor {
+        const NEG: f64 = -1.0e9;
+        let b = mask.size()[0];
+        let lsm = |logits: &Tensor, m: &Tensor| -> Tensor {
+            logits
+                .where_scalarother(m, NEG)
+                .log_softmax(-1, Kind::Float)
+                .where_scalarother(m, NEG)
+        };
+        let lp_b = lsm(raw_b, &mask.narrow(1, 0, 2));
+
+        let m_tf_direct = mask.narrow(1, 2, 7);
+        let m_tf_fams = mask.narrow(1, 9, 15).view([b, 5, 3]).any_dim(2, false);
+        let m_tf = Tensor::cat(&[&m_tf_direct, &m_tf_fams], 1);
+        let lp_tf_fam = lsm(raw_tf, &m_tf);
+        let lp_tf_direct = lp_tf_fam
+            .narrow(1, 0, 7)
+            .where_scalarother(&m_tf_direct, NEG);
+
+        let slot_v = raw_slot.view([b, 3, 6]).transpose(1, 2); // [B, 6, 3]
+        let lp_slot = lsm(
+            &slot_v.narrow(1, 0, 5),
+            &mask.narrow(1, 9, 15).view([b, 5, 3]),
+        );
+        let lp_tf_fams = (lp_tf_fam.narrow(1, 7, 5).unsqueeze(-1) + lp_slot)
+            .reshape([b, 15])
+            .where_scalarother(&mask.narrow(1, 9, 15), NEG);
+
+        let lp_sg = lsm(&slot_v.select(1, 5), &mask.narrow(1, 24, 3));
+        let lp_disc = lsm(raw_disc, &mask.narrow(1, 27, 15));
+        let lp_fr = lsm(raw_fr, &mask.narrow(1, 42, 2));
+
+        let m_off = mask.narrow(1, 44, 3);
+        let m_shop_buy = m_off.any_dim(1, true);
+        let m_shop_done = mask.narrow(1, 47, 1);
+        let m_sd = Tensor::cat(&[&m_shop_buy, &m_shop_done], 1);
+        let lp_sd = lsm(raw_sd, &m_sd);
+        let lp_off = (lp_sd.narrow(1, 0, 1) + lsm(raw_off, &m_off)).where_scalarother(&m_off, NEG);
+        let lp_done = lp_sd.narrow(1, 1, 1).where_scalarother(&m_shop_done, NEG);
+
+        Tensor::cat(
+            &[
+                &lp_b,
+                &lp_tf_direct,
+                &lp_tf_fams,
+                &lp_sg,
+                &lp_disc,
+                &lp_fr,
+                &lp_off,
+                &lp_done,
+            ],
+            1,
+        )
+    }
+
     fn eager_trunk_ops_parity(
         batch: i64,
         entity_dim: i64,
@@ -1563,23 +2023,27 @@ mod tests {
     ) {
         let dev = Device::Cuda(0);
         let obs_cpu = Tensor::randn([batch, 398], (Kind::Float, Device::Cpu));
-        // Set slot intact flags (182 + s*24 + 12) and offer present flags (182 + 72 + o*48)
-        // deterministically across batch rows, including all-empty slots/offers on row 0.
+        // Explicitly include all 4 slot/offer emptiness states in rows 0..4 when batch >= 4:
+        // row 0: both empty, row 1: slots-only empty, row 2: offers-only empty, row 3: both present.
         let mut obs_vec = Vec::<f32>::try_from(&obs_cpu.flatten(0, -1)).unwrap();
         for b in 0..batch as usize {
+            let has_slots = b != 0 && b != 1;
+            let has_offers = b != 0 && b != 2;
             for s in 0..3 {
-                obs_vec[b * 398 + 182 + s * 24 + 12] = if b > 0 && ((b + s) % 2 == 0) {
-                    1.0
-                } else {
-                    0.0
-                };
+                obs_vec[b * 398 + 182 + s * 24 + 12] =
+                    if has_slots && (b == 2 || b == 3 || (b + s) % 2 == 0) {
+                        1.0
+                    } else {
+                        0.0
+                    };
             }
             for o in 0..3 {
-                obs_vec[b * 398 + 182 + 72 + o * 48] = if b > 0 && ((b + o) % 3 != 0) {
-                    1.0
-                } else {
-                    0.0
-                };
+                obs_vec[b * 398 + 182 + 72 + o * 48] =
+                    if has_offers && (b == 1 || b == 3 || (b + o) % 3 != 0) {
+                        1.0
+                    } else {
+                        0.0
+                    };
             }
         }
         let obs = Tensor::from_slice(&obs_vec)
@@ -1603,9 +2067,66 @@ mod tests {
         let cat = fused_entity_pool_cat(&obs, &res, &tok_valid);
         assert_eq!(cat.size(), [batch, 182 + 5 * entity_dim]);
 
+        let router_logits = Tensor::randn([batch, moe_experts], (Kind::Float, dev));
+        let moe_total_dim = hidden_dim + moe_experts * moe_expert_dim;
+        let fc1_out = Tensor::randn([batch, moe_total_dim], (Kind::Float, dev));
+        let comb = fused_moe_gate_silu(&router_logits, &fc1_out, hidden_dim, moe_expert_dim);
+        assert_eq!(comb.size(), [batch, moe_total_dim]);
+
         if batch == 0 {
             return;
         }
+
+        // Independent reference tok_valid and tokens directly from obs and raw projections.
+        let g_valid = Tensor::ones([batch, 1], (Kind::Bool, dev));
+        let s_valid_ref = obs
+            .narrow(1, 182, 72)
+            .view([batch, 3, 24])
+            .select(2, 12)
+            .gt(0.5);
+        let o_valid_ref = obs
+            .narrow(1, 182 + 72, 144)
+            .view([batch, 3, 48])
+            .select(2, 0)
+            .gt(0.5);
+        let tok_valid_ref = Tensor::cat(&[&g_valid, &s_valid_ref, &o_valid_ref], 1);
+        assert!(
+            tok_valid.equal(&tok_valid_ref),
+            "fused_build_tokens tok_valid mismatch"
+        );
+        if batch >= 4 {
+            let v_cpu = Vec::<bool>::try_from(&tok_valid_ref.to_device(Device::Cpu).flatten(0, -1))
+                .unwrap();
+            assert_eq!(
+                &v_cpu[0..7],
+                &[true, false, false, false, false, false, false]
+            );
+            assert_eq!(
+                &v_cpu[7..14],
+                &[true, false, false, false, true, true, true]
+            );
+            assert_eq!(
+                &v_cpu[14..21],
+                &[true, true, true, true, false, false, false]
+            );
+            assert_eq!(&v_cpu[21..28], &[true, true, true, true, true, true, true]);
+        }
+
+        let tokens_ref = Tensor::cat(
+            &[
+                &tok_g.unsqueeze(1),
+                &(tok_s.view([batch, 3, entity_dim])
+                    * s_valid_ref.to_kind(Kind::Float).unsqueeze(-1)),
+                &(tok_o.view([batch, 3, entity_dim])
+                    * o_valid_ref.to_kind(Kind::Float).unsqueeze(-1)),
+            ],
+            1,
+        );
+        let tok_diff = (&tokens - &tokens_ref).abs().max().double_value(&[]);
+        assert!(
+            tok_diff < 1.0e-6,
+            "fused_build_tokens tokens mismatch ({entity_dim}): {tok_diff}"
+        );
 
         let head_dim = entity_dim / attn_heads;
         let qkv_v = qkv.view([batch, 7, 3, attn_heads, head_dim]);
@@ -1613,7 +2134,7 @@ mod tests {
         let k = qkv_v.select(2, 1).transpose(1, 2);
         let v = qkv_v.select(2, 2).transpose(1, 2);
         let scores = q.matmul(&k.transpose(-2, -1)) * (head_dim as f64).sqrt().recip();
-        let key_mask = tok_valid.unsqueeze(1).unsqueeze(2);
+        let key_mask = tok_valid_ref.unsqueeze(1).unsqueeze(2);
         let attn = scores
             .where_scalarother(&key_mask, -1.0e9)
             .softmax(-1, Kind::Float);
@@ -1627,24 +2148,22 @@ mod tests {
             "fused_attn7 parity mismatch ({entity_dim}, {attn_heads}): {attn_diff}"
         );
 
-        let res_ref = (&tokens + &ctx) * tok_valid.to_kind(Kind::Float).unsqueeze(-1);
+        let res_ref = (&tokens_ref + &ctx_ref) * tok_valid_ref.to_kind(Kind::Float).unsqueeze(-1);
         let res_diff = (&res - &res_ref).abs().max().double_value(&[]);
         assert!(
-            res_diff < 1.0e-5,
+            res_diff < 1.0e-4,
             "fused_residual_mask mismatch: {res_diff}"
         );
         let g = obs.narrow(1, 0, 182);
-        let g_tok = res.select(1, 0);
-        let s_tok = res.narrow(1, 1, 3);
-        let o_tok = res.narrow(1, 4, 3);
-        let s_valid = tok_valid.narrow(1, 1, 3);
-        let o_valid = tok_valid.narrow(1, 4, 3);
-        let s_cnt = s_valid
+        let g_tok = res_ref.select(1, 0);
+        let s_tok = res_ref.narrow(1, 1, 3);
+        let o_tok = res_ref.narrow(1, 4, 3);
+        let s_cnt = s_valid_ref
             .to_kind(Kind::Float)
             .sum_dim_intlist([1].as_slice(), false, Kind::Float)
             .clamp_min(1.0)
             .unsqueeze(-1);
-        let o_cnt = o_valid
+        let o_cnt = o_valid_ref
             .to_kind(Kind::Float)
             .sum_dim_intlist([1].as_slice(), false, Kind::Float)
             .clamp_min(1.0)
@@ -1652,27 +2171,22 @@ mod tests {
         let s_mean = s_tok.sum_dim_intlist([1].as_slice(), false, Kind::Float) / &s_cnt;
         let o_mean = o_tok.sum_dim_intlist([1].as_slice(), false, Kind::Float) / &o_cnt;
         let s_max = s_tok
-            .where_scalarother(&s_valid.unsqueeze(-1), -1.0e9)
+            .where_scalarother(&s_valid_ref.unsqueeze(-1), -1.0e9)
             .max_dim(1, false)
             .0
-            * s_valid.any_dim(1, true).to_kind(Kind::Float);
+            * s_valid_ref.any_dim(1, true).to_kind(Kind::Float);
         let o_max = o_tok
-            .where_scalarother(&o_valid.unsqueeze(-1), -1.0e9)
+            .where_scalarother(&o_valid_ref.unsqueeze(-1), -1.0e9)
             .max_dim(1, false)
             .0
-            * o_valid.any_dim(1, true).to_kind(Kind::Float);
+            * o_valid_ref.any_dim(1, true).to_kind(Kind::Float);
         let cat_ref = Tensor::cat(&[&g, &g_tok, &s_mean, &s_max, &o_mean, &o_max], 1);
         let cat_diff = (&cat - &cat_ref).abs().max().double_value(&[]);
         assert!(
-            cat_diff < 1.0e-5,
+            cat_diff < 1.0e-4,
             "fused_entity_pool_cat mismatch ({entity_dim}): {cat_diff}"
         );
 
-        let router_logits = Tensor::randn([batch, moe_experts], (Kind::Float, dev));
-        let moe_total_dim = hidden_dim + moe_experts * moe_expert_dim;
-        let fc1_out = Tensor::randn([batch, moe_total_dim], (Kind::Float, dev));
-        let comb = fused_moe_gate_silu(&router_logits, &fc1_out, hidden_dim, moe_expert_dim);
-        assert_eq!(comb.size(), [batch, moe_total_dim]);
         let probs = router_logits.softmax(-1, Kind::Float);
         let l2 = (&probs * &probs)
             .sum_dim_intlist([-1].as_slice(), true, Kind::Float)
@@ -1707,7 +2221,231 @@ mod tests {
         eager_trunk_ops_parity(8, 128, 4, 512, 8, 64);
         // Generic attn7 fallback + >256 entity_dim pooling + 6 experts
         eager_trunk_ops_parity(4, 320, 10, 384, 6, 64);
-        // Zero-batch no-op
+        // Zero-batch no-op (all 5 trunk kernels + actor/critic heads)
         eager_trunk_ops_parity(0, 128, 8, 512, 4, 128);
+
+        let dev = Device::Cuda(0);
+        let out_lp0 = Tensor::empty([0, 48], (Kind::Float, dev));
+        fused_actor_heads_lsm(
+            &Tensor::empty([0, 2], (Kind::Float, dev)),
+            &Tensor::empty([0, 12], (Kind::Float, dev)),
+            &Tensor::empty([0, 18], (Kind::Float, dev)),
+            &Tensor::empty([0, 15], (Kind::Float, dev)),
+            &Tensor::empty([0, 2], (Kind::Float, dev)),
+            &Tensor::empty([0, 2], (Kind::Float, dev)),
+            &Tensor::empty([0, 3], (Kind::Float, dev)),
+            &Tensor::empty([0, 48], (Kind::Bool, dev)),
+            &out_lp0,
+        );
+        let out_crit0 = Tensor::empty([0, 4], (Kind::Float, dev));
+        fused_critic_pack(
+            &Tensor::empty([0, 65], (Kind::Float, dev)),
+            &Tensor::zeros([65], (Kind::Float, dev)),
+            &Tensor::empty([0, 3], (Kind::Float, dev)),
+            &out_crit0,
+        );
+    }
+
+    #[test]
+    fn critic_pack_unaligned_offset_parity() {
+        if !has_fused_kernels() {
+            return;
+        }
+        let dev = Device::Cuda(0);
+        let batch = 7i64;
+        let v_logits = Tensor::randn([batch, 65], (Kind::Float, dev));
+        let bin_centers = Tensor::linspace(0.0, 32.0, 65, (Kind::Float, dev));
+        let surv_logits = Tensor::randn([batch, 3], (Kind::Float, dev));
+        let backing = Tensor::zeros([batch * 4 + 1], (Kind::Float, dev));
+        let out_crit = backing.narrow(0, 1, batch * 4).view([batch, 4]);
+
+        fused_critic_pack(&v_logits, &bin_centers, &surv_logits, &out_crit);
+
+        let exp_v = v_logits
+            .softmax(-1, Kind::Float)
+            .matmul(&bin_centers)
+            .unsqueeze(-1);
+        let exp_ref = Tensor::cat(&[&exp_v, &surv_logits.sigmoid()], 1);
+        let diff = (&out_crit - &exp_ref).abs().max().double_value(&[]);
+        assert!(diff < 1.0e-4, "unaligned critic_pack mismatch: {diff}");
+    }
+
+    #[test]
+    fn actor_and_critic_alias_rejection() {
+        if !has_fused_kernels() {
+            return;
+        }
+        let dev = Device::Cuda(0);
+        let batch = 4i64;
+
+        let v_logits = Tensor::randn([batch, 65], (Kind::Float, dev));
+        let bin_centers = Tensor::linspace(0.0, 32.0, 65, (Kind::Float, dev));
+        let surv_logits = Tensor::randn([batch, 3], (Kind::Float, dev));
+        let alias_crit = v_logits
+            .flatten(0, -1)
+            .narrow(0, 0, batch * 4)
+            .view([batch, 4]);
+        let res_crit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fused_critic_pack(&v_logits, &bin_centers, &surv_logits, &alias_crit);
+        }));
+        assert!(res_crit.is_err(), "expected critic alias panic");
+
+        let out_lp = Tensor::zeros([batch, 48], (Kind::Float, dev));
+        let raw_b = Tensor::randn([batch, 2], (Kind::Float, dev));
+        let raw_tf = Tensor::randn([batch, 12], (Kind::Float, dev));
+        let raw_slot = Tensor::randn([batch * 3, 6], (Kind::Float, dev));
+        let alias_disc = out_lp
+            .flatten(0, -1)
+            .narrow(0, 0, batch * 15)
+            .view([batch, 15]);
+        let raw_fr = Tensor::randn([batch, 2], (Kind::Float, dev));
+        let raw_sd = Tensor::randn([batch, 2], (Kind::Float, dev));
+        let raw_off = Tensor::randn([batch * 3, 1], (Kind::Float, dev));
+        let mask = Tensor::ones([batch, 48], (Kind::Bool, dev));
+        let res_actor = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fused_actor_heads_lsm(
+                &raw_b,
+                &raw_tf,
+                &raw_slot,
+                &alias_disc,
+                &raw_fr,
+                &raw_sd,
+                &raw_off,
+                &mask,
+                &out_lp,
+            );
+        }));
+        assert!(res_actor.is_err(), "expected actor alias panic");
+    }
+
+    #[test]
+    fn actor_heads_lsm_large_offset_normalization() {
+        #[cfg(has_cuda_kernels)]
+        {
+            if !has_fused_kernels() {
+                return;
+            }
+            let dev = Device::Cuda(0);
+            let batch = 3i64;
+            let shift = 16_777_216.0_f64;
+            let raw_b = Tensor::full([batch, 2], shift, (Kind::Float, dev));
+            let raw_tf = Tensor::full([batch, 12], shift, (Kind::Float, dev));
+            let raw_slot = Tensor::full([batch * 3, 6], shift, (Kind::Float, dev));
+            let raw_disc = Tensor::full([batch, 15], shift, (Kind::Float, dev));
+            let raw_fr = Tensor::full([batch, 2], shift, (Kind::Float, dev));
+            let raw_sd = Tensor::full([batch, 2], shift, (Kind::Float, dev));
+            let raw_off = Tensor::full([batch * 3, 1], shift, (Kind::Float, dev));
+            let mask = Tensor::ones([batch, 48], (Kind::Bool, dev));
+            let out_lp = Tensor::zeros([batch, 48], (Kind::Float, dev));
+
+            fused_actor_heads_lsm(
+                &raw_b, &raw_tf, &raw_slot, &raw_disc, &raw_fr, &raw_sd, &raw_off, &mask, &out_lp,
+            );
+
+            let ref_lp = eager_actor_heads_lsm_ref(
+                &raw_b, &raw_tf, &raw_slot, &raw_disc, &raw_fr, &raw_sd, &raw_off, &mask,
+            );
+            let diff = (&out_lp - &ref_lp).abs().max().double_value(&[]);
+            assert!(
+                diff < 1.0e-5,
+                "large-offset actor_heads_lsm mismatch vs eager: {diff}"
+            );
+
+            // Verify BoardReroll probabilities sum to 1.0 (not 2.0).
+            let board_sum =
+                out_lp
+                    .narrow(1, 0, 2)
+                    .exp()
+                    .sum_dim_intlist([1].as_slice(), false, Kind::Float);
+            let sum_err = (&board_sum - 1.0).abs().max().double_value(&[]);
+            assert!(sum_err < 1.0e-5, "board probability sum error: {sum_err}");
+        }
+    }
+
+    #[test]
+    fn autocast_disable_guard_inside_bf16_restores_bf16() {
+        if !is_available() {
+            return;
+        }
+        let dev = Device::Cuda(0);
+        let x = Tensor::randn([4, 8], (Kind::Float, dev));
+        let w = Tensor::randn([8, 4], (Kind::Float, dev));
+        {
+            let _bf16 = AutocastBf16Guard::enter();
+            assert_eq!(x.matmul(&w).kind(), Kind::BFloat16);
+            {
+                let _disabled = CudaAutocastDisableGuard::enter();
+                assert_eq!(x.matmul(&w).kind(), Kind::Float);
+            }
+            assert_eq!(x.matmul(&w).kind(), Kind::BFloat16);
+        }
+        assert_eq!(x.matmul(&w).kind(), Kind::Float);
+    }
+
+    #[test]
+    fn cuda_event_binds_device_index_and_rejects_mismatch() {
+        if !is_available() {
+            return;
+        }
+        let ev = CudaEvent::new(0);
+        assert_eq!(ev.device_index(), 0);
+        let mismatch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ev.record_current(1);
+        }));
+        assert!(
+            mismatch.is_err(),
+            "expected CudaEvent device mismatch panic"
+        );
+    }
+
+    #[test]
+    fn fused_wrappers_reject_oversized_dims() {
+        if !has_fused_kernels() {
+            return;
+        }
+        let dev = Device::Cuda(0);
+        let obs = Tensor::zeros([1, 398], (Kind::Float, dev));
+        let tok_g = Tensor::zeros([1, 513], (Kind::Float, dev));
+        let tok_s = Tensor::zeros([3, 513], (Kind::Float, dev));
+        let tok_o = Tensor::zeros([3, 513], (Kind::Float, dev));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = fused_build_tokens(&obs, &tok_g, &tok_s, &tok_o);
+            }))
+            .is_err()
+        );
+
+        let qkv = Tensor::zeros([1, 7, 3 * 528], (Kind::Float, dev));
+        let valid = Tensor::ones([1, 7], (Kind::Bool, dev));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = fused_attn7(&qkv, &valid, 16);
+            }))
+            .is_err()
+        );
+
+        let a = Tensor::zeros([1, 7, 513], (Kind::Float, dev));
+        let b = Tensor::zeros([1, 7, 513], (Kind::Float, dev));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = fused_residual_mask(&a, &b, &valid);
+            }))
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = fused_entity_pool_cat(&obs, &a, &valid);
+            }))
+            .is_err()
+        );
+
+        let rl = Tensor::zeros([1, 4], (Kind::Float, dev));
+        let fc1 = Tensor::zeros([1, 2050 + 4 * 2], (Kind::Float, dev));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = fused_moe_gate_silu(&rl, &fc1, 2050, 2);
+            }))
+            .is_err()
+        );
     }
 }
