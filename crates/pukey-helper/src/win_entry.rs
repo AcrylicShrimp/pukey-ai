@@ -3,7 +3,10 @@
 use crate::{
     canvas::{Bounds, Canvas, Color},
     overlay::*,
-    resolve::{ClientBounds, MIN_USER_ADDR, ResolveDiag, resolve_screen_request},
+    resolve::{
+        ClientBounds, MIN_USER_ADDR, ResolveDiag, publish_resolve_diag_if_changed,
+        resolve_screen_request,
+    },
     screen::{ClientScale, ScreenRequest},
 };
 use std::cell::{Cell, RefCell};
@@ -297,7 +300,7 @@ struct WidgetResolveCache {
     last_req_bytes: Vec<u8>,
     req: Option<ScreenRequest>,
     last_out_json: String,
-    last_diag_key: String,
+    last_diag_json: String,
 }
 
 impl WidgetResolveCache {
@@ -307,7 +310,7 @@ impl WidgetResolveCache {
             last_req_bytes: Vec::new(),
             req: None,
             last_out_json: String::new(),
-            last_diag_key: String::new(),
+            last_diag_json: String::new(),
         }
     }
 }
@@ -765,33 +768,19 @@ pub extern "C" fn pukey_resolve_widgets(_lua_state: *mut c_void) -> i32 {
             }
         };
         let (layout, failures) = resolve_screen_request(req, bounds, &read_process_bytes);
-        let diag_key = if failures.is_empty() {
-            "ok".to_string()
-        } else {
-            serde_json::to_string(&(
-                &failures,
-                [bounds.left, bounds.top, bounds.right, bounds.bottom],
-            ))
-            .unwrap_or_default()
+        let diag = ResolveDiag {
+            req_seq: req.req_seq,
+            viewport_w: layout.viewport_w,
+            viewport_h: layout.viewport_h,
+            client_rect: [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            failures,
         };
-        if diag_key != cache.last_diag_key {
-            let diag = ResolveDiag {
-                req_seq: req.req_seq,
-                viewport_w: layout.viewport_w,
-                viewport_h: layout.viewport_h,
-                client_rect: [bounds.left, bounds.top, bounds.right, bounds.bottom],
-                failures,
-            };
-            if let Ok(diag_json) = serde_json::to_string(&diag) {
-                let diag_tmp = runtime_dir.join("resolve_diag.tmp");
-                let diag_path = runtime_dir.join("resolve_diag.json");
-                if fs::write(&diag_tmp, diag_json.as_bytes()).is_ok()
-                    && replace_file_atomic(&diag_tmp, &diag_path).is_ok()
-                {
-                    cache.last_diag_key = diag_key;
-                }
-            }
-        }
+        let diag_tmp = runtime_dir.join("resolve_diag.tmp");
+        let diag_path = runtime_dir.join("resolve_diag.json");
+        publish_resolve_diag_if_changed(&diag, &mut cache.last_diag_json, |bytes| {
+            fs::write(&diag_tmp, bytes)?;
+            replace_file_atomic(&diag_tmp, &diag_path)
+        });
         let Ok(out_json) = serde_json::to_string(&layout) else {
             return;
         };

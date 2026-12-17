@@ -2113,8 +2113,12 @@ local function actor_bounds_rect(actor, project, vp_w, vp_h)
     return project_aabb_rect(xyz(orig) or xyz(a), xyz(ext) or xyz(b), project, vp_w, vp_h)
 end
 
+local function widget_is_visible(w)
+    return is_valid_uobj(w) and safe_call(w, "IsVisible") == true
+end
+
 local function widget_ptr(w)
-    if not is_valid_uobj(w) or safe_call(w, "IsVisible") == false then
+    if not widget_is_visible(w) then
         return nil
     end
     local addr = safe_call(w, "GetAddress")
@@ -2182,9 +2186,9 @@ end
 local function measure_hand(screen, widget_ptrs, main_sub)
     local hand = safe_get(safe_get(main_sub, "MainGameDirector"), "HandCardsWidget")
     local right = find_child_widget(hand, "WB_ChoiseHandItem_Right")
-    if is_valid_uobj(right) and safe_call(right, "IsVisible") ~= false then
+    if widget_is_visible(right) then
         local right_root = safe_get(right, "Root_Hand_Right")
-        if is_valid_uobj(right_root) and safe_call(right_root, "IsVisible") ~= false then
+        if widget_is_visible(right_root) then
             widget_ptrs.right_button = widget_ptr(find_child_widget(right, "WidgetSwitcher_Image_Right")) or json.null
         end
     end
@@ -2212,7 +2216,7 @@ local function measure_hand(screen, widget_ptrs, main_sub)
         local skill_uobj = safe_get(widget, "SkillData") or safe_get(widget, "SkillItemData")
         local addr = safe_call(skill_uobj, "GetAddress")
         local entry = by_address[addr]
-        local ptr = entry and widget_ptr(find_child_widget(widget, "Image"))
+        local ptr = entry and widget_is_visible(widget) and widget_ptr(find_child_widget(widget, "Image"))
         if ptr then
             widget_ptrs.hand_cards[#widget_ptrs.hand_cards + 1] = json.object({
                 slot = entry.slot, skill_id = entry.skill_id, sealed = entry.sealed,
@@ -2336,7 +2340,7 @@ local function has_visible_coinflip()
                 if is_valid_uobj(w) then
                     local name = safe_call(w, "GetFullName")
                     if (type(name) ~= "string" or not name:find("Default__", 1, true))
-                        and safe_call(w, "IsVisible") == true
+                        and widget_is_visible(w)
                         and safe_call(w, "IsInViewport") ~= false
                     then
                         return true
@@ -2348,8 +2352,7 @@ local function has_visible_coinflip()
     end
     if FindFirstOf then
         local ok, coin = pcall(FindFirstOf, "WB_CoinFlip_C")
-        return ok and is_valid_uobj(coin)
-            and safe_call(coin, "IsVisible") == true
+        return ok and widget_is_visible(coin)
             and safe_call(coin, "IsInViewport") ~= false
     end
     return false
@@ -2391,7 +2394,7 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
                 screen.shop_interacting_soul_id = cur_sid
             end
             local cur_wb = safe_get(current, "WB Choise")
-            if is_valid_uobj(cur_wb) and safe_call(cur_wb, "IsVisible") ~= false then
+            if widget_is_visible(cur_wb) then
                 local btn_cnt = 0
                 foreach_tarray(safe_get(cur_wb, "ChoiceButtons"), function()
                     btn_cnt = btn_cnt + 1
@@ -2414,7 +2417,7 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
             local name = safe_call(widget, "GetFullName")
             local coinflip = (type(name) == "string" and name:find("WB_CoinFlip", 1, true))
                 or safe_class_name(widget):find("WB_CoinFlip", 1, true)
-            if coinflip and safe_call(widget, "IsVisible") ~= false then
+            if coinflip and widget_is_visible(widget) then
                 screen.hoh_coinflip_open = true
             end
         end
@@ -2441,16 +2444,16 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
             end
         end
         for _, widget in ipairs(roots) do
-            if is_valid_uobj(widget) and safe_call(widget, "IsVisible") ~= false then
+            if widget_is_visible(widget) then
                 if widget_ptrs.choice_left == json.null then
                     local left_root = safe_get(widget, "Root_Hand_Left")
-                    if is_valid_uobj(left_root) and safe_call(left_root, "IsVisible") ~= false then
+                    if widget_is_visible(left_root) then
                         widget_ptrs.choice_left = widget_ptr(find_child_widget(widget, "Root_Hand_Left_text")) or json.null
                     end
                 end
                 if widget_ptrs.choice_right == json.null then
                     local right_root = safe_get(widget, "Root_Hand_Right")
-                    if is_valid_uobj(right_root) and safe_call(right_root, "IsVisible") ~= false then
+                    if widget_is_visible(right_root) then
                         widget_ptrs.choice_right = widget_ptr(find_child_widget(widget, "Root_Hand_text_Right")) or json.null
                     end
                 end
@@ -2465,7 +2468,7 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
             end
         end
         for _, widget in ipairs(roots) do
-            if is_valid_uobj(widget) and safe_call(widget, "IsVisible") ~= false then
+            if widget_is_visible(widget) then
                 local buttons = {}
                 foreach_tarray(safe_get(widget, "ChoiceButtons"), function(_, button)
                     buttons[#buttons + 1] = button
@@ -2665,18 +2668,18 @@ pcall(function()
             local act_w = safe_call(nav_diag, "GetActiveWidget")
             local sub_w = safe_call(nav_diag, "GetActiveSubWidget")
             local resolve_fail_summary = "none"
-            if resolve_diag_raw then
+            if resolve_diag_raw and resolve_diag_raw ~= "" then
                 local ok_d, d = pcall(json.decode, resolve_diag_raw)
-                if ok_d and type(d) == "table" and type(d.failures) == "table" then
-                    if #d.failures == 0 then
-                        resolve_fail_summary = "0"
-                    else
-                        local parts = {}
-                        for _, fl in ipairs(d.failures) do
-                            parts[#parts + 1] = string.format("%s:%s", tostring(fl.field), tostring(fl.guard))
-                        end
-                        resolve_fail_summary = string.format("%d(%s)", #d.failures, table.concat(parts, ","))
+                if not ok_d or type(d) ~= "table" or type(d.failures) ~= "table" then
+                    resolve_fail_summary = "parse_error"
+                elseif #d.failures == 0 then
+                    resolve_fail_summary = "0"
+                else
+                    local parts = {}
+                    for _, fl in ipairs(d.failures) do
+                        parts[#parts + 1] = string.format("%s:%s", tostring(fl.field), tostring(fl.guard))
                     end
+                    resolve_fail_summary = string.format("%d(%s)", #d.failures, table.concat(parts, ","))
                 end
             end
             local diag_extra = string.format(

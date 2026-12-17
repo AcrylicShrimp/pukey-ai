@@ -349,6 +349,11 @@ where
         || ptrs.shop_confirm_no.is_some()
         || !ptrs.hand_cards.is_empty();
     let mut layout = req.layout.clone();
+    layout.choice_left = None;
+    layout.choice_right = None;
+    layout.right_button = None;
+    layout.shop_confirm_yes = None;
+    layout.shop_confirm_no = None;
     layout.hand_cards.clear();
     let mut failures = Vec::new();
 
@@ -406,6 +411,27 @@ where
     }
     layout.hand_cards.sort_by_key(|c| c.slot);
     (layout, failures)
+}
+
+/// Serializes `diag` to JSON and invokes `write_fn` only when the serialized payload
+/// differs from `last_diag_json`. Updates `last_diag_json` only if `write_fn` returns `Ok(())`.
+pub fn publish_resolve_diag_if_changed(
+    diag: &ResolveDiag,
+    last_diag_json: &mut String,
+    write_fn: impl FnOnce(&[u8]) -> std::io::Result<()>,
+) -> bool {
+    let Ok(diag_json) = serde_json::to_string(diag) else {
+        return false;
+    };
+    if diag_json == *last_diag_json {
+        return false;
+    }
+    if write_fn(diag_json.as_bytes()).is_ok() {
+        *last_diag_json = diag_json;
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -687,5 +713,321 @@ mod tests {
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].field, "choice_right");
         assert_eq!(failures[0].detail.guard, "size");
+    }
+
+    #[test]
+    fn resolve_screen_request_clears_stale_button_rects_on_failed_and_missing_ptrs() {
+        let mut mem = FakeMem::new();
+        mem.plant_valid_widget(
+            0x2000_1000,
+            0x3000_1000,
+            0x4000_1000,
+            [0.0, 0.0], // fails size guard
+            [1.0, 0.0, 0.0, 1.0, 100.0, 100.0],
+        );
+        let stale = ScreenRect {
+            x0: 10.0,
+            y0: 20.0,
+            x1: 30.0,
+            y1: 40.0,
+        };
+        let bounds = ClientBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+
+        // Case 1: Mix of failed addresses and missing (None) addresses.
+        let req_mixed = ScreenRequest {
+            req_seq: 10,
+            layout: ScreenLayout {
+                state_seq: 10,
+                viewport_w: 1920,
+                viewport_h: 1080,
+                choice_left: Some(stale),
+                choice_right: Some(stale),
+                right_button: Some(stale),
+                shop_confirm_yes: Some(stale),
+                shop_confirm_no: Some(stale),
+                hand_cards: vec![ScreenHandCard {
+                    slot: 0,
+                    skill_id: 5,
+                    sealed: false,
+                    selected: false,
+                    rect: stale,
+                }],
+                ..ScreenLayout::default()
+            },
+            widget_ptrs: WidgetPtrs {
+                choice_left: Some(0x2000_1000),
+                choice_right: None,
+                right_button: Some(0x2000_9000), // unreadable
+                shop_confirm_yes: None,
+                shop_confirm_no: None,
+                hand_cards: vec![],
+            },
+        };
+        let (layout_mixed, failures_mixed) =
+            resolve_screen_request(&req_mixed, bounds, &|a, b| mem.read(a, b));
+        assert!(layout_mixed.choice_left.is_none());
+        assert!(layout_mixed.choice_right.is_none());
+        assert!(layout_mixed.right_button.is_none());
+        assert!(layout_mixed.shop_confirm_yes.is_none());
+        assert!(layout_mixed.shop_confirm_no.is_none());
+        assert!(layout_mixed.hand_cards.is_empty());
+        assert_eq!(failures_mixed.len(), 2);
+        assert_eq!(failures_mixed[0].field, "choice_left");
+        assert_eq!(failures_mixed[0].detail.guard, "size");
+        assert_eq!(failures_mixed[1].field, "right_button");
+        assert_eq!(failures_mixed[1].detail.guard, "uw_unreadable");
+
+        // Case 2: All widget_ptrs missing (!has_ptrs early-return path) still clears all 6 fields.
+        let req_empty_ptrs = ScreenRequest {
+            req_seq: 11,
+            layout: req_mixed.layout.clone(),
+            widget_ptrs: WidgetPtrs::default(),
+        };
+        let (layout_empty, failures_empty) =
+            resolve_screen_request(&req_empty_ptrs, bounds, &|a, b| mem.read(a, b));
+        assert!(layout_empty.choice_left.is_none());
+        assert!(layout_empty.choice_right.is_none());
+        assert!(layout_empty.right_button.is_none());
+        assert!(layout_empty.shop_confirm_yes.is_none());
+        assert!(layout_empty.shop_confirm_no.is_none());
+        assert!(layout_empty.hand_cards.is_empty());
+        assert!(failures_empty.is_empty());
+    }
+
+    #[test]
+    fn resolve_screen_request_sorts_multi_card_descending_slots() {
+        let mut mem = FakeMem::new();
+        mem.plant_valid_widget(
+            0x2000_1000,
+            0x3000_1000,
+            0x4000_1000,
+            [100.0, 200.0],
+            [1.0, 0.0, 0.0, 1.0, 800.0, 500.0],
+        );
+        mem.plant_valid_widget(
+            0x2000_2000,
+            0x3000_2000,
+            0x4000_2000,
+            [100.0, 200.0],
+            [1.0, 0.0, 0.0, 1.0, 400.0, 500.0],
+        );
+        mem.plant_valid_widget(
+            0x2000_3000,
+            0x3000_3000,
+            0x4000_3000,
+            [100.0, 200.0],
+            [1.0, 0.0, 0.0, 1.0, 100.0, 500.0],
+        );
+        let req = ScreenRequest {
+            req_seq: 1,
+            layout: ScreenLayout {
+                state_seq: 1,
+                viewport_w: 1920,
+                viewport_h: 1080,
+                ..ScreenLayout::default()
+            },
+            widget_ptrs: WidgetPtrs {
+                hand_cards: vec![
+                    WidgetCardPtr {
+                        slot: 3,
+                        skill_id: 30,
+                        sealed: false,
+                        selected: false,
+                        addr: 0x2000_1000,
+                    },
+                    WidgetCardPtr {
+                        slot: 1,
+                        skill_id: 10,
+                        sealed: true,
+                        selected: false,
+                        addr: 0x2000_2000,
+                    },
+                    WidgetCardPtr {
+                        slot: 0,
+                        skill_id: 5,
+                        sealed: false,
+                        selected: true,
+                        addr: 0x2000_3000,
+                    },
+                ],
+                ..WidgetPtrs::default()
+            },
+        };
+        let bounds = ClientBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let (layout, failures) = resolve_screen_request(&req, bounds, &|a, b| mem.read(a, b));
+        assert!(failures.is_empty());
+        let slots: Vec<usize> = layout.hand_cards.iter().map(|c| c.slot).collect();
+        assert_eq!(slots, vec![0, 1, 3]);
+        assert_eq!(layout.hand_cards[0].skill_id, 5);
+        assert!(layout.hand_cards[0].selected);
+        assert_eq!(layout.hand_cards[1].skill_id, 10);
+        assert!(layout.hand_cards[1].sealed);
+        assert_eq!(layout.hand_cards[2].skill_id, 30);
+    }
+
+    #[test]
+    fn resolve_uwidget_rect_projects_rotated_transform_corners() {
+        let mut mem = FakeMem::new();
+        // Size (100, 40) rotated 90 degrees clockwise in screen coords:
+        // (lx, ly) -> (-ly + 500, lx + 300), i.e., matrix [0, 1, -1, 0, 500, 300].
+        // Corners: (0,0)->(500,300), (100,0)->(500,400), (0,40)->(460,300), (100,40)->(460,400).
+        // Bounding rect: x=[460, 500], y=[300, 400].
+        mem.plant_valid_widget(
+            0x2000_0000,
+            0x3000_0000,
+            0x4000_0000,
+            [100.0, 40.0],
+            [0.0, 1.0, -1.0, 0.0, 500.0, 300.0],
+        );
+        let bounds = ClientBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let rect = resolve_uwidget_rect(0x2000_0000, bounds, 1920, 1080, &|a, b| mem.read(a, b))
+            .expect("rotated widget must resolve");
+        assert_eq!(
+            rect,
+            ScreenRect {
+                x0: 460.0,
+                y0: 300.0,
+                x1: 500.0,
+                y1: 400.0,
+            }
+        );
+    }
+
+    #[test]
+    fn publish_resolve_diag_dedups_full_payload_and_commits_cache_after_write() {
+        let mut last_diag_json = String::new();
+        let mut writes: Vec<String> = Vec::new();
+
+        let diag_ok_1 = ResolveDiag {
+            req_seq: 1,
+            viewport_w: 1920,
+            viewport_h: 1080,
+            client_rect: [0, 0, 1920, 1080],
+            failures: vec![],
+        };
+        assert!(publish_resolve_diag_if_changed(
+            &diag_ok_1,
+            &mut last_diag_json,
+            |b| {
+                writes.push(String::from_utf8(b.to_vec()).unwrap());
+                Ok(())
+            }
+        ));
+        assert_eq!(writes.len(), 1);
+
+        // Identical full payload is skipped without invoking write_fn.
+        let mut called_on_dup = false;
+        assert!(!publish_resolve_diag_if_changed(
+            &diag_ok_1,
+            &mut last_diag_json,
+            |_| {
+                called_on_dup = true;
+                Ok(())
+            }
+        ));
+        assert!(!called_on_dup);
+
+        // Consecutive success with updated req_seq/viewport/client_rect rewrites.
+        let diag_ok_2 = ResolveDiag {
+            req_seq: 2,
+            viewport_w: 2560,
+            viewport_h: 1440,
+            client_rect: [10, 20, 2570, 1460],
+            failures: vec![],
+        };
+        assert!(publish_resolve_diag_if_changed(
+            &diag_ok_2,
+            &mut last_diag_json,
+            |b| {
+                writes.push(String::from_utf8(b.to_vec()).unwrap());
+                Ok(())
+            }
+        ));
+        assert_eq!(writes.len(), 2);
+        assert!(writes[1].contains(r#""req_seq":2"#));
+        assert!(writes[1].contains(r#""viewport_w":2560"#));
+        assert!(writes[1].contains(r#""client_rect":[10,20,2570,1460]"#));
+
+        // Identical failure with incremented req_seq rewrites.
+        let failure = ResolveFailureEntry {
+            field: "choice_right".to_string(),
+            addr: 0x2000_3000,
+            detail: ResolveFailure::guard("size"),
+        };
+        let diag_fail_3 = ResolveDiag {
+            req_seq: 3,
+            viewport_w: 2560,
+            viewport_h: 1440,
+            client_rect: [10, 20, 2570, 1460],
+            failures: vec![failure.clone()],
+        };
+        assert!(publish_resolve_diag_if_changed(
+            &diag_fail_3,
+            &mut last_diag_json,
+            |b| {
+                writes.push(String::from_utf8(b.to_vec()).unwrap());
+                Ok(())
+            }
+        ));
+        assert_eq!(writes.len(), 3);
+
+        let diag_fail_4 = ResolveDiag {
+            req_seq: 4,
+            viewport_w: 2560,
+            viewport_h: 1440,
+            client_rect: [10, 20, 2570, 1460],
+            failures: vec![failure],
+        };
+        assert!(publish_resolve_diag_if_changed(
+            &diag_fail_4,
+            &mut last_diag_json,
+            |b| {
+                writes.push(String::from_utf8(b.to_vec()).unwrap());
+                Ok(())
+            }
+        ));
+        assert_eq!(writes.len(), 4);
+        assert!(writes[3].contains(r#""req_seq":4"#));
+
+        // Failed write_fn returns false and leaves last_diag_json unchanged so retry writes.
+        let diag_retry = ResolveDiag {
+            req_seq: 5,
+            viewport_w: 2560,
+            viewport_h: 1440,
+            client_rect: [10, 20, 2570, 1460],
+            failures: vec![],
+        };
+        let prev_cached = last_diag_json.clone();
+        assert!(!publish_resolve_diag_if_changed(
+            &diag_retry,
+            &mut last_diag_json,
+            |_| Err(std::io::Error::other("disk full"))
+        ));
+        assert_eq!(last_diag_json, prev_cached);
+        assert!(publish_resolve_diag_if_changed(
+            &diag_retry,
+            &mut last_diag_json,
+            |b| {
+                writes.push(String::from_utf8(b.to_vec()).unwrap());
+                Ok(())
+            }
+        ));
+        assert_eq!(writes.len(), 5);
+        assert!(writes[4].contains(r#""req_seq":5"#));
     }
 }
