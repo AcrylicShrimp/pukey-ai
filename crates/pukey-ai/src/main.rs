@@ -738,6 +738,67 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+const EXPECTED_MASKED_LP: f32 = -1.0e9;
+
+fn check_pukey_parity(
+    mask: &[bool],
+    lp_orig: &[f32],
+    lp_reloaded: &[f32],
+    crit_orig: [f32; 4],
+    crit_reloaded: [f32; 4],
+) -> Result<f32> {
+    if mask.len() != NUM_ACTIONS || lp_orig.len() != NUM_ACTIONS || lp_reloaded.len() != NUM_ACTIONS
+    {
+        bail!(
+            "Exported .pukey parity check slice length mismatch: mask={}, orig={}, reloaded={}, expected={}",
+            mask.len(),
+            lp_orig.len(),
+            lp_reloaded.len(),
+            NUM_ACTIONS
+        );
+    }
+    let mut max_diff = 0.0f32;
+    for a in 0..NUM_ACTIONS {
+        let orig = lp_orig[a];
+        let rel = lp_reloaded[a];
+        if !orig.is_finite() || !rel.is_finite() {
+            bail!(
+                "Exported .pukey actor parity non-finite at action {a}: orig={orig}, reloaded={rel}"
+            );
+        }
+        if !mask[a] {
+            if orig != EXPECTED_MASKED_LP || rel != EXPECTED_MASKED_LP {
+                bail!(
+                    "Exported .pukey masked actor sentinel mismatch at action {a}: orig={orig}, reloaded={rel}, expected={EXPECTED_MASKED_LP}"
+                );
+            }
+        } else {
+            let d = (orig - rel).abs();
+            if !d.is_finite() || d > 1e-6 {
+                bail!(
+                    "Exported .pukey actor parity mismatch at action {a}: orig={orig}, reloaded={rel}, diff={d}"
+                );
+            }
+            max_diff = max_diff.max(d);
+        }
+    }
+    for (idx, (&orig, &rel)) in crit_orig.iter().zip(crit_reloaded.iter()).enumerate() {
+        if !orig.is_finite() || !rel.is_finite() {
+            bail!(
+                "Exported .pukey critic parity non-finite at head {idx}: orig={orig}, reloaded={rel}"
+            );
+        }
+        let d = (orig - rel).abs();
+        if !d.is_finite() || d > 1e-6 {
+            bail!(
+                "Exported .pukey critic parity mismatch at head {idx}: orig={orig}, reloaded={rel}, diff={d}"
+            );
+        }
+        max_diff = max_diff.max(d);
+    }
+    Ok(max_diff)
+}
+
 pub(crate) fn export_and_verify_pukey(
     data: &GameData,
     net: &PolicyValueNet,
@@ -773,21 +834,13 @@ pub(crate) fn export_and_verify_pukey(
     cpu_net.infer_batch_critic_seq(&obs, 1, &mut v0, &mut r0, &mut c0, &mut n0);
     reloaded.infer_batch_critic_seq(&obs, 1, &mut v1, &mut r1, &mut c1, &mut n1);
 
-    let mut max_diff = 0.0f32;
-    for (a, b) in lp_orig.iter().zip(lp_reloaded.iter()) {
-        max_diff = max_diff.max((a - b).abs());
-    }
-    for (a, b) in [
-        (v0[0], v1[0]),
-        (r0[0], r1[0]),
-        (c0[0], c1[0]),
-        (n0[0], n1[0]),
-    ] {
-        max_diff = max_diff.max((a - b).abs());
-    }
-    if !max_diff.is_finite() || max_diff > 1e-6 {
-        bail!("Exported .pukey parity check failed: max_diff={max_diff}");
-    }
+    let max_diff = check_pukey_parity(
+        &mask,
+        &lp_orig,
+        &lp_reloaded,
+        [v0[0], r0[0], c0[0], n0[0]],
+        [v1[0], r1[0], c1[0], n1[0]],
+    )?;
     Ok((std::fs::metadata(out)?.len(), max_diff))
 }
 
@@ -2945,5 +2998,76 @@ mod tests {
         check_slice(&t_nd, &int_t_nd, "teacher batch pnd");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn export_pukey_parity_rejects_nan_inf_and_bad_masked_sentinel() {
+        let mut mask = vec![false; NUM_ACTIONS];
+        mask[0] = true;
+        mask[1] = true;
+        let mut lp_orig = vec![EXPECTED_MASKED_LP; NUM_ACTIONS];
+        lp_orig[0] = -0.5;
+        lp_orig[1] = -0.9;
+        let mut lp_rel = lp_orig.clone();
+        lp_rel[0] = -0.5 + 5e-7;
+        let crit_orig = [42.0f32, 0.8, 0.4, 0.25];
+        let crit_rel = [42.0f32 + 2e-7, 0.8, 0.4, 0.25];
+
+        let max_diff = check_pukey_parity(&mask, &lp_orig, &lp_rel, crit_orig, crit_rel).unwrap();
+        assert!(max_diff <= 1e-6);
+
+        // NaN in crit_orig and crit_reloaded -> Err
+        assert!(
+            check_pukey_parity(
+                &mask,
+                &lp_orig,
+                &lp_rel,
+                [f32::NAN, 0.8, 0.4, 0.25],
+                crit_rel
+            )
+            .is_err()
+        );
+        assert!(
+            check_pukey_parity(
+                &mask,
+                &lp_orig,
+                &lp_rel,
+                crit_orig,
+                [42.0, f32::NAN, 0.4, 0.25]
+            )
+            .is_err()
+        );
+        // +INFINITY in critic -> Err
+        assert!(
+            check_pukey_parity(
+                &mask,
+                &lp_orig,
+                &lp_rel,
+                crit_orig,
+                [42.0, 0.8, f32::INFINITY, 0.25]
+            )
+            .is_err()
+        );
+        // NaN in legal actor -> Err
+        let mut bad_legal_nan = lp_rel.clone();
+        bad_legal_nan[0] = f32::NAN;
+        assert!(check_pukey_parity(&mask, &lp_orig, &bad_legal_nan, crit_orig, crit_rel).is_err());
+        // NaN in masked actor -> Err
+        let mut bad_masked_nan = lp_rel.clone();
+        bad_masked_nan[2] = f32::NAN;
+        assert!(check_pukey_parity(&mask, &lp_orig, &bad_masked_nan, crit_orig, crit_rel).is_err());
+        // Wrong sentinel (0.0 or -1e8) in masked action (orig or reloaded) -> Err
+        for bad_sentinel in [0.0f32, -1.0e8] {
+            let mut bad_orig = lp_orig.clone();
+            bad_orig[2] = bad_sentinel;
+            assert!(check_pukey_parity(&mask, &bad_orig, &lp_rel, crit_orig, crit_rel).is_err());
+            let mut bad_rel = lp_rel.clone();
+            bad_rel[2] = bad_sentinel;
+            assert!(check_pukey_parity(&mask, &lp_orig, &bad_rel, crit_orig, crit_rel).is_err());
+        }
+        // Legal mismatch > 1e-6 -> Err
+        let mut bad_legal_diff = lp_rel.clone();
+        bad_legal_diff[1] = lp_orig[1] + 2e-6;
+        assert!(check_pukey_parity(&mask, &lp_orig, &bad_legal_diff, crit_orig, crit_rel).is_err());
     }
 }

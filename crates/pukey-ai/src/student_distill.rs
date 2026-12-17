@@ -21,6 +21,7 @@ use crate::snapshot_bank::{SnapshotBank, generate_explore_random};
 
 const MAX_STUDENT_DATASET: usize = 300_000;
 const STUDENT_DISTILL_VAL_SEED: u64 = 9_300_000;
+const ROUND_SEED_STRIDE: u64 = 100_000;
 const LABEL_CHUNK: usize = 4096;
 const MAX_ROUND_REPEAT: usize = 12;
 
@@ -575,7 +576,7 @@ fn collect_round_states(
     } else {
         8
     };
-    let round_seed = cfg.seed + (round_idx as u64) * 100_000;
+    let round_seed = cfg.seed + (round_idx as u64) * ROUND_SEED_STRIDE;
     let fresh_spec = RolloutSpec::Fresh {
         episodes: cfg.episodes,
         base_seed: round_seed,
@@ -766,6 +767,12 @@ fn compute_actor_ce_kl_top1(
     (ce_loss, kl, top1_agree)
 }
 
+fn soft_bce_logits_mean(logits: &Tensor, target: &Tensor) -> Tensor {
+    logits
+        .to_kind(Kind::Float)
+        .binary_cross_entropy_with_logits::<Tensor>(target, None, None, tch::Reduction::Mean)
+}
+
 #[inline]
 fn compute_critic_loss(
     student: &PolicyValueNet,
@@ -781,11 +788,241 @@ fn compute_critic_loss(
     let value_loss = -(t_vp * vl.log_softmax(-1, Kind::Float))
         .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
         .mean(Kind::Float);
-    let soft_bce = |logits: Tensor, target: &Tensor| -> Tensor {
-        let l = logits.to_kind(Kind::Float);
-        (l.clamp_min(0.0) - &l * target + (-l.abs()).exp().log1p()).mean(Kind::Float)
-    };
-    &value_loss + soft_bce(rl, t_pr) + soft_bce(cl, t_pc) + soft_bce(nl, t_pnd)
+    &value_loss
+        + soft_bce_logits_mean(&rl, t_pr)
+        + soft_bce_logits_mean(&cl, t_pc)
+        + soft_bce_logits_mean(&nl, t_pnd)
+}
+
+#[inline]
+fn weighted_mean_from_sums(weighted_sum: f64, total_rows: usize) -> f64 {
+    if total_rows == 0 {
+        0.0
+    } else {
+        weighted_sum / (total_rows as f64)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_distill_dataset_metrics(
+    student: &PolicyValueNet,
+    obs_t: &Tensor,
+    mask_t: &Tensor,
+    pi_t: &Tensor,
+    vp_t: &Tensor,
+    pr_t: &Tensor,
+    pc_t: &Tensor,
+    pnd_t: &Tensor,
+    decision_indices: &[i64],
+    mb: usize,
+) -> (f64, f64, f64) {
+    let dev = obs_t.device();
+    let chunk = mb.max(1) as i64;
+    let (mut actor_kl, mut top1_agree, mut critic_loss) = (0.0f64, 0.0f64, 0.0f64);
+
+    tch::no_grad(|| {
+        if !decision_indices.is_empty() {
+            let dec_t = Tensor::from_slice(decision_indices).to_device(dev);
+            let n_dec = decision_indices.len() as i64;
+            let mut kl_acc = Tensor::zeros([], (Kind::Float, dev));
+            let mut top1_acc = Tensor::zeros([], (Kind::Float, dev));
+            let mut start = 0i64;
+            while start < n_dec {
+                let len = chunk.min(n_dec - start);
+                let idx = dec_t.narrow(0, start, len);
+                let b_obs = obs_t.index_select(0, &idx);
+                let b_mask = mask_t.index_select(0, &idx);
+                let b_pi = pi_t.index_select(0, &idx);
+                let (_, kl, top1) = compute_actor_ce_kl_top1(student, &b_obs, &b_mask, &b_pi);
+                let len_f = len as f64;
+                kl_acc += kl * len_f;
+                top1_acc += top1 * len_f;
+                start += len;
+            }
+            actor_kl = weighted_mean_from_sums(
+                f64::try_from(&kl_acc).unwrap_or(0.0),
+                decision_indices.len(),
+            );
+            top1_agree = weighted_mean_from_sums(
+                f64::try_from(&top1_acc).unwrap_or(0.0),
+                decision_indices.len(),
+            );
+        }
+
+        let n_all = obs_t.size()[0];
+        if n_all > 0 {
+            let mut crit_acc = Tensor::zeros([], (Kind::Float, dev));
+            let mut start = 0i64;
+            while start < n_all {
+                let len = chunk.min(n_all - start);
+                let b_obs = obs_t.narrow(0, start, len);
+                let b_vp = vp_t.narrow(0, start, len);
+                let b_pr = pr_t.narrow(0, start, len);
+                let b_pc = pc_t.narrow(0, start, len);
+                let b_pnd = pnd_t.narrow(0, start, len);
+                let loss = compute_critic_loss(student, &b_obs, &b_vp, &b_pr, &b_pc, &b_pnd, false);
+                crit_acc += loss * (len as f64);
+                start += len;
+            }
+            critic_loss =
+                weighted_mean_from_sums(f64::try_from(&crit_acc).unwrap_or(0.0), n_all as usize);
+        }
+    });
+
+    (actor_kl, top1_agree, critic_loss)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn train_actor_epoch(
+    student: &PolicyValueNet,
+    actor_opt: &mut FlatAdamW,
+    mut graphs: Option<&mut StudentDistillCudaGraphs>,
+    obs_t: &Tensor,
+    mask_t: &Tensor,
+    pi_t: &Tensor,
+    actor_indices: &[i64],
+    mb: usize,
+    cur_lr: f64,
+) -> (f64, f64) {
+    if actor_indices.is_empty() {
+        return (0.0, 0.0);
+    }
+    let dev = obs_t.device();
+    let act_perm_t = Tensor::from_slice(actor_indices).to_device(dev);
+    let n_act = actor_indices.len() as i64;
+    let full_act_steps = graphs.as_ref().map_or(0, |g| (n_act / g.act_mb) as usize);
+    let actor_sched =
+        (full_act_steps > 0).then(|| actor_opt.build_step_schedule(&vec![cur_lr; full_act_steps]));
+
+    let mut kl_acc = Tensor::zeros([], (Kind::Float, dev));
+    let mut top1_acc = Tensor::zeros([], (Kind::Float, dev));
+    if let Some(ref mut g) = graphs {
+        tch::no_grad(|| {
+            let _ = g.a_kl_acc.zero_();
+            let _ = g.a_top1_acc.zero_();
+        });
+    }
+
+    let mut start_idx = 0i64;
+    let mut step_idx = 0usize;
+    while start_idx < n_act {
+        let len = (mb as i64).min(n_act - start_idx);
+        let idx = act_perm_t.narrow(0, start_idx, len);
+        let b_obs = obs_t.index_select(0, &idx);
+        let b_mask = mask_t.index_select(0, &idx);
+        let b_pi = pi_t.index_select(0, &idx);
+
+        if let Some(ref mut g) = graphs
+            && len == g.act_mb
+        {
+            let sched = actor_sched.as_ref().unwrap();
+            tch::no_grad(|| {
+                g.a_obs.copy_(&b_obs);
+                g.a_mask.copy_(&b_mask);
+                g.a_pi.copy_(&b_pi);
+            });
+            actor_opt.load_scheduled_step(sched, step_idx);
+            g.actor_graph.replay();
+            step_idx += 1;
+        } else {
+            let (ce_loss, kl, top1_agree) =
+                compute_actor_ce_kl_top1(student, &b_obs, &b_mask, &b_pi);
+            actor_opt.backward_step(&ce_loss, cur_lr, 0.5);
+            let len_f = len as f64;
+            kl_acc += kl.detach() * len_f;
+            top1_acc += top1_agree.detach() * len_f;
+        }
+        start_idx += len;
+    }
+
+    if let Some(ref g) = graphs {
+        kl_acc += &g.a_kl_acc * (g.act_mb as f64);
+        top1_acc += &g.a_top1_acc * (g.act_mb as f64);
+    }
+    let total_rows = n_act as usize;
+    (
+        weighted_mean_from_sums(f64::try_from(&kl_acc).unwrap_or(0.0), total_rows),
+        weighted_mean_from_sums(f64::try_from(&top1_acc).unwrap_or(0.0), total_rows),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn train_critic_epoch(
+    student: &PolicyValueNet,
+    critic_opt: &mut FlatAdamW,
+    mut graphs: Option<&mut StudentDistillCudaGraphs>,
+    obs_t: &Tensor,
+    vp_t: &Tensor,
+    pr_t: &Tensor,
+    pc_t: &Tensor,
+    pnd_t: &Tensor,
+    critic_indices: &[i64],
+    mb: usize,
+    cur_lr: f64,
+    use_bf16_autocast: bool,
+) -> f64 {
+    if critic_indices.is_empty() {
+        return 0.0;
+    }
+    let dev = obs_t.device();
+    let crit_perm_t = Tensor::from_slice(critic_indices).to_device(dev);
+    let n_crit = critic_indices.len() as i64;
+    let full_crit_steps = graphs.as_ref().map_or(0, |g| (n_crit / g.crit_mb) as usize);
+    let critic_sched = (full_crit_steps > 0)
+        .then(|| critic_opt.build_step_schedule(&vec![cur_lr; full_crit_steps]));
+
+    let mut c_loss_acc = Tensor::zeros([], (Kind::Float, dev));
+    if let Some(ref mut g) = graphs {
+        tch::no_grad(|| {
+            let _ = g.c_loss_acc.zero_();
+        });
+    }
+
+    let mut start_idx = 0i64;
+    let mut step_idx = 0usize;
+    while start_idx < n_crit {
+        let len = (mb as i64).min(n_crit - start_idx);
+        let idx = crit_perm_t.narrow(0, start_idx, len);
+        let b_obs = obs_t.index_select(0, &idx);
+        let b_vp = vp_t.index_select(0, &idx);
+        let b_pr = pr_t.index_select(0, &idx);
+        let b_pc = pc_t.index_select(0, &idx);
+        let b_pnd = pnd_t.index_select(0, &idx);
+
+        if let Some(ref mut g) = graphs
+            && len == g.crit_mb
+        {
+            let sched = critic_sched.as_ref().unwrap();
+            tch::no_grad(|| {
+                g.c_obs.copy_(&b_obs);
+                g.c_vp.copy_(&b_vp);
+                g.c_pr.copy_(&b_pr);
+                g.c_pc.copy_(&b_pc);
+                g.c_pnd.copy_(&b_pnd);
+            });
+            critic_opt.load_scheduled_step(sched, step_idx);
+            g.critic_graph.replay();
+            step_idx += 1;
+        } else {
+            let critic_loss = compute_critic_loss(
+                student,
+                &b_obs,
+                &b_vp,
+                &b_pr,
+                &b_pc,
+                &b_pnd,
+                use_bf16_autocast,
+            );
+            critic_opt.backward_step(&critic_loss, cur_lr, 0.5);
+            c_loss_acc += critic_loss.detach() * (len as f64);
+        }
+        start_idx += len;
+    }
+
+    if let Some(ref g) = graphs {
+        c_loss_acc += &g.c_loss_acc * (g.crit_mb as f64);
+    }
+    weighted_mean_from_sums(f64::try_from(&c_loss_acc).unwrap_or(0.0), n_crit as usize)
 }
 
 struct StudentDistillCudaGraphs {
@@ -942,6 +1179,48 @@ fn eval_track_b_and_write(
     Ok(Some(summary))
 }
 
+fn normalize_path_for_overlap(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => resolved.push(p.as_os_str()),
+            std::path::Component::RootDir => resolved.push(std::path::MAIN_SEPARATOR_STR),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            std::path::Component::Normal(s) => resolved.push(s),
+        }
+    }
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur: &Path = &resolved;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return Ok(out);
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                suffix.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return Ok(resolved),
+        }
+    }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> Result<bool> {
+    Ok(normalize_path_for_overlap(a)? == normalize_path_for_overlap(b)?)
+}
+
 fn validate_config(cfg: &StudentDistillConfig) -> Result<()> {
     if cfg.rounds == 0 {
         bail!("student distillation requires rounds >= 1");
@@ -968,6 +1247,83 @@ fn validate_config(cfg: &StudentDistillConfig) -> Result<()> {
         bail!("student distillation requires eval_episodes >= 1");
     }
     cfg.student_arch.validate()?;
+
+    let rounds_u64 =
+        u64::try_from(cfg.rounds).map_err(|_| anyhow::anyhow!("rounds overflows u64"))?;
+    let episodes_u64 =
+        u64::try_from(cfg.episodes).map_err(|_| anyhow::anyhow!("episodes overflows u64"))?;
+    let eval_eps_u64 = u64::try_from(cfg.eval_episodes)
+        .map_err(|_| anyhow::anyhow!("eval_episodes overflows u64"))?;
+    let val_start = STUDENT_DISTILL_VAL_SEED;
+    let val_end = val_start
+        .checked_add(eval_eps_u64)
+        .ok_or_else(|| anyhow::anyhow!("Track A validation seed range overflows u64"))?;
+    let last_round_off = (rounds_u64 - 1)
+        .checked_mul(ROUND_SEED_STRIDE)
+        .ok_or_else(|| anyhow::anyhow!("student distillation round seed range overflows u64"))?;
+    let last_start = cfg
+        .seed
+        .checked_add(last_round_off)
+        .ok_or_else(|| anyhow::anyhow!("student distillation seed overflows u64"))?;
+    let _last_end = last_start
+        .checked_add(episodes_u64)
+        .ok_or_else(|| anyhow::anyhow!("student distillation episode seed range overflows u64"))?;
+    if cfg.seed < val_end {
+        let tr_end0 = cfg.seed + episodes_u64;
+        let r_lo = (val_start + 1)
+            .saturating_sub(tr_end0)
+            .div_ceil(ROUND_SEED_STRIDE);
+        let r_hi = ((val_end - 1) - cfg.seed) / ROUND_SEED_STRIDE;
+        if r_lo <= r_hi.min(rounds_u64 - 1) {
+            let bad_r = r_lo;
+            let tr_s = cfg.seed + bad_r * ROUND_SEED_STRIDE;
+            let tr_e = tr_s + episodes_u64;
+            bail!(
+                "student distillation fresh rollout seeds [{tr_s}, {tr_e}) in round {bad_r} overlap Track A validation seeds [{val_start}, {val_end})"
+            );
+        }
+    }
+
+    let out_files = [
+        cfg.out_dir.join("teacher_metrics.json"),
+        cfg.out_dir.join("teacher_cliff_metrics.json"),
+        cfg.out_dir.join("best.ot"),
+        cfg.out_dir.join("latest.ot"),
+        cfg.out_dir.join("best_metrics.json"),
+        cfg.out_dir.join("cliff_metrics.json"),
+    ];
+    let mut all_outputs: Vec<PathBuf> = out_files.to_vec();
+    if let Some(ref export_path) = cfg.export_pukey {
+        for out_path in &out_files {
+            if paths_overlap(export_path, out_path)? {
+                bail!(
+                    "export_pukey {} overlaps output path {}",
+                    export_path.display(),
+                    out_path.display()
+                );
+            }
+        }
+        all_outputs.push(export_path.clone());
+    }
+    for out_path in &all_outputs {
+        if paths_overlap(&cfg.teacher_path, out_path)? {
+            bail!(
+                "teacher_path {} overlaps output path {}",
+                cfg.teacher_path.display(),
+                out_path.display()
+            );
+        }
+        if let Some(ref bank_path) = cfg.snapshot_bank_path
+            && paths_overlap(bank_path, out_path)?
+        {
+            bail!(
+                "snapshot_bank_path {} overlaps output path {}",
+                bank_path.display(),
+                out_path.display()
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -977,15 +1333,23 @@ pub fn run_student_distillation(
     cfg: &StudentDistillConfig,
 ) -> Result<StudentDistillReport> {
     validate_config(cfg)?;
-    std::fs::create_dir_all(&cfg.out_dir)?;
-    tch::manual_seed(cfg.seed as i64);
-
     let teacher = PolicyValueNet::load_from_path(&cfg.teacher_path, cfg.device, None)?;
     println!(
         "Loaded frozen Teacher {} ({:?})",
         cfg.teacher_path.display(),
         teacher.arch()
     );
+    run_student_distillation_with_teacher(data, cfg, &teacher)
+}
+
+fn run_student_distillation_with_teacher(
+    data: &GameData,
+    cfg: &StudentDistillConfig,
+    teacher: &PolicyValueNet,
+) -> Result<StudentDistillReport> {
+    validate_config(cfg)?;
+    std::fs::create_dir_all(&cfg.out_dir)?;
+    tch::manual_seed(cfg.seed as i64);
 
     let mut bank = if let Some(ref p) = cfg.snapshot_bank_path {
         SnapshotBank::load_jsonl(p, data)?
@@ -1007,10 +1371,10 @@ pub fn run_student_distillation(
     let use_cuda = cuda_dev_idx.is_some();
 
     let mut teacher_gpu_eval = cuda_dev_idx
-        .map(|dev_idx| GpuEvalServer::capture(dev_idx, &teacher, CaptureMode::ActorOnly));
+        .map(|dev_idx| GpuEvalServer::capture(dev_idx, teacher, CaptureMode::ActorOnly));
     let mut teacher_cpu_net = teacher_gpu_eval
         .is_none()
-        .then(|| cpu_net_from_model(&teacher));
+        .then(|| cpu_net_from_model(teacher));
 
     let teacher_eval = eval_track_a(
         data,
@@ -1106,7 +1470,7 @@ pub fn run_student_distillation(
 
         let t_lbl = Instant::now();
         let new_states = collected.len();
-        label_states_with_teacher(&teacher, &collected, &mut dataset);
+        label_states_with_teacher(teacher, &collected, &mut dataset);
         drop(collected);
         let dt_lbl = t_lbl.elapsed().as_secs_f64();
 
@@ -1132,17 +1496,36 @@ pub fn run_student_distillation(
             let mut combat_pairs: Vec<(i64, u8)> = Vec::new();
             let mut shop_pairs: Vec<(i64, u8)> = Vec::new();
             let mut critic_pairs: Vec<(i64, u8)> = Vec::with_capacity(n_data);
+            let mut decision_indices: Vec<i64> = Vec::with_capacity(n_data);
             for i in 0..n_data {
                 let r = dataset.round[i];
                 let idx = i as i64;
                 critic_pairs.push((idx, r));
                 if dataset.is_decision[i] {
+                    decision_indices.push(idx);
                     if dataset.is_shop[i] {
                         shop_pairs.push((idx, r));
                     } else {
                         combat_pairs.push((idx, r));
                     }
                 }
+            }
+
+            if round_idx == 0 {
+                let (init_kl, _, init_crit) = eval_distill_dataset_metrics(
+                    &student,
+                    &obs_t,
+                    &mask_t,
+                    &pi_t,
+                    &vp_t,
+                    &pr_t,
+                    &pc_t,
+                    &pnd_t,
+                    &decision_indices,
+                    mb,
+                );
+                initial_actor_kl = Some(init_kl);
+                initial_critic_loss = Some(init_crit);
             }
 
             for _epoch in 0..cfg.epochs {
@@ -1153,137 +1536,51 @@ pub fn run_student_distillation(
 
                 // Actor training (FP32/TF32 only — never inside BF16 autocast).
                 let actor_indices = build_actor_epoch_indices(&combat_pairs, &shop_pairs, &mut rng);
-                if !actor_indices.is_empty() {
-                    let act_perm_t = Tensor::from_slice(&actor_indices).to_device(cfg.device);
-                    let n_act = actor_indices.len() as i64;
-                    let full_act_steps = student_graphs
-                        .as_ref()
-                        .map_or(0, |g| (n_act / g.act_mb) as usize);
-                    let actor_sched = (full_act_steps > 0)
-                        .then(|| actor_opt.build_step_schedule(&vec![cur_lr; full_act_steps]));
-
-                    let mut kl_acc = Tensor::zeros([], (Kind::Float, cfg.device));
-                    let mut top1_acc = Tensor::zeros([], (Kind::Float, cfg.device));
-                    if let Some(ref mut g) = student_graphs {
-                        tch::no_grad(|| {
-                            let _ = g.a_kl_acc.zero_();
-                            let _ = g.a_top1_acc.zero_();
-                        });
-                    }
-
-                    let mut a_batches = 0usize;
-                    let mut start_idx = 0i64;
-                    let mut step_idx = 0usize;
-                    while start_idx < n_act {
-                        let len = (mb as i64).min(n_act - start_idx);
-                        let idx = act_perm_t.narrow(0, start_idx, len);
-                        let b_obs = obs_t.index_select(0, &idx);
-                        let b_mask = mask_t.index_select(0, &idx);
-                        let b_pi = pi_t.index_select(0, &idx);
-
-                        if let Some(ref mut g) = student_graphs
-                            && len == g.act_mb
-                        {
-                            let sched = actor_sched.as_ref().unwrap();
-                            tch::no_grad(|| {
-                                g.a_obs.copy_(&b_obs);
-                                g.a_mask.copy_(&b_mask);
-                                g.a_pi.copy_(&b_pi);
-                            });
-                            actor_opt.load_scheduled_step(sched, step_idx);
-                            g.actor_graph.replay();
-                            step_idx += 1;
-                        } else {
-                            let (ce_loss, kl, top1_agree) =
-                                compute_actor_ce_kl_top1(&student, &b_obs, &b_mask, &b_pi);
-                            actor_opt.backward_step(&ce_loss, cur_lr, 0.5);
-                            kl_acc += kl.detach();
-                            top1_acc += top1_agree.detach();
-                        }
-                        a_batches += 1;
-                        start_idx += len;
-                    }
-
-                    if let Some(ref g) = student_graphs {
-                        kl_acc += &g.a_kl_acc;
-                        top1_acc += &g.a_top1_acc;
-                    }
-                    let abf = a_batches.max(1) as f64;
-                    let ep_kl = f64::try_from(&kl_acc).unwrap_or(0.0) / abf;
-                    let ep_top1 = f64::try_from(&top1_acc).unwrap_or(0.0) / abf;
-                    if initial_actor_kl.is_none() {
-                        initial_actor_kl = Some(ep_kl);
-                    }
-                    final_actor_kl = ep_kl;
-                    final_top1_agree = ep_top1;
-                }
+                let _ = train_actor_epoch(
+                    &student,
+                    &mut actor_opt,
+                    student_graphs.as_mut(),
+                    &obs_t,
+                    &mask_t,
+                    &pi_t,
+                    &actor_indices,
+                    mb,
+                    cur_lr,
+                );
 
                 // Critic training (BF16 autocast on CUDA via AutocastBf16Guard, FP32 on CPU).
                 let critic_indices = build_round_stratified_indices(&critic_pairs, &mut rng);
-                if !critic_indices.is_empty() {
-                    let crit_perm_t = Tensor::from_slice(&critic_indices).to_device(cfg.device);
-                    let n_crit = critic_indices.len() as i64;
-                    let full_crit_steps = student_graphs
-                        .as_ref()
-                        .map_or(0, |g| (n_crit / g.crit_mb) as usize);
-                    let critic_sched = (full_crit_steps > 0)
-                        .then(|| critic_opt.build_step_schedule(&vec![cur_lr; full_crit_steps]));
-
-                    let mut c_loss_acc = Tensor::zeros([], (Kind::Float, cfg.device));
-                    if let Some(ref mut g) = student_graphs {
-                        tch::no_grad(|| {
-                            let _ = g.c_loss_acc.zero_();
-                        });
-                    }
-
-                    let mut c_batches = 0usize;
-                    let mut start_idx = 0i64;
-                    let mut step_idx = 0usize;
-                    while start_idx < n_crit {
-                        let len = (mb as i64).min(n_crit - start_idx);
-                        let idx = crit_perm_t.narrow(0, start_idx, len);
-                        let b_obs = obs_t.index_select(0, &idx);
-                        let b_vp = vp_t.index_select(0, &idx);
-                        let b_pr = pr_t.index_select(0, &idx);
-                        let b_pc = pc_t.index_select(0, &idx);
-                        let b_pnd = pnd_t.index_select(0, &idx);
-
-                        if let Some(ref mut g) = student_graphs
-                            && len == g.crit_mb
-                        {
-                            let sched = critic_sched.as_ref().unwrap();
-                            tch::no_grad(|| {
-                                g.c_obs.copy_(&b_obs);
-                                g.c_vp.copy_(&b_vp);
-                                g.c_pr.copy_(&b_pr);
-                                g.c_pc.copy_(&b_pc);
-                                g.c_pnd.copy_(&b_pnd);
-                            });
-                            critic_opt.load_scheduled_step(sched, step_idx);
-                            g.critic_graph.replay();
-                            step_idx += 1;
-                        } else {
-                            let critic_loss = compute_critic_loss(
-                                &student, &b_obs, &b_vp, &b_pr, &b_pc, &b_pnd, use_cuda,
-                            );
-                            critic_opt.backward_step(&critic_loss, cur_lr, 0.5);
-                            c_loss_acc += critic_loss.detach();
-                        }
-                        c_batches += 1;
-                        start_idx += len;
-                    }
-
-                    if let Some(ref g) = student_graphs {
-                        c_loss_acc += &g.c_loss_acc;
-                    }
-                    let cbf = c_batches.max(1) as f64;
-                    let ep_crit = f64::try_from(&c_loss_acc).unwrap_or(0.0) / cbf;
-                    if initial_critic_loss.is_none() {
-                        initial_critic_loss = Some(ep_crit);
-                    }
-                    final_critic_loss = ep_crit;
-                }
+                let _ = train_critic_epoch(
+                    &student,
+                    &mut critic_opt,
+                    student_graphs.as_mut(),
+                    &obs_t,
+                    &vp_t,
+                    &pr_t,
+                    &pc_t,
+                    &pnd_t,
+                    &critic_indices,
+                    mb,
+                    cur_lr,
+                    use_cuda,
+                );
             }
+
+            let (post_kl, post_top1, post_crit) = eval_distill_dataset_metrics(
+                &student,
+                &obs_t,
+                &mask_t,
+                &pi_t,
+                &vp_t,
+                &pr_t,
+                &pc_t,
+                &pnd_t,
+                &decision_indices,
+                mb,
+            );
+            final_actor_kl = post_kl;
+            final_top1_agree = post_top1;
+            final_critic_loss = post_crit;
         }
         let dt_trn = t_trn.elapsed().as_secs_f64();
 
@@ -1422,6 +1719,119 @@ mod tests {
         }
     }
 
+    fn sharpen_teacher_for_test(teacher: &PolicyValueNet) {
+        tch::no_grad(|| {
+            for (name, mut t) in teacher
+                .actor_vs
+                .variables()
+                .into_iter()
+                .chain(teacher.critic_vs.variables())
+            {
+                if !name.contains("trunk") {
+                    let _ = t.g_mul_scalar_(25.0);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn soft_bce_zero_logit_gradient_matches_half_minus_target() {
+        for &(target, expected_grad) in &[(0.5f32, 0.0f32), (0.25f32, 0.25f32)] {
+            let logits = Tensor::from_slice(&[0.0f32]).set_requires_grad(true);
+            let tgt = Tensor::from_slice(&[target]);
+            let loss = soft_bce_logits_mean(&logits, &tgt);
+            loss.backward();
+            let grad = f32::try_from(&logits.grad()).unwrap();
+            assert!(
+                (grad - expected_grad).abs() < 1e-6,
+                "target={target}: expected grad {expected_grad}, got {grad}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_weighted_endpoint_metrics_distinguish_pre_post_and_weight_tails() {
+        // (b) 33 rows with mb = 32 (32x 1.0 + 1x 0.0) -> 32.0 / 33.0, not unweighted 0.5.
+        let weighted = weighted_mean_from_sums(1.0 * 32.0 + 0.0 * 1.0, 33);
+        assert!(
+            (weighted - (32.0 / 33.0)).abs() < 1e-9,
+            "expected row-weighted mean 32/33, got {weighted}"
+        );
+
+        // Also check eval_distill_dataset_metrics across 33 non-uniform rows with mb=32 vs mb=64.
+        tch::manual_seed(909);
+        let stu = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let n = 33usize;
+        let obs_t = Tensor::randn([n as i64, OBS_DIM as i64], (Kind::Float, Device::Cpu));
+        let mut mask_vec = vec![false; n * NUM_ACTIONS];
+        let mut pi_vec = vec![0.0f32; n * NUM_ACTIONS];
+        for r in 0..n {
+            for a in 0..4 {
+                mask_vec[r * NUM_ACTIONS + a] = true;
+                pi_vec[r * NUM_ACTIONS + a] = if r < 32 {
+                    if a == 0 { 0.7 } else { 0.1 }
+                } else if a == 3 {
+                    0.7
+                } else {
+                    0.1
+                };
+            }
+        }
+        let mask_t = Tensor::from_slice(&mask_vec).view([n as i64, NUM_ACTIONS as i64]);
+        let pi_t = Tensor::from_slice(&pi_vec).view([n as i64, NUM_ACTIONS as i64]);
+        let vp_t = Tensor::randn([n as i64, NUM_VALUE_BINS], (Kind::Float, Device::Cpu))
+            .softmax(-1, Kind::Float);
+        let pr_t = Tensor::full([n as i64], 0.6, (Kind::Float, Device::Cpu));
+        let pc_t = Tensor::full([n as i64], 0.4, (Kind::Float, Device::Cpu));
+        let pnd_t = Tensor::full([n as i64], 0.2, (Kind::Float, Device::Cpu));
+        let dec_idx: Vec<i64> = (0..n as i64).collect();
+        let (kl_32, top1_32, crit_32) = eval_distill_dataset_metrics(
+            &stu, &obs_t, &mask_t, &pi_t, &vp_t, &pr_t, &pc_t, &pnd_t, &dec_idx, 32,
+        );
+        let (kl_64, top1_64, crit_64) = eval_distill_dataset_metrics(
+            &stu, &obs_t, &mask_t, &pi_t, &vp_t, &pr_t, &pc_t, &pnd_t, &dec_idx, 64,
+        );
+        assert!((kl_32 - kl_64).abs() < 1e-6);
+        assert!((top1_32 - top1_64).abs() < 1e-9);
+        assert!((crit_32 - crit_64).abs() < 1e-6);
+
+        // (a) Single round, single epoch with non-multiple batch_size produces distinct pre/post.
+        let data = GameData::load_default().unwrap();
+        let tmp = TestTempDir::new("pre_post_1ep");
+        let teacher_path = tmp.path().join("teacher.ot");
+        let out_dir = tmp.path().join("out");
+        tch::manual_seed(910);
+        let teacher = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
+        sharpen_teacher_for_test(&teacher);
+        teacher.save(&teacher_path).unwrap();
+
+        let mut cfg = base_test_cfg(teacher_path, out_dir, Device::Cpu);
+        cfg.rounds = 1;
+        cfg.episodes = 2;
+        cfg.epochs = 1;
+        cfg.batch_size = 7;
+        cfg.lr = 1e-3;
+        cfg.eval_episodes = 2;
+
+        let report = run_student_distillation_with_teacher(&data, &cfg, &teacher).unwrap();
+        assert!(report.initial_actor_kl.is_finite());
+        assert!(report.final_actor_kl.is_finite());
+        assert!(report.initial_critic_loss.is_finite());
+        assert!(report.final_critic_loss.is_finite());
+        assert!(
+            report.final_actor_kl < report.initial_actor_kl,
+            "1-epoch actor KL should strictly decrease: init={}, final={}",
+            report.initial_actor_kl,
+            report.final_actor_kl
+        );
+        assert!(
+            report.final_critic_loss < report.initial_critic_loss,
+            "1-epoch critic loss should strictly decrease: init={}, final={}",
+            report.initial_critic_loss,
+            report.final_critic_loss
+        );
+    }
+
     #[test]
     fn teacher_512_to_student_256_stationary_loss_decreases() {
         let data = GameData::load_default().unwrap();
@@ -1431,7 +1841,9 @@ mod tests {
 
         tch::manual_seed(111);
         let teacher = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
+        sharpen_teacher_for_test(&teacher);
         teacher.save(&teacher_path).unwrap();
+        let teacher_bytes = std::fs::read(&teacher_path).unwrap();
         let snap_vars: Vec<(String, Tensor)> = tch::no_grad(|| {
             teacher
                 .actor_vs
@@ -1450,7 +1862,7 @@ mod tests {
         cfg.lr = 3e-3;
         cfg.eval_episodes = 2;
 
-        let report = run_student_distillation(&data, &cfg).unwrap();
+        let report = run_student_distillation_with_teacher(&data, &cfg, &teacher).unwrap();
         assert!(report.initial_actor_kl.is_finite());
         assert!(report.final_actor_kl.is_finite());
         assert!(
@@ -1467,23 +1879,19 @@ mod tests {
         );
         assert!(report.final_top1_agree > 0.0);
 
-        let reloaded = PolicyValueNet::load_from_path(
-            &teacher_path,
-            Device::Cpu,
-            Some(ModelArch::TEACHER_512),
-        )
-        .unwrap();
-        let reloaded_map: std::collections::HashMap<String, Tensor> = reloaded
+        // Verify live in-memory teacher variables did not change at all.
+        let live_map: std::collections::HashMap<String, Tensor> = teacher
             .actor_vs
             .variables()
             .into_iter()
-            .chain(reloaded.critic_vs.variables())
+            .chain(teacher.critic_vs.variables())
             .collect();
-        assert_eq!(reloaded_map.len(), snap_vars.len());
+        assert_eq!(live_map.len(), snap_vars.len());
         for (name, snap) in snap_vars {
-            let cur = reloaded_map.get(&name).expect("missing teacher tensor");
-            assert!(cur.equal(&snap), "teacher tensor {name} mutated");
+            let cur = live_map.get(&name).expect("missing live teacher tensor");
+            assert!(cur.equal(&snap), "live teacher tensor {name} mutated");
         }
+        assert_eq!(std::fs::read(&teacher_path).unwrap(), teacher_bytes);
     }
 
     #[test]
@@ -1554,39 +1962,114 @@ mod tests {
     fn distill_student_rejects_invalid_config() {
         let data = GameData::load_default().unwrap();
         let tmp = TestTempDir::new("invalid_cfg");
-        let base = base_test_cfg(
-            tmp.path().join("teacher.ot"),
-            tmp.path().join("out"),
-            Device::Cpu,
-        );
+        let teacher_path = tmp.path().join("teacher.ot");
+        let out_dir = tmp.path().join("out");
+
+        tch::manual_seed(404);
+        let valid_teacher = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        valid_teacher.save(&teacher_path).unwrap();
+        let teacher_bytes = std::fs::read(&teacher_path).unwrap();
+
+        let base = base_test_cfg(teacher_path, out_dir.clone(), Device::Cpu);
+        let expect_err_contains = |cfg: &StudentDistillConfig, substr: &str| {
+            let err = run_student_distillation(&data, cfg).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(substr),
+                "expected error containing {substr:?}, got: {msg}"
+            );
+        };
 
         let mut c = base.clone();
         c.rounds = 0;
-        assert!(run_student_distillation(&data, &c).is_err());
+        expect_err_contains(&c, "rounds");
 
         let mut c = base.clone();
         c.episodes = 0;
-        assert!(run_student_distillation(&data, &c).is_err());
+        expect_err_contains(&c, "episodes");
 
         let mut c = base.clone();
         c.epochs = 0;
-        assert!(run_student_distillation(&data, &c).is_err());
+        expect_err_contains(&c, "epochs");
 
         let mut c = base.clone();
         c.batch_size = 1;
-        assert!(run_student_distillation(&data, &c).is_err());
+        expect_err_contains(&c, "batch_size");
+
+        for bad_lr in [0.0, -1e-3, f64::NAN, f64::INFINITY] {
+            let mut c = base.clone();
+            c.lr = bad_lr;
+            expect_err_contains(&c, "lr");
+        }
 
         let mut c = base.clone();
-        c.lr = 0.0;
-        assert!(run_student_distillation(&data, &c).is_err());
+        c.eval_episodes = 0;
+        expect_err_contains(&c, "eval_episodes");
 
         let mut c = base.clone();
-        c.lr = f64::NAN;
-        assert!(run_student_distillation(&data, &c).is_err());
+        c.student_arch = ModelArch {
+            hidden_dim: 0,
+            ..ModelArch::STUDENT_256
+        };
+        expect_err_contains(&c, "ModelArch");
+
+        // Overlapping export_pukey before out_dir exists must fail without creating out_dir.
+        let mut c = base.clone();
+        c.export_pukey = Some(out_dir.join("best.ot"));
+        expect_err_contains(&c, "overlap");
+        assert!(!out_dir.exists());
+
+        // Overlapping teacher_path / snapshot_bank_path against existing output files must not touch disk.
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let best_ot = out_dir.join("best.ot");
+        let latest_ot = out_dir.join("latest.ot");
+        std::fs::write(&best_ot, &teacher_bytes).unwrap();
+        std::fs::write(&latest_ot, &teacher_bytes).unwrap();
+
+        for bad_teacher in [
+            best_ot.clone(),
+            latest_ot.clone(),
+            tmp.path().join("out/../out/best.ot"),
+        ] {
+            let mut c = base.clone();
+            c.teacher_path = bad_teacher;
+            expect_err_contains(&c, "overlap");
+            assert_eq!(std::fs::read(&best_ot).unwrap(), teacher_bytes);
+            assert_eq!(std::fs::read(&latest_ot).unwrap(), teacher_bytes);
+        }
+
+        let mut c = base.clone();
+        c.snapshot_bank_path = Some(out_dir.join("teacher_metrics.json"));
+        expect_err_contains(&c, "overlap");
+
+        // Track A validation seed overlaps and overflow.
+        let mut c = base.clone();
+        c.seed = STUDENT_DISTILL_VAL_SEED;
+        expect_err_contains(&c, "overlap");
+
+        let mut c = base.clone();
+        c.seed = STUDENT_DISTILL_VAL_SEED - ROUND_SEED_STRIDE;
+        c.rounds = 2;
+        expect_err_contains(&c, "overlap");
+
+        let mut c = base.clone();
+        c.seed = u64::MAX;
+        expect_err_contains(&c, "overflow");
+
+        // Valid adjacent boundary seeds (left and right of Track A validation range).
+        let mut c = base.clone();
+        c.seed = STUDENT_DISTILL_VAL_SEED - 2;
+        c.episodes = 2;
+        c.rounds = 1;
+        c.eval_episodes = 2;
+        validate_config(&c).unwrap();
 
         let mut c = base;
-        c.eval_episodes = 0;
-        assert!(run_student_distillation(&data, &c).is_err());
+        c.seed = STUDENT_DISTILL_VAL_SEED + 2;
+        c.episodes = 2;
+        c.rounds = 1;
+        c.eval_episodes = 2;
+        validate_config(&c).unwrap();
     }
 
     #[test]
@@ -1594,28 +2077,203 @@ mod tests {
         if !pukey_cuda::is_available() {
             return;
         }
-        let data = GameData::load_default().unwrap();
         let tmp = TestTempDir::new("cuda_graph");
-        let teacher_path = tmp.path().join("teacher.ot");
-        let out_dir = tmp.path().join("out");
+        let init_path = tmp.path().join("init.ot");
+        let dev = Device::Cuda(0);
 
         tch::manual_seed(333);
-        let teacher = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
-        teacher.save(&teacher_path).unwrap();
+        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        init_net.save(&init_path).unwrap();
 
-        let mut cfg = base_test_cfg(teacher_path, out_dir, Device::Cuda(0));
-        cfg.rounds = 2;
-        cfg.episodes = 2;
-        cfg.epochs = 2;
-        cfg.batch_size = 32;
-        cfg.eval_episodes = 2;
+        let stu_eager =
+            PolicyValueNet::load_from_path(&init_path, dev, Some(ModelArch::STUDENT_256)).unwrap();
+        let stu_graph =
+            PolicyValueNet::load_from_path(&init_path, dev, Some(ModelArch::STUDENT_256)).unwrap();
 
-        let report = run_student_distillation(&data, &cfg).unwrap();
-        assert!(report.initial_actor_kl.is_finite());
-        assert!(report.final_actor_kl.is_finite());
-        assert!(report.initial_critic_loss.is_finite());
-        assert!(report.final_critic_loss.is_finite());
-        assert!(report.final_top1_agree.is_finite());
-        assert!(report.dataset_size > 0);
+        type VarSnap = Vec<(String, Tensor)>;
+        let snap_vars = |net: &PolicyValueNet| -> (VarSnap, VarSnap) {
+            tch::no_grad(|| {
+                let act = net
+                    .actor_vs
+                    .variables()
+                    .into_iter()
+                    .map(|(k, v)| (k, v.to_device(Device::Cpu).copy()))
+                    .collect();
+                let crit = net
+                    .critic_vs
+                    .variables()
+                    .into_iter()
+                    .map(|(k, v)| (k, v.to_device(Device::Cpu).copy()))
+                    .collect();
+                (act, crit)
+            })
+        };
+        let (init_act, init_crit) = snap_vars(&stu_graph);
+
+        let mut eager_act_opt = FlatAdamW::new(&stu_eager.actor_vs, 1.0e-4);
+        let mut eager_crit_opt = FlatAdamW::new(&stu_eager.critic_vs, 1.0e-4);
+        let mut graph_act_opt = FlatAdamW::new(&stu_graph.actor_vs, 1.0e-4);
+        let mut graph_crit_opt = FlatAdamW::new(&stu_graph.critic_vs, 1.0e-4);
+
+        let mb = 16usize;
+        let mut graphs = StudentDistillCudaGraphs::capture(
+            0,
+            mb as i64,
+            &stu_graph,
+            &mut graph_act_opt,
+            &mut graph_crit_opt,
+        );
+
+        let n = 37usize;
+        tch::manual_seed(777);
+        let obs_t =
+            Tensor::randn([n as i64, OBS_DIM as i64], (Kind::Float, Device::Cpu)).to_device(dev);
+        let mut mask_vec = vec![false; n * NUM_ACTIONS];
+        let mut pi_vec = vec![0.0f32; n * NUM_ACTIONS];
+        for r in 0..n {
+            let mut sum = 0.0f32;
+            for k in 0..4 {
+                let a = (r + k * 7) % NUM_ACTIONS;
+                mask_vec[r * NUM_ACTIONS + a] = true;
+                let w = (k + 1) as f32;
+                pi_vec[r * NUM_ACTIONS + a] = w;
+                sum += w;
+            }
+            for k in 0..4 {
+                let a = (r + k * 7) % NUM_ACTIONS;
+                pi_vec[r * NUM_ACTIONS + a] /= sum;
+            }
+        }
+        let mask_t = Tensor::from_slice(&mask_vec)
+            .view([n as i64, NUM_ACTIONS as i64])
+            .to_device(dev);
+        let pi_t = Tensor::from_slice(&pi_vec)
+            .view([n as i64, NUM_ACTIONS as i64])
+            .to_device(dev);
+        let vp_t = Tensor::randn([n as i64, NUM_VALUE_BINS], (Kind::Float, Device::Cpu))
+            .softmax(-1, Kind::Float)
+            .to_device(dev);
+        let pr_vec: Vec<f32> = (0..n).map(|i| 0.1 + 0.8 * ((i % 7) as f32 / 6.0)).collect();
+        let pc_vec: Vec<f32> = (0..n)
+            .map(|i| 0.15 + 0.7 * (((i + 2) % 5) as f32 / 4.0))
+            .collect();
+        let pnd_vec: Vec<f32> = (0..n)
+            .map(|i| 0.2 + 0.6 * (((i + 4) % 9) as f32 / 8.0))
+            .collect();
+        let pr_t = Tensor::from_slice(&pr_vec).to_device(dev);
+        let pc_t = Tensor::from_slice(&pc_vec).to_device(dev);
+        let pnd_t = Tensor::from_slice(&pnd_vec).to_device(dev);
+
+        let indices: Vec<i64> = (0..n as i64).collect();
+        let mut eager_metrics = Vec::new();
+        let mut graph_metrics = Vec::new();
+        for &lr in &[1e-3f64, 7e-4f64] {
+            let (e_kl, e_top1) = train_actor_epoch(
+                &stu_eager,
+                &mut eager_act_opt,
+                None,
+                &obs_t,
+                &mask_t,
+                &pi_t,
+                &indices,
+                mb,
+                lr,
+            );
+            let e_crit = train_critic_epoch(
+                &stu_eager,
+                &mut eager_crit_opt,
+                None,
+                &obs_t,
+                &vp_t,
+                &pr_t,
+                &pc_t,
+                &pnd_t,
+                &indices,
+                mb,
+                lr,
+                true,
+            );
+            eager_metrics.push((e_kl, e_top1, e_crit));
+
+            let (g_kl, g_top1) = train_actor_epoch(
+                &stu_graph,
+                &mut graph_act_opt,
+                Some(&mut graphs),
+                &obs_t,
+                &mask_t,
+                &pi_t,
+                &indices,
+                mb,
+                lr,
+            );
+            let g_crit = train_critic_epoch(
+                &stu_graph,
+                &mut graph_crit_opt,
+                Some(&mut graphs),
+                &obs_t,
+                &vp_t,
+                &pr_t,
+                &pc_t,
+                &pnd_t,
+                &indices,
+                mb,
+                lr,
+                true,
+            );
+            graph_metrics.push((g_kl, g_top1, g_crit));
+        }
+
+        for (ep, (&(e_kl, e_top1, e_crit), &(g_kl, g_top1, g_crit))) in
+            eager_metrics.iter().zip(graph_metrics.iter()).enumerate()
+        {
+            assert!(
+                (e_kl - g_kl).abs() < 1e-4,
+                "epoch {ep} actor KL mismatch: eager={e_kl}, graph={g_kl}"
+            );
+            assert!(
+                (e_top1 - g_top1).abs() < 1e-4,
+                "epoch {ep} actor top1 mismatch: eager={e_top1}, graph={g_top1}"
+            );
+            assert!(
+                (e_crit - g_crit).abs() < 5e-3,
+                "epoch {ep} critic loss mismatch: eager={e_crit}, graph={g_crit}"
+            );
+        }
+
+        let max_abs_delta = |a: &[(String, Tensor)], b: &[(String, Tensor)]| -> f64 {
+            assert_eq!(a.len(), b.len());
+            let mut m = 0.0f64;
+            for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+                assert_eq!(ka, kb);
+                let d = f64::try_from(&(va - vb).abs().max()).unwrap();
+                m = m.max(d);
+            }
+            m
+        };
+
+        let (eager_act, eager_crit) = snap_vars(&stu_eager);
+        let (graph_act, graph_crit) = snap_vars(&stu_graph);
+
+        let moved_act = max_abs_delta(&init_act, &graph_act);
+        let moved_crit = max_abs_delta(&init_crit, &graph_crit);
+        assert!(
+            moved_act > 1e-5,
+            "graph actor weights barely moved: {moved_act}"
+        );
+        assert!(
+            moved_crit > 1e-5,
+            "graph critic weights barely moved: {moved_crit}"
+        );
+
+        let diff_act = max_abs_delta(&eager_act, &graph_act);
+        let diff_crit = max_abs_delta(&eager_crit, &graph_crit);
+        assert!(
+            diff_act < 1e-4,
+            "actor eager vs graph weight diff too large: {diff_act}"
+        );
+        assert!(
+            diff_crit < 5e-3,
+            "critic eager vs graph weight diff too large: {diff_crit}"
+        );
     }
 }
