@@ -136,7 +136,7 @@ pub fn hl_gauss_targets(targets: &Tensor, bin_edges: &Tensor) -> Tensor {
 /// shared tactical transfer with zero auxiliary-loss conflict.
 #[derive(Debug)]
 pub(crate) struct MoeResBlock {
-    pub(crate) arch: ModelArch,
+    arch: ModelArch,
     pub(crate) ln: nn::LayerNorm,
     pub(crate) router: nn::Linear,
     pub(crate) fc1: nn::Linear,
@@ -247,7 +247,7 @@ impl MoeResBlock {
 /// 7-Token Masked Pre-Norm Entity Attention + Token FFN + 2-Block Pre-Norm Soft MoE Trunk.
 #[derive(Debug)]
 pub(crate) struct EquivariantTrunk {
-    pub(crate) arch: ModelArch,
+    arch: ModelArch,
     pub(crate) global_enc: nn::Linear,
     pub(crate) slot_enc: nn::Linear,
     pub(crate) offer_enc: nn::Linear,
@@ -382,7 +382,10 @@ impl EquivariantTrunk {
 
     /// Inference-only fused CUDA path for `EquivariantTrunk` (`tch::no_grad`), cutting ~50
     /// elementwise/attention/pooling/MoE micro-kernels down to 7 fused CUDA kernels.
-    /// Parity with eager is within `--use_fast_math` ulp tolerance.
+    ///
+    /// Precision contract: callers executing under an outer BF16/FP16 autocast scope MUST hold
+    /// `pukey_cuda::CudaAutocastDisableGuard::enter()` so all linear projections and fused
+    /// kernels run strictly in FP32. Parity with eager FP32 is within `--use_fast_math` ulp tolerance.
     fn forward_fused(&self, obs: &Tensor) -> (Tensor, Tensor, Tensor) {
         const _: () = assert!(
             pukey_sim::OBS_DIM == 398
@@ -470,93 +473,162 @@ fn load_checkpoint_map(path: &Path) -> Result<HashMap<String, Tensor>> {
         .collect())
 }
 
-fn detect_arch_from_map(loaded: &HashMap<String, Tensor>, path: &Path) -> Result<ModelArch> {
-    if let Some(arch_t) = loaded.get(ARCH_TENSOR_NAME) {
-        let sz = arch_t.size();
-        if sz != [8] {
-            anyhow::bail!(
-                "Invalid '{ARCH_TENSOR_NAME}' shape {sz:?} in checkpoint {} (expected [8])",
-                path.display()
-            );
-        }
-        let vals = Vec::<i64>::try_from(&arch_t.to_kind(Kind::Int64)).with_context(|| {
-            format!(
-                "Failed reading '{ARCH_TENSOR_NAME}' values from {}",
-                path.display()
-            )
-        })?;
-        let arch = ModelArch {
-            hidden_dim: vals[0],
-            entity_dim: vals[1],
-            attn_heads: vals[2],
-            token_ffn_dim: vals[3],
-            entity_head_hidden: vals[4],
-            critic_head_hidden: vals[5],
-            moe_experts: vals[6],
-            moe_expert_dim: vals[7],
-        };
-        arch.validate().with_context(|| {
-            format!(
-                "Invalid '{ARCH_TENSOR_NAME}' metadata in {}",
-                path.display()
-            )
-        })?;
-        return Ok(arch);
-    }
-
-    let dim0 = |name: &str| -> Result<i64> {
-        let t = loaded.get(name).with_context(|| {
-            format!(
-                "Missing tensor '{name}' while detecting architecture of {}",
-                path.display()
-            )
-        })?;
-        let sz = t.size();
-        if sz.len() != 2 {
-            anyhow::bail!(
-                "Expected 2D weight '{name}' in {}, got shape {sz:?}",
-                path.display()
-            );
-        }
-        Ok(sz[0])
-    };
-
-    let hidden_dim = dim0("actor.trunk.in_proj.weight")?;
-    let entity_dim = dim0("actor.trunk.global_enc.weight")?;
-    let token_ffn_dim = dim0("actor.trunk.tok_ffn1.weight")?;
-    let entity_head_hidden = dim0("actor.slot_fc1.weight")?;
-    let critic_head_hidden = dim0("critic.value_fc1.weight")?;
-    let moe_experts = dim0("actor.trunk.moe1.router.weight")?;
-    let moe_total_dim = dim0("actor.trunk.moe1.fc1.weight")?;
-    let spec_total = moe_total_dim - hidden_dim;
-    if moe_experts <= 0 || spec_total <= 0 || spec_total % moe_experts != 0 {
+fn decode_arch_from_map(loaded: &HashMap<String, Tensor>, path: &Path) -> Result<ModelArch> {
+    let arch_t = loaded.get(ARCH_TENSOR_NAME).with_context(|| {
+        format!(
+            "Missing required '{ARCH_TENSOR_NAME}' metadata tensor in checkpoint {}",
+            path.display()
+        )
+    })?;
+    if arch_t.kind() != Kind::Int64 {
         anyhow::bail!(
-            "Cannot infer moe_expert_dim in {}: hidden_dim={hidden_dim}, moe_experts={moe_experts}, moe_total_dim={moe_total_dim}",
+            "Invalid '{ARCH_TENSOR_NAME}' kind {:?} in checkpoint {} (expected {:?})",
+            arch_t.kind(),
+            path.display(),
+            Kind::Int64
+        );
+    }
+    let sz = arch_t.size();
+    if sz != [8] {
+        anyhow::bail!(
+            "Invalid '{ARCH_TENSOR_NAME}' shape {sz:?} in checkpoint {} (expected [8])",
             path.display()
         );
     }
-    let moe_expert_dim = spec_total / moe_experts;
-    let attn_heads = match entity_dim {
-        64 => 4,
-        128 => 8,
-        other => anyhow::bail!(
-            "Cannot infer attn_heads for legacy checkpoint {} with entity_dim={other} (missing '{ARCH_TENSOR_NAME}')",
+    let vals = Vec::<i64>::try_from(arch_t).with_context(|| {
+        format!(
+            "Failed reading '{ARCH_TENSOR_NAME}' values from {}",
             path.display()
-        ),
-    };
+        )
+    })?;
     let arch = ModelArch {
-        hidden_dim,
-        entity_dim,
-        attn_heads,
-        token_ffn_dim,
-        entity_head_hidden,
-        critic_head_hidden,
-        moe_experts,
-        moe_expert_dim,
+        hidden_dim: vals[0],
+        entity_dim: vals[1],
+        attn_heads: vals[2],
+        token_ffn_dim: vals[3],
+        entity_head_hidden: vals[4],
+        critic_head_hidden: vals[5],
+        moe_experts: vals[6],
+        moe_expert_dim: vals[7],
     };
-    arch.validate()
-        .with_context(|| format!("Inferred invalid ModelArch from {}", path.display()))?;
+    arch.validate().with_context(|| {
+        format!(
+            "Invalid '{ARCH_TENSOR_NAME}' metadata in {}",
+            path.display()
+        )
+    })?;
     Ok(arch)
+}
+
+fn push_linear_specs(specs: &mut Vec<(String, Vec<i64>)>, prefix: &str, in_dim: i64, out_dim: i64) {
+    specs.push((format!("{prefix}.weight"), vec![out_dim, in_dim]));
+    specs.push((format!("{prefix}.bias"), vec![out_dim]));
+}
+
+fn push_ln_specs(specs: &mut Vec<(String, Vec<i64>)>, prefix: &str, dim: i64) {
+    specs.push((format!("{prefix}.weight"), vec![dim]));
+    specs.push((format!("{prefix}.bias"), vec![dim]));
+}
+
+fn push_moe_specs(specs: &mut Vec<(String, Vec<i64>)>, prefix: &str, arch: ModelArch) {
+    let hd = arch.hidden_dim;
+    let n_exp = arch.moe_experts;
+    let moe_tot = arch.moe_total_dim();
+    push_ln_specs(specs, &format!("{prefix}.ln"), hd);
+    push_linear_specs(specs, &format!("{prefix}.router"), hd, n_exp);
+    push_linear_specs(specs, &format!("{prefix}.fc1"), hd, moe_tot);
+    push_linear_specs(specs, &format!("{prefix}.fc2"), moe_tot, hd);
+}
+
+fn push_trunk_specs(specs: &mut Vec<(String, Vec<i64>)>, prefix: &str, arch: ModelArch) {
+    let ed = arch.entity_dim;
+    let hd = arch.hidden_dim;
+    let ffn_d = arch.token_ffn_dim;
+    push_linear_specs(
+        specs,
+        &format!("{prefix}.global_enc"),
+        GLOBAL_DIM as i64,
+        ed,
+    );
+    push_linear_specs(specs, &format!("{prefix}.slot_enc"), SLOT_DIM as i64, ed);
+    push_linear_specs(specs, &format!("{prefix}.offer_enc"), OFFER_DIM as i64, ed);
+    push_ln_specs(specs, &format!("{prefix}.attn_ln"), ed);
+    push_linear_specs(specs, &format!("{prefix}.attn_qkv"), ed, 3 * ed);
+    push_linear_specs(specs, &format!("{prefix}.attn_out"), ed, ed);
+    push_ln_specs(specs, &format!("{prefix}.tok_ffn_ln"), ed);
+    push_linear_specs(specs, &format!("{prefix}.tok_ffn1"), ed, ffn_d);
+    push_linear_specs(specs, &format!("{prefix}.tok_ffn2"), ffn_d, ed);
+    push_linear_specs(specs, &format!("{prefix}.in_proj"), arch.trunk_in_dim(), hd);
+    push_moe_specs(specs, &format!("{prefix}.moe1"), arch);
+    push_moe_specs(specs, &format!("{prefix}.moe2"), arch);
+    push_ln_specs(specs, &format!("{prefix}.final_ln"), hd);
+}
+
+fn expected_checkpoint_tensors(arch: ModelArch) -> Vec<(String, Vec<i64>)> {
+    let hd = arch.hidden_dim;
+    let ed = arch.entity_dim;
+    let eh = arch.entity_head_hidden;
+    let ch = arch.critic_head_hidden;
+    let ent_in = hd + ed;
+    let mut specs = Vec::with_capacity(82);
+
+    push_trunk_specs(&mut specs, "actor.trunk", arch);
+    push_linear_specs(&mut specs, "actor.board", hd, 2);
+    push_linear_specs(&mut specs, "actor.trick_family", hd, 12);
+    push_linear_specs(&mut specs, "actor.slot_fc1", ent_in, eh);
+    push_linear_specs(&mut specs, "actor.slot_fc2", eh, 6);
+    push_linear_specs(&mut specs, "actor.discard", hd, 15);
+    push_linear_specs(&mut specs, "actor.fam_rule", hd, 2);
+    push_linear_specs(&mut specs, "actor.shop_decision", hd, 2);
+    push_linear_specs(&mut specs, "actor.offer_fc1", ent_in, eh);
+    push_linear_specs(&mut specs, "actor.offer_fc2", eh, 1);
+
+    push_trunk_specs(&mut specs, "critic.trunk", arch);
+    push_linear_specs(&mut specs, "critic.value_fc1", hd, ch);
+    push_linear_specs(&mut specs, "critic.value_fc2", ch, NUM_VALUE_BINS);
+    push_linear_specs(&mut specs, "critic.survival_fc1", hd, ch);
+    push_linear_specs(&mut specs, "critic.survival_fc2", ch, 3);
+    specs
+}
+
+fn validate_checkpoint_map(
+    loaded: &HashMap<String, Tensor>,
+    path: &Path,
+    expected_arch: Option<ModelArch>,
+) -> Result<ModelArch> {
+    let ckpt_arch = decode_arch_from_map(loaded, path)?;
+    if let Some(expected) = expected_arch
+        && ckpt_arch != expected
+    {
+        anyhow::bail!(
+            "Checkpoint {} architecture mismatch: checkpoint has {:?}, expects {:?}",
+            path.display(),
+            ckpt_arch,
+            expected
+        );
+    }
+    for (name, expected_shape) in expected_checkpoint_tensors(ckpt_arch) {
+        let src = loaded
+            .get(&name)
+            .with_context(|| format!("Missing tensor '{name}' in checkpoint {}", path.display()))?;
+        if src.kind() != Kind::Float {
+            anyhow::bail!(
+                "Kind mismatch for tensor '{name}' in {}: checkpoint {:?}, expected {:?}",
+                path.display(),
+                src.kind(),
+                Kind::Float
+            );
+        }
+        if src.size() != expected_shape {
+            anyhow::bail!(
+                "Shape mismatch for tensor '{name}' in {}: checkpoint {:?}, expected {:?}",
+                path.display(),
+                src.size(),
+                expected_shape
+            );
+        }
+    }
+    Ok(ckpt_arch)
 }
 
 #[inline]
@@ -581,7 +653,7 @@ fn project_entity_head(
 /// Policy Heads, and an Inner/Outer Critic (HL-Gauss `v_rounds` + `v_round` + `p_clear` + `p_nd`).
 #[derive(Debug)]
 pub struct PolicyValueNet {
-    pub arch: ModelArch,
+    arch: ModelArch,
     pub actor_vs: nn::VarStore,
     pub critic_vs: nn::VarStore,
     pub(crate) actor_trunk: EquivariantTrunk,
@@ -603,11 +675,6 @@ pub struct PolicyValueNet {
 }
 
 impl PolicyValueNet {
-    #[allow(dead_code)]
-    pub fn new(device: Device) -> Self {
-        Self::new_with_arch(device, ModelArch::STUDENT_256)
-    }
-
     pub fn new_with_arch(device: Device, arch: ModelArch) -> Self {
         arch.validate().expect("invalid ModelArch");
         let hd = arch.hidden_dim;
@@ -644,21 +711,24 @@ impl PolicyValueNet {
         }
     }
 
+    #[inline]
+    pub const fn arch(&self) -> ModelArch {
+        self.arch
+    }
+
     pub fn device(&self) -> Device {
         self.actor_vs.device()
     }
 
-    #[allow(dead_code)]
-    pub fn detect_checkpoint_arch(path: &Path) -> Result<ModelArch> {
+    pub fn load_from_path(
+        path: &Path,
+        device: Device,
+        expected_arch: Option<ModelArch>,
+    ) -> Result<Self> {
         let loaded = load_checkpoint_map(path)?;
-        detect_arch_from_map(&loaded, path)
-    }
-
-    pub fn load_auto(path: &Path, device: Device) -> Result<Self> {
-        let loaded = load_checkpoint_map(path)?;
-        let arch = detect_arch_from_map(&loaded, path)?;
+        let arch = validate_checkpoint_map(&loaded, path, expected_arch)?;
         let mut net = Self::new_with_arch(device, arch);
-        net.load_from_map(&loaded, path)?;
+        net.copy_weights_from_map(&loaded, path)?;
         Ok(net)
     }
 
@@ -692,16 +762,11 @@ impl PolicyValueNet {
             .with_context(|| format!("Failed saving model checkpoint to {}", path.display()))
     }
 
-    fn load_from_map(&mut self, loaded: &HashMap<String, Tensor>, path: &Path) -> Result<()> {
-        let ckpt_arch = detect_arch_from_map(loaded, path)?;
-        if ckpt_arch != self.arch {
-            anyhow::bail!(
-                "Checkpoint {} architecture mismatch: checkpoint has {:?}, network expects {:?}",
-                path.display(),
-                ckpt_arch,
-                self.arch
-            );
-        }
+    fn copy_weights_from_map(
+        &mut self,
+        loaded: &HashMap<String, Tensor>,
+        path: &Path,
+    ) -> Result<()> {
         for vs in [&mut self.actor_vs, &mut self.critic_vs] {
             let dev = vs.device();
             let mut vars = vs.variables_.lock().unwrap();
@@ -709,6 +774,14 @@ impl PolicyValueNet {
                 let src = loaded.get(name).with_context(|| {
                     format!("Missing tensor '{name}' in checkpoint {}", path.display())
                 })?;
+                if src.kind() != Kind::Float {
+                    anyhow::bail!(
+                        "Kind mismatch for tensor '{name}' in {}: checkpoint {:?}, expected {:?}",
+                        path.display(),
+                        src.kind(),
+                        Kind::Float
+                    );
+                }
                 if src.size() != var.size() {
                     anyhow::bail!(
                         "Shape mismatch for tensor '{name}' in {}: checkpoint {:?}, expected {:?}",
@@ -717,11 +790,7 @@ impl PolicyValueNet {
                         var.size()
                     );
                 }
-                tch::no_grad(|| {
-                    var.set_data(&var.to_kind(src.kind()));
-                    var.f_copy_(&src.to_device(dev))
-                })
-                .with_context(|| {
+                tch::no_grad(|| var.f_copy_(&src.to_device(dev))).with_context(|| {
                     format!("Failed copying tensor '{name}' from {}", path.display())
                 })?;
             }
@@ -729,9 +798,11 @@ impl PolicyValueNet {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn load(&mut self, path: &Path) -> Result<()> {
         let loaded = load_checkpoint_map(path)?;
-        self.load_from_map(&loaded, path)
+        validate_checkpoint_map(&loaded, path, Some(self.arch))?;
+        self.copy_weights_from_map(&loaded, path)
     }
 
     fn split_obs(obs: &Tensor) -> (Tensor, Tensor, Tensor) {
@@ -822,13 +893,37 @@ impl PolicyValueNet {
     }
 
     /// Fused inference-only CUDA Actor forward writing `[B, 48]` log-probs directly into `out_lp`.
-    /// Falls back to `forward_actor` when `nvcc` fused kernels are unavailable.
+    ///
+    /// Precision contract: when `self.device().is_cuda()` and `pukey_cuda::has_fused_kernels()`
+    /// are true, acquires `pukey_cuda::CudaAutocastDisableGuard::enter()` so all trunk/head
+    /// projections and `fused_actor_heads_lsm` execute strictly in FP32 even inside an outer
+    /// `AutocastBf16Guard` scope. Otherwise falls back to eager `forward_actor`.
     pub fn forward_actor_fused_into(&self, obs: &Tensor, mask_bool: &Tensor, out_lp: &Tensor) {
-        if !pukey_cuda::has_fused_kernels() {
+        let dev = self.device();
+        assert_eq!(
+            obs.device(),
+            dev,
+            "forward_actor_fused_into: obs device {:?} != model device {dev:?}",
+            obs.device()
+        );
+        assert_eq!(
+            mask_bool.device(),
+            dev,
+            "forward_actor_fused_into: mask_bool device {:?} != model device {dev:?}",
+            mask_bool.device()
+        );
+        assert_eq!(
+            out_lp.device(),
+            dev,
+            "forward_actor_fused_into: out_lp device {:?} != model device {dev:?}",
+            out_lp.device()
+        );
+        if !dev.is_cuda() || !pukey_cuda::has_fused_kernels() {
             let lp = self.forward_actor(obs, mask_bool);
             out_lp.shallow_clone().copy_(&lp);
             return;
         }
+        let _fp32_guard = pukey_cuda::CudaAutocastDisableGuard::enter();
         let b = obs.size()[0];
         let (h_a, slot_toks, offer_toks) = self.actor_trunk.forward_fused(obs);
 
@@ -855,14 +950,32 @@ impl PolicyValueNet {
 
     /// Fused inference-only CUDA Critic forward writing packed `[B, 4]`
     /// (`[v_rounds, v_round, p_clear, p_nd]`) directly into `out_crit`.
-    /// Falls back to `forward_critic` when fused kernels are unavailable.
+    ///
+    /// Precision contract: when `self.device().is_cuda()` and `pukey_cuda::has_fused_kernels()`
+    /// are true, acquires `pukey_cuda::CudaAutocastDisableGuard::enter()` so all trunk/head
+    /// projections and `fused_critic_pack` execute strictly in FP32 even inside an outer
+    /// `AutocastBf16Guard` scope. Otherwise falls back to eager `forward_critic`.
     pub fn forward_critic_fused_into(&self, obs: &Tensor, out_crit: &Tensor) {
-        if !pukey_cuda::has_fused_kernels() {
+        let dev = self.device();
+        assert_eq!(
+            obs.device(),
+            dev,
+            "forward_critic_fused_into: obs device {:?} != model device {dev:?}",
+            obs.device()
+        );
+        assert_eq!(
+            out_crit.device(),
+            dev,
+            "forward_critic_fused_into: out_crit device {:?} != model device {dev:?}",
+            out_crit.device()
+        );
+        if !dev.is_cuda() || !pukey_cuda::has_fused_kernels() {
             let (_, v, rl, cl, nl) = self.forward_critic(obs);
             let packed = Tensor::stack(&[&v, &rl.sigmoid(), &cl.sigmoid(), &nl.sigmoid()], -1);
             out_crit.shallow_clone().copy_(&packed);
             return;
         }
+        let _fp32_guard = pukey_cuda::CudaAutocastDisableGuard::enter();
         let (h_c, _, _) = self.critic_trunk.forward_fused(obs);
         let value_logits = self.value_fc2.forward(&self.value_fc1.forward(&h_c).silu());
         let surv_logits = self
@@ -888,7 +1001,7 @@ impl PolicyValueNet {
 
     /// Returns `(value_logits: [B, 65], v_rounds: [B], round_logits: [B], clear_logits: [B], nd_logits: [B])`.
     /// - `v_rounds`: expected remaining rounds cleared (`[0, 99]`, undiscounted `gamma = 1.0`)
-    /// - `round_logits`: logit of 1-round win * turn-speed (`0.995^rem_turns`, resets each round)
+    /// - `round_logits`: logit of 1-round win * turn-speed (`ROUND_TURN_GAMMA^rem_turns = 0.99^rem_turns`, resets each round)
     /// - `clear_logits`: logit of `P(eventually clear Round 99)`
     /// - `nd_logits`: logit of `P(clear Round 99 with zero further busts from this state)`
     pub fn forward_critic(&self, obs: &Tensor) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
@@ -1048,7 +1161,6 @@ pub fn cpu_net_from_model(net: &PolicyValueNet) -> CpuNet {
         linear_from_tch(&net.value_fc2),
         linear_from_tch(&net.survival_fc1),
         linear_from_tch(&net.survival_fc2),
-        net.arch,
     )
     .expect("valid PolicyValueNet shapes")
 }
@@ -1062,7 +1174,7 @@ mod tests {
     fn teacher_512_forward_shapes_finite_and_fused_fallback() {
         tch::manual_seed(101);
         let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
-        assert_eq!(net.arch, ModelArch::TEACHER_512);
+        assert_eq!(net.arch(), ModelArch::TEACHER_512);
 
         let obs = Tensor::randn([4, OBS_DIM as i64], (Kind::Float, Device::Cpu));
         let mut mask_raw = [false; 4 * NUM_ACTIONS];
@@ -1111,7 +1223,61 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_save_load_auto_and_legacy_shape_inference() {
+    fn fused_cuda_forward_runs_fp32_under_bf16_autocast() {
+        if !pukey_cuda::is_available() || !pukey_cuda::has_fused_kernels() {
+            return;
+        }
+        tch::manual_seed(102);
+        let dev = Device::Cuda(0);
+        let net = PolicyValueNet::new_with_arch(dev, ModelArch::TEACHER_512);
+
+        let obs = Tensor::randn([4, OBS_DIM as i64], (Kind::Float, dev));
+        let mut mask_raw = [false; 4 * NUM_ACTIONS];
+        mask_raw[0] = true;
+        mask_raw[1] = true;
+        mask_raw[NUM_ACTIONS + 2] = true;
+        mask_raw[NUM_ACTIONS + 9] = true;
+        mask_raw[2 * NUM_ACTIONS + Action::LeaveSoulShop.to_index()] = true;
+        mask_raw[3 * NUM_ACTIONS + 24] = true;
+        mask_raw[3 * NUM_ACTIONS + 25] = true;
+        let mask_t = Tensor::from_slice(&mask_raw)
+            .view([4, NUM_ACTIONS as i64])
+            .to_device(dev);
+
+        let (lp, _, vals, rnd_l, clr_l, nd_l) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
+        let expected_crit = Tensor::stack(
+            &[&vals, &rnd_l.sigmoid(), &clr_l.sigmoid(), &nd_l.sigmoid()],
+            -1,
+        );
+
+        let out_lp = Tensor::zeros([4, NUM_ACTIONS as i64], (Kind::Float, dev));
+        let out_crit = Tensor::zeros([4, 4], (Kind::Float, dev));
+        tch::no_grad(|| {
+            let _bf16 = pukey_cuda::AutocastBf16Guard::enter();
+            net.forward_actor_fused_into(&obs, &mask_t, &out_lp);
+            net.forward_critic_fused_into(&obs, &out_crit);
+            let probe = Tensor::ones([2, 4], (Kind::Float, dev));
+            assert_eq!(probe.matmul(&probe.tr()).kind(), Kind::BFloat16);
+        });
+
+        assert_eq!(out_lp.kind(), Kind::Float);
+        assert_eq!(out_crit.kind(), Kind::Float);
+        assert!(bool::try_from(&out_lp.isfinite().all()).unwrap());
+        assert!(bool::try_from(&out_crit.isfinite().all()).unwrap());
+        let lp_diff = f32::try_from(&(&lp - &out_lp).abs().max().to_device(Device::Cpu)).unwrap();
+        let crit_diff = f32::try_from(
+            &(&expected_crit - &out_crit)
+                .abs()
+                .max()
+                .to_device(Device::Cpu),
+        )
+        .unwrap();
+        assert!(lp_diff < 1e-3, "CUDA fused actor diff={lp_diff}");
+        assert!(crit_diff < 1e-3, "CUDA fused critic diff={crit_diff}");
+    }
+
+    #[test]
+    fn checkpoint_save_load_and_strict_validation() {
         let tmp_dir = std::env::temp_dir().join("pukey_model_arch_roundtrip");
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -1148,32 +1314,60 @@ mod tests {
         ] {
             tch::manual_seed(if tag == "student" { 201 } else { 202 });
             let net = PolicyValueNet::new_with_arch(Device::Cpu, arch);
+
+            // Verify pre-allocation expected tensor spec list matches VarStore exactly.
+            let mut expected_specs = expected_checkpoint_tensors(arch);
+            expected_specs.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut actual_specs: Vec<(String, Vec<i64>)> = net
+                .actor_vs
+                .variables()
+                .into_iter()
+                .chain(net.critic_vs.variables())
+                .map(|(n, t)| (n, t.size()))
+                .collect();
+            actual_specs.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(expected_specs, actual_specs);
+
             net.save(ckpt_path).unwrap();
 
-            assert_eq!(
-                PolicyValueNet::detect_checkpoint_arch(ckpt_path).unwrap(),
-                arch
-            );
-            let loaded = PolicyValueNet::load_auto(ckpt_path, Device::Cpu).unwrap();
-            assert_eq!(loaded.arch, arch);
+            let loaded = PolicyValueNet::load_from_path(ckpt_path, Device::Cpu, None).unwrap();
+            assert_eq!(loaded.arch(), arch);
             assert_params_exact(&net, &loaded);
 
-            // Legacy checkpoint without `__arch__`: strip metadata and re-save.
-            let legacy_path = tmp_dir.join(format!("{tag}_legacy.ot"));
+            let loaded_exp =
+                PolicyValueNet::load_from_path(ckpt_path, Device::Cpu, Some(arch)).unwrap();
+            assert_eq!(loaded_exp.arch(), arch);
+            assert_params_exact(&net, &loaded_exp);
+
+            // Missing `__arch__` must be rejected even when all weights are valid.
+            let no_arch_path = tmp_dir.join(format!("{tag}_no_arch.ot"));
             let mut map = Tensor::load_multi_with_device(ckpt_path, Device::Cpu).unwrap();
             assert!(map.iter().any(|(k, _)| k == ARCH_TENSOR_NAME));
             map.retain(|(k, _)| k != ARCH_TENSOR_NAME);
             let refs: Vec<(&str, &Tensor)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            Tensor::save_multi(&refs, &legacy_path).unwrap();
+            Tensor::save_multi(&refs, &no_arch_path).unwrap();
 
-            assert_eq!(
-                PolicyValueNet::detect_checkpoint_arch(&legacy_path).unwrap(),
-                arch
+            let err_missing = PolicyValueNet::load_from_path(&no_arch_path, Device::Cpu, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_missing.contains(ARCH_TENSOR_NAME),
+                "expected missing __arch__ error, got: {err_missing}"
             );
-            let loaded_legacy = PolicyValueNet::load_auto(&legacy_path, Device::Cpu).unwrap();
-            assert_eq!(loaded_legacy.arch, arch);
-            assert_params_exact(&net, &loaded_legacy);
         }
+
+        // Architecture mismatch via both `load_from_path` and `load`.
+        let err_exp = PolicyValueNet::load_from_path(
+            &student_ckpt,
+            Device::Cpu,
+            Some(ModelArch::TEACHER_512),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_exp.contains("architecture mismatch"),
+            "unexpected expected_arch error: {err_exp}"
+        );
 
         let mut teacher_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
         let err_t = teacher_net.load(&student_ckpt).unwrap_err().to_string();
@@ -1187,6 +1381,73 @@ mod tests {
         assert!(
             err_s.contains("architecture mismatch"),
             "unexpected error for student<-teacher: {err_s}"
+        );
+
+        // Non-Int64 `__arch__` (e.g. float with fractional head count) must be rejected.
+        let float_arch_path = tmp_dir.join("float_arch.ot");
+        let mut float_map = Tensor::load_multi_with_device(&student_ckpt, Device::Cpu).unwrap();
+        let float_arch_t =
+            Tensor::from_slice(&[256.0f32, 64.0, 4.9, 128.0, 64.0, 128.0, 4.0, 64.0]);
+        for (k, v) in &mut float_map {
+            if k == ARCH_TENSOR_NAME {
+                *v = float_arch_t.shallow_clone();
+            }
+        }
+        let refs: Vec<(&str, &Tensor)> = float_map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Tensor::save_multi(&refs, &float_arch_path).unwrap();
+        let err_float = PolicyValueNet::load_from_path(&float_arch_path, Device::Cpu, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_float.contains("kind"),
+            "expected kind error for float __arch__, got: {err_float}"
+        );
+
+        // Oversized `__arch__` in a tiny synthetic `.ot` must fail validation before allocation.
+        let oversized_path = tmp_dir.join("oversized_arch.ot");
+        let oversized_t = Tensor::from_slice(&[256i64, 64, 4, 1_000_000_000, 64, 128, 4, 64]);
+        Tensor::save_multi(&[(ARCH_TENSOR_NAME, &oversized_t)], &oversized_path).unwrap();
+        let err_oversized = format!(
+            "{:#}",
+            PolicyValueNet::load_from_path(&oversized_path, Device::Cpu, None).unwrap_err()
+        );
+        assert!(
+            err_oversized.contains("token_ffn_dim"),
+            "expected validation error for oversized token_ffn_dim, got: {err_oversized}"
+        );
+
+        // Wrong-kind weight tensor (`Kind::Double` with valid shape) must fail without mutating
+        // or retyping existing network parameters.
+        let bad_kind_path = tmp_dir.join("bad_weight_kind.ot");
+        let mut bad_kind_map = Tensor::load_multi_with_device(&student_ckpt, Device::Cpu).unwrap();
+        for (k, v) in &mut bad_kind_map {
+            if k == "actor.board.weight" {
+                *v = v.to_kind(Kind::Double);
+            }
+        }
+        let refs: Vec<(&str, &Tensor)> =
+            bad_kind_map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Tensor::save_multi(&refs, &bad_kind_path).unwrap();
+
+        let err_load_new = PolicyValueNet::load_from_path(&bad_kind_path, Device::Cpu, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_load_new.contains("Kind mismatch") && err_load_new.contains("actor.board.weight"),
+            "unexpected error for wrong-kind weight in load_from_path: {err_load_new}"
+        );
+
+        let before_board_w = student_net.actor_board.ws.shallow_clone();
+        let err_load_in_place = student_net.load(&bad_kind_path).unwrap_err().to_string();
+        assert!(
+            err_load_in_place.contains("Kind mismatch")
+                && err_load_in_place.contains("actor.board.weight"),
+            "unexpected error for wrong-kind weight in load: {err_load_in_place}"
+        );
+        assert_eq!(student_net.actor_board.ws.kind(), Kind::Float);
+        assert_eq!(
+            f32::try_from(&(&student_net.actor_board.ws - &before_board_w).abs().max()).unwrap(),
+            0.0
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

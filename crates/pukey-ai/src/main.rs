@@ -487,14 +487,8 @@ fn main() -> Result<()> {
         } => {
             let dev = select_device(&device)?;
             let net_opt = if let Some(path) = &model {
-                let net = PolicyValueNet::load_auto(path, dev)?;
-                eprintln!(
-                    "Loaded {} (arch: hidden={}, entity={}, heads={})",
-                    path.display(),
-                    net.arch.hidden_dim,
-                    net.arch.entity_dim,
-                    net.arch.attn_heads
-                );
+                let net = PolicyValueNet::load_from_path(path, dev, None)?;
+                eprintln!("Loaded {} ({:?})", path.display(), net.arch());
                 Some(net)
             } else {
                 None
@@ -536,25 +530,13 @@ fn main() -> Result<()> {
             seed,
         } => {
             let dev = select_device(&device)?;
-            let net = PolicyValueNet::load_auto(&model, dev)?;
-            println!(
-                "Loaded {} (arch: hidden={}, entity={}, heads={})",
-                model.display(),
-                net.arch.hidden_dim,
-                net.arch.entity_dim,
-                net.arch.attn_heads
-            );
+            let net = PolicyValueNet::load_from_path(&model, dev, None)?;
+            println!("Loaded {} ({:?})", model.display(), net.arch());
             diagnose_model(&data, &net, episodes, search_episodes, seed);
         }
         Command::ExportWeights { model, out } => {
-            let net = PolicyValueNet::load_auto(&model, Device::Cpu)?;
-            println!(
-                "Loaded {} (arch: hidden={}, entity={}, heads={})",
-                model.display(),
-                net.arch.hidden_dim,
-                net.arch.entity_dim,
-                net.arch.attn_heads
-            );
+            let net = PolicyValueNet::load_from_path(&model, Device::Cpu, None)?;
+            println!("Loaded {} ({:?})", model.display(), net.arch());
             let cpu_net = cpu_net_from_model(&net);
             if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
@@ -624,7 +606,7 @@ mod tests {
             GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
         };
 
-        let net = PolicyValueNet::new(Device::Cpu);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         let obs = Tensor::randn([4, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
         let mut mask_raw = [false; 4 * NUM_ACTIONS];
         mask_raw[0] = true;
@@ -766,7 +748,10 @@ mod tests {
     #[test]
     fn belief_search_picks_lethal_guaranteed_glass() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
+            Device::Cpu,
+            ModelArch::STUDENT_256,
+        ));
 
         // Round 99 (final round, lp = 0): Slot 0 is guaranteed suicide -> P_clear = 0.0.
         // Slot 1 (Water) or Slot 2 (Hellmouth) gives Fam 50% chance to drink Slot 0 and win
@@ -800,7 +785,10 @@ mod tests {
     #[test]
     fn search_trick_phase_avoids_double_fist_suicide_with_pukey_kiss() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
+            Device::Cpu,
+            ModelArch::STUDENT_256,
+        ));
 
         // Reproduce guaranteed bust without Pukey Kiss: pl=64/69 with 3x +5 drinks.
         // Double-Fist (+5 halved or +10 full) and EndTrickPhase (+5) all >= 69 bust;
@@ -842,7 +830,10 @@ mod tests {
     #[test]
     fn search_select_glass_never_sacrifices_lp_when_safe_glass_exists() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
+            Device::Cpu,
+            ModelArch::STUDENT_256,
+        ));
 
         // Even with lp=3 (full lives), Zero-Death search marks any bust branch p_nd=0.0,
         // never picking the lethal Hellspirytus glass when a safe Water/Hellmouth glass exists.
@@ -872,7 +863,10 @@ mod tests {
     #[test]
     fn search_all_phases_return_legal_actions() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
+            Device::Cpu,
+            ModelArch::STUDENT_256,
+        ));
         let mut mask = [false; NUM_ACTIONS];
 
         let check_legal = |st: &ChallengeState, mask: &mut [bool]| {
@@ -930,7 +924,10 @@ mod tests {
     #[test]
     fn search_board_reroll_and_fam_rule_evaluate_nonzero_branches() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
+            Device::Cpu,
+            ModelArch::STUDENT_256,
+        ));
         let mut mask = [false; NUM_ACTIONS];
 
         let mut st_br = ChallengeState::new(&data, 77);
@@ -971,7 +968,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        let init_net = PolicyValueNet::new(Device::Cpu);
+        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         let probe = Tensor::zeros([1, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
         let mask_probe = Tensor::ones([1, NUM_ACTIONS as i64], (tch::Kind::Bool, Device::Cpu));
         let resume = tmp.join("init.ot");
@@ -994,7 +991,7 @@ mod tests {
         assert!(tmp.join("best.ot").exists());
         assert!(tmp.join("best_metrics.json").exists());
 
-        let mut after_net = PolicyValueNet::new(Device::Cpu);
+        let mut after_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         after_net.load(&tmp.join("latest.ot")).unwrap();
         let (lp, vl, v, r, c, nd) = tch::no_grad(|| after_net.forward_all(&probe, &mask_probe));
         assert!(bool::try_from(&lp.isfinite().all()).unwrap());
@@ -1010,7 +1007,10 @@ mod tests {
     #[test]
     fn search_discard_excess_keeps_survival_tricks_at_lv1_danger() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
+            Device::Cpu,
+            ModelArch::STUDENT_256,
+        ));
 
         // Reproduce R9 T4 danger DiscardExcess: lv=1, pl=13/15, lp=0, hand_limit=2,
         // hand=[HoH, DL1 x4, Check]. Keeping DL1x2 (-2) still loses if dealt +5 next turn,
@@ -1073,7 +1073,10 @@ mod tests {
     #[test]
     fn search_board_reroll_rerolls_lethal_majority_strong_board() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
+            Device::Cpu,
+            ModelArch::STUDENT_256,
+        ));
 
         // Reproduce R9 T5 lethal BoardReroll: lv=1, pl=13/15, lp=0, coins=310,
         // hand=[DL1, DL1], glasses=[+5, +5, +1] (AcceptBoard has 66.7% instant bust,
@@ -1120,7 +1123,10 @@ mod tests {
     #[test]
     fn search_board_reroll_rerolls_r1_two_strong_suicide_board() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
+            Device::Cpu,
+            ModelArch::STUDENT_256,
+        ));
 
         // Reproduce seed=20038 R1 T3: lv=1, pl=10/15, lp=0, coins=300,
         // hand=[Double-Fist], glasses=[+1, +5, +5] (AcceptBoard has 66.7% instant bust;
@@ -1160,7 +1166,10 @@ mod tests {
     #[test]
     fn kl_policy_improvement_preserves_prior_on_uniform_utility() {
         let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
+            Device::Cpu,
+            ModelArch::STUDENT_256,
+        ));
 
         // Three unopened identical Water glasses have exact equal utility and identical class
         // signature, so KL policy improvement must assign uniform 1/3 probability across all 3.
@@ -1190,7 +1199,10 @@ mod tests {
     fn trick_phase_finds_two_ply_check_then_hoh_water_escape() {
         let data = GameData::load_default().unwrap();
         tch::manual_seed(777);
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new(Device::Cpu));
+        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
+            Device::Cpu,
+            ModelArch::STUDENT_256,
+        ));
 
         // pl=14/15, lp=0, fam=253/258 (R99), board=[Water(-3), +1, +5] all unopened,
         // hand=[Check, HoH(Lv.3: 100% water)].
@@ -1240,7 +1252,7 @@ mod tests {
     #[test]
     fn fam_rule_suggest_no_fake_zero_bust_exploit() {
         let data = GameData::load_default().unwrap();
-        let mut net = PolicyValueNet::new(Device::Cpu);
+        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         // Slightly bias AcceptFamRule over ChangeFamRule when both outcomes have equal bust=1.0.
         tch::no_grad(|| {
             if let Some(bs) = &mut net.actor_fam_rule.bs {
@@ -1293,7 +1305,7 @@ mod tests {
     #[test]
     fn soul_shop_credits_all_slots_and_no_log_gap_pruning() {
         let data = GameData::load_default().unwrap();
-        let mut net = PolicyValueNet::new(Device::Cpu);
+        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         // Heavily bias actor toward LeaveSoulShop (-0.03 vs Buy -4.2) — far beyond old 2.3 gap.
         tch::no_grad(|| {
             let _ = net.actor_shop_decision.ws.fill_(0.0);
@@ -1330,7 +1342,7 @@ mod tests {
         };
         use tch::nn::OptimizerConfig;
 
-        let mut net = PolicyValueNet::new(Device::Cpu);
+        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
 
         // 1. SelectGlass: keep slot features identical, vary only global context.
         let mut obs_a = vec![0.0f32; OBS_DIM];
@@ -1452,7 +1464,7 @@ mod tests {
         };
 
         tch::manual_seed(202);
-        let net = PolicyValueNet::new(Device::Cpu);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         // Explicitly set non-zero LayerNorm biases to test worst-case LayerNorm(bias) leakage.
         tch::no_grad(|| {
             for trunk in [&net.actor_trunk, &net.critic_trunk] {
@@ -1623,7 +1635,7 @@ mod tests {
         use crate::model::select_greedy_action;
 
         tch::manual_seed(303);
-        let net = PolicyValueNet::new(Device::Cpu);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         let mut obs = vec![0.0f32; OBS_DIM];
         obs[1] = 1.0;
 
@@ -1668,7 +1680,7 @@ mod tests {
     fn cpu_net_matches_tch_across_all_phases() {
         let data = GameData::load_default().unwrap();
         tch::manual_seed(404);
-        let net = PolicyValueNet::new(Device::Cpu);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         // Perturb all LayerNorm biases slightly so LN parity is thoroughly stressed.
         tch::no_grad(|| {
             for trunk in [&net.actor_trunk, &net.critic_trunk] {
@@ -2027,7 +2039,7 @@ mod tests {
             assert!((mix_exp - 70.0).abs() < 0.05, "mix_exp={mix_exp}");
 
             // Check backward gradients across all 6 phases + all-false empty mask row.
-            let net = PolicyValueNet::new(dev);
+            let net = PolicyValueNet::new_with_arch(dev, ModelArch::STUDENT_256);
             let obs = Tensor::randn([7, OBS_DIM as i64], (tch::Kind::Float, dev));
             let mut m = [false; 7 * NUM_ACTIONS];
             m[0] = true;
@@ -2086,7 +2098,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("pukey_ckpt_roundtrip.ot");
         let _ = std::fs::remove_file(&tmp);
 
-        let net1 = PolicyValueNet::new(Device::Cpu);
+        let net1 = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         let obs = Tensor::randn([3, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
         let mut m = [false; 3 * NUM_ACTIONS];
         m[0] = true;
@@ -2098,7 +2110,7 @@ mod tests {
         let (lp1, vl1, v1, r1, c1, nd1) = tch::no_grad(|| net1.forward_all(&obs, &mask_t));
 
         net1.save(&tmp).expect("save joint actor+critic checkpoint");
-        let mut net2 = PolicyValueNet::new(Device::Cpu);
+        let mut net2 = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         net2.load(&tmp).expect("load joint actor+critic checkpoint");
         let (lp2, vl2, v2, r2, c2, nd2) = tch::no_grad(|| net2.forward_all(&obs, &mask_t));
 
@@ -2123,8 +2135,8 @@ mod tests {
         let teacher = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
         let s_cpu = cpu_net_from_model(&student);
         let t_cpu = cpu_net_from_model(&teacher);
-        assert_eq!(s_cpu.arch, ModelArch::STUDENT_256);
-        assert_eq!(t_cpu.arch, ModelArch::TEACHER_512);
+        assert_eq!(s_cpu.arch(), ModelArch::STUDENT_256);
+        assert_eq!(t_cpu.arch(), ModelArch::TEACHER_512);
 
         let n = 12usize;
         let mut obs_flat = vec![0.0f32; n * OBS_DIM];
@@ -2181,8 +2193,8 @@ mod tests {
         t_cpu.save_pukey(&t_pukey).unwrap();
         let s_reloaded = CpuNet::load_pukey(&s_pukey).unwrap();
         let t_reloaded = CpuNet::load_pukey(&t_pukey).unwrap();
-        assert_eq!(s_reloaded.arch, ModelArch::STUDENT_256);
-        assert_eq!(t_reloaded.arch, ModelArch::TEACHER_512);
+        assert_eq!(s_reloaded.arch(), ModelArch::STUDENT_256);
+        assert_eq!(t_reloaded.arch(), ModelArch::TEACHER_512);
 
         // 3. Isolated vs same-thread interleaved STUDENT_256 / TEACHER_512 TLS inference parity (< 1e-5).
         let mut iso_s_lp = vec![0.0f32; n * NUM_ACTIONS];

@@ -1737,7 +1737,8 @@ pub fn diagnose_model(
         let mut pc_vec = Vec::new();
         let mut pnd_vec = Vec::new();
         let mut bins: Vec<CalibAgg> = vec![CalibAgg::default(); 9];
-        let n_exp = cpu_net.arch.moe_experts as usize;
+        let n_exp = cpu_net.arch().moe_experts as usize;
+        let sampled_eps = episodes.min(32);
         let mut actor_moe1_bins: [Vec<f64>; 10] = std::array::from_fn(|_| vec![0.0f64; n_exp]);
         let mut actor_moe2_bins: [Vec<f64>; 10] = std::array::from_fn(|_| vec![0.0f64; n_exp]);
         let mut critic_moe1_bins: [Vec<f64>; 10] = std::array::from_fn(|_| vec![0.0f64; n_exp]);
@@ -1784,7 +1785,7 @@ pub fn diagnose_model(
                 let win_turn = st.turn_in_round;
                 let rounds_cleared = st.rounds_cleared();
                 let busts_so_far = st.total_busts;
-                if ep_idx < 32 && traces[ep_idx].len().is_multiple_of(4) {
+                if ep_idx < sampled_eps && traces[ep_idx].len().is_multiple_of(4) {
                     let [a1, a2, c1, c2] = cpu_net.routing_probs_one(
                         &obs_buf[row * OBS_DIM..(row + 1) * OBS_DIM],
                         &mut route_scratch,
@@ -1912,7 +1913,7 @@ pub fn diagnose_model(
             "R1-8", "R9*", "R10-18", "R19-50", "R51-80", "R81-99", "LP=0", "LP>=1", "Shop", "ALL",
         ];
         println!(
-            "=== SHARED+SOFT MOE SPECIALIST WEIGHT % (E0..E{}, sampled eps=32) ===",
+            "=== SHARED+SOFT MOE SPECIALIST WEIGHT % (E0..E{}, sampled eps={sampled_eps}) ===",
             n_exp - 1
         );
         for (title, table) in [

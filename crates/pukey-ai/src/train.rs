@@ -565,8 +565,8 @@ impl PpoCudaGraphs {
             c_nd_acc,
             critic_graph,
             critic_stream: CudaStream::new(dev_idx),
-            fork_ev: CudaEvent::new(),
-            join_ev: CudaEvent::new(),
+            fork_ev: CudaEvent::new(dev_idx),
+            join_ev: CudaEvent::new(dev_idx),
         }
     }
 }
@@ -1241,32 +1241,14 @@ fn run_rollout_workers_cpu(
 pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Path>) -> Result<()> {
     std::fs::create_dir_all(&cfg.out_dir)?;
     tch::manual_seed(cfg.seed as i64);
-    let net = match (resume_path, cfg.arch) {
-        (Some(p), None) => {
-            let net = PolicyValueNet::load_auto(p, cfg.device)?;
-            println!(
-                "Resumed weights from {} (arch: hidden={}, entity={}, heads={})",
-                p.display(),
-                net.arch.hidden_dim,
-                net.arch.entity_dim,
-                net.arch.attn_heads
-            );
-            net
+    let net = match resume_path {
+        Some(p) => {
+            let n = PolicyValueNet::load_from_path(p, cfg.device, cfg.arch)?;
+            println!("Resumed weights ({:?}) from {}", n.arch(), p.display());
+            n
         }
-        (Some(p), Some(arch)) => {
-            let mut net = PolicyValueNet::new_with_arch(cfg.device, arch);
-            net.load(p)?;
-            println!(
-                "Resumed weights from {} (arch: hidden={}, entity={}, heads={})",
-                p.display(),
-                net.arch.hidden_dim,
-                net.arch.entity_dim,
-                net.arch.attn_heads
-            );
-            net
-        }
-        (None, arch_opt) => {
-            PolicyValueNet::new_with_arch(cfg.device, arch_opt.unwrap_or(ModelArch::STUDENT_256))
+        None => {
+            PolicyValueNet::new_with_arch(cfg.device, cfg.arch.unwrap_or(ModelArch::STUDENT_256))
         }
     };
 

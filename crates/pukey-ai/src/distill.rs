@@ -1274,13 +1274,11 @@ impl DistillCudaGraphs {
 pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path) -> Result<()> {
     std::fs::create_dir_all(&cfg.out_dir)?;
     tch::manual_seed(cfg.seed as i64);
-    let net = PolicyValueNet::load_auto(resume_path, cfg.device)?;
+    let net = PolicyValueNet::load_from_path(resume_path, cfg.device, None)?;
     println!(
-        "Loaded distillation checkpoint {} (arch: hidden={}, entity={}, heads={})",
+        "Loaded distillation checkpoint {} ({:?})",
         resume_path.display(),
-        net.arch.hidden_dim,
-        net.arch.entity_dim,
-        net.arch.attn_heads
+        net.arch()
     );
     net.save(&cfg.out_dir.join("best.ot"))?;
 

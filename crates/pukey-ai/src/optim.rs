@@ -9,8 +9,8 @@ use crate::model::GROUP_DECAY;
 /// wd_scale]`) fed by stream-ordered D2D copies from a pre-uploaded per-epoch schedule tensor,
 /// keeping `f64`-exact bias correction across graph replays with zero pinned host DMA races.
 ///
-/// Must be constructed AFTER any `PolicyValueNet::load(...)` call, since `load` may replace
-/// parameter tensor storage via `set_data` on dtype mismatch (same-dtype loads copy in-place).
+/// Must be constructed AFTER any `PolicyValueNet::load_from_path(...)` / `load(...)` call
+/// so the flat parameter buffer mirrors the loaded weights.
 /// Note: unused parameters with undefined grads receive zero gradients (and thus still apply
 /// decoupled weight decay / moment decay, unlike PyTorch `AdamW`'s `grad=None` skip).
 pub struct FlatAdamW {
@@ -373,7 +373,7 @@ mod tests {
             opt_graph.load_scheduled_step(&sched, step);
             graph.replay();
         }
-        let done_ev = pukey_cuda::CudaEvent::new();
+        let done_ev = pukey_cuda::CudaEvent::new(0);
         done_ev.record_current(0);
         done_ev.synchronize();
 

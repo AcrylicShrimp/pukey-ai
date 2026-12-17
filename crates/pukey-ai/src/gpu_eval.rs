@@ -604,8 +604,8 @@ impl GpuEvalServer {
             let bi = full_b as i64;
             let fout_gpu = Tensor::zeros([bi, FULL_OUT_STRIDE as i64], (Kind::Float, dev));
             let critic_stream = CudaStream::new(dev_idx);
-            let fork_ev = CudaEvent::new();
-            let join_ev = CudaEvent::new();
+            let fork_ev = CudaEvent::new(dev_idx);
+            let join_ev = CudaEvent::new(dev_idx);
             let run_fused = || {
                 tch::no_grad(|| {
                     let obs_s = obs_gpu.narrow(0, 0, bi);
@@ -663,7 +663,7 @@ impl GpuEvalServer {
                 PinnedF32Buf::new(MAX_GPU_BATCH * CRITIC_OUT_STRIDE),
             ],
             full_out_pin,
-            done_ev: [CudaEvent::new(), CudaEvent::new()],
+            done_ev: [CudaEvent::new(dev_idx), CudaEvent::new(dev_idx)],
             actor_graphs,
             critic_graphs,
             full_graph,

@@ -18,7 +18,7 @@ All evaluation metrics below are measured under the full binary-verified Challen
   - Board reroll (`AcceptBoard`, `RerollBoard`), trick phase (`EndTrickPhase`, untargeted & slot-targeted active tricks including `Heaven or Hell` Water/Hell choice), glass selection (`0..3`), card-type excess discard, Fam rule suggest (`AcceptFamRule`, `ChangeFamRule`), Soul Shop (`BuySoulOffer(0..3)`, `LeaveSoulShop`).
 - **Pure Physical Transition Rewards (Zero Shaped Rewards)**:
   - `step().reward` and `transition_round_reward()` return strictly **`1.0` when `round_cleared` else `0.0`** (`gamma = 1.0` across rounds).
-  - Intra-round turn-speed discounting uses **`ROUND_TURN_GAMMA = 0.995`** per turn strictly within the current round (resetting on every round boundary or bust).
+  - Intra-round turn-speed discounting uses **`ROUND_TURN_GAMMA = 0.99`** per turn strictly within the current round (resetting on every round boundary or bust).
   - Every heuristic shaped reward (`+2/+4/-4/+40/-35`, `GAMMA_INTRA`, `GAMMA_ROUND`) was deleted in the `v8` hard cutover.
 
 ---
@@ -36,7 +36,7 @@ Actor (`actor_vs`) and Critic (`critic_vs`) share **zero parameters** and use in
 - **Actor Policy Head**: Factorized hierarchical masked log-softmax over phase action families, pairing global trunk logits with entity-specific slot/offer cross-scoring (`ENTITY_HEAD_HIDDEN = 64`). Two-stage greedy decoding (`select_greedy_action`) picks the highest-probability action family, then the best slot/offer within it.
 - **4-Head Inner/Outer Critic (`CRITIC_HEAD_HIDDEN = 128`)**:
   1. **`v_rounds`**: 65-bin **HL-Gauss** distributional expectation (`VALUE_MIN = 0.0`, `VALUE_MAX = 99.0`, `BIN_WIDTH = 1.546875`, `HL_GAUSS_SIGMA = 0.75 * BIN_WIDTH`) over undiscounted (`gamma = 1.0`) remaining rounds cleared.
-  2. **`v_round`**: Binary-cross-entropy logit predicting 1-round win x turn-speed (`0.995^(win_turn - eff_turn)` on round clear, `0.0` on bust/loss). Isolates low-variance tactical combat & speed from multi-round survival noise.
+  2. **`v_round`**: Binary-cross-entropy logit predicting 1-round win x turn-speed (`0.99^(win_turn - eff_turn)` on round clear, `0.0` on bust/loss). Isolates low-variance tactical combat & speed from multi-round survival noise.
   3. **`p_clear`**: Full-run probability `P(clear Round 99)` from the current state.
   4. **`p_nd`**: Non-saturated long-horizon probability `P(clear Round 99 with zero FURTHER busts from the current state)`. Remains informative across `R19..R99` even when `p_clear` approaches `100%`.
 
