@@ -323,9 +323,9 @@ fn parse_proc_cgroup_v1_cpu_path(proc_cgroup: &str) -> Option<&str> {
 type CgroupMount = (String, String);
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_mountinfo_cgroup_mounts(mountinfo: &str) -> (Option<CgroupMount>, Option<CgroupMount>) {
-    let mut v2 = None;
-    let mut v1 = None;
+fn parse_mountinfo_cgroup_mounts(mountinfo: &str) -> (Vec<CgroupMount>, Vec<CgroupMount>) {
+    let mut v2 = Vec::new();
+    let mut v1 = Vec::new();
     for line in mountinfo.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
@@ -340,13 +340,13 @@ fn parse_mountinfo_cgroup_mounts(mountinfo: &str) -> (Option<CgroupMount>, Optio
         else {
             continue;
         };
-        if fs_type == "cgroup2" && v2.is_none() {
-            v2 = Some((
+        if fs_type == "cgroup2" {
+            v2.push((
                 unescape_mountinfo_field(raw_root),
                 unescape_mountinfo_field(raw_mount_point),
             ));
-        } else if fs_type == "cgroup" && v1.is_none() && super_opts.split(',').any(|o| o == "cpu") {
-            v1 = Some((
+        } else if fs_type == "cgroup" && super_opts.split(',').any(|o| o == "cpu") {
+            v1.push((
                 unescape_mountinfo_field(raw_root),
                 unescape_mountinfo_field(raw_mount_point),
             ));
@@ -423,38 +423,46 @@ fn min_cgroup_v1_limit_in_tree(mount_point: &Path, rel_subpath: &str) -> Option<
     })
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn detect_cgroup_cpu_limit_from_proc(proc_cg: &str, mountinfo: &str) -> (Option<usize>, bool) {
+    let (v2_mounts, v1_mounts) = parse_mountinfo_cgroup_mounts(mountinfo);
+    let mut matched = false;
+    let mut best: Option<usize> = None;
+
+    if let Some(cg_path) = parse_proc_cgroup_v2_path(proc_cg) {
+        for (mount_root, mount_point) in &v2_mounts {
+            if let Some(rel) = relative_cgroup_subpath(cg_path, mount_root) {
+                matched = true;
+                if let Some(lim) = min_cgroup_v2_limit_in_tree(Path::new(mount_point), rel) {
+                    best = Some(best.map_or(lim, |b| b.min(lim)));
+                }
+            }
+        }
+    }
+
+    if let Some(cg_path) = parse_proc_cgroup_v1_cpu_path(proc_cg) {
+        for (mount_root, mount_point) in &v1_mounts {
+            if let Some(rel) = relative_cgroup_subpath(cg_path, mount_root) {
+                matched = true;
+                if let Some(lim) = min_cgroup_v1_limit_in_tree(Path::new(mount_point), rel) {
+                    best = Some(best.map_or(lim, |b| b.min(lim)));
+                }
+            }
+        }
+    }
+
+    (best, matched)
+}
+
 #[cfg(target_os = "linux")]
 fn detect_cgroup_cpu_limit() -> Option<usize> {
     if let (Ok(proc_cg), Ok(mountinfo)) = (
         std::fs::read_to_string("/proc/self/cgroup"),
         std::fs::read_to_string("/proc/self/mountinfo"),
     ) {
-        let (v2_mount, v1_mount) = parse_mountinfo_cgroup_mounts(&mountinfo);
-        let mut matched_mounted_controller = false;
-        let mut best: Option<usize> = None;
-
-        if let (Some(cg_path), Some((mount_root, mount_point))) =
-            (parse_proc_cgroup_v2_path(&proc_cg), v2_mount)
-            && let Some(rel) = relative_cgroup_subpath(cg_path, &mount_root)
-        {
-            matched_mounted_controller = true;
-            if let Some(lim) = min_cgroup_v2_limit_in_tree(Path::new(&mount_point), rel) {
-                best = Some(best.map_or(lim, |b| b.min(lim)));
-            }
-        }
-
-        if let (Some(cg_path), Some((mount_root, mount_point))) =
-            (parse_proc_cgroup_v1_cpu_path(&proc_cg), v1_mount)
-            && let Some(rel) = relative_cgroup_subpath(cg_path, &mount_root)
-        {
-            matched_mounted_controller = true;
-            if let Some(lim) = min_cgroup_v1_limit_in_tree(Path::new(&mount_point), rel) {
-                best = Some(best.map_or(lim, |b| b.min(lim)));
-            }
-        }
-
-        if matched_mounted_controller {
-            return best;
+        let (limit, matched) = detect_cgroup_cpu_limit_from_proc(&proc_cg, &mountinfo);
+        if matched {
+            return limit;
         }
     }
 
@@ -3380,13 +3388,22 @@ mod tests {
 32 22 0:29 /other\134040root /sys/fs/cgroup/other rw - cgroup2 cgroup2 rw
 "#;
         let (v2, v1) = parse_mountinfo_cgroup_mounts(mountinfo);
-        assert_eq!(v2, Some(("/".to_string(), "/sys/fs/cgroup".to_string())));
+        assert_eq!(
+            v2,
+            vec![
+                ("/".to_string(), "/sys/fs/cgroup".to_string()),
+                (
+                    "/other\\040root".to_string(),
+                    "/sys/fs/cgroup/other".to_string()
+                ),
+            ]
+        );
         assert_eq!(
             v1,
-            Some((
+            vec![(
                 "/kubepods/burstable".to_string(),
                 "/sys/fs/cgroup/cpu acct".to_string()
-            ))
+            )]
         );
 
         assert_eq!(
@@ -3501,6 +3518,96 @@ mod tests {
             min_cgroup_v1_limit_in_tree(&v1_c1, "parent/../parent/child"),
             None
         );
+    }
+
+    #[test]
+    fn detect_cgroup_limit_minimizes_across_multiple_mounts_in_any_order() {
+        let tmp = UniqueTempDir::new("pukey_cgroup_multi_mount");
+
+        // cgroup v2 setup: process is at /team/job
+        let v2_root = tmp.path().join("v2");
+        let v2_bind = v2_root.join("bind_mnt");
+        let v2_full = v2_root.join("full_mnt");
+        let v2_other = v2_root.join("other_mnt");
+        std::fs::create_dir_all(&v2_bind).unwrap();
+        std::fs::create_dir_all(v2_full.join("team/job")).unwrap();
+        std::fs::create_dir_all(&v2_other).unwrap();
+
+        std::fs::write(v2_bind.join("cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(v2_full.join("cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(v2_full.join("team/cpu.max"), "200000 100000\n").unwrap();
+        std::fs::write(v2_full.join("team/job/cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(v2_other.join("cpu.max"), "100000 100000\n").unwrap();
+
+        let v2_proc_cg = "0::/team/job\n";
+        let v2_line_bind = format!(
+            "30 22 0:26 /team/job {} rw - cgroup2 cgroup2 rw\n",
+            v2_bind.display()
+        );
+        let v2_line_full = format!(
+            "31 22 0:26 / {} rw - cgroup2 cgroup2 rw\n",
+            v2_full.display()
+        );
+        let v2_line_other = format!(
+            "32 22 0:26 /other {} rw - cgroup2 cgroup2 rw\n",
+            v2_other.display()
+        );
+
+        for mountinfo in [
+            format!("{v2_line_bind}{v2_line_full}"),
+            format!("{v2_line_full}{v2_line_bind}"),
+            format!("{v2_line_other}{v2_line_bind}{v2_line_full}"),
+        ] {
+            assert_eq!(
+                detect_cgroup_cpu_limit_from_proc(v2_proc_cg, &mountinfo),
+                (Some(2), true)
+            );
+        }
+
+        // cgroup v1 setup: process cpu controller is at /team/job
+        let v1_root = tmp.path().join("v1");
+        let v1_bind = v1_root.join("bind_mnt");
+        let v1_full = v1_root.join("full_mnt");
+        let v1_other = v1_root.join("other_mnt");
+        std::fs::create_dir_all(&v1_bind).unwrap();
+        std::fs::create_dir_all(v1_full.join("team/job")).unwrap();
+        std::fs::create_dir_all(&v1_other).unwrap();
+
+        std::fs::write(v1_bind.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_bind.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_full.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_full.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_full.join("team/cpu.cfs_quota_us"), "200000\n").unwrap();
+        std::fs::write(v1_full.join("team/cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_full.join("team/job/cpu.cfs_quota_us"), "-1\n").unwrap();
+        std::fs::write(v1_full.join("team/job/cpu.cfs_period_us"), "100000\n").unwrap();
+        std::fs::write(v1_other.join("cpu.cfs_quota_us"), "100000\n").unwrap();
+        std::fs::write(v1_other.join("cpu.cfs_period_us"), "100000\n").unwrap();
+
+        let v1_proc_cg = "4:cpu,cpuacct:/team/job\n";
+        let v1_line_bind = format!(
+            "40 22 0:27 /team/job {} rw - cgroup cgroup rw,cpu,cpuacct\n",
+            v1_bind.display()
+        );
+        let v1_line_full = format!(
+            "41 22 0:27 / {} rw - cgroup cgroup rw,cpu,cpuacct\n",
+            v1_full.display()
+        );
+        let v1_line_other = format!(
+            "42 22 0:27 /other {} rw - cgroup cgroup rw,cpu,cpuacct\n",
+            v1_other.display()
+        );
+
+        for mountinfo in [
+            format!("{v1_line_bind}{v1_line_full}"),
+            format!("{v1_line_full}{v1_line_bind}"),
+            format!("{v1_line_other}{v1_line_bind}{v1_line_full}"),
+        ] {
+            assert_eq!(
+                detect_cgroup_cpu_limit_from_proc(v1_proc_cg, &mountinfo),
+                (Some(2), true)
+            );
+        }
     }
 
     #[test]
