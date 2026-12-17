@@ -1603,12 +1603,7 @@ impl CliffEp {
         {
             self.busted_in_start_round = true;
         }
-        if !self.busted_in_start_round
-            && (self.st.rounds_cleared() > self.start_rc
-                || (res.round_cleared
-                    && !res.player_busted
-                    && self.st.rounds_cleared() == self.start_rc + 1))
-        {
+        if !self.busted_in_start_round && self.st.rounds_cleared() > self.start_rc {
             self.survived_start_round = true;
         }
         if res.done {

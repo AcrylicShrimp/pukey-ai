@@ -20,11 +20,11 @@ use crate::model::{
 };
 use crate::optim::FlatAdamW;
 use crate::snapshot_bank::{
-    ResetPlan, SnapshotBank, SnapshotMode, SnapshotSource, generate_explore_random,
+    RECENT_CRISIS_TTL, ResetPlan, SnapshotBank, SnapshotMode, SnapshotSource,
+    generate_explore_random,
 };
 
 const TARGET_KL: f64 = 0.02;
-const CRISIS_TTL_UPDATES: usize = 20;
 const ROUND_HISTORY_CAP: usize = 16;
 const EXPLORE_SEED_COUNT: usize = 256;
 const BUST_WINDOW_CAP: usize = 256;
@@ -733,6 +733,7 @@ fn step_rollout_env(
     p: &RolloutParams<'_>,
     ev: &mut WorkerEvents,
 ) -> (pukey_sim::StepResult, bool, bool) {
+    let pre_step_round = env.st.round;
     let prev_turn = env.st.turn_in_round;
     let eff_turn = env.st.effective_turn_in_round();
     if env.ep_rnd_step < ROUND_HEAD_STRIDE1_STEPS
@@ -818,14 +819,18 @@ fn step_rollout_env(
 
     if res.done && !res.cleared && env.is_fresh_ep {
         ev.bust_rounds.push(env.st.round);
-        if !env.round_history.is_empty() {
-            let offset = 3 + rng.gen_range(13);
-            let idx = env.round_history.len().saturating_sub(offset);
-            let snap = &env.round_history[idx];
-            if !snap.is_terminal() {
-                ev.new_milestones
-                    .push((snap.clone(), SnapshotSource::MilestoneRewind));
+        let death_round = pre_step_round;
+        let mut candidates: Vec<&ChallengeState> = Vec::with_capacity(env.round_history.len());
+        for snap in &env.round_history {
+            let delta = death_round.saturating_sub(snap.round);
+            if !snap.is_terminal() && (3..=15).contains(&delta) {
+                candidates.push(snap);
             }
+        }
+        if !candidates.is_empty() {
+            let snap = candidates[rng.gen_range(candidates.len())];
+            ev.new_milestones
+                .push((snap.clone(), SnapshotSource::MilestoneRewind));
         }
     }
     if res.player_busted && env.is_fresh_ep && !env.snap_pushed {
@@ -1386,7 +1391,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     {
         let needed = EXPLORE_SEED_COUNT - snapshot_bank.explore_random_len();
         for st in generate_explore_random(data, needed, cfg.seed ^ 0x51a9_7700) {
-            snapshot_bank.push_explore(st, 0);
+            snapshot_bank.push_explore(st);
         }
     }
     let mut recent_bust_rounds: VecDeque<usize> = VecDeque::with_capacity(BUST_WINDOW_CAP + 1);
@@ -1561,7 +1566,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             };
             let cur_ent = cfg.ent_start + (cfg.ent_end - cfg.ent_start) * progress;
 
-            snapshot_bank.expire_crisis(update, CRISIS_TTL_UPDATES);
+            snapshot_bank.advance_clock_and_expire(RECENT_CRISIS_TTL);
 
             let t_roll = Instant::now();
 
@@ -1658,10 +1663,10 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     recent_bust_rounds.push_back(r);
                 }
                 for st in ev.new_crisis {
-                    snapshot_bank.push_crisis(st, update);
+                    snapshot_bank.push_crisis(st);
                 }
                 for (st, src) in ev.new_milestones {
-                    snapshot_bank.push_milestone(st, src, update);
+                    snapshot_bank.push_milestone(st, src);
                 }
                 recent_rounds.extend(ev.recent_rounds);
                 recent_clears += ev.recent_clears;
@@ -2505,7 +2510,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let mut bank = SnapshotBank::new();
         for st in generate_explore_random(&data, 12, 54321) {
-            bank.push_explore(st, 0);
+            bank.push_explore(st);
         }
         let mut env_a = RolloutEnv::new(&data, 1);
         let mut env_b = RolloutEnv::new(&data, 2);
@@ -2550,5 +2555,118 @@ mod tests {
             }
         }
         assert!(paired, "expected TwinPair reset within 200 V9 resets");
+    }
+
+    fn make_fatal_select_glass_state(data: &GameData, round: usize, seed: u64) -> ChallengeState {
+        let mut st = ChallengeState::new(data, seed);
+        let hell = data.hellspirytus_idx as u8;
+        let water = data.water_idx as u8;
+        st.round = round;
+        st.phase = Phase::SelectGlass;
+        st.lp = 0;
+        st.player_alcohol = st.player_alcohol_max;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 100;
+        st.glass_drinks = [hell, water, water];
+        st.glass_mult = [1, 1, 1];
+        st.glass_opened = [true, true, true];
+        st
+    }
+
+    fn state_at_round(data: &GameData, seed: u64, round: usize) -> ChallengeState {
+        let mut st = ChallengeState::new(data, seed);
+        st.round = round;
+        st
+    }
+
+    #[test]
+    fn ppo_rewind_skips_short_history_and_enforces_inclusive_3_to_15_delta() {
+        let data = GameData::load_default().unwrap();
+        let bank = SnapshotBank::new();
+        let params = RolloutParams {
+            data: &data,
+            snapshot_bank: &bank,
+            snapshot_mode: SnapshotMode::V9,
+            cliff_target: None,
+            rollout_steps: 32,
+            gae_lambda: 0.95,
+        };
+        let obs = [0.0f32; OBS_DIM];
+        let act = pukey_sim::Action::SelectGlass(0).to_index();
+
+        // 1. Short history at death_round = 4 with [2, 3, 4] (max delta = 2) emits zero rewinds.
+        let mut env = RolloutEnv::new(&data, 1);
+        env.st = make_fatal_select_glass_state(&data, 4, 1);
+        env.is_fresh_ep = true;
+        env.round_history.clear();
+        for r in [2usize, 3, 4] {
+            env.round_history
+                .push_back(state_at_round(&data, 100 + r as u64, r));
+        }
+        let mut rng = Rng::new(42);
+        let mut next_seed = 500u64;
+        let mut pending_twin = None;
+        let mut ev = WorkerEvents::default();
+        let (res, _, _) = step_rollout_env(
+            &mut env,
+            &obs,
+            act,
+            &data,
+            &mut rng,
+            &mut next_seed,
+            &mut pending_twin,
+            &params,
+            &mut ev,
+        );
+        assert!(res.done && !res.cleared);
+        assert!(
+            !ev.new_milestones
+                .iter()
+                .any(|(_, src)| *src == SnapshotSource::MilestoneRewind),
+            "short history with max delta 2 must emit zero rewind snapshots"
+        );
+
+        // 2. At death_round = 20 with history [4 (delta 16), 5 (delta 15), 17 (delta 3), 18 (delta 2)]:
+        //    only rounds 5 and 17 are eligible.
+        let mut seen_rounds = std::collections::BTreeSet::new();
+        for trial in 0..64u64 {
+            let mut env = RolloutEnv::new(&data, 10 + trial);
+            env.st = make_fatal_select_glass_state(&data, 20, 10 + trial);
+            env.is_fresh_ep = true;
+            env.round_history.clear();
+            for r in [4usize, 5, 17, 18] {
+                env.round_history
+                    .push_back(state_at_round(&data, 200 + r as u64, r));
+            }
+            let mut trial_rng = Rng::new(1000 + trial);
+            let mut trial_ev = WorkerEvents::default();
+            let (res, _, _) = step_rollout_env(
+                &mut env,
+                &obs,
+                act,
+                &data,
+                &mut trial_rng,
+                &mut next_seed,
+                &mut pending_twin,
+                &params,
+                &mut trial_ev,
+            );
+            assert!(res.done && !res.cleared);
+            let rewinds: Vec<usize> = trial_ev
+                .new_milestones
+                .iter()
+                .filter_map(|(st, src)| {
+                    (*src == SnapshotSource::MilestoneRewind).then_some(st.round)
+                })
+                .collect();
+            assert_eq!(rewinds.len(), 1);
+            assert!(
+                rewinds[0] == 5 || rewinds[0] == 17,
+                "unexpected rewind round {} (expected 5 or 17)",
+                rewinds[0]
+            );
+            seen_rounds.insert(rewinds[0]);
+        }
+        assert!(seen_rounds.contains(&5) && seen_rounds.contains(&17));
     }
 }

@@ -21,7 +21,9 @@ use crate::model::{
     select_greedy_action,
 };
 use crate::optim::FlatAdamW;
-use crate::snapshot_bank::{SnapshotBank, SnapshotMode, SnapshotSource, generate_explore_random};
+use crate::snapshot_bank::{
+    RECENT_CRISIS_TTL, SnapshotBank, SnapshotMode, SnapshotSource, generate_explore_random,
+};
 use pukey_engine::search::{
     LeafCache, board_bust_risk, select_action_for_distill_cached,
     select_action_for_distill_precomputed, symmetric_class_prob,
@@ -1500,7 +1502,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             cfg.seed ^ 0x61a9_7700,
         );
         for st in seeded {
-            bank.push_explore(st, 0);
+            bank.push_explore(st);
         }
     }
 
@@ -1575,6 +1577,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
     eval_and_record_cliff(data, &mut gpu_eval, &net, &cfg.cliff_states, &cfg.out_dir)?;
 
     for iter in 0..cfg.iters {
+        bank.advance_clock_and_expire(RECENT_CRISIS_TTL);
         let t_pol = Instant::now();
         let pol_seed = cfg.seed + (iter as u64) * 100_000;
         let sample_ordered_cap =
@@ -1636,13 +1639,13 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
 
         if cfg.snapshot_mode == SnapshotMode::V9 {
             for st in collected.bank_crisis {
-                bank.push_crisis(st, iter);
+                bank.push_crisis(st);
             }
             for st in collected.bank_rewinds {
-                bank.push_milestone(st, SnapshotSource::MilestoneRewind, iter);
+                bank.push_milestone(st, SnapshotSource::MilestoneRewind);
             }
             for st in collected.bank_survivals {
-                bank.push_milestone(st, SnapshotSource::MilestoneSurvival, iter);
+                bank.push_milestone(st, SnapshotSource::MilestoneSurvival);
             }
             if !bank.is_empty() {
                 let bank_eps = (cfg.policy_episodes / 4).max(16);

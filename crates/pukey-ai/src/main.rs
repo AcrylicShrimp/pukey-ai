@@ -29,6 +29,8 @@ use crate::snapshot_bank::{
 };
 use crate::train::{TrainConfig, run_training};
 
+pub(crate) const MAX_CLIFF_BENCH_COUNT: usize = 4096;
+
 #[derive(Parser)]
 #[command(
     name = "pukey-ai",
@@ -704,8 +706,31 @@ fn build_cliff_bench(
     model_path: Option<&Path>,
     device_str: &str,
 ) -> Result<()> {
-    if count == 0 {
-        bail!("cliff bench count must be >= 1");
+    build_cliff_bench_with_filler(
+        data,
+        out,
+        count,
+        seed,
+        model_path,
+        device_str,
+        fill_explore_random,
+    )
+}
+
+fn build_cliff_bench_with_filler<F>(
+    data: &GameData,
+    out: &Path,
+    count: usize,
+    seed: u64,
+    model_path: Option<&Path>,
+    device_str: &str,
+    mut fill_fn: F,
+) -> Result<()>
+where
+    F: FnMut(&GameData, &mut Vec<ChallengeState>, usize, u64),
+{
+    if count == 0 || count > MAX_CLIFF_BENCH_COUNT {
+        bail!("cliff bench count must be in 1..={MAX_CLIFF_BENCH_COUNT}, got {count}");
     }
 
     let mut collected: Vec<ChallengeState> = Vec::with_capacity(count);
@@ -812,9 +837,17 @@ fn build_cliff_bench(
         collected.extend(rewinds.into_iter().take(rewind_cap));
         let rem_for_crisis = count.saturating_sub(collected.len()).min(crisis_cap);
         collected.extend(crises.into_iter().take(rem_for_crisis));
-        fill_explore_random(data, &mut collected, count, seed);
+        fill_fn(data, &mut collected, count, seed);
     } else {
-        fill_explore_random(data, &mut collected, count, seed);
+        fill_fn(data, &mut collected, count, seed);
+    }
+
+    if collected.len() != count {
+        bail!(
+            "cliff bench generation shortfall: got {}, expected {}",
+            collected.len(),
+            count
+        );
     }
 
     for (idx, st) in collected.iter().enumerate() {
@@ -972,11 +1005,43 @@ mod tests {
         }
     }
 
+    #[cfg(test)]
+    struct UniqueTempDir(PathBuf);
+
+    #[cfg(test)]
+    impl UniqueTempDir {
+        fn new(prefix: &str) -> Self {
+            static DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let base = std::env::temp_dir();
+            let pid = std::process::id();
+            for _ in 0..64 {
+                let seq = DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir = base.join(format!("{prefix}_{pid}_{seq}"));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("failed to create unique test dir {}: {e}", dir.display()),
+                }
+            }
+            panic!("failed to create unique test dir with prefix {prefix} after 64 attempts");
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for UniqueTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn ppo_smoke_training_step() {
         let data = GameData::load_default().unwrap();
-        let tmp_dir = std::env::temp_dir().join("pukey_ppo_smoke");
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let tmp_dir = UniqueTempDir::new("pukey_ppo_smoke");
         let cfg = TrainConfig {
             total_steps: 512,
             num_envs: 8,
@@ -995,24 +1060,21 @@ mod tests {
             eval_episodes: 2,
             seed: 77,
             arch: None,
-            out_dir: tmp_dir.clone(),
+            out_dir: tmp_dir.path().to_path_buf(),
             snapshot_mode: SnapshotMode::Baseline,
             snapshot_bank_path: None,
             cliff_states: Vec::new(),
         };
         run_training(&data, &cfg, None).expect("ppo smoke training completes");
-        let ckpt = tmp_dir.join("best.ot");
+        let ckpt = tmp_dir.path().join("best.ot");
         assert!(ckpt.exists());
         run_training(&data, &cfg, Some(&ckpt)).expect("ppo resume training completes");
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
     fn ppo_v9_snapshot_bank_twins_and_cliff_eval_smoke() {
         let data = GameData::load_default().unwrap();
-        let tmp_dir =
-            std::env::temp_dir().join(format!("pukey_ppo_v9_smoke_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let tmp_dir = UniqueTempDir::new("pukey_ppo_v9_smoke");
         let cliff_states = crate::snapshot_bank::generate_explore_random(&data, 8, 999);
         assert!(!cliff_states.is_empty());
         let expected_cliff_n = cliff_states.len();
@@ -1035,17 +1097,17 @@ mod tests {
             eval_episodes: 2,
             seed: 88,
             arch: None,
-            out_dir: tmp_dir.clone(),
+            out_dir: tmp_dir.path().to_path_buf(),
             snapshot_mode: SnapshotMode::V9,
             snapshot_bank_path: None,
             cliff_states: cliff_states.clone(),
         };
         run_training(&data, &cfg, None).expect("v9 ppo smoke training completes");
 
-        let bank_path = tmp_dir.join("snapshot_bank.jsonl");
-        let best_ot = tmp_dir.join("best.ot");
-        let cliff_metrics_path = tmp_dir.join("cliff_metrics.json");
-        let latest_cliff_metrics_path = tmp_dir.join("latest_cliff_metrics.json");
+        let bank_path = tmp_dir.path().join("snapshot_bank.jsonl");
+        let best_ot = tmp_dir.path().join("best.ot");
+        let cliff_metrics_path = tmp_dir.path().join("cliff_metrics.json");
+        let latest_cliff_metrics_path = tmp_dir.path().join("latest_cliff_metrics.json");
         assert!(best_ot.exists());
         assert!(bank_path.exists());
         assert!(cliff_metrics_path.exists());
@@ -1069,7 +1131,6 @@ mod tests {
         };
         run_training(&data, &resume_cfg, Some(&best_ot))
             .expect("v9 ppo training with preloaded snapshot_bank completes");
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -1291,14 +1352,12 @@ mod tests {
     #[test]
     fn distill_smoke_iteration() {
         let data = GameData::load_default().unwrap();
-        let tmp = std::env::temp_dir().join("pukey_distill_smoke");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = UniqueTempDir::new("pukey_distill_smoke");
 
         let init_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         let probe = Tensor::zeros([1, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
         let mask_probe = Tensor::ones([1, NUM_ACTIONS as i64], (tch::Kind::Bool, Device::Cpu));
-        let resume = tmp.join("init.ot");
+        let resume = tmp.path().join("init.ot");
         init_net.save(&resume).unwrap();
 
         let cfg = DistillConfig {
@@ -1311,19 +1370,19 @@ mod tests {
             lr: 1.5e-4,
             eval_episodes: 2,
             seed: 42,
-            out_dir: tmp.clone(),
+            out_dir: tmp.path().to_path_buf(),
             snapshot_mode: SnapshotMode::V9,
             snapshot_bank_path: None,
             cliff_states: Vec::new(),
         };
         run_distillation(&data, &cfg, &resume).unwrap();
-        assert!(tmp.join("latest.ot").exists());
-        assert!(tmp.join("best.ot").exists());
-        assert!(tmp.join("best_metrics.json").exists());
-        assert!(tmp.join("snapshot_bank.jsonl").exists());
+        assert!(tmp.path().join("latest.ot").exists());
+        assert!(tmp.path().join("best.ot").exists());
+        assert!(tmp.path().join("best_metrics.json").exists());
+        assert!(tmp.path().join("snapshot_bank.jsonl").exists());
 
         let mut after_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
-        after_net.load(&tmp.join("latest.ot")).unwrap();
+        after_net.load(&tmp.path().join("latest.ot")).unwrap();
         let (lp, vl, v, r, c, nd) = tch::no_grad(|| after_net.forward_all(&probe, &mask_probe));
         assert!(bool::try_from(&lp.isfinite().all()).unwrap());
         assert!(bool::try_from(&vl.isfinite().all()).unwrap());
@@ -1331,19 +1390,15 @@ mod tests {
         assert!(bool::try_from(&r.isfinite().all()).unwrap());
         assert!(bool::try_from(&c.isfinite().all()).unwrap());
         assert!(bool::try_from(&nd.isfinite().all()).unwrap());
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn distill_v9_snapshot_bank_crn_and_cliff_eval() {
         let data = GameData::load_default().unwrap();
-        let tmp = std::env::temp_dir().join("pukey_distill_v9_cliff_smoke");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = UniqueTempDir::new("pukey_distill_v9_cliff_smoke");
 
         let init_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
-        let resume = tmp.join("init.ot");
+        let resume = tmp.path().join("init.ot");
         init_net.save(&resume).unwrap();
 
         let cliff_states = generate_explore_random(&data, 4, 777_001);
@@ -1359,20 +1414,20 @@ mod tests {
             lr: 1.5e-4,
             eval_episodes: 2,
             seed: 99,
-            out_dir: tmp.clone(),
+            out_dir: tmp.path().to_path_buf(),
             snapshot_mode: SnapshotMode::V9,
             snapshot_bank_path: None,
             cliff_states,
         };
         run_distillation(&data, &cfg, &resume).unwrap();
 
-        let bank_path = tmp.join("snapshot_bank.jsonl");
+        let bank_path = tmp.path().join("snapshot_bank.jsonl");
         assert!(bank_path.exists());
         let loaded_bank =
             crate::snapshot_bank::SnapshotBank::load_jsonl(&bank_path, &data).unwrap();
         assert!(loaded_bank.explore_random_len() >= 128);
 
-        let cliff_metrics_path = tmp.join("cliff_metrics.json");
+        let cliff_metrics_path = tmp.path().join("cliff_metrics.json");
         assert!(cliff_metrics_path.exists());
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&cliff_metrics_path).unwrap()).unwrap();
@@ -1389,18 +1444,14 @@ mod tests {
             let val = json[key].as_f64().unwrap();
             assert!(val.is_finite(), "cliff metric {key} is not finite: {val}");
         }
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn build_cliff_bench_roundtrip_and_eval() {
         let data = GameData::load_default().unwrap();
-        let tmp = std::env::temp_dir().join("pukey_build_cliff_bench_smoke");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp = UniqueTempDir::new("pukey_build_cliff_bench_smoke");
 
-        let bench_path = tmp.join("cliff_bench.jsonl");
+        let bench_path = tmp.path().join("cliff_bench.jsonl");
         build_cliff_bench(&data, &bench_path, 8, 9_200_001, None, "cpu").unwrap();
         let loaded = load_cliff_bench_jsonl(&bench_path, &data).unwrap();
         assert_eq!(loaded.len(), 8);
@@ -1422,9 +1473,9 @@ mod tests {
         }
 
         // Also exercise model-guided build_cliff_bench path.
-        let model_path = tmp.join("init.ot");
+        let model_path = tmp.path().join("init.ot");
         net.save(&model_path).unwrap();
-        let model_bench_path = tmp.join("cliff_bench_model.jsonl");
+        let model_bench_path = tmp.path().join("cliff_bench_model.jsonl");
         build_cliff_bench(
             &data,
             &model_bench_path,
@@ -1440,8 +1491,59 @@ mod tests {
             assert!(!st.is_terminal());
             st.validate(&data).unwrap();
         }
+    }
 
-        let _ = std::fs::remove_dir_all(&tmp);
+    #[test]
+    fn build_cliff_bench_rejects_out_of_range_counts_and_shortfalls() {
+        let data = GameData::load_default().unwrap();
+        let tmp = UniqueTempDir::new("pukey_build_cliff_bench_bounds");
+        let missing_path = tmp.path().join("should_not_exist.jsonl");
+
+        for bad_count in [0usize, MAX_CLIFF_BENCH_COUNT + 1, usize::MAX] {
+            assert!(
+                build_cliff_bench(&data, &missing_path, bad_count, 123, None, "cpu").is_err(),
+                "expected count={bad_count} to fail before allocation"
+            );
+            assert!(!missing_path.exists());
+        }
+
+        // Shortfall without model must fail without creating or overwriting destination.
+        let existing_path = tmp.path().join("existing.jsonl");
+        std::fs::write(&existing_path, "keep-me\n").unwrap();
+        let err_no_model = build_cliff_bench_with_filler(
+            &data,
+            &existing_path,
+            4,
+            123,
+            None,
+            "cpu",
+            |d, states, _target, seed| {
+                states.push(ChallengeState::new(d, seed));
+            },
+        );
+        assert!(err_no_model.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&existing_path).unwrap(),
+            "keep-me\n"
+        );
+
+        // Shortfall after model harvesting (rewind_cap=4, crisis_cap=2 => <=6 < 8) must also fail
+        // without creating the destination file.
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let model_path = tmp.path().join("init.ot");
+        net.save(&model_path).unwrap();
+        let shortfall_model_out = tmp.path().join("shortfall_after_model.jsonl");
+        let err_with_model = build_cliff_bench_with_filler(
+            &data,
+            &shortfall_model_out,
+            8,
+            9_200_003,
+            Some(&model_path),
+            "cpu",
+            |_d, _states, _target, _seed| {},
+        );
+        assert!(err_with_model.is_err());
+        assert!(!shortfall_model_out.exists());
     }
 
     #[test]

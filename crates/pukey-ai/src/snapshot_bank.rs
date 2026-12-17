@@ -1,9 +1,10 @@
 use anyhow::{Result, bail};
 use pukey_sim::data::SoulAppearOn;
 use pukey_sim::{ChallengeState, GameData, MAX_SNAPSHOT_JSON_BYTES, NUM_ACTIONS, Phase, Rng};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Cap for the short-horizon recent crisis replay ring.
 pub const RECENT_CRISIS_CAP: usize = 2048;
@@ -17,6 +18,8 @@ pub const EXPLORE_RANDOM_CAP: usize = 512;
 pub const MAX_BANK_JSONL_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum number of entries written when persisting a snapshot bank JSONL.
 pub const MAX_BANK_ENTRIES_SAVED: usize = 4608;
+/// Default TTL (in updates / iterations) for short-horizon recent crisis snapshots.
+pub const RECENT_CRISIS_TTL: usize = 20;
 
 const SNAPSHOT_RNG_MIX: u64 = 0xa5a5_5a5a_1122_3344;
 const BASELINE_CRISIS_MIN_POOL: usize = 16;
@@ -50,7 +53,7 @@ pub struct SnapshotEntry {
     pub source: SnapshotSource,
     pub state: ChallengeState,
     pub round: usize,
-    pub inserted_update: usize,
+    pub inserted_clock: usize,
 }
 
 /// Reset decision emitted by [`SnapshotBank::sample_reset`].
@@ -70,6 +73,7 @@ pub enum ResetPlan {
 /// Stratified 3-layer snapshot bank for PPO resets, counterfactual twins, and PVI distillation.
 #[derive(Debug, Clone)]
 pub struct SnapshotBank {
+    clock: usize,
     recent_crisis: Vec<SnapshotEntry>,
     recent_crisis_cursor: usize,
     milestone: [Vec<SnapshotEntry>; NUM_MILESTONE_BUCKETS],
@@ -106,6 +110,7 @@ impl SnapshotBank {
     /// Creates an empty 3-layer snapshot bank.
     pub fn new() -> Self {
         Self {
+            clock: 0,
             recent_crisis: Vec::new(),
             recent_crisis_cursor: 0,
             milestone: std::array::from_fn(|_| Vec::new()),
@@ -116,7 +121,7 @@ impl SnapshotBank {
     }
 
     /// Inserts a short-horizon crisis snapshot into the recent ring, ignoring terminal or invalid rounds.
-    pub fn push_crisis(&mut self, state: ChallengeState, update: usize) {
+    pub fn push_crisis(&mut self, state: ChallengeState) {
         if !is_valid_non_terminal(&state) {
             return;
         }
@@ -125,7 +130,7 @@ impl SnapshotBank {
             source: SnapshotSource::RecentCrisis,
             state,
             round,
-            inserted_update: update,
+            inserted_clock: self.clock,
         };
         push_ring(
             &mut self.recent_crisis,
@@ -136,7 +141,7 @@ impl SnapshotBank {
     }
 
     /// Inserts a long-lived milestone snapshot into its round-stratified bucket ring.
-    pub fn push_milestone(&mut self, state: ChallengeState, source: SnapshotSource, update: usize) {
+    pub fn push_milestone(&mut self, state: ChallengeState, source: SnapshotSource) {
         if !is_valid_non_terminal(&state)
             || !matches!(
                 source,
@@ -151,7 +156,7 @@ impl SnapshotBank {
             source,
             state,
             round,
-            inserted_update: update,
+            inserted_clock: self.clock,
         };
         push_ring(
             &mut self.milestone[bucket],
@@ -162,7 +167,7 @@ impl SnapshotBank {
     }
 
     /// Inserts a random-shop exploration snapshot into the exploration ring.
-    pub fn push_explore(&mut self, state: ChallengeState, update: usize) {
+    pub fn push_explore(&mut self, state: ChallengeState) {
         if !is_valid_non_terminal(&state) {
             return;
         }
@@ -171,7 +176,7 @@ impl SnapshotBank {
             source: SnapshotSource::ExploreRandom,
             state,
             round,
-            inserted_update: update,
+            inserted_clock: self.clock,
         };
         push_ring(
             &mut self.explore_random,
@@ -181,12 +186,23 @@ impl SnapshotBank {
         );
     }
 
-    /// Evicts recent crisis entries older than `ttl` updates relative to `current_update`.
-    pub fn expire_crisis(&mut self, current_update: usize, ttl: usize) {
-        self.recent_crisis
-            .retain(|e| current_update.saturating_sub(e.inserted_update) <= ttl);
-        if self.recent_crisis_cursor >= self.recent_crisis.len() {
+    /// Advances the internal monotonic clock by 1 and evicts recent crisis entries older than `ttl`.
+    pub fn advance_clock_and_expire(&mut self, ttl: usize) {
+        self.clock = self.clock.saturating_add(1);
+        if self
+            .recent_crisis
+            .iter()
+            .any(|e| self.clock.saturating_sub(e.inserted_clock) > ttl)
+        {
+            // Restore chronological oldest-first order before `retain` shrinks below cap so
+            // subsequent appends keep `cursor == 0` invariant intact.
+            if self.recent_crisis_cursor > 0 && self.recent_crisis_cursor < self.recent_crisis.len()
+            {
+                self.recent_crisis.rotate_left(self.recent_crisis_cursor);
+            }
             self.recent_crisis_cursor = 0;
+            self.recent_crisis
+                .retain(|e| self.clock.saturating_sub(e.inserted_clock) <= ttl);
         }
     }
 
@@ -325,47 +341,52 @@ impl SnapshotBank {
         out
     }
 
-    /// Atomically persists the bank as compact JSONL (`{ source, round, update, state }` per line).
+    /// Atomically persists the bank as compact JSONL (`{ source, round, age, state }` per line).
     pub fn save_jsonl(&self, path: &Path) -> Result<()> {
         #[derive(serde::Serialize)]
         struct BankRecordOut<'a> {
             source: SnapshotSource,
             round: usize,
-            update: usize,
+            age: usize,
             state: &'a ChallengeState,
         }
 
-        ensure_parent_dir(path)?;
-        let tmp_path = tmp_path_for(path);
-        let write_result = (|| -> Result<()> {
-            let file = File::create(&tmp_path)?;
-            let mut writer = BufWriter::new(file);
-            let entries = self
-                .recent_crisis
-                .iter()
-                .chain(self.milestone.iter().flat_map(|b| b.iter()))
-                .chain(self.explore_random.iter())
+        let max_line_bytes = MAX_SNAPSHOT_JSON_BYTES + BANK_LINE_OVERHEAD_BYTES;
+        write_atomic_bounded_jsonl(path, |writer, line_buf, total_bytes| {
+            let entries = iter_ring_oldest_first(&self.recent_crisis, self.recent_crisis_cursor)
+                .chain(
+                    self.milestone
+                        .iter()
+                        .zip(self.milestone_cursors.iter())
+                        .flat_map(|(b, &c)| iter_ring_oldest_first(b, c)),
+                )
+                .chain(iter_ring_oldest_first(
+                    &self.explore_random,
+                    self.explore_cursor,
+                ))
                 .filter(|e| is_valid_non_terminal(&e.state))
                 .take(MAX_BANK_ENTRIES_SAVED);
             for entry in entries {
                 let rec = BankRecordOut {
                     source: entry.source,
                     round: entry.round,
-                    update: entry.inserted_update,
+                    age: self.clock.saturating_sub(entry.inserted_clock),
                     state: &entry.state,
                 };
-                serde_json::to_writer(&mut writer, &rec)?;
-                writer.write_all(b"\n")?;
+                write_bounded_json_line(writer, line_buf, total_bytes, max_line_bytes, &rec)?;
+                if line_buf.len() > MAX_SNAPSHOT_JSON_BYTES {
+                    let state_bytes = serde_json::to_vec(&entry.state)?;
+                    if state_bytes.len() > MAX_SNAPSHOT_JSON_BYTES {
+                        bail!(
+                            "snapshot JSON exceeds maximum size ({} > {} bytes)",
+                            state_bytes.len(),
+                            MAX_SNAPSHOT_JSON_BYTES
+                        );
+                    }
+                }
             }
-            writer.flush()?;
             Ok(())
-        })();
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
+        })
     }
 
     /// Loads and validates a snapshot bank JSONL using a single file handle and strict size caps.
@@ -374,12 +395,18 @@ impl SnapshotBank {
         struct BankRecordIn {
             source: SnapshotSource,
             round: usize,
-            update: usize,
+            age: usize,
             state: serde_json::Value,
         }
 
+        struct LoadedEntry {
+            source: SnapshotSource,
+            state: ChallengeState,
+            age: usize,
+        }
+
         let mut reader = open_bounded_jsonl_reader(path)?;
-        let mut bank = Self::new();
+        let mut loaded = Vec::new();
         let mut line = Vec::new();
         let max_line_bytes = MAX_SNAPSHOT_JSON_BYTES + BANK_LINE_OVERHEAD_BYTES;
         while read_bounded_line(&mut reader, max_line_bytes, &mut line)? {
@@ -399,12 +426,48 @@ impl SnapshotBank {
                     state.round
                 );
             }
-            match rec.source {
-                SnapshotSource::RecentCrisis => bank.push_crisis(state, rec.update),
+            loaded.push(LoadedEntry {
+                source: rec.source,
+                state,
+                age: rec.age,
+            });
+        }
+
+        let mut bank = Self::new();
+        bank.clock = loaded.iter().map(|e| e.age).max().unwrap_or(0);
+        for item in loaded {
+            if !is_valid_non_terminal(&item.state) {
+                continue;
+            }
+            let round = item.state.round;
+            let entry = SnapshotEntry {
+                source: item.source,
+                state: item.state,
+                round,
+                inserted_clock: bank.clock.saturating_sub(item.age),
+            };
+            match item.source {
+                SnapshotSource::RecentCrisis => push_ring(
+                    &mut bank.recent_crisis,
+                    &mut bank.recent_crisis_cursor,
+                    RECENT_CRISIS_CAP,
+                    entry,
+                ),
                 SnapshotSource::MilestoneRewind | SnapshotSource::MilestoneSurvival => {
-                    bank.push_milestone(state, rec.source, rec.update);
+                    let bucket = milestone_bucket(round);
+                    push_ring(
+                        &mut bank.milestone[bucket],
+                        &mut bank.milestone_cursors[bucket],
+                        MILESTONE_BUCKET_CAP,
+                        entry,
+                    );
                 }
-                SnapshotSource::ExploreRandom => bank.push_explore(state, rec.update),
+                SnapshotSource::ExploreRandom => push_ring(
+                    &mut bank.explore_random,
+                    &mut bank.explore_cursor,
+                    EXPLORE_RANDOM_CAP,
+                    entry,
+                ),
             }
         }
         Ok(bank)
@@ -598,24 +661,12 @@ pub fn save_cliff_bench_jsonl(states: &[ChallengeState], path: &Path) -> Result<
         }
     }
 
-    ensure_parent_dir(path)?;
-    let tmp_path = tmp_path_for(path);
-    let write_result = (|| -> Result<()> {
-        let file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::new(file);
+    write_atomic_bounded_jsonl(path, |writer, line_buf, total_bytes| {
         for st in states {
-            serde_json::to_writer(&mut writer, st)?;
-            writer.write_all(b"\n")?;
+            write_bounded_json_line(writer, line_buf, total_bytes, MAX_SNAPSHOT_JSON_BYTES, st)?;
         }
-        writer.flush()?;
         Ok(())
-    })();
-    if let Err(err) = write_result {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    std::fs::rename(&tmp_path, path)?;
-    Ok(())
+    })
 }
 
 /// Loads and validates a cliff-bench JSONL using a single bounded file handle.
@@ -641,6 +692,18 @@ fn is_valid_non_terminal(state: &ChallengeState) -> bool {
     !state.is_terminal() && (1..=99).contains(&state.round)
 }
 
+fn iter_ring_oldest_first(
+    ring: &[SnapshotEntry],
+    cursor: usize,
+) -> impl Iterator<Item = &SnapshotEntry> {
+    let split = if ring.is_empty() {
+        0
+    } else {
+        cursor % ring.len()
+    };
+    ring[split..].iter().chain(ring[..split].iter())
+}
+
 fn push_ring<T>(buf: &mut Vec<T>, cursor: &mut usize, cap: usize, item: T) {
     if buf.len() < cap {
         buf.push(item);
@@ -659,10 +722,91 @@ fn ensure_parent_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn tmp_path_for(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(format!(".tmp.{}", std::process::id()));
-    PathBuf::from(os)
+fn create_unique_tmp_file(path: &Path) -> Result<(PathBuf, File)> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    const TMP_CREATE_MAX_RETRIES: usize = 64;
+
+    let pid = std::process::id();
+    for _ in 0..TMP_CREATE_MAX_RETRIES {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut os = path.as_os_str().to_os_string();
+        os.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = PathBuf::from(os);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    bail!(
+        "failed to create unique temporary file for {} after {} attempts",
+        path.display(),
+        TMP_CREATE_MAX_RETRIES
+    )
+}
+
+fn write_bounded_json_line<T: serde::Serialize>(
+    writer: &mut BufWriter<File>,
+    line_buf: &mut Vec<u8>,
+    total_bytes: &mut usize,
+    max_line_bytes: usize,
+    value: &T,
+) -> Result<()> {
+    line_buf.clear();
+    serde_json::to_writer(&mut *line_buf, value)?;
+    if line_buf.len() > max_line_bytes {
+        bail!(
+            "JSONL line exceeds maximum size ({} > {} bytes)",
+            line_buf.len(),
+            max_line_bytes
+        );
+    }
+    let next_total = total_bytes
+        .checked_add(line_buf.len() + 1)
+        .ok_or_else(|| anyhow::anyhow!("JSONL file size overflow"))?;
+    if next_total > MAX_BANK_JSONL_BYTES as usize {
+        bail!(
+            "JSONL file exceeds maximum size ({} > {} bytes)",
+            next_total,
+            MAX_BANK_JSONL_BYTES
+        );
+    }
+    writer.write_all(line_buf)?;
+    writer.write_all(b"\n")?;
+    *total_bytes = next_total;
+    Ok(())
+}
+
+fn write_atomic_bounded_jsonl<F>(path: &Path, mut write_lines: F) -> Result<()>
+where
+    F: FnMut(&mut BufWriter<File>, &mut Vec<u8>, &mut usize) -> Result<()>,
+{
+    ensure_parent_dir(path)?;
+    let (tmp_path, file) = create_unique_tmp_file(path)?;
+    let mut writer = BufWriter::new(file);
+    let mut line_buf = Vec::with_capacity(4096);
+    let mut total_bytes = 0usize;
+    let write_res = (|| -> Result<()> {
+        write_lines(&mut writer, &mut line_buf, &mut total_bytes)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(writer);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(writer);
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 struct BoundedJsonlReader {
@@ -737,20 +881,21 @@ fn read_bounded_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "pukey_ai_snapshot_bank_{label}_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("pukey_ai_snapshot_bank_{label}_{pid}_{seq}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("failed to create test dir {}: {e}", dir.display()),
+            }
+        }
+        panic!("failed to create unique test temp dir for {label}");
     }
 
     fn state_at_round(data: &GameData, seed: u64, round: usize) -> ChallengeState {
@@ -793,22 +938,18 @@ mod tests {
             bank.push_milestone(
                 state_at_round(&data, i as u64, 5),
                 SnapshotSource::MilestoneRewind,
-                i,
             );
             bank.push_milestone(
                 state_at_round(&data, (i + 1000) as u64, 15),
                 SnapshotSource::MilestoneSurvival,
-                i,
             );
             bank.push_milestone(
                 state_at_round(&data, (i + 2000) as u64, 40),
                 SnapshotSource::MilestoneRewind,
-                i,
             );
             bank.push_milestone(
                 state_at_round(&data, (i + 3000) as u64, 75),
                 SnapshotSource::MilestoneSurvival,
-                i,
             );
         }
         for bucket in &bank.milestone {
@@ -819,20 +960,25 @@ mod tests {
         // Terminal states must be silently ignored across all push methods.
         let mut terminal = ChallengeState::new(&data, 999);
         terminal.phase = Phase::Terminal { cleared: false };
-        bank.push_crisis(terminal.clone(), 1);
-        bank.push_milestone(terminal.clone(), SnapshotSource::MilestoneRewind, 1);
-        bank.push_explore(terminal, 1);
+        bank.push_crisis(terminal.clone());
+        bank.push_milestone(terminal.clone(), SnapshotSource::MilestoneRewind);
+        bank.push_explore(terminal);
         assert_eq!(bank.recent_crisis_len(), 0);
         assert_eq!(bank.explore_random_len(), 0);
 
         // Crisis expiry keeps entries within TTL and evicts older ones.
-        bank.push_crisis(state_at_round(&data, 1, 10), 10);
-        bank.push_crisis(state_at_round(&data, 2, 12), 20);
-        bank.push_crisis(state_at_round(&data, 3, 14), 35);
+        bank.clock = 10;
+        bank.push_crisis(state_at_round(&data, 1, 10));
+        bank.clock = 20;
+        bank.push_crisis(state_at_round(&data, 2, 12));
+        bank.clock = 35;
+        bank.push_crisis(state_at_round(&data, 3, 14));
         assert_eq!(bank.recent_crisis_len(), 3);
-        bank.expire_crisis(40, 20);
+        bank.clock = 39;
+        bank.advance_clock_and_expire(RECENT_CRISIS_TTL);
+        assert_eq!(bank.clock, 40);
         assert_eq!(bank.recent_crisis_len(), 2);
-        assert!(bank.recent_crisis.iter().all(|e| e.inserted_update >= 20));
+        assert!(bank.recent_crisis.iter().all(|e| e.inserted_clock >= 20));
     }
 
     #[test]
@@ -909,15 +1055,14 @@ mod tests {
         let mut bank = SnapshotBank::new();
 
         for i in 0..40u64 {
-            bank.push_crisis(state_at_round(&data, i + 1, 12), i as usize);
+            bank.push_crisis(state_at_round(&data, i + 1, 12));
         }
         bank.push_milestone(
             state_at_round(&data, 500, 30),
             SnapshotSource::MilestoneSurvival,
-            5,
         );
         for st in generate_explore_random(&data, 8, 999) {
-            bank.push_explore(st, 5);
+            bank.push_explore(st);
         }
 
         let mut rng = Rng::new(4242);
@@ -998,10 +1143,10 @@ mod tests {
         let s_rewind = state_at_round(&data, 22, 18);
         let s_surv = state_at_round(&data, 33, 42);
         let s_exp = state_at_round(&data, 44, 61);
-        bank.push_crisis(s_crisis.clone(), 7);
-        bank.push_milestone(s_rewind.clone(), SnapshotSource::MilestoneRewind, 8);
-        bank.push_milestone(s_surv.clone(), SnapshotSource::MilestoneSurvival, 9);
-        bank.push_explore(s_exp.clone(), 10);
+        bank.push_crisis(s_crisis.clone());
+        bank.push_milestone(s_rewind.clone(), SnapshotSource::MilestoneRewind);
+        bank.push_milestone(s_surv.clone(), SnapshotSource::MilestoneSurvival);
+        bank.push_explore(s_exp.clone());
 
         let bank_path = dir.join("nested").join("bank.jsonl");
         bank.save_jsonl(&bank_path).unwrap();
@@ -1018,7 +1163,7 @@ mod tests {
         let mut term = s_crisis.clone();
         term.phase = Phase::Terminal { cleared: false };
         let term_line = format!(
-            "{{\"source\":\"RecentCrisis\",\"round\":{},\"update\":1,\"state\":{}}}\n",
+            "{{\"source\":\"RecentCrisis\",\"round\":{},\"age\":1,\"state\":{}}}\n",
             term.round,
             serde_json::to_string(&term).unwrap()
         );
@@ -1063,6 +1208,211 @@ mod tests {
         assert!(load_cliff_bench_jsonl(&corrupt_bench, &data).is_err());
 
         assert!(load_cliff_bench_jsonl(&dir, &data).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crisis_relative_age_survives_large_clock_reload_and_sparse_inserts() {
+        let data = GameData::load_embedded().unwrap();
+        let dir = test_temp_dir("age_reload");
+        let bank_path = dir.join("bank.jsonl");
+
+        let mut bank = SnapshotBank::new();
+        let old_crisis = state_at_round(&data, 101, 15);
+        let new_crisis = state_at_round(&data, 202, 22);
+        let milestone = state_at_round(&data, 303, 40);
+
+        bank.clock = 980;
+        bank.push_milestone(milestone.clone(), SnapshotSource::MilestoneSurvival);
+        bank.clock = 981; // age at save (clock=1000) will be 19
+        bank.push_crisis(old_crisis.clone());
+        bank.clock = 995; // age at save (clock=1000) will be 5
+        bank.push_crisis(new_crisis.clone());
+        bank.clock = 1000;
+        bank.save_jsonl(&bank_path).unwrap();
+
+        let mut reloaded = SnapshotBank::load_jsonl(&bank_path, &data).unwrap();
+        assert_eq!(reloaded.recent_crisis_len(), 2);
+        assert_eq!(reloaded.milestone_len(), 1);
+
+        // Insert a sparse fresh crisis after reload; it must not reset clock or rejuvenate old entries.
+        let fresh_crisis = state_at_round(&data, 404, 28);
+        reloaded.push_crisis(fresh_crisis.clone());
+        assert_eq!(reloaded.recent_crisis_len(), 3);
+
+        // Step 1: old crisis reaches age 20 (still <= RECENT_CRISIS_TTL=20).
+        reloaded.advance_clock_and_expire(RECENT_CRISIS_TTL);
+        assert_eq!(reloaded.recent_crisis_len(), 3);
+
+        // Step 2: old crisis reaches age 21 (> 20) and expires; newer reloaded & fresh crises stay.
+        reloaded.advance_clock_and_expire(RECENT_CRISIS_TTL);
+        assert_eq!(reloaded.recent_crisis_len(), 2);
+        assert!(!reloaded.recent_crisis.iter().any(|e| e.state == old_crisis));
+        assert!(reloaded.recent_crisis.iter().any(|e| e.state == new_crisis));
+        assert!(
+            reloaded
+                .recent_crisis
+                .iter()
+                .any(|e| e.state == fresh_crisis)
+        );
+        assert_eq!(reloaded.milestone_len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_save_fails_before_rename_and_preserves_existing_file() {
+        let data = GameData::load_embedded().unwrap();
+        let dir = test_temp_dir("oversized_save");
+        let bench_path = dir.join("cliff_bench.jsonl");
+
+        let original = vec![state_at_round(&data, 11, 12), state_at_round(&data, 22, 24)];
+        save_cliff_bench_jsonl(&original, &bench_path).unwrap();
+
+        let big_state = state_at_round(&data, 33, 36);
+        let line_len = serde_json::to_vec(&big_state).unwrap().len() + 1;
+        let needed = (MAX_BANK_JSONL_BYTES as usize / line_len) + 4;
+        let oversized = vec![big_state; needed];
+
+        assert!(save_cliff_bench_jsonl(&oversized, &bench_path).is_err());
+
+        // Destination must remain readable with original contents, and no temp files may linger.
+        let reloaded = load_cliff_bench_jsonl(&bench_path, &data).unwrap();
+        assert_eq!(reloaded, original);
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_writers_publish_complete_valid_files() {
+        let data = GameData::load_embedded().unwrap();
+        let dir = test_temp_dir("concurrent_saves");
+        let bench_path = dir.join("shared_cliff_bench.jsonl");
+
+        let payloads: Vec<Vec<ChallengeState>> = [1usize, 5, 17, 43]
+            .into_iter()
+            .enumerate()
+            .map(|(t, n)| {
+                (0..n)
+                    .map(|i| state_at_round(&data, (t * 100 + i + 1) as u64, 10 + (i % 40)))
+                    .collect()
+            })
+            .collect();
+        let valid_lens: std::collections::BTreeSet<usize> = payloads.iter().map(Vec::len).collect();
+
+        // Seed an initial valid file before concurrent hammering.
+        save_cliff_bench_jsonl(&payloads[0], &bench_path).unwrap();
+
+        let counts = [13usize, 13, 12, 12];
+        assert_eq!(counts.iter().sum::<usize>(), 50);
+
+        std::thread::scope(|s| {
+            for (tid, (&saves, payload)) in counts.iter().zip(payloads.iter()).enumerate() {
+                let p = &bench_path;
+                let d = &data;
+                let lens = &valid_lens;
+                s.spawn(move || {
+                    for iter in 0..saves {
+                        save_cliff_bench_jsonl(payload, p).unwrap();
+                        if iter % 3 == tid % 3 {
+                            let loaded = load_cliff_bench_jsonl(p, d).unwrap();
+                            assert!(
+                                lens.contains(&loaded.len()),
+                                "unexpected concurrent length {}",
+                                loaded.len()
+                            );
+                        }
+                    }
+                });
+            }
+        });
+
+        let final_loaded = load_cliff_bench_jsonl(&bench_path, &data).unwrap();
+        assert!(valid_lens.contains(&final_loaded.len()));
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ring_serialization_preserves_fifo_eviction_order_across_roundtrip() {
+        let data = GameData::load_embedded().unwrap();
+        let dir = test_temp_dir("ring_fifo");
+        let bank_path = dir.join("bank.jsonl");
+
+        let mut mem_bank = SnapshotBank::new();
+
+        // Fill all three pool types past wraparound so every cursor != 0.
+        for i in 0..(RECENT_CRISIS_CAP + 7) {
+            mem_bank.push_crisis(state_at_round(&data, 10_000 + i as u64, 15));
+        }
+        for i in 0..(MILESTONE_BUCKET_CAP + 5) {
+            mem_bank.push_milestone(
+                state_at_round(&data, 20_000 + i as u64, 12),
+                SnapshotSource::MilestoneRewind,
+            );
+        }
+        for i in 0..(EXPLORE_RANDOM_CAP + 9) {
+            mem_bank.push_explore(state_at_round(&data, 30_000 + i as u64, 30));
+        }
+
+        mem_bank.save_jsonl(&bank_path).unwrap();
+        let mut disk_bank = SnapshotBank::load_jsonl(&bank_path, &data).unwrap();
+
+        // Next insert into each pool must evict the exact same oldest entry in both banks.
+        let extra_crisis = state_at_round(&data, 99_001, 16);
+        let extra_milestone = state_at_round(&data, 99_002, 13);
+        let extra_explore = state_at_round(&data, 99_003, 31);
+
+        mem_bank.push_crisis(extra_crisis.clone());
+        disk_bank.push_crisis(extra_crisis);
+        mem_bank.push_milestone(extra_milestone.clone(), SnapshotSource::MilestoneRewind);
+        disk_bank.push_milestone(extra_milestone, SnapshotSource::MilestoneRewind);
+        mem_bank.push_explore(extra_explore.clone());
+        disk_bank.push_explore(extra_explore);
+
+        let mem_crisis: Vec<_> =
+            iter_ring_oldest_first(&mem_bank.recent_crisis, mem_bank.recent_crisis_cursor)
+                .map(|e| &e.state)
+                .collect();
+        let disk_crisis: Vec<_> =
+            iter_ring_oldest_first(&disk_bank.recent_crisis, disk_bank.recent_crisis_cursor)
+                .map(|e| &e.state)
+                .collect();
+        assert_eq!(mem_crisis, disk_crisis);
+
+        let b = milestone_bucket(12);
+        let mem_ms: Vec<_> =
+            iter_ring_oldest_first(&mem_bank.milestone[b], mem_bank.milestone_cursors[b])
+                .map(|e| &e.state)
+                .collect();
+        let disk_ms: Vec<_> =
+            iter_ring_oldest_first(&disk_bank.milestone[b], disk_bank.milestone_cursors[b])
+                .map(|e| &e.state)
+                .collect();
+        assert_eq!(mem_ms, disk_ms);
+
+        let mem_exp: Vec<_> =
+            iter_ring_oldest_first(&mem_bank.explore_random, mem_bank.explore_cursor)
+                .map(|e| &e.state)
+                .collect();
+        let disk_exp: Vec<_> =
+            iter_ring_oldest_first(&disk_bank.explore_random, disk_bank.explore_cursor)
+                .map(|e| &e.state)
+                .collect();
+        assert_eq!(mem_exp, disk_exp);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
