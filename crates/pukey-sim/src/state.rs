@@ -8,6 +8,7 @@ use crate::rng::Rng;
 use std::ops::{Index, IndexMut};
 
 pub const ROUND_TURN_GAMMA: f32 = 0.99;
+pub const MAX_SNAPSHOT_JSON_BYTES: usize = 256 * 1024;
 pub const FEMME_BLESSING_MAX_PENALTY: i32 = 10;
 
 const HAND_INLINE_CAP: usize = 16;
@@ -342,6 +343,7 @@ impl<'de> serde::Deserialize<'de> for HandBuf {
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(remote = "Self")]
 pub struct ChallengeState {
     pub rng: Rng,
     pub player_level: usize,
@@ -433,7 +435,387 @@ pub struct ChallengeState {
     pub shop_offers: [Option<usize>; 3],
 }
 
+impl serde::Serialize for ChallengeState {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ChallengeState {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let state = Self::deserialize(deserializer)?;
+        state
+            .validate_structural()
+            .map_err(serde::de::Error::custom)?;
+        Ok(state)
+    }
+}
+
 impl ChallengeState {
+    pub fn from_json_bounded(bytes: &[u8], data: &GameData) -> anyhow::Result<Self> {
+        if bytes.len() > MAX_SNAPSHOT_JSON_BYTES {
+            anyhow::bail!(
+                "snapshot JSON exceeds maximum size ({} > {} bytes)",
+                bytes.len(),
+                MAX_SNAPSHOT_JSON_BYTES
+            );
+        }
+        let state: Self = serde_json::from_slice(bytes)?;
+        state.validate(data)?;
+        Ok(state)
+    }
+
+    fn validate_structural(&self) -> Result<(), String> {
+        self.belief.validate()?;
+        if self.player_level < 1 {
+            return Err(format!(
+                "invalid player_level {} (expected >= 1)",
+                self.player_level
+            ));
+        }
+        if self.round < 1 {
+            return Err(format!("invalid round {} (expected >= 1)", self.round));
+        }
+        if self.base_player_alcohol_max < 1
+            || self.player_alcohol_max < 1
+            || self.player_alcohol < 0
+        {
+            return Err(format!(
+                "invalid player alcohol bounds: alcohol={}, max={}, base_max={}",
+                self.player_alcohol, self.player_alcohol_max, self.base_player_alcohol_max
+            ));
+        }
+        if self.hand_limit < 1 {
+            return Err(format!(
+                "invalid hand_limit {} (expected >= 1)",
+                self.hand_limit
+            ));
+        }
+        if self.max_lp < 0 || self.max_lp > 5 || self.lp < 0 || self.lp > self.max_lp {
+            return Err(format!(
+                "invalid LP bounds: lp={}, max_lp={}",
+                self.lp, self.max_lp
+            ));
+        }
+        if self.coins < 0 {
+            return Err(format!("invalid coins {} (expected >= 0)", self.coins));
+        }
+        if (self.unlocked_drinks & !((1u16 << NUM_DRINKS) - 1)) != 0 {
+            return Err(format!(
+                "invalid unlocked_drinks bitmask {:#x}",
+                self.unlocked_drinks
+            ));
+        }
+        if let Some((sk, &rank)) = self.skill_ranks.iter().enumerate().find(|(_, r)| **r > 3) {
+            return Err(format!(
+                "invalid skill_ranks[{sk}] = {rank} (expected 0..=3)"
+            ));
+        }
+        for (i, card) in self.hand.iter().enumerate() {
+            card.kind
+                .validate()
+                .map_err(|e| format!("invalid hand[{i}].kind: {e}"))?;
+        }
+        if !self.next_round_coin_mult.is_finite() || self.next_round_coin_mult < 0.0 {
+            return Err(format!(
+                "invalid next_round_coin_mult {}",
+                self.next_round_coin_mult
+            ));
+        }
+        if !self.round_coin_multiplier.is_finite() || self.round_coin_multiplier < 0.0 {
+            return Err(format!(
+                "invalid round_coin_multiplier {}",
+                self.round_coin_multiplier
+            ));
+        }
+        for (i, &boost) in self.next_round_drink_boosts.iter().enumerate() {
+            if !boost.is_finite() || boost < 0.0 {
+                return Err(format!("invalid next_round_drink_boosts[{i}] = {boost}"));
+            }
+        }
+        for (i, &boost) in self.round_drink_boosts.iter().enumerate() {
+            if !boost.is_finite() || boost < 0.0 {
+                return Err(format!("invalid round_drink_boosts[{i}] = {boost}"));
+            }
+        }
+        if self.fam_alcohol_max < 1 || self.fam_alcohol < 0 {
+            return Err(format!(
+                "invalid fam alcohol bounds: fam_alcohol={}, fam_alcohol_max={}",
+                self.fam_alcohol, self.fam_alcohol_max
+            ));
+        }
+        if (self.active_fam_rules & !((1u32 << NUM_FAM_SKILLS) - 1)) != 0 {
+            return Err(format!(
+                "invalid active_fam_rules bitmask {:#x}",
+                self.active_fam_rules
+            ));
+        }
+        for (slot, &d) in self.glass_drinks.iter().enumerate() {
+            if (d as usize) >= NUM_DRINKS {
+                return Err(format!(
+                    "invalid glass_drinks[{slot}] = {d} (expected < {NUM_DRINKS})"
+                ));
+            }
+        }
+        for (slot, &mult) in self.glass_mult.iter().enumerate() {
+            if mult < 1 {
+                return Err(format!(
+                    "invalid glass_mult[{slot}] = {mult} (expected >= 1)"
+                ));
+            }
+        }
+        if self.double_fist_remaining > 2 {
+            return Err(format!(
+                "invalid double_fist_remaining {} (expected 0..=2)",
+                self.double_fist_remaining
+            ));
+        }
+        if self.double_fist_proc_pct > 100 || self.bell_proc_pct > 100 {
+            return Err(format!(
+                "invalid proc pct: double_fist={}, bell={}",
+                self.double_fist_proc_pct, self.bell_proc_pct
+            ));
+        }
+        if let Some(slot) = self.first_player_pick
+            && slot >= 3
+        {
+            return Err(format!("invalid first_player_pick {slot} (expected < 3)"));
+        }
+        if let Some(sk) = self.locked_trick_type
+            && (sk as usize) >= NUM_ACTIVE_TRICKS
+        {
+            return Err(format!(
+                "invalid locked_trick_type {sk} (expected < {NUM_ACTIVE_TRICKS})"
+            ));
+        }
+        if self.pending_fam_rules_len > 2 {
+            return Err(format!(
+                "invalid pending_fam_rules_len {} (expected <= 2)",
+                self.pending_fam_rules_len
+            ));
+        }
+        for (i, &rule) in self.pending_fam_rules[..self.pending_fam_rules_len as usize]
+            .iter()
+            .enumerate()
+        {
+            if (rule as usize) >= NUM_FAM_SKILLS {
+                return Err(format!(
+                    "invalid pending_fam_rules[{i}] = {rule} (expected < {NUM_FAM_SKILLS})"
+                ));
+            }
+        }
+        if self.shop_searches_left < 0 {
+            return Err(format!(
+                "invalid shop_searches_left {} (expected >= 0)",
+                self.shop_searches_left
+            ));
+        }
+
+        match self.phase {
+            Phase::BoardReroll | Phase::TrickPhase => {
+                if self.first_player_pick.is_some() || self.double_fist_remaining != 0 {
+                    return Err(
+                        "invalid double-fist / first_player_pick outside SelectGlass".into(),
+                    );
+                }
+                if !self.glass_intact.iter().any(|&intact| intact) {
+                    return Err("no intact glasses in board phase".into());
+                }
+            }
+            Phase::SelectGlass => {
+                let selectable =
+                    (0..3).any(|s| self.glass_intact[s] && self.first_player_pick != Some(s));
+                if !selectable {
+                    return Err("no selectable glass in SelectGlass phase".into());
+                }
+                if let Some(first) = self.first_player_pick
+                    && (self.double_fist_remaining != 1 || !self.glass_intact[first])
+                {
+                    return Err("invalid first_player_pick state in SelectGlass phase".into());
+                }
+            }
+            Phase::DiscardExcess => {
+                if self.hand.len() <= self.hand_limit as usize {
+                    return Err(format!(
+                        "DiscardExcess phase requires hand.len() ({}) > hand_limit ({})",
+                        self.hand.len(),
+                        self.hand_limit
+                    ));
+                }
+            }
+            Phase::FamRuleSuggest => {
+                if !(1..=2).contains(&self.pending_fam_rules_len) {
+                    return Err(format!(
+                        "FamRuleSuggest phase requires 1..=2 pending rules, got {}",
+                        self.pending_fam_rules_len
+                    ));
+                }
+                if self.pending_fam_rules_len == 2
+                    && self.pending_fam_rules[0] == self.pending_fam_rules[1]
+                {
+                    return Err("duplicate pending Fam rule pair".into());
+                }
+            }
+            Phase::SoulShop => {
+                if self.shop_searches_left < 1 {
+                    return Err(format!(
+                        "SoulShop phase requires shop_searches_left >= 1, got {}",
+                        self.shop_searches_left
+                    ));
+                }
+            }
+            Phase::Terminal { .. } => {}
+        }
+
+        if self.phase != Phase::FamRuleSuggest && self.pending_fam_rules_len != 0 {
+            return Err("non-zero pending_fam_rules_len outside FamRuleSuggest".into());
+        }
+        if self.phase != Phase::SoulShop
+            && (self.shop_searches_left != 0
+                || self.shop_is_lose
+                || self.shop_offers.iter().any(Option::is_some))
+        {
+            return Err("non-empty shop state outside SoulShop".into());
+        }
+
+        Ok(())
+    }
+
+    pub fn validate(&self, data: &GameData) -> anyhow::Result<()> {
+        self.validate_structural().map_err(anyhow::Error::msg)?;
+        if self.player_level > data.player_levels.len() {
+            anyhow::bail!(
+                "invalid player_level {} (expected 1..={})",
+                self.player_level,
+                data.player_levels.len()
+            );
+        }
+        if self.round > data.challenge.rounds.len() {
+            anyhow::bail!(
+                "invalid round {} (expected 1..={})",
+                self.round,
+                data.challenge.rounds.len()
+            );
+        }
+        if self.coins > data.max_coins {
+            anyhow::bail!(
+                "coins {} exceeds data.max_coins {}",
+                self.coins,
+                data.max_coins
+            );
+        }
+        if self.base_player_alcohol_max > data.max_alcohol_max
+            || self.player_alcohol_max > data.max_alcohol_max
+        {
+            anyhow::bail!(
+                "player alcohol max ({}, {}) exceeds data.max_alcohol_max {}",
+                self.base_player_alcohol_max,
+                self.player_alcohol_max,
+                data.max_alcohol_max
+            );
+        }
+        for i in 0..64 {
+            if self.owns_soul(i) {
+                if i >= data.souls.len() {
+                    anyhow::bail!(
+                        "owned_unique_souls bit {i} out of range (souls.len() = {})",
+                        data.souls.len()
+                    );
+                }
+                if data.souls[i].category == SoulCategory::Common {
+                    anyhow::bail!(
+                        "owned_unique_souls bit {i} references Common soul {}",
+                        data.souls[i].soul_id
+                    );
+                }
+            }
+        }
+        if let Some(s_idx) = self.next_round_draw_soul
+            && (s_idx as usize) >= data.souls.len()
+        {
+            anyhow::bail!(
+                "next_round_draw_soul {s_idx} out of range (souls.len() = {})",
+                data.souls.len()
+            );
+        }
+        for (i, card) in self.hand.iter().enumerate() {
+            if let CardKind::Active(sk) = card.kind
+                && (sk as usize) >= data.active_tricks.len()
+            {
+                anyhow::bail!("hand[{i}] active trick index {sk} out of range");
+            }
+        }
+        if let Some(sk) = self.locked_trick_type
+            && (sk as usize) >= data.active_tricks.len()
+        {
+            anyhow::bail!("locked_trick_type {sk} out of range");
+        }
+        for (slot, &d) in self.glass_drinks.iter().enumerate() {
+            if (d as usize) >= data.drinks.len() {
+                anyhow::bail!("glass_drinks[{slot}] = {d} out of range");
+            }
+        }
+        for (i, &rule) in self.pending_fam_rules[..self.pending_fam_rules_len as usize]
+            .iter()
+            .enumerate()
+        {
+            if (rule as usize) >= data.fam_skills.len() {
+                anyhow::bail!("pending_fam_rules[{i}] = {rule} out of range");
+            }
+        }
+        let mut seen_offers = [usize::MAX; 3];
+        let mut seen_len = 0usize;
+        for (slot, &offer) in self.shop_offers.iter().enumerate() {
+            let Some(s_idx) = offer else {
+                continue;
+            };
+            if s_idx >= data.souls.len() {
+                anyhow::bail!(
+                    "shop_offers[{slot}] = {s_idx} out of range (souls.len() = {})",
+                    data.souls.len()
+                );
+            }
+            if seen_offers[..seen_len].contains(&s_idx) {
+                anyhow::bail!("duplicate soul offer index {s_idx} in shop_offers");
+            }
+            seen_offers[seen_len] = s_idx;
+            seen_len += 1;
+
+            let soul = &data.souls[s_idx];
+            if !soul.is_enabled
+                || soul.has_grant_key_items
+                || soul.category == SoulCategory::Special
+            {
+                anyhow::bail!("ineligible soul {} in shop_offers[{slot}]", soul.soul_id);
+            }
+            if soul.category != SoulCategory::Common && self.owns_soul(s_idx) {
+                anyhow::bail!(
+                    "already-owned unique soul {} in shop_offers[{slot}]",
+                    soul.soul_id
+                );
+            }
+            if self.shop_is_lose && soul.appear_on == SoulAppearOn::Win {
+                anyhow::bail!(
+                    "Win soul {} offered in Lose shop_offers[{slot}]",
+                    soul.soul_id
+                );
+            }
+            if !self.shop_is_lose && soul.appear_on == SoulAppearOn::Lose {
+                anyhow::bail!(
+                    "Lose soul {} offered in Win shop_offers[{slot}]",
+                    soul.soul_id
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(data: &GameData, seed: u64) -> Self {
         let lvl = data.player_level(1);
         let max_lp = lvl.lp.clamp(0, 5);
@@ -2254,7 +2636,7 @@ impl ChallengeState {
         }
     }
 
-    pub fn apply_unique_soul(&mut self, data: &GameData, s_idx: usize) -> bool {
+    fn apply_unique_soul(&mut self, data: &GameData, s_idx: usize) -> bool {
         if self.is_terminal() || s_idx >= data.souls.len() {
             return false;
         }
@@ -2266,6 +2648,22 @@ impl ChallengeState {
             || soul.required_souls.iter().any(|&req| !self.owns_soul(req))
         {
             return false;
+        }
+        if soul.appear_on == SoulAppearOn::Lose {
+            let owned_lose = data
+                .souls
+                .iter()
+                .enumerate()
+                .filter(|&(idx, s)| {
+                    s.category == SoulCategory::Unique
+                        && s.appear_on == SoulAppearOn::Lose
+                        && self.owns_soul(idx)
+                })
+                .count();
+            let loss_budget = (self.max_lp - self.lp).max(0) as usize;
+            if owned_lose >= loss_budget {
+                return false;
+            }
         }
         self.apply_bought_soul(data, s_idx);
         if self.phase == Phase::BoardReroll && soul.passive_free_change_bonus != 0 {
@@ -2289,15 +2687,18 @@ impl ChallengeState {
         tree: &SoulTechTree,
         depth: usize,
     ) -> usize {
-        if self.is_terminal() || depth == 0 {
+        if self.is_terminal() || depth == 0 || tree.is_empty() {
             return 0;
         }
-        let mut max_d = depth.min(tree.soul_indices.len());
-        if tree.appear_on == SoulAppearOn::Lose {
+        if tree.souls().iter().any(|&s_idx| s_idx >= data.souls.len()) {
+            return 0;
+        }
+        let mut max_d = depth.min(tree.len());
+        if tree.appearance() == SoulAppearOn::Lose {
             max_d = max_d.min((self.max_lp - self.lp).max(0) as usize);
         }
         let mut applied = 0usize;
-        for &s_idx in &tree.soul_indices[..max_d] {
+        for &s_idx in &tree.souls()[..max_d] {
             if self.owns_soul(s_idx) {
                 continue;
             }
@@ -5004,8 +5405,8 @@ mod tests {
             .iter()
             .map(|t| {
                 (
-                    t.appear_on,
-                    t.soul_indices
+                    t.appearance(),
+                    t.souls()
                         .iter()
                         .map(|&idx| data.souls[idx].soul_id.as_str())
                         .collect(),
@@ -5114,23 +5515,25 @@ mod tests {
         let ice01 = data.find_soul_index_by_id("SOULS_UNIQUE_ICE01").unwrap();
         let ice02 = data.find_soul_index_by_id("SOULS_UNIQUE_ICE02").unwrap();
 
+        let ice03 = data.find_soul_index_by_id("SOULS_UNIQUE_ICE03").unwrap();
         let lust_tree = data
             .soul_tech_trees
             .iter()
-            .find(|t| t.soul_indices[0] == lust01)
+            .find(|t| t.root_id() == lust01)
             .unwrap();
         let ice_tree = data
             .soul_tech_trees
             .iter()
-            .find(|t| t.soul_indices[0] == ice01)
+            .find(|t| t.root_id() == ice01)
             .unwrap();
 
-        // 1. Prerequisite enforcement & rejection of Common / Special / out-of-range
+        // 1. Prerequisite enforcement & rejection of Common / Special / out-of-range / unbudgeted Lose
         let mut st = ChallengeState::new(&data, 123);
         assert!(!st.apply_unique_soul(&data, lust02));
         assert!(!st.apply_unique_soul(&data, blessed));
         assert!(!st.apply_unique_soul(&data, gold));
         assert!(!st.apply_unique_soul(&data, data.souls.len()));
+        assert!(!st.apply_unique_soul(&data, ice01));
         assert!(st.apply_unique_soul(&data, lust01));
         assert!(st.apply_unique_soul(&data, lust02));
         assert!(!st.apply_unique_soul(&data, lust01));
@@ -5147,25 +5550,77 @@ mod tests {
         assert!(!st.apply_unique_soul(&data, charity));
         assert_eq!(st.passive_alcohol_max_bonus, alc_before + 5);
 
-        // 3. BoardReroll ICE sync & LP clamping
+        // 3. Genuine level-3 bust (max_lp = 1, lp = 0), ICE loss budget, and post-levelup loss
         let mut st_ice = ChallengeState::new(&data, 456);
-        assert_eq!(st_ice.phase, Phase::BoardReroll);
-        let init_free = st_ice.free_changes_left;
-        // lp == max_lp -> Lose tree prefix applies 0
-        assert_eq!(st_ice.lp, st_ice.max_lp);
+        assert_eq!(st_ice.max_lp, 0);
+        assert_eq!(st_ice.lp, 0);
         assert_eq!(st_ice.apply_tech_tree_prefix(&data, ice_tree, 3), 0);
         assert!(!st_ice.owns_soul(ice01));
 
-        // max_lp - lp == 1 -> applies only ICE01 and updates free_changes_left in BoardReroll
-        st_ice.lp = st_ice.max_lp - 1;
+        // Reach genuine Lv.3 (max_lp = 1, lp = 1) via battle XP and leave Win shop if opened.
+        st_ice.run_alcohol_consumed = data.challenge_xp_bounds(3).0;
+        st_ice.fam_alcohol = 999;
+        st_ice.handle_fam_bust(&data);
+        if st_ice.phase == Phase::SoulShop {
+            st_ice.apply_action(&data, Action::LeaveSoulShop);
+        }
+        assert_eq!(st_ice.player_level, 3);
+        assert_eq!(st_ice.max_lp, 1);
+        assert_eq!(st_ice.lp, 1);
+        assert_eq!(st_ice.apply_tech_tree_prefix(&data, ice_tree, 3), 0);
+
+        // Solo bust at Lv.3 -> max_lp = 1, lp = 0, non-terminal playable state.
+        st_ice.handle_player_bust(&data);
+        assert_eq!(st_ice.max_lp, 1);
+        assert_eq!(st_ice.lp, 0);
+        assert!(!st_ice.is_terminal());
+        if st_ice.phase == Phase::SoulShop {
+            st_ice.apply_action(&data, Action::LeaveSoulShop);
+        }
+        assert_eq!(st_ice.phase, Phase::BoardReroll);
+        let init_free = st_ice.free_changes_left;
+
+        // Loss budget is 1: applies only ICE01, updates free_changes_left, never debits LP.
         assert_eq!(st_ice.apply_tech_tree_prefix(&data, ice_tree, 3), 1);
         assert!(st_ice.owns_soul(ice01));
         assert!(!st_ice.owns_soul(ice02));
+        assert!(!st_ice.apply_unique_soul(&data, ice02));
+        assert_eq!(st_ice.lp, 0);
         assert_eq!(st_ice.free_changes_left, init_free + 1);
         assert_eq!(st_ice.passive_free_change_bonus, 1);
 
-        // Terminal state rejects injection
-        st_ice.phase = Phase::Terminal { cleared: false };
+        // Level up to Lv.6 (max_lp = 2, lp = 1) -> loss budget remains 1 until another loss.
+        st_ice.run_alcohol_consumed = data.challenge_xp_bounds(6).0 - st_ice.total_battle_xp;
+        st_ice.fam_alcohol = 999;
+        st_ice.handle_fam_bust(&data);
+        if st_ice.phase == Phase::SoulShop {
+            st_ice.apply_action(&data, Action::LeaveSoulShop);
+        }
+        assert_eq!(st_ice.player_level, 6);
+        assert_eq!(st_ice.max_lp, 2);
+        assert_eq!(st_ice.lp, 1);
+        assert_eq!(st_ice.apply_tech_tree_prefix(&data, ice_tree, 3), 0);
+
+        // Gain another solo bust after leveling up -> max_lp = 2, lp = 0, playable until next bust.
+        st_ice.handle_player_bust(&data);
+        assert_eq!(st_ice.max_lp, 2);
+        assert_eq!(st_ice.lp, 0);
+        assert!(!st_ice.is_terminal());
+        if st_ice.phase == Phase::SoulShop {
+            st_ice.apply_action(&data, Action::LeaveSoulShop);
+        }
+        assert_eq!(st_ice.phase, Phase::BoardReroll);
+        let init_free_2 = st_ice.free_changes_left;
+        assert_eq!(st_ice.apply_tech_tree_prefix(&data, ice_tree, 3), 1);
+        assert!(st_ice.owns_soul(ice02));
+        assert!(!st_ice.owns_soul(ice03));
+        assert_eq!(st_ice.lp, 0);
+        assert_eq!(st_ice.free_changes_left, init_free_2 + 1);
+        assert_eq!(st_ice.passive_free_change_bonus, 2);
+
+        // Next solo bust at lp == 0 terminates the run cleanly.
+        st_ice.handle_player_bust(&data);
+        assert_eq!(st_ice.phase, Phase::Terminal { cleared: false });
         assert!(!st_ice.apply_unique_soul(&data, charity));
         assert_eq!(st_ice.apply_tech_tree_prefix(&data, lust_tree, 4), 0);
 
@@ -5181,5 +5636,251 @@ mod tests {
         st_shop.legal_action_mask(&data, &mut mask);
         assert!(!mask[Action::BuySoulOffer(0).to_index()]);
         assert!(mask[Action::LeaveSoulShop.to_index()]);
+    }
+
+    #[test]
+    fn snapshot_decode_rejects_corrupt_inputs_and_oversized_json() {
+        let data = GameData::load_embedded().unwrap();
+        let valid = ChallengeState::new(&data, 77);
+        let valid_val = serde_json::to_value(&valid).unwrap();
+
+        let mutate_and_reject = |mutate: fn(&mut serde_json::Value)| {
+            let mut val = valid_val.clone();
+            mutate(&mut val);
+            let json = serde_json::to_string(&val).unwrap();
+            assert!(
+                serde_json::from_str::<ChallengeState>(&json).is_err(),
+                "raw serde_json::from_str unexpectedly accepted {json}"
+            );
+            assert!(
+                ChallengeState::from_json_bounded(json.as_bytes(), &data).is_err(),
+                "from_json_bounded unexpectedly accepted {json}"
+            );
+        };
+
+        // Out-of-range CardKind payloads
+        mutate_and_reject(|v| {
+            v["hand"] = serde_json::json!([
+                {"kind": {"Active": 255}, "remain_turns": -1, "sealed": false}
+            ]);
+        });
+        mutate_and_reject(|v| {
+            v["hand"] = serde_json::json!([
+                {"kind": {"DemonsLiver": 0}, "remain_turns": 2, "sealed": false}
+            ]);
+        });
+        mutate_and_reject(|v| {
+            v["hand"] = serde_json::json!([
+                {"kind": {"DemonsLiver": 5}, "remain_turns": 2, "sealed": false}
+            ]);
+        });
+
+        // pending_fam_rules_len > 2
+        mutate_and_reject(|v| {
+            v["pending_fam_rules_len"] = serde_json::json!(3);
+        });
+
+        // BoardBelief override == 255, multiset >= 12, valid_mask == 127, valid_mask == 0
+        mutate_and_reject(|v| {
+            v["belief"]["overridden"][0] = serde_json::json!(255);
+        });
+        mutate_and_reject(|v| {
+            v["belief"]["multiset_drinks"][0] = serde_json::json!(12);
+        });
+        mutate_and_reject(|v| {
+            v["belief"]["valid_mask"] = serde_json::json!(127);
+        });
+        mutate_and_reject(|v| {
+            v["belief"]["valid_mask"] = serde_json::json!(0);
+        });
+
+        // Invalid LP bounds
+        mutate_and_reject(|v| {
+            v["lp"] = serde_json::json!(-1);
+        });
+        mutate_and_reject(|v| {
+            v["max_lp"] = serde_json::json!(-1);
+            v["lp"] = serde_json::json!(-1);
+        });
+        mutate_and_reject(|v| {
+            v["max_lp"] = serde_json::json!(1);
+            v["lp"] = serde_json::json!(2);
+        });
+
+        // Invalid phase invariants
+        mutate_and_reject(|v| {
+            v["phase"] = serde_json::json!("DiscardExcess");
+        });
+        mutate_and_reject(|v| {
+            v["phase"] = serde_json::json!("FamRuleSuggest");
+        });
+        mutate_and_reject(|v| {
+            v["phase"] = serde_json::json!("SoulShop");
+        });
+
+        // Non-finite floats (serde_json rejects NaN/Inf on f32 parse; validate also rejects mutated floats)
+        let mut nan_state = valid.clone();
+        nan_state.round_coin_multiplier = f32::NAN;
+        assert!(nan_state.validate(&data).is_err());
+
+        let mut inf_boost = valid.clone();
+        inf_boost.round_drink_boosts[0] = f32::INFINITY;
+        assert!(inf_boost.validate(&data).is_err());
+
+        // GameData-dependent checks: out-of-range shop index, owned unique in shop, out-of-range owned_unique_souls
+        let mut bad_shop = valid.clone();
+        bad_shop.phase = Phase::SoulShop;
+        bad_shop.shop_searches_left = 1;
+        bad_shop.shop_offers = [Some(data.souls.len()), None, None];
+        let bad_shop_json = serde_json::to_vec(&bad_shop).unwrap();
+        assert!(ChallengeState::from_json_bounded(&bad_shop_json, &data).is_err());
+
+        let lust01 = data.find_soul_index_by_id("SOULS_UNIQUE_LUST01").unwrap();
+        let mut owned_offer = valid.clone();
+        owned_offer.phase = Phase::SoulShop;
+        owned_offer.shop_searches_left = 1;
+        owned_offer.insert_owned_soul(lust01);
+        owned_offer.shop_offers = [Some(lust01), None, None];
+        let owned_offer_json = serde_json::to_vec(&owned_offer).unwrap();
+        assert!(ChallengeState::from_json_bounded(&owned_offer_json, &data).is_err());
+
+        let mut bad_owned_bits = valid.clone();
+        bad_owned_bits.owned_unique_souls |= 1u64 << data.souls.len();
+        let bad_owned_json = serde_json::to_vec(&bad_owned_bits).unwrap();
+        assert!(ChallengeState::from_json_bounded(&bad_owned_json, &data).is_err());
+
+        // Oversized JSON rejected before parsing
+        let mut oversized = serde_json::to_vec(&valid).unwrap();
+        oversized.resize(MAX_SNAPSHOT_JSON_BYTES + 1, b' ');
+        let err = ChallengeState::from_json_bounded(&oversized, &data).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum size"), "{err}");
+    }
+
+    fn assert_state_and_obs_bit_identical(
+        data: &GameData,
+        lhs: &ChallengeState,
+        rhs: &ChallengeState,
+    ) {
+        assert_eq!(lhs, rhs);
+        assert_eq!(
+            lhs.next_round_coin_mult.to_bits(),
+            rhs.next_round_coin_mult.to_bits()
+        );
+        assert_eq!(
+            lhs.round_coin_multiplier.to_bits(),
+            rhs.round_coin_multiplier.to_bits()
+        );
+        for (a, b) in lhs
+            .next_round_drink_boosts
+            .iter()
+            .zip(rhs.next_round_drink_boosts.iter())
+        {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in lhs
+            .round_drink_boosts
+            .iter()
+            .zip(rhs.round_drink_boosts.iter())
+        {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        let mut obs_l = [0.0f32; OBS_DIM];
+        let mut obs_r = [0.0f32; OBS_DIM];
+        lhs.write_obs(data, &mut obs_l);
+        rhs.write_obs(data, &mut obs_r);
+        for (i, (a, b)) in obs_l.iter().zip(obs_r.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "obs bit mismatch at {i}: {a} vs {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_roundtrip_preserves_deterministic_continuation_across_phases() {
+        let data = GameData::load_embedded().unwrap();
+
+        // 1. Pending trick phase continuation
+        let mut st_trick = ChallengeState::new(&data, 2026);
+        st_trick.player_alcohol = 10;
+        st_trick.player_alcohol_max = 30;
+        st_trick.hand = HandBuf::from_slice(&[
+            active(TRICK_CHECK),
+            active(TRICK_DOUBLE_FIST),
+            HandCard {
+                kind: CardKind::DemonsLiver(2),
+                remain_turns: 2,
+                sealed: false,
+            },
+        ]);
+        st_trick.apply_action(&data, Action::AcceptBoard);
+        assert_eq!(st_trick.phase, Phase::TrickPhase);
+
+        let bytes_trick = serde_json::to_vec(&st_trick).unwrap();
+        let mut rest_trick = ChallengeState::from_json_bounded(&bytes_trick, &data).unwrap();
+        assert_state_and_obs_bit_identical(&data, &st_trick, &rest_trick);
+
+        for act in [
+            Action::UseCheck(0).to_index(),
+            Action::UseDoubleFist.to_index(),
+            Action::SelectGlass(1).to_index(),
+            Action::SelectGlass(2).to_index(),
+        ] {
+            let r1 = st_trick.step(&data, act);
+            let r2 = rest_trick.step(&data, act);
+            assert_eq!(r1.reward.to_bits(), r2.reward.to_bits());
+            assert_eq!(r1, r2);
+            assert_state_and_obs_bit_identical(&data, &st_trick, &rest_trick);
+        }
+
+        // 2. DiscardExcess phase continuation
+        let mut st_discard = ChallengeState::new(&data, 2027);
+        st_discard.phase = Phase::DiscardExcess;
+        st_discard.hand_limit = 2;
+        st_discard.round_coin_multiplier = 1.5;
+        st_discard.hand = HandBuf::from_slice(&[
+            active(TRICK_CHECK),
+            active(TRICK_COOL_OFF),
+            HandCard {
+                kind: CardKind::BadBuzz,
+                remain_turns: 1,
+                sealed: false,
+            },
+        ]);
+        let bytes_discard = serde_json::to_vec(&st_discard).unwrap();
+        let mut rest_discard = ChallengeState::from_json_bounded(&bytes_discard, &data).unwrap();
+        assert_state_and_obs_bit_identical(&data, &st_discard, &rest_discard);
+
+        let discard_act = Action::DiscardCardType(CardKind::BadBuzz).to_index();
+        let r1 = st_discard.step(&data, discard_act);
+        let r2 = rest_discard.step(&data, discard_act);
+        assert_eq!(r1, r2);
+        assert_state_and_obs_bit_identical(&data, &st_discard, &rest_discard);
+
+        // 3. SoulShop phase continuation
+        let lust01 = data.find_soul_index_by_id("SOULS_UNIQUE_LUST01").unwrap();
+        let blessed = data
+            .find_soul_index_by_id("SOULS_COMMON_BLESSED01")
+            .unwrap();
+        let mut st_shop = ChallengeState::new(&data, 2028);
+        st_shop.coins = 500;
+        st_shop.phase = Phase::SoulShop;
+        st_shop.shop_is_lose = false;
+        st_shop.shop_searches_left = 2;
+        st_shop.shop_offers = [Some(lust01), Some(blessed), None];
+        let bytes_shop = serde_json::to_vec(&st_shop).unwrap();
+        let mut rest_shop = ChallengeState::from_json_bounded(&bytes_shop, &data).unwrap();
+        assert_state_and_obs_bit_identical(&data, &st_shop, &rest_shop);
+
+        for act in [
+            Action::BuySoulOffer(0).to_index(),
+            Action::LeaveSoulShop.to_index(),
+        ] {
+            let r1 = st_shop.step(&data, act);
+            let r2 = rest_shop.step(&data, act);
+            assert_eq!(r1, r2);
+            assert_state_and_obs_bit_identical(&data, &st_shop, &rest_shop);
+        }
     }
 }

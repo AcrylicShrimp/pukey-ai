@@ -30,6 +30,7 @@ impl WeightedWorlds {
 /// Tracks the exact belief state over the 6 shuffle permutations of the 3 dealt glasses,
 /// plus any slot overrides applied by Heaven or Hell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(remote = "Self")]
 pub struct BoardBelief {
     /// Sorted multiset of the 3 canonical drink indices dealt before shuffling.
     pub multiset_drinks: [u8; 3],
@@ -39,7 +40,53 @@ pub struct BoardBelief {
     pub overridden: [Option<u8>; 3],
 }
 
+impl serde::Serialize for BoardBelief {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for BoardBelief {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let belief = Self::deserialize(deserializer)?;
+        belief.validate().map_err(serde::de::Error::custom)?;
+        Ok(belief)
+    }
+}
+
 impl BoardBelief {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.valid_mask == 0 || self.valid_mask > 0b0011_1111 {
+            return Err(format!(
+                "invalid BoardBelief valid_mask {} (expected 1..=63)",
+                self.valid_mask
+            ));
+        }
+        for (slot, &d) in self.multiset_drinks.iter().enumerate() {
+            if (d as usize) >= NUM_DRINKS {
+                return Err(format!(
+                    "invalid BoardBelief multiset_drinks[{slot}] = {d} (expected < {NUM_DRINKS})"
+                ));
+            }
+        }
+        for (slot, &ov) in self.overridden.iter().enumerate() {
+            if let Some(d) = ov
+                && (d as usize) >= NUM_DRINKS
+            {
+                return Err(format!(
+                    "invalid BoardBelief overridden[{slot}] = {d} (expected < {NUM_DRINKS})"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_dealt(mut drinks: [u8; 3]) -> Self {
         drinks.sort_unstable();
         Self {

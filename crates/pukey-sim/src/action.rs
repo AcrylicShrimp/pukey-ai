@@ -6,6 +6,7 @@ pub const NUM_ACTIONS: usize = 48;
 /// Card categories carried in player's hand. `BuffDebuff` variants (`DemonsLiver`, `BadBuzz`)
 /// occupy hand slots and auto-expire after 2 turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "RawCardKind")]
 pub enum CardKind {
     /// Active trick index `0..10` (`SkillItemID 1..=10`).
     Active(u8),
@@ -15,7 +16,48 @@ pub enum CardKind {
     BadBuzz,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename = "CardKind")]
+enum RawCardKind {
+    Active(u8),
+    DemonsLiver(u8),
+    BadBuzz,
+}
+
+impl TryFrom<RawCardKind> for CardKind {
+    type Error = String;
+
+    fn try_from(raw: RawCardKind) -> Result<Self, Self::Error> {
+        let card = match raw {
+            RawCardKind::Active(idx) => Self::Active(idx),
+            RawCardKind::DemonsLiver(lvl) => Self::DemonsLiver(lvl),
+            RawCardKind::BadBuzz => Self::BadBuzz,
+        };
+        card.validate()?;
+        Ok(card)
+    }
+}
+
 impl CardKind {
+    #[inline]
+    pub fn is_valid(self) -> bool {
+        self.validate().is_ok()
+    }
+
+    pub fn validate(self) -> Result<(), String> {
+        match self {
+            Self::Active(idx) if (idx as usize) < NUM_ACTIVE_TRICKS => Ok(()),
+            Self::Active(idx) => Err(format!(
+                "invalid Active card index {idx} (expected 0..{NUM_ACTIVE_TRICKS})"
+            )),
+            Self::DemonsLiver(lvl) if (1..=4).contains(&lvl) => Ok(()),
+            Self::DemonsLiver(lvl) => {
+                Err(format!("invalid DemonsLiver level {lvl} (expected 1..=4)"))
+            }
+            Self::BadBuzz => Ok(()),
+        }
+    }
+
     pub fn type_index(self) -> usize {
         match self {
             Self::Active(idx) => idx as usize,

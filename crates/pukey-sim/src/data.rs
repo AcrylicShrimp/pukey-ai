@@ -181,8 +181,35 @@ pub enum SoulAppearOn {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoulTechTree {
-    pub appear_on: SoulAppearOn,
-    pub soul_indices: Vec<usize>,
+    appear_on: SoulAppearOn,
+    soul_indices: Vec<usize>,
+}
+
+impl SoulTechTree {
+    #[inline]
+    pub fn root_id(&self) -> usize {
+        self.soul_indices[0]
+    }
+
+    #[inline]
+    pub fn souls(&self) -> &[usize] {
+        &self.soul_indices
+    }
+
+    #[inline]
+    pub fn appearance(&self) -> SoulAppearOn {
+        self.appear_on
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.soul_indices.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.soul_indices.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -510,9 +537,18 @@ impl GameData {
             .map_err(|_| anyhow::anyhow!("Expected 4 Fam tables (LevelIndex 1..=4)"))?;
         let challenge = challenge_opt.context("Missing LevelIndex 5 (Challenge Mode)")?;
 
-        let mut soul_idx_by_id = HashMap::new();
+        if souls_raw.souls.len() > u64::BITS as usize {
+            bail!(
+                "Soul table has {} rows, exceeding maximum {}",
+                souls_raw.souls.len(),
+                u64::BITS
+            );
+        }
+        let mut soul_idx_by_id = HashMap::with_capacity(souls_raw.souls.len());
         for (idx, rs) in souls_raw.souls.iter().enumerate() {
-            soul_idx_by_id.insert(rs.soul_id.clone(), idx);
+            if soul_idx_by_id.insert(rs.soul_id.clone(), idx).is_some() {
+                bail!("Duplicate soul ID: {}", rs.soul_id);
+            }
         }
         let mut souls = Vec::with_capacity(souls_raw.souls.len());
         for (idx, rs) in souls_raw.souls.into_iter().enumerate() {
@@ -674,7 +710,7 @@ impl GameData {
             fam_tables,
             challenge,
             player_levels,
-            soul_tech_trees: derive_soul_tech_trees(&souls),
+            soul_tech_trees: derive_soul_tech_trees(&souls)?,
             souls,
             base_drink_min_rate: mgr.base_drink_min_rate,
             challenge_initial_coins: mgr.challenge_initial_coins,
@@ -747,24 +783,30 @@ impl GameData {
     }
 }
 
-fn derive_soul_tech_trees(souls: &[SoulDef]) -> Vec<SoulTechTree> {
+fn derive_soul_tech_trees(souls: &[SoulDef]) -> Result<Vec<SoulTechTree>> {
     fn dfs(
         node: usize,
         souls: &[SoulDef],
         children: &[Vec<usize>],
         path: &mut Vec<usize>,
         on_path: &mut [bool],
+        visited: &mut [bool],
         trees: &mut Vec<SoulTechTree>,
-    ) {
+    ) -> Result<()> {
         on_path[node] = true;
+        visited[node] = true;
         path.push(node);
 
         let mut extended = false;
         for &child in &children[node] {
-            if !on_path[child] {
-                extended = true;
-                dfs(child, souls, children, path, on_path, trees);
+            if on_path[child] {
+                bail!(
+                    "Cycle detected in soul prerequisite graph involving {}",
+                    souls[child].soul_id
+                );
             }
+            extended = true;
+            dfs(child, souls, children, path, on_path, visited, trees)?;
         }
         if !extended && path.len() >= 2 {
             trees.push(SoulTechTree {
@@ -775,6 +817,7 @@ fn derive_soul_tech_trees(souls: &[SoulDef]) -> Vec<SoulTechTree> {
 
         path.pop();
         on_path[node] = false;
+        Ok(())
     }
 
     let n = souls.len();
@@ -788,11 +831,56 @@ fn derive_soul_tech_trees(souls: &[SoulDef]) -> Vec<SoulTechTree> {
         if !is_upgradable[child_idx] {
             continue;
         }
+        if soul.required_souls.len() > 1 {
+            bail!(
+                "Unique soul {} has {} prerequisites (expected at most 1)",
+                soul.soul_id,
+                soul.required_souls.len()
+            );
+        }
         for &req in &soul.required_souls {
-            if req < n && is_upgradable[req] {
-                children[req].push(child_idx);
-                has_parent[child_idx] = true;
+            if req == child_idx {
+                bail!("Soul {} cannot require itself", soul.soul_id);
             }
+            let parent = &souls[req];
+            if !parent.is_enabled {
+                bail!(
+                    "Unique soul {} requires disabled soul {}",
+                    soul.soul_id,
+                    parent.soul_id
+                );
+            }
+            if parent.category != SoulCategory::Unique {
+                bail!(
+                    "Unique soul {} requires non-Unique soul {}",
+                    soul.soul_id,
+                    parent.soul_id
+                );
+            }
+            if parent.has_grant_key_items {
+                bail!(
+                    "Unique soul {} requires key-item soul {}",
+                    soul.soul_id,
+                    parent.soul_id
+                );
+            }
+            if parent.appear_on != soul.appear_on {
+                bail!(
+                    "Mixed soul appearance chain: {} ({:?}) requires {} ({:?})",
+                    soul.soul_id,
+                    soul.appear_on,
+                    parent.soul_id,
+                    parent.appear_on
+                );
+            }
+            if has_parent[child_idx] {
+                bail!(
+                    "Unique soul {} has multiple parents in prerequisite graph",
+                    soul.soul_id
+                );
+            }
+            children[req].push(child_idx);
+            has_parent[child_idx] = true;
         }
     }
     for adj in &mut children {
@@ -803,12 +891,29 @@ fn derive_soul_tech_trees(souls: &[SoulDef]) -> Vec<SoulTechTree> {
     let mut trees = Vec::new();
     let mut path = Vec::new();
     let mut on_path = vec![false; n];
+    let mut visited = vec![false; n];
     for root in 0..n {
         if is_upgradable[root] && !has_parent[root] {
-            dfs(root, souls, &children, &mut path, &mut on_path, &mut trees);
+            dfs(
+                root,
+                souls,
+                &children,
+                &mut path,
+                &mut on_path,
+                &mut visited,
+                &mut trees,
+            )?;
         }
     }
-    trees
+    for i in 0..n {
+        if is_upgradable[i] && !visited[i] {
+            bail!(
+                "Cycle detected in soul prerequisite graph involving {}",
+                souls[i].soul_id
+            );
+        }
+    }
+    Ok(trees)
 }
 
 #[inline]
@@ -1140,4 +1245,268 @@ struct CleanDrinkBoost {
     drink_id: i32,
     #[serde(rename = "RateMultiplier")]
     rate_multiplier: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_with_modified_souls(
+        mutate: impl FnOnce(&mut Vec<serde_json::Value>),
+    ) -> Result<GameData> {
+        let mut val: serde_json::Value =
+            serde_json::from_str(include_str!("../../../data/souls.json"))?;
+        let arr = val
+            .get_mut("souls")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("souls array");
+        mutate(arr);
+        let souls_str = serde_json::to_string(&val)?;
+        GameData::load_from_strs(
+            include_str!("../../../data/main_game_rule.json"),
+            include_str!("../../../data/drinks.json"),
+            include_str!("../../../data/tricks.json"),
+            include_str!("../../../data/fam_ai.json"),
+            include_str!("../../../data/decks.json"),
+            &souls_str,
+        )
+    }
+
+    fn make_unique_soul(id: &str, appear_on: &str, required: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "SoulID": id,
+            "Name": id,
+            "Category": "Unique",
+            "AppearOn": appear_on,
+            "DrawSeriesID": null,
+            "DrawWeight": 100,
+            "RequiredCoin": 10,
+            "bIsEnabled": true,
+            "HasGrantKeyItems": false,
+            "RequiredSoulIDs": required,
+            "RequiredUnlockedSpecialDrinkCount": 0,
+            "UnlockDrinkIDs": [],
+            "RankUpSkillIDs": [],
+            "RankUpTo": 0,
+            "PassiveAlcoholMaxBonus": 0,
+            "PassiveHandLimitBonus": 0,
+            "PassiveFreeChangeCountBonus": 0,
+            "NextDrawCandidates": [],
+            "NextDrawCount": 0,
+            "NextRequiredAlcoholOffset": 0,
+            "NextAlcoholMaxBonus": 0,
+            "NextCoinMultiplier": 1.0,
+            "NextFreeChangeCountBonus": 0,
+            "NextDrinkBoosts": []
+        })
+    }
+
+    #[test]
+    fn soul_graph_rejects_malformed_inputs() {
+        // 1. Duplicate soul IDs
+        let err = load_with_modified_souls(|souls| {
+            souls.push(make_unique_soul("SOULS_UNIQUE_CHARITY01", "Win", &[]));
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Duplicate soul ID"), "{err}");
+
+        // 2. Disabled prerequisite
+        let err = load_with_modified_souls(|souls| {
+            let lust01 = souls
+                .iter_mut()
+                .find(|s| s["SoulID"] == "SOULS_UNIQUE_LUST01")
+                .unwrap();
+            lust01["bIsEnabled"] = serde_json::json!(false);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("disabled"), "{err}");
+
+        // 3. Non-Unique prerequisite
+        let err = load_with_modified_souls(|souls| {
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_BAD_NON_UNIQUE",
+                "Win",
+                &["SOULS_COMMON_BLESSED01"],
+            ));
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("non-Unique"), "{err}");
+
+        // 4. Key-item prerequisite
+        let err = load_with_modified_souls(|souls| {
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_BAD_KEY",
+                "Win",
+                &["SOULS_SPECIAL_GOLD01"],
+            ));
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("non-Unique") || err.to_string().contains("key-item"),
+            "{err}"
+        );
+
+        let err = load_with_modified_souls(|souls| {
+            let mut key_unique = make_unique_soul("SOULS_UNIQUE_KEY_ONLY", "Win", &[]);
+            key_unique["HasGrantKeyItems"] = serde_json::json!(true);
+            souls.push(key_unique);
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_CHILD_OF_KEY",
+                "Win",
+                &["SOULS_UNIQUE_KEY_ONLY"],
+            ));
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("key-item"), "{err}");
+
+        // 5. Mixed appearance chain (Win parent -> Lose child, and Lose parent -> Win child)
+        let err = load_with_modified_souls(|souls| {
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_MIXED_LOSE",
+                "Lose",
+                &["SOULS_UNIQUE_CHARITY01"],
+            ));
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Mixed soul appearance"), "{err}");
+
+        let err = load_with_modified_souls(|souls| {
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_MIXED_WIN",
+                "Win",
+                &["SOULS_UNIQUE_ICE01"],
+            ));
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Mixed soul appearance"), "{err}");
+
+        // 6. Multiple independent parents
+        let err = load_with_modified_souls(|souls| {
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_MULTI_PARENT",
+                "Win",
+                &["SOULS_UNIQUE_CHARITY01", "SOULS_UNIQUE_COURAGE01"],
+            ));
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("prerequisites"), "{err}");
+
+        // 7. Rootless cycle (A <-> B)
+        let err = load_with_modified_souls(|souls| {
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_CYCLE_A",
+                "Win",
+                &["SOULS_UNIQUE_CYCLE_B"],
+            ));
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_CYCLE_B",
+                "Win",
+                &["SOULS_UNIQUE_CYCLE_A"],
+            ));
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Cycle detected"), "{err}");
+
+        // 8. Reachable cycle (R -> A -> B -> A) and self-loop (S -> S)
+        let err = load_with_modified_souls(|souls| {
+            souls.push(make_unique_soul("SOULS_UNIQUE_ROOT_R", "Win", &[]));
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_RCYCLE_A",
+                "Win",
+                &["SOULS_UNIQUE_ROOT_R", "SOULS_UNIQUE_RCYCLE_B"],
+            ));
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_RCYCLE_B",
+                "Win",
+                &["SOULS_UNIQUE_RCYCLE_A"],
+            ));
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Cycle detected") || err.to_string().contains("prerequisites"),
+            "{err}"
+        );
+
+        let err = load_with_modified_souls(|souls| {
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_SELF_LOOP",
+                "Win",
+                &["SOULS_UNIQUE_SELF_LOOP"],
+            ));
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("require itself"), "{err}");
+    }
+
+    #[test]
+    fn soul_graph_preserves_branching_order_and_excludes_standalone() {
+        let data = load_with_modified_souls(|souls| {
+            souls.push(make_unique_soul("SOULS_UNIQUE_BRANCH_ROOT", "Win", &[]));
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_BRANCH_C1",
+                "Win",
+                &["SOULS_UNIQUE_BRANCH_ROOT"],
+            ));
+            souls.push(make_unique_soul(
+                "SOULS_UNIQUE_BRANCH_C2",
+                "Win",
+                &["SOULS_UNIQUE_BRANCH_ROOT"],
+            ));
+            souls.push(make_unique_soul("SOULS_UNIQUE_STANDALONE_X", "Win", &[]));
+        })
+        .unwrap();
+
+        let root = data
+            .find_soul_index_by_id("SOULS_UNIQUE_BRANCH_ROOT")
+            .unwrap();
+        let c1 = data
+            .find_soul_index_by_id("SOULS_UNIQUE_BRANCH_C1")
+            .unwrap();
+        let c2 = data
+            .find_soul_index_by_id("SOULS_UNIQUE_BRANCH_C2")
+            .unwrap();
+        let standalone = data
+            .find_soul_index_by_id("SOULS_UNIQUE_STANDALONE_X")
+            .unwrap();
+
+        let branch_trees: Vec<&[usize]> = data
+            .soul_tech_trees
+            .iter()
+            .filter(|t| t.root_id() == root)
+            .map(SoulTechTree::souls)
+            .collect();
+        assert_eq!(branch_trees, vec![&[root, c1][..], &[root, c2][..]]);
+        assert!(
+            data.soul_tech_trees
+                .iter()
+                .all(|t| !t.souls().contains(&standalone))
+        );
+    }
+
+    #[test]
+    fn soul_table_row_ceiling_allows_64_and_rejects_65() {
+        let data_64 = load_with_modified_souls(|souls| {
+            while souls.len() < u64::BITS as usize {
+                let idx = souls.len();
+                let mut row = make_unique_soul(&format!("SOULS_COMMON_EXTRA_{idx}"), "Win", &[]);
+                row["Category"] = serde_json::json!("Common");
+                souls.push(row);
+            }
+            assert_eq!(souls.len(), 64);
+        })
+        .unwrap();
+        assert_eq!(data_64.souls.len(), 64);
+
+        let err_65 = load_with_modified_souls(|souls| {
+            while souls.len() <= u64::BITS as usize {
+                let idx = souls.len();
+                let mut row = make_unique_soul(&format!("SOULS_COMMON_EXTRA_{idx}"), "Win", &[]);
+                row["Category"] = serde_json::json!("Common");
+                souls.push(row);
+            }
+            assert_eq!(souls.len(), 65);
+        })
+        .unwrap_err();
+        assert!(err_65.to_string().contains("64"), "{err_65}");
+    }
 }
