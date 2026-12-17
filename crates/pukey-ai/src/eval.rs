@@ -1530,6 +1530,467 @@ pub fn write_metrics_json(path: &Path, summary: &EvalSummary) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CliffEvalSummary {
+    pub agent: String,
+    pub snapshots: usize,
+    pub rescue_clear_rate: f64,
+    pub clean_rescue_rate: f64,
+    pub round_survival_rate: f64,
+    pub mean_rounds_gained: f64,
+    pub mean_turns_per_round: f64,
+    pub wall_secs: f64,
+}
+
+fn agent_label(mode: AgentMode) -> String {
+    match mode {
+        AgentMode::Random => "random".to_string(),
+        AgentMode::Policy => "policy".to_string(),
+        AgentMode::Search => "search".to_string(),
+        AgentMode::Mcts(sims) => format!("mcts-{sims}"),
+    }
+}
+
+struct CliffEp {
+    st: ChallengeState,
+    start_rc: usize,
+    start_busts: u16,
+    survived_start_round: bool,
+    busted_in_start_round: bool,
+    obs: [f32; OBS_DIM],
+    mask: [bool; NUM_ACTIONS],
+    turns: usize,
+    done_res: Option<StepResult>,
+}
+
+struct CliffEpOut {
+    rescue_cleared: bool,
+    clean_rescue: bool,
+    survived_start_round: bool,
+    rounds_gained: usize,
+    rounds_played: usize,
+    turns: usize,
+}
+
+impl CliffEp {
+    fn new(orig: &ChallengeState, idx: usize, base_seed: u64) -> Self {
+        let mut st = orig.clone();
+        st.rng = Rng::new(base_seed ^ ((idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        let start_rc = st.rounds_cleared();
+        let start_busts = st.total_busts;
+        Self {
+            st,
+            start_rc,
+            start_busts,
+            survived_start_round: false,
+            busted_in_start_round: false,
+            obs: [0.0; OBS_DIM],
+            mask: [false; NUM_ACTIONS],
+            turns: 0,
+            done_res: None,
+        }
+    }
+
+    #[inline]
+    fn step_cliff(&mut self, data: &GameData, act: usize) -> StepResult {
+        if will_cheer(&self.st, act) {
+            self.turns += 1;
+        }
+        let res = self.st.step(data, act);
+        if !self.busted_in_start_round
+            && self.st.total_busts > self.start_busts
+            && self.st.rounds_cleared() == self.start_rc
+        {
+            self.busted_in_start_round = true;
+        }
+        if !self.busted_in_start_round
+            && (self.st.rounds_cleared() > self.start_rc
+                || (res.round_cleared
+                    && !res.player_busted
+                    && self.st.rounds_cleared() == self.start_rc + 1))
+        {
+            self.survived_start_round = true;
+        }
+        if res.done {
+            self.done_res = Some(res);
+        }
+        res
+    }
+
+    fn into_out(self) -> CliffEpOut {
+        let res = self
+            .done_res
+            .expect("finished cliff episode missing StepResult");
+        CliffEpOut {
+            rescue_cleared: res.cleared,
+            clean_rescue: res.cleared && self.st.total_busts == self.start_busts,
+            survived_start_round: self.survived_start_round,
+            rounds_gained: self.st.rounds_cleared().saturating_sub(self.start_rc),
+            rounds_played: res.round_reached.saturating_sub(self.start_rc).max(1),
+            turns: self.turns,
+        }
+    }
+}
+
+#[inline]
+fn fast_forward_cliff_ep(data: &GameData, ep: &mut CliffEp) {
+    if ep.done_res.is_some() {
+        return;
+    }
+    loop {
+        if ep.st.is_terminal() {
+            ep.done_res = Some(StepResult {
+                reward: 0.0,
+                done: true,
+                cleared: matches!(ep.st.phase, Phase::Terminal { cleared: true }),
+                round_reached: ep.st.round,
+                round_advanced: false,
+                round_cleared: false,
+                player_busted: false,
+            });
+            return;
+        }
+        ep.st.legal_action_mask(data, &mut ep.mask);
+        let mut legal_cnt = 0usize;
+        let mut single_act = 0usize;
+        for (a, &ok) in ep.mask.iter().enumerate() {
+            if ok {
+                single_act = a;
+                legal_cnt += 1;
+                if legal_cnt > 1 {
+                    break;
+                }
+            }
+        }
+        if legal_cnt > 1 {
+            ep.st.write_obs(data, &mut ep.obs);
+            return;
+        }
+        let res = ep.step_cliff(data, single_act);
+        if res.done {
+            return;
+        }
+    }
+}
+
+fn run_workers_for_backend<T, F>(backend: Option<EvalBackend<'_>>, n_workers: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn() -> Vec<T> + Sync,
+{
+    if n_workers <= 1 {
+        f()
+    } else if backend.is_some_and(|b| b.is_gpu()) {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..n_workers).map(|_| s.spawn(&f)).collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("cliff eval worker panicked"))
+                .collect()
+        })
+    } else {
+        (0..n_workers).into_par_iter().flat_map(|_| f()).collect()
+    }
+}
+
+fn summarize_cliff(mode: AgentMode, outs: &[CliffEpOut], wall_secs: f64) -> CliffEvalSummary {
+    let n = outs.len();
+    if n == 0 {
+        return CliffEvalSummary {
+            agent: agent_label(mode),
+            snapshots: 0,
+            rescue_clear_rate: 0.0,
+            clean_rescue_rate: 0.0,
+            round_survival_rate: 0.0,
+            mean_rounds_gained: 0.0,
+            mean_turns_per_round: 0.0,
+            wall_secs,
+        };
+    }
+    let nf = n as f64;
+    let mut rescue_cnt = 0usize;
+    let mut clean_cnt = 0usize;
+    let mut surv_cnt = 0usize;
+    let mut total_gained = 0usize;
+    let mut total_rounds_finished = 0usize;
+    let mut total_turns = 0usize;
+    for o in outs {
+        rescue_cnt += usize::from(o.rescue_cleared);
+        clean_cnt += usize::from(o.clean_rescue);
+        surv_cnt += usize::from(o.survived_start_round);
+        total_gained += o.rounds_gained;
+        total_rounds_finished += o.rounds_played;
+        total_turns += o.turns;
+    }
+    CliffEvalSummary {
+        agent: agent_label(mode),
+        snapshots: n,
+        rescue_clear_rate: rescue_cnt as f64 / nf,
+        clean_rescue_rate: clean_cnt as f64 / nf,
+        round_survival_rate: surv_cnt as f64 / nf,
+        mean_rounds_gained: total_gained as f64 / nf,
+        mean_turns_per_round: total_turns as f64 / (total_rounds_finished.max(1) as f64),
+        wall_secs,
+    }
+}
+
+fn eval_cliff_snapshots_inner(
+    data: &GameData,
+    backend: Option<EvalBackend<'_>>,
+    snapshots: &[ChallengeState],
+    mode: AgentMode,
+    base_seed: u64,
+) -> CliffEvalSummary {
+    let start = Instant::now();
+    let valid: Vec<(usize, &ChallengeState)> = snapshots
+        .iter()
+        .enumerate()
+        .filter(|(_, st)| !st.is_terminal())
+        .collect();
+    let eval_n = valid.len();
+    if eval_n == 0 {
+        return summarize_cliff(mode, &[], start.elapsed().as_secs_f64());
+    }
+
+    let outs: Vec<CliffEpOut> = match mode {
+        AgentMode::Random => {
+            let next_idx = AtomicUsize::new(0);
+            let n_workers = if eval_n <= 1 {
+                1
+            } else {
+                rayon::current_num_threads().min(eval_n).max(1)
+            };
+            run_workers_for_backend(None, n_workers, || {
+                let mut out = Vec::new();
+                let mut mask = [false; NUM_ACTIONS];
+                loop {
+                    let k = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if k >= eval_n {
+                        break;
+                    }
+                    let (idx, orig) = valid[k];
+                    let mut ep = CliffEp::new(orig, idx, base_seed);
+                    let mut action_rng = Rng::new(base_seed.wrapping_add((idx as u64) * 7919 + 17));
+                    while !ep.st.is_terminal() {
+                        ep.st.legal_action_mask(data, &mut mask);
+                        let legal: Vec<usize> = mask
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &ok)| ok.then_some(i))
+                            .collect();
+                        let act = legal[action_rng.gen_range(legal.len())];
+                        ep.step_cliff(data, act);
+                    }
+                    out.push(ep.into_out());
+                }
+                out
+            })
+        }
+        AgentMode::Policy => {
+            let b = backend.expect("policy cliff eval requires backend");
+            let n_workers = if eval_n < 8 {
+                1
+            } else if b.is_gpu() {
+                eval_n.div_ceil(32).clamp(1, 16)
+            } else {
+                rayon::current_num_threads().min(eval_n.div_ceil(8)).max(1)
+            };
+            let slot_cap = eval_n.div_ceil(n_workers).clamp(1, 64);
+            let next_idx = AtomicUsize::new(0);
+            run_workers_for_backend(Some(b), n_workers, || {
+                let _wg = b.register_worker();
+                let mut active: Vec<CliffEp> = Vec::with_capacity(slot_cap);
+                let mut done_out: Vec<CliffEpOut> = Vec::new();
+                let mut obs_buf = vec![0.0f32; slot_cap * OBS_DIM];
+                let mut mask_buf = vec![false; slot_cap * NUM_ACTIONS];
+                let mut lp_buf = vec![0.0f32; slot_cap * NUM_ACTIONS];
+
+                let refill = |eps: &mut Vec<CliffEp>| {
+                    while eps.len() < slot_cap {
+                        let k = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if k >= eval_n {
+                            break;
+                        }
+                        let (idx, orig) = valid[k];
+                        eps.push(CliffEp::new(orig, idx, base_seed));
+                    }
+                };
+                let finish_done = |eps: &mut Vec<CliffEp>, out: &mut Vec<CliffEpOut>| -> bool {
+                    let mut any = false;
+                    let mut i = 0usize;
+                    while i < eps.len() {
+                        if eps[i].done_res.is_some() {
+                            any = true;
+                            out.push(eps.swap_remove(i).into_out());
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    any
+                };
+
+                refill(&mut active);
+                while !active.is_empty() {
+                    loop {
+                        for ep in &mut active {
+                            fast_forward_cliff_ep(data, ep);
+                        }
+                        if finish_done(&mut active, &mut done_out) {
+                            refill(&mut active);
+                            if active.is_empty() {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if active.is_empty() {
+                        break;
+                    }
+
+                    let n = active.len();
+                    for (row, ep) in active.iter().enumerate() {
+                        obs_buf[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&ep.obs);
+                        mask_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                            .copy_from_slice(&ep.mask);
+                    }
+                    b.infer_batch_actor_seq(&obs_buf, &mask_buf, n, &mut lp_buf);
+
+                    for (row, ep) in active.iter_mut().enumerate() {
+                        let lp = &lp_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                        let act = select_greedy_action(lp, &ep.mask);
+                        ep.step_cliff(data, act);
+                    }
+                    if finish_done(&mut active, &mut done_out) {
+                        refill(&mut active);
+                    }
+                }
+                done_out
+            })
+        }
+        AgentMode::Search => {
+            let b = backend.expect("search cliff eval requires backend");
+            let next_idx = AtomicUsize::new(0);
+            let n_workers = if eval_n <= 1 {
+                1
+            } else if b.is_gpu() {
+                eval_n.min(48)
+            } else {
+                rayon::current_num_threads().min(eval_n).max(1)
+            };
+            run_workers_for_backend(Some(b), n_workers, || {
+                let _wg = b.register_worker();
+                let mut leaf_cache = LeafCache::new();
+                let mut out = Vec::new();
+                loop {
+                    let k = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if k >= eval_n {
+                        break;
+                    }
+                    let (idx, orig) = valid[k];
+                    let mut ep = CliffEp::new(orig, idx, base_seed);
+                    while !ep.st.is_terminal() {
+                        let act = select_best_action_cached(data, b, &ep.st, &mut leaf_cache);
+                        ep.step_cliff(data, act);
+                    }
+                    out.push(ep.into_out());
+                }
+                out
+            })
+        }
+        AgentMode::Mcts(sims) => {
+            let EvalBackend::Cpu(cpu_net) = backend.expect("mcts cliff eval requires backend")
+            else {
+                panic!("AgentMode::Mcts requires EvalBackend::Cpu");
+            };
+            let next_idx = AtomicUsize::new(0);
+            let n_workers = if eval_n <= 1 {
+                1
+            } else {
+                rayon::current_num_threads().min(eval_n).max(1)
+            };
+            run_workers_for_backend(None, n_workers, || {
+                let mut out = Vec::new();
+                loop {
+                    let k = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if k >= eval_n {
+                        break;
+                    }
+                    let (idx, orig) = valid[k];
+                    let mut ep = CliffEp::new(orig, idx, base_seed);
+                    while !ep.st.is_terminal() {
+                        let act = select_action_mcts(data, cpu_net, &ep.st, sims);
+                        ep.step_cliff(data, act);
+                    }
+                    out.push(ep.into_out());
+                }
+                out
+            })
+        }
+    };
+
+    summarize_cliff(mode, &outs, start.elapsed().as_secs_f64())
+}
+
+pub fn eval_cliff_snapshots_gpu<'a>(
+    data: &GameData,
+    backend: EvalBackend<'a>,
+    snapshots: &[ChallengeState],
+    mode: AgentMode,
+    base_seed: u64,
+) -> CliffEvalSummary {
+    eval_cliff_snapshots_inner(data, Some(backend), snapshots, mode, base_seed)
+}
+
+pub fn eval_cliff_snapshots(
+    data: &GameData,
+    net: Option<&PolicyValueNet>,
+    snapshots: &[ChallengeState],
+    mode: AgentMode,
+    base_seed: u64,
+) -> CliffEvalSummary {
+    if matches!(mode, AgentMode::Random) {
+        return eval_cliff_snapshots_inner(data, None, snapshots, mode, base_seed);
+    }
+    if !snapshots.iter().any(|st| !st.is_terminal()) {
+        return summarize_cliff(mode, &[], 0.0);
+    }
+    let model = net.expect("non-random cliff eval mode requires model");
+    match (mode, model.device()) {
+        (AgentMode::Policy | AgentMode::Search, Device::Cuda(dev_idx))
+            if pukey_cuda::is_available() =>
+        {
+            let cap = if matches!(mode, AgentMode::Policy) {
+                CaptureMode::ActorOnly
+            } else {
+                CaptureMode::ActorCritic
+            };
+            let mut srv = GpuEvalServer::capture(dev_idx, model, cap);
+            srv.serve_while(|client| {
+                eval_cliff_snapshots_gpu(data, EvalBackend::Gpu(client), snapshots, mode, base_seed)
+            })
+        }
+        _ => {
+            let cpu_net = cpu_net_from_model(model);
+            eval_cliff_snapshots_gpu(data, EvalBackend::Cpu(&cpu_net), snapshots, mode, base_seed)
+        }
+    }
+}
+
+pub fn format_cliff_summary(s: &CliffEvalSummary) -> String {
+    format!(
+        "[cliff:{}] n={} cliff_clr={:.1}% cliff_clean={:.1}% cliff_surv={:.1}% cliff_gain={:.2} t/R={:.2} wall={:.2}s",
+        s.agent,
+        s.snapshots,
+        100.0 * s.rescue_clear_rate,
+        100.0 * s.clean_rescue_rate,
+        100.0 * s.round_survival_rate,
+        s.mean_rounds_gained,
+        s.mean_turns_per_round,
+        s.wall_secs,
+    )
+}
+
 #[derive(Clone, Default)]
 struct CalibAgg {
     n: usize,
@@ -2868,5 +3329,183 @@ fn print_trace_after(
             st.phase,
             res.cleared,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ModelArch;
+    use pukey_sim::belief::BoardBelief;
+    use pukey_sim::state::HandBuf;
+
+    #[test]
+    fn cliff_eval_empty_and_terminal_snapshots_are_zeroed_and_finite() {
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+
+        let empty_rand = eval_cliff_snapshots(&data, None, &[], AgentMode::Random, 42);
+        assert_eq!(empty_rand.agent, "random");
+        assert_eq!(empty_rand.snapshots, 0);
+        assert_eq!(empty_rand.rescue_clear_rate, 0.0);
+        assert_eq!(empty_rand.clean_rescue_rate, 0.0);
+        assert_eq!(empty_rand.round_survival_rate, 0.0);
+        assert_eq!(empty_rand.mean_rounds_gained, 0.0);
+        assert_eq!(empty_rand.mean_turns_per_round, 0.0);
+        assert!(empty_rand.wall_secs.is_finite());
+
+        let empty_pol = eval_cliff_snapshots(&data, Some(&net), &[], AgentMode::Policy, 42);
+        assert_eq!(empty_pol.agent, "policy");
+        assert_eq!(empty_pol.snapshots, 0);
+        assert_eq!(empty_pol.rescue_clear_rate, 0.0);
+        assert_eq!(empty_pol.clean_rescue_rate, 0.0);
+        assert_eq!(empty_pol.round_survival_rate, 0.0);
+        assert_eq!(empty_pol.mean_rounds_gained, 0.0);
+        assert_eq!(empty_pol.mean_turns_per_round, 0.0);
+
+        let mut term = ChallengeState::new(&data, 1);
+        term.phase = Phase::Terminal { cleared: false };
+        let only_term = eval_cliff_snapshots(&data, Some(&net), &[term], AgentMode::Search, 42);
+        assert_eq!(only_term.agent, "search");
+        assert_eq!(only_term.snapshots, 0);
+        assert!(only_term.rescue_clear_rate.is_finite());
+        assert!(only_term.mean_rounds_gained.is_finite());
+        assert!(only_term.mean_turns_per_round.is_finite());
+
+        let line = format_cliff_summary(&empty_rand);
+        assert!(line.contains("n=0"));
+        assert!(line.contains("cliff_clr="));
+        assert!(line.contains("cliff_clean="));
+        assert!(line.contains("cliff_surv="));
+        assert!(line.contains("cliff_gain="));
+        assert!(line.contains("t/R="));
+        assert!(line.contains("wall="));
+    }
+
+    #[test]
+    fn cliff_eval_policy_and_search_are_deterministic_and_bounded() {
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let cpu_net = cpu_net_from_model(&net);
+
+        let snaps: Vec<ChallengeState> = (0..4)
+            .map(|i| {
+                let mut st = ChallengeState::new(&data, 100 + i as u64);
+                st.lp = 0;
+                if i % 2 == 1 {
+                    let mut mask = [false; NUM_ACTIONS];
+                    st.legal_action_mask(&data, &mut mask);
+                    if let Some(act) = mask.iter().position(|&ok| ok) {
+                        st.step(&data, act);
+                    }
+                }
+                st
+            })
+            .collect();
+
+        let p1 = eval_cliff_snapshots(&data, Some(&net), &snaps, AgentMode::Policy, 12345);
+        let p2 = eval_cliff_snapshots(&data, Some(&net), &snaps, AgentMode::Policy, 12345);
+        let p_gpu = eval_cliff_snapshots_gpu(
+            &data,
+            EvalBackend::Cpu(&cpu_net),
+            &snaps,
+            AgentMode::Policy,
+            12345,
+        );
+        for s in [&p1, &p2, &p_gpu] {
+            assert_eq!(s.agent, "policy");
+            assert_eq!(s.snapshots, snaps.len());
+            assert!((0.0..=1.0).contains(&s.rescue_clear_rate));
+            assert!((0.0..=1.0).contains(&s.clean_rescue_rate));
+            assert!((0.0..=1.0).contains(&s.round_survival_rate));
+            assert!(s.clean_rescue_rate <= s.rescue_clear_rate);
+            assert!(s.mean_rounds_gained.is_finite());
+            assert!(s.mean_turns_per_round.is_finite());
+        }
+        assert_eq!(p1.rescue_clear_rate, p2.rescue_clear_rate);
+        assert_eq!(p1.clean_rescue_rate, p2.clean_rescue_rate);
+        assert_eq!(p1.round_survival_rate, p2.round_survival_rate);
+        assert_eq!(p1.mean_rounds_gained, p2.mean_rounds_gained);
+        assert_eq!(p1.mean_turns_per_round, p2.mean_turns_per_round);
+        assert_eq!(p1.round_survival_rate, p_gpu.round_survival_rate);
+        assert_eq!(p1.mean_rounds_gained, p_gpu.mean_rounds_gained);
+
+        let s1 = eval_cliff_snapshots(&data, Some(&net), &snaps, AgentMode::Search, 12345);
+        let s2 = eval_cliff_snapshots(&data, Some(&net), &snaps, AgentMode::Search, 12345);
+        for s in [&s1, &s2] {
+            assert_eq!(s.agent, "search");
+            assert_eq!(s.snapshots, snaps.len());
+            assert!((0.0..=1.0).contains(&s.rescue_clear_rate));
+            assert!((0.0..=1.0).contains(&s.clean_rescue_rate));
+            assert!((0.0..=1.0).contains(&s.round_survival_rate));
+            assert!(s.clean_rescue_rate <= s.rescue_clear_rate);
+            assert!(s.mean_rounds_gained.is_finite());
+            assert!(s.mean_turns_per_round.is_finite());
+        }
+        assert_eq!(s1.rescue_clear_rate, s2.rescue_clear_rate);
+        assert_eq!(s1.clean_rescue_rate, s2.clean_rescue_rate);
+        assert_eq!(s1.round_survival_rate, s2.round_survival_rate);
+        assert_eq!(s1.mean_rounds_gained, s2.mean_rounds_gained);
+        assert_eq!(s1.mean_turns_per_round, s2.mean_turns_per_round);
+    }
+
+    #[test]
+    fn cliff_eval_round_survival_distinguishes_start_round_clear_vs_bust() {
+        let data = GameData::load_default().unwrap();
+        let hell = data.hellspirytus_idx as u8;
+
+        // Snapshot 1: guaranteed to clear Round 1 on the first glass selection, even with lp=0
+        // so any subsequent bust occurs in Round 2+ and must still count as surviving Round 1.
+        let mut snap_clear = ChallengeState::new(&data, 7);
+        snap_clear.phase = Phase::SelectGlass;
+        snap_clear.hand = HandBuf::new();
+        snap_clear.glass_drinks = [hell, hell, hell];
+        snap_clear.glass_intact = [true; 3];
+        snap_clear.glass_opened = [true; 3];
+        snap_clear.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        snap_clear.fam_alcohol = snap_clear.fam_alcohol_max - 1;
+        snap_clear.player_alcohol = 0;
+        snap_clear.player_alcohol_max = 10_000;
+        snap_clear.lp = 0;
+
+        // Snapshot 2: guaranteed to bust in Round 1 on the first glass selection, even with lp=1
+        // allowing a retry of Round 1 afterwards; busting in Round 1 must yield survival = 0.0.
+        let mut snap_bust = ChallengeState::new(&data, 8);
+        snap_bust.phase = Phase::SelectGlass;
+        snap_bust.hand = HandBuf::new();
+        snap_bust.glass_drinks = [hell, hell, hell];
+        snap_bust.glass_intact = [true; 3];
+        snap_bust.glass_opened = [true; 3];
+        snap_bust.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        snap_bust.fam_alcohol = 0;
+        snap_bust.fam_alcohol_max = 10_000;
+        snap_bust.player_alcohol = snap_bust.player_alcohol_max - 1;
+        snap_bust.lp = 1;
+
+        let clear_only = eval_cliff_snapshots(
+            &data,
+            None,
+            std::slice::from_ref(&snap_clear),
+            AgentMode::Random,
+            77,
+        );
+        assert_eq!(clear_only.snapshots, 1);
+        assert_eq!(clear_only.round_survival_rate, 1.0);
+        assert!(clear_only.mean_rounds_gained >= 1.0);
+
+        let bust_only = eval_cliff_snapshots(
+            &data,
+            None,
+            std::slice::from_ref(&snap_bust),
+            AgentMode::Random,
+            77,
+        );
+        assert_eq!(bust_only.snapshots, 1);
+        assert_eq!(bust_only.round_survival_rate, 0.0);
+
+        let mixed =
+            eval_cliff_snapshots(&data, None, &[snap_clear, snap_bust], AgentMode::Random, 77);
+        assert_eq!(mixed.snapshots, 2);
+        assert!((mixed.round_survival_rate - 0.5).abs() < 1e-12);
     }
 }
