@@ -3,12 +3,13 @@ use pukey_cuda::{AutocastBf16Guard, CudaEvent, CudaGraph, CudaStream, GraphPool}
 use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA, Rng};
 use rayon::prelude::*;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tch::{Device, Kind, Tensor};
 
 use crate::eval::{
-    EvalSummary, eval_greedy_policy, eval_greedy_policy_gpu, is_better_eval, write_metrics_json,
+    AgentMode, CliffEvalSummary, EvalSummary, eval_cliff_snapshots_gpu, eval_greedy_policy,
+    eval_greedy_policy_gpu, format_cliff_summary, is_better_eval, write_metrics_json,
 };
 use crate::gpu_eval::{
     CRITIC_OUT_STRIDE, CaptureMode, EvalBackend, FULL_OUT_STRIDE, GpuEvalServer, MAX_GPU_BATCH,
@@ -18,13 +19,14 @@ use crate::model::{
     make_value_bin_edges,
 };
 use crate::optim::FlatAdamW;
+use crate::snapshot_bank::{
+    ResetPlan, SnapshotBank, SnapshotMode, SnapshotSource, generate_explore_random,
+};
 
 const TARGET_KL: f64 = 0.02;
-const CRISIS_POOL_CAP: usize = 256;
 const CRISIS_TTL_UPDATES: usize = 20;
-const CRISIS_MIN_POOL: usize = 16;
-const CRISIS_REPLAY_FRAC: f32 = 0.25;
-const PREFIX_REPLAY_FRAC: f32 = 0.30;
+const ROUND_HISTORY_CAP: usize = 16;
+const EXPLORE_SEED_COUNT: usize = 256;
 const BUST_WINDOW_CAP: usize = 256;
 const MIN_BUSTS_FOR_CLIFF: usize = 16;
 const MAX_PREFIX_TARGET_ROUND: usize = 85;
@@ -62,18 +64,17 @@ pub struct TrainConfig {
     pub eval_episodes: usize,
     pub seed: u64,
     pub arch: Option<ModelArch>,
-    pub out_dir: std::path::PathBuf,
-}
-
-#[derive(Clone)]
-struct CrisisEntry {
-    state: ChallengeState,
-    inserted_update: usize,
+    pub out_dir: PathBuf,
+    pub snapshot_mode: SnapshotMode,
+    pub snapshot_bank_path: Option<PathBuf>,
+    pub cliff_states: Vec<ChallengeState>,
 }
 
 struct RolloutEnv {
     st: ChallengeState,
     crisis_entry_snap: ChallengeState,
+    round_history: VecDeque<ChallengeState>,
+    round_history_last_round: usize,
     in_win_shop: bool,
     snap_pushed: bool,
     is_fresh_ep: bool,
@@ -94,6 +95,8 @@ impl RolloutEnv {
         Self {
             crisis_entry_snap: st.clone(),
             st,
+            round_history: VecDeque::with_capacity(ROUND_HISTORY_CAP),
+            round_history_last_round: 0,
             in_win_shop: false,
             snap_pushed: false,
             is_fresh_ep: true,
@@ -109,12 +112,15 @@ impl RolloutEnv {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reset(
         &mut self,
         data: &GameData,
         rng: &mut Rng,
         next_seed: &mut u64,
-        crisis_pool: &[CrisisEntry],
+        pending_twin: &mut Option<(ChallengeState, u64)>,
+        snapshot_bank: &SnapshotBank,
+        snapshot_mode: SnapshotMode,
         cliff_target: Option<usize>,
     ) {
         self.ep_mc_obs.clear();
@@ -125,26 +131,43 @@ impl RolloutEnv {
         self.ep_rnd_obs.clear();
         self.ep_rnd_turns.clear();
         self.ep_rnd_step = 0;
-        *next_seed = next_seed.wrapping_add(1);
-        let seed = *next_seed;
-        let u = rng.next_f32();
-        if crisis_pool.len() >= CRISIS_MIN_POOL && u < CRISIS_REPLAY_FRAC {
-            let pick = rng.gen_range(crisis_pool.len());
-            let mut snap = crisis_pool[pick].state.clone();
-            snap.rng = Rng::new(seed ^ 0xa5a5_5a5a_1122_3344);
-            self.st = snap;
+        self.round_history.clear();
+        self.round_history_last_round = 0;
+
+        if let Some((twin, _shared_seed)) = pending_twin.take() {
+            self.st = twin;
             self.is_fresh_ep = false;
             self.prefix_target_round = None;
-        } else if let Some(target) = cliff_target
-            && u < CRISIS_REPLAY_FRAC + PREFIX_REPLAY_FRAC
-        {
-            self.st = ChallengeState::new(data, seed);
-            self.is_fresh_ep = false;
-            self.prefix_target_round = Some(target);
         } else {
-            self.st = ChallengeState::new(data, seed);
-            self.is_fresh_ep = true;
-            self.prefix_target_round = None;
+            *next_seed = next_seed.wrapping_add(1);
+            let seed = *next_seed;
+            match snapshot_bank.sample_reset(data, snapshot_mode, rng, seed, cliff_target) {
+                ResetPlan::Fresh => {
+                    self.st = ChallengeState::new(data, seed);
+                    self.is_fresh_ep = true;
+                    self.prefix_target_round = None;
+                }
+                ResetPlan::Prefix(target) => {
+                    self.st = ChallengeState::new(data, seed);
+                    self.is_fresh_ep = false;
+                    self.prefix_target_round = Some(target);
+                }
+                ResetPlan::Snapshot(snap) => {
+                    self.st = snap;
+                    self.is_fresh_ep = false;
+                    self.prefix_target_round = None;
+                }
+                ResetPlan::TwinPair {
+                    base,
+                    twin,
+                    shared_seed,
+                } => {
+                    self.st = base;
+                    self.is_fresh_ep = false;
+                    self.prefix_target_round = None;
+                    *pending_twin = Some((twin, shared_seed));
+                }
+            }
         }
         self.crisis_entry_snap = self.st.clone();
         self.in_win_shop = false;
@@ -156,6 +179,7 @@ struct RolloutWorker {
     envs: Vec<RolloutEnv>,
     rng: Rng,
     next_seed: u64,
+    pending_twin: Option<(ChallengeState, u64)>,
     step_obs: Vec<f32>,
     step_mask: Vec<bool>,
     step_lp: Vec<f32>,
@@ -213,6 +237,7 @@ impl RolloutWorker {
             next_seed: base_seed
                 .wrapping_add(num_envs as u64 + 1000)
                 .wrapping_add((worker_idx as u64).wrapping_mul(1_000_000_000)),
+            pending_twin: None,
             step_obs: vec![0.0; k * OBS_DIM],
             step_mask: vec![false; k * NUM_ACTIONS],
             step_lp: vec![0.0; k * NUM_ACTIONS],
@@ -263,7 +288,8 @@ struct WorkerEvents {
     ep_segs: Vec<EpMcSegment>,
     completed_mc_eps: usize,
     bust_rounds: Vec<usize>,
-    new_crisis: Vec<CrisisEntry>,
+    new_crisis: Vec<ChallengeState>,
+    new_milestones: Vec<(ChallengeState, SnapshotSource)>,
     recent_rounds: Vec<f64>,
     recent_clears: usize,
     recent_eps: usize,
@@ -582,9 +608,9 @@ fn device_randperm(n: i64, dev: Device) -> Tensor {
 
 struct RolloutParams<'a> {
     data: &'a GameData,
-    crisis_pool: &'a [CrisisEntry],
+    snapshot_bank: &'a SnapshotBank,
+    snapshot_mode: SnapshotMode,
     cliff_target: Option<usize>,
-    update: usize,
     rollout_steps: usize,
     gae_lambda: f32,
 }
@@ -703,6 +729,7 @@ fn step_rollout_env(
     data: &GameData,
     rng: &mut Rng,
     next_seed: &mut u64,
+    pending_twin: &mut Option<(ChallengeState, u64)>,
     p: &RolloutParams<'_>,
     ev: &mut WorkerEvents,
 ) -> (pukey_sim::StepResult, bool, bool) {
@@ -791,12 +818,18 @@ fn step_rollout_env(
 
     if res.done && !res.cleared && env.is_fresh_ep {
         ev.bust_rounds.push(env.st.round);
+        if !env.round_history.is_empty() {
+            let offset = 3 + rng.gen_range(13);
+            let idx = env.round_history.len().saturating_sub(offset);
+            let snap = &env.round_history[idx];
+            if !snap.is_terminal() {
+                ev.new_milestones
+                    .push((snap.clone(), SnapshotSource::MilestoneRewind));
+            }
+        }
     }
     if res.player_busted && env.is_fresh_ep && !env.snap_pushed {
-        ev.new_crisis.push(CrisisEntry {
-            state: env.crisis_entry_snap.clone(),
-            inserted_update: p.update,
-        });
+        ev.new_crisis.push(env.crisis_entry_snap.clone());
         env.snap_pushed = true;
     }
 
@@ -816,21 +849,46 @@ fn step_rollout_env(
             }
             ev.recent_eps += 1;
         }
-        env.reset(data, rng, next_seed, p.crisis_pool, p.cliff_target);
-    } else if env.st.phase == Phase::SoulShop && !env.st.shop_is_lose {
-        if !env.in_win_shop {
-            env.crisis_entry_snap = env.st.clone();
-            env.in_win_shop = true;
-            env.snap_pushed = false;
-        }
-    } else if res.round_advanced {
-        if !env.in_win_shop {
-            env.crisis_entry_snap = env.st.clone();
-            env.snap_pushed = false;
-        }
-        env.in_win_shop = false;
+        env.reset(
+            data,
+            rng,
+            next_seed,
+            pending_twin,
+            p.snapshot_bank,
+            p.snapshot_mode,
+            p.cliff_target,
+        );
     } else {
-        env.in_win_shop = false;
+        if env.is_fresh_ep
+            && ((env.st.phase == Phase::SoulShop && !env.st.shop_is_lose) || res.round_advanced)
+            && env.round_history_last_round != env.st.round
+        {
+            if env.round_history.len() == ROUND_HISTORY_CAP {
+                env.round_history.pop_front();
+            }
+            env.round_history.push_back(env.st.clone());
+            env.round_history_last_round = env.st.round;
+        }
+        if res.round_advanced && env.is_fresh_ep && env.st.round >= 10 && rng.next_f32() < 0.15 {
+            ev.new_milestones
+                .push((env.st.clone(), SnapshotSource::MilestoneSurvival));
+        }
+
+        if env.st.phase == Phase::SoulShop && !env.st.shop_is_lose {
+            if !env.in_win_shop {
+                env.crisis_entry_snap = env.st.clone();
+                env.in_win_shop = true;
+                env.snap_pushed = false;
+            }
+        } else if res.round_advanced {
+            if !env.in_win_shop {
+                env.crisis_entry_snap = env.st.clone();
+                env.snap_pushed = false;
+            }
+            env.in_win_shop = false;
+        } else {
+            env.in_win_shop = false;
+        }
     }
 
     (res, turn_adv, false)
@@ -905,6 +963,7 @@ fn run_one_rollout_worker(
                 data,
                 &mut w.rng,
                 &mut w.next_seed,
+                &mut w.pending_twin,
                 p,
                 &mut ev,
             );
@@ -954,7 +1013,9 @@ fn run_one_rollout_worker(
                     data,
                     &mut w.rng,
                     &mut w.next_seed,
-                    p.crisis_pool,
+                    &mut w.pending_twin,
+                    p.snapshot_bank,
+                    p.snapshot_mode,
                     p.cliff_target,
                 );
             }
@@ -1076,6 +1137,7 @@ fn run_rollout_gpu_direct(
                             data,
                             &mut w.rng,
                             &mut w.next_seed,
+                            &mut w.pending_twin,
                             p,
                             ev,
                         );
@@ -1126,7 +1188,9 @@ fn run_rollout_gpu_direct(
                     data,
                     &mut w.rng,
                     &mut w.next_seed,
-                    p.crisis_pool,
+                    &mut w.pending_twin,
+                    p.snapshot_bank,
+                    p.snapshot_mode,
                     p.cliff_target,
                 );
             }
@@ -1312,8 +1376,19 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
         .collect();
     let worker_step_chunk = worker_chunk_envs * cfg.rollout_steps;
 
-    let mut crisis_pool: Vec<CrisisEntry> = Vec::with_capacity(CRISIS_POOL_CAP);
-    let mut crisis_cursor: usize = 0;
+    let mut snapshot_bank = if let Some(ref p) = cfg.snapshot_bank_path {
+        SnapshotBank::load_jsonl(p, data)?
+    } else {
+        SnapshotBank::new()
+    };
+    if cfg.snapshot_mode == SnapshotMode::V9
+        && snapshot_bank.explore_random_len() < EXPLORE_SEED_COUNT
+    {
+        let needed = EXPLORE_SEED_COUNT - snapshot_bank.explore_random_len();
+        for st in generate_explore_random(data, needed, cfg.seed ^ 0x51a9_7700) {
+            snapshot_bank.push_explore(st, 0);
+        }
+    }
     let mut recent_bust_rounds: VecDeque<usize> = VecDeque::with_capacity(BUST_WINDOW_CAP + 1);
 
     let mut action_rng = Rng::new(cfg.seed ^ 0x55aa_1234_9876_cafe);
@@ -1362,7 +1437,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
         update_num: usize,
         steps_done: usize,
         elapsed: f64,
-        pool_len: usize,
+        bank_crisis: usize,
+        bank_milestone: usize,
+        bank_explore: usize,
         cliff_target: usize,
         mc_rnd_len: usize,
         mc_ep_len: usize,
@@ -1381,12 +1458,14 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
 
     let print_eval = |snap: &EvalSnapshot, summary: &EvalSummary, ev_dur: f64, ev_wait: f64| {
         println!(
-            "upd={:4}/{} steps={:8} ({:6.0} s/s) pool={:3} cliff=R{:2} mc={:6}/{:6} tr={:5.2}({:4.1}%) ev={:5.2} clr={:5.1}% nd={:5.1}% lp={:.2} t/R={:.2} lvl={:4.1} pg={:+.4} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} kl={:.4} ent={:.3} [roll={:.1}s upd={:.1}s ev={:.1}s/w={:.1}s]",
+            "upd={:4}/{} steps={:8} ({:6.0} s/s) bank=({:4},{:4},{:3}) cliff=R{:2} mc={:6}/{:6} tr={:5.2}({:4.1}%) ev={:5.2} clr={:5.1}% nd={:5.1}% lp={:.2} t/R={:.2} lvl={:4.1} pg={:+.4} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} kl={:.4} ent={:.3} [roll={:.1}s upd={:.1}s ev={:.1}s/w={:.1}s]",
             snap.update_num,
             total_updates,
             snap.steps_done,
             (snap.steps_done as f64) / snap.elapsed,
-            snap.pool_len,
+            snap.bank_crisis,
+            snap.bank_milestone,
+            snap.bank_explore,
             snap.cliff_target,
             snap.mc_rnd_len,
             snap.mc_ep_len,
@@ -1416,7 +1495,37 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     let best_ot = cfg.out_dir.join("best.ot");
     let best_tmp = cfg.out_dir.join("best.ot.tmp");
     let best_metrics_path = cfg.out_dir.join("best_metrics.json");
+    let cliff_metrics_path = cfg.out_dir.join("cliff_metrics.json");
+    let latest_cliff_metrics_path = cfg.out_dir.join("latest_cliff_metrics.json");
+    let snapshot_bank_path = cfg.out_dir.join("snapshot_bank.jsonl");
     let latest_ot = cfg.out_dir.join("latest.ot");
+    let cliff_states: &[ChallengeState] = &cfg.cliff_states;
+    let mut record_eval = |snap: &EvalSnapshot,
+                           summary: EvalSummary,
+                           cliff_sum: Option<CliffEvalSummary>,
+                           ev_dur: f64,
+                           ev_wait: f64,
+                           src_ot: &Path|
+     -> Result<()> {
+        print_eval(snap, &summary, ev_dur, ev_wait);
+        if let Some(ref cs) = cliff_sum {
+            println!("  {}", format_cliff_summary(cs));
+            write_cliff_metrics_json(&latest_cliff_metrics_path, cs)?;
+        }
+        let better = best_summary
+            .as_ref()
+            .is_none_or(|b| is_better_eval(&summary, b));
+        if better {
+            best_summary = Some(summary.clone());
+            std::fs::copy(src_ot, &best_tmp)?;
+            std::fs::rename(&best_tmp, &best_ot)?;
+            write_metrics_json(&best_metrics_path, &summary)?;
+            if let Some(ref cs) = cliff_sum {
+                write_cliff_metrics_json(&cliff_metrics_path, cs)?;
+            }
+        }
+        Ok(())
+    };
     // Bounded Rayon pool for background CPU eval so it overlaps cleanly with GPU updates and
     // leaves headroom for 8-thread rollout workers on dual-CCD CPUs.
     let eval_threads = if gpu_eval.is_some() {
@@ -1429,13 +1538,15 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
         .build()
         .expect("failed to build PPO background eval pool");
 
+    type EvalOutcome = (EvalSummary, Option<CliffEvalSummary>, f64);
+
     let start = Instant::now();
     let mut t_roll_acc = 0.0f64;
     let mut t_upd_acc = 0.0f64;
     let run_res = std::thread::scope(|eval_scope| -> Result<()> {
         let mut running_eval: Option<(
             EvalSnapshot,
-            std::thread::ScopedJoinHandle<'_, (EvalSummary, f64)>,
+            std::thread::ScopedJoinHandle<'_, EvalOutcome>,
         )> = None;
         for update in 0..total_updates {
             let progress = (update as f64) / (total_updates.max(1) as f64);
@@ -1450,10 +1561,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             };
             let cur_ent = cfg.ent_start + (cfg.ent_end - cfg.ent_start) * progress;
 
-            crisis_pool.retain(|e| update.saturating_sub(e.inserted_update) <= CRISIS_TTL_UPDATES);
-            if crisis_cursor >= crisis_pool.len() {
-                crisis_cursor = 0;
-            }
+            snapshot_bank.expire_crisis(update, CRISIS_TTL_UPDATES);
 
             let t_roll = Instant::now();
 
@@ -1472,9 +1580,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             // single-barrier Rayon on CPU/MPS).
             let rollout_params = RolloutParams {
                 data,
-                crisis_pool: &crisis_pool,
+                snapshot_bank: &snapshot_bank,
+                snapshot_mode: cfg.snapshot_mode,
                 cliff_target,
-                update,
                 rollout_steps: cfg.rollout_steps,
                 gae_lambda: cfg.gae_lambda,
             };
@@ -1549,13 +1657,11 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     }
                     recent_bust_rounds.push_back(r);
                 }
-                for entry in ev.new_crisis {
-                    if crisis_pool.len() < CRISIS_POOL_CAP {
-                        crisis_pool.push(entry);
-                    } else {
-                        crisis_pool[crisis_cursor] = entry;
-                        crisis_cursor = (crisis_cursor + 1) % CRISIS_POOL_CAP;
-                    }
+                for st in ev.new_crisis {
+                    snapshot_bank.push_crisis(st, update);
+                }
+                for (st, src) in ev.new_milestones {
+                    snapshot_bank.push_milestone(st, src, update);
                 }
                 recent_rounds.extend(ev.recent_rounds);
                 recent_clears += ev.recent_clears;
@@ -2125,18 +2231,10 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 && let Some((snap, handle)) = running_eval.take()
             {
                 let t_wait = Instant::now();
-                let (summary, ev_dur) = handle.join().expect("background eval thread panicked");
+                let (summary, cliff_sum, ev_dur) =
+                    handle.join().expect("background eval thread panicked");
                 let ev_wait = t_wait.elapsed().as_secs_f64();
-                print_eval(&snap, &summary, ev_dur, ev_wait);
-                let better = best_summary
-                    .as_ref()
-                    .is_none_or(|b| is_better_eval(&summary, b));
-                if better {
-                    best_summary = Some(summary.clone());
-                    std::fs::copy(&pending_ot, &best_tmp)?;
-                    std::fs::rename(&best_tmp, &best_ot)?;
-                    write_metrics_json(&best_metrics_path, &summary)?;
-                }
+                record_eval(&snap, summary, cliff_sum, ev_dur, ev_wait, &pending_ot)?;
             }
 
             let steps_done = ((update + 1) * batch_n).min(cfg.total_steps);
@@ -2145,18 +2243,14 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 // Join any still-running prior background eval before overwriting `pending_ot`.
                 if let Some((snap, handle)) = running_eval.take() {
                     let t_wait = Instant::now();
-                    let (summary, ev_dur) = handle.join().expect("background eval thread panicked");
+                    let (summary, cliff_sum, ev_dur) =
+                        handle.join().expect("background eval thread panicked");
                     let ev_wait = t_wait.elapsed().as_secs_f64();
-                    print_eval(&snap, &summary, ev_dur, ev_wait);
-                    let better = best_summary
-                        .as_ref()
-                        .is_none_or(|b| is_better_eval(&summary, b));
-                    if better {
-                        best_summary = Some(summary.clone());
-                        std::fs::copy(&pending_ot, &best_tmp)?;
-                        std::fs::rename(&best_tmp, &best_ot)?;
-                        write_metrics_json(&best_metrics_path, &summary)?;
-                    }
+                    record_eval(&snap, summary, cliff_sum, ev_dur, ev_wait, &pending_ot)?;
+                }
+
+                if !snapshot_bank.is_empty() {
+                    snapshot_bank.save_jsonl(&snapshot_bank_path)?;
                 }
 
                 let mean_train_r = if recent_rounds.is_empty() {
@@ -2173,7 +2267,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     update_num: update + 1,
                     steps_done,
                     elapsed: start.elapsed().as_secs_f64().max(1e-6),
-                    pool_len: crisis_pool.len(),
+                    bank_crisis: snapshot_bank.recent_crisis_len(),
+                    bank_milestone: snapshot_bank.milestone_len(),
+                    bank_explore: snapshot_bank.explore_random_len(),
                     cliff_target: cliff_target.unwrap_or(0),
                     mc_rnd_len: mc_rnd_y_ring.len(),
                     mc_ep_len: mc_ep_clr_ring.len(),
@@ -2205,66 +2301,100 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     let pool_ref = &eval_pool;
                     let handle = eval_scope.spawn(move || {
                         let t_ev = Instant::now();
-                        let (summary, _) = pool_ref.install(|| {
-                            eval_greedy_policy(
+                        let (summary, cliff_sum) = pool_ref.install(|| {
+                            let (summary, _) = eval_greedy_policy(
                                 data,
                                 EvalBackend::Cpu(&eval_cpu),
                                 eval_eps,
                                 PPO_VAL_SEED,
                                 None,
-                            )
+                            );
+                            let cliff_sum = (!cliff_states.is_empty()).then(|| {
+                                eval_cliff_snapshots_gpu(
+                                    data,
+                                    EvalBackend::Cpu(&eval_cpu),
+                                    cliff_states,
+                                    AgentMode::Policy,
+                                    PPO_VAL_SEED,
+                                )
+                            });
+                            (summary, cliff_sum)
                         });
-                        (summary, t_ev.elapsed().as_secs_f64())
+                        (summary, cliff_sum, t_ev.elapsed().as_secs_f64())
                     });
                     running_eval = Some((snap, handle));
                 } else {
                     let t_eval = Instant::now();
-                    let (summary, _) = if let Some(ref mut server) = gpu_eval {
-                        eval_greedy_policy_gpu(data, server, cfg.eval_episodes, PPO_VAL_SEED, None)
+                    let (summary, cliff_sum) = if let Some(ref mut server) = gpu_eval {
+                        let (summary, _) = eval_greedy_policy_gpu(
+                            data,
+                            server,
+                            cfg.eval_episodes,
+                            PPO_VAL_SEED,
+                            None,
+                        );
+                        let cliff_sum = (!cliff_states.is_empty()).then(|| {
+                            server.serve_while(|client| {
+                                eval_cliff_snapshots_gpu(
+                                    data,
+                                    EvalBackend::Gpu(client),
+                                    cliff_states,
+                                    AgentMode::Policy,
+                                    PPO_VAL_SEED,
+                                )
+                            })
+                        });
+                        (summary, cliff_sum)
                     } else {
                         let eval_cpu = cpu_net_from_model(&net);
-                        eval_greedy_policy(
+                        let (summary, _) = eval_greedy_policy(
                             data,
                             EvalBackend::Cpu(&eval_cpu),
                             cfg.eval_episodes,
                             PPO_VAL_SEED,
                             None,
-                        )
+                        );
+                        let cliff_sum = (!cliff_states.is_empty()).then(|| {
+                            eval_cliff_snapshots_gpu(
+                                data,
+                                EvalBackend::Cpu(&eval_cpu),
+                                cliff_states,
+                                AgentMode::Policy,
+                                PPO_VAL_SEED,
+                            )
+                        });
+                        (summary, cliff_sum)
                     };
                     let ev_dur = t_eval.elapsed().as_secs_f64();
-                    print_eval(&snap, &summary, ev_dur, ev_dur);
-                    let better = best_summary
-                        .as_ref()
-                        .is_none_or(|b| is_better_eval(&summary, b));
-                    if better {
-                        best_summary = Some(summary.clone());
-                        std::fs::copy(&latest_ot, &best_tmp)?;
-                        std::fs::rename(&best_tmp, &best_ot)?;
-                        write_metrics_json(&best_metrics_path, &summary)?;
-                    }
+                    record_eval(&snap, summary, cliff_sum, ev_dur, ev_dur, &latest_ot)?;
                 }
             }
         }
         if let Some((snap, handle)) = running_eval.take() {
             let t_wait = Instant::now();
-            let (summary, ev_dur) = handle.join().expect("background eval thread panicked");
+            let (summary, cliff_sum, ev_dur) =
+                handle.join().expect("background eval thread panicked");
             let ev_wait = t_wait.elapsed().as_secs_f64();
-            print_eval(&snap, &summary, ev_dur, ev_wait);
-            let better = best_summary
-                .as_ref()
-                .is_none_or(|b| is_better_eval(&summary, b));
-            if better {
-                best_summary = Some(summary.clone());
-                std::fs::copy(&pending_ot, &best_tmp)?;
-                std::fs::rename(&best_tmp, &best_ot)?;
-                write_metrics_json(&best_metrics_path, &summary)?;
-            }
+            record_eval(&snap, summary, cliff_sum, ev_dur, ev_wait, &pending_ot)?;
+        }
+        if !snapshot_bank.is_empty() {
+            snapshot_bank.save_jsonl(&snapshot_bank_path)?;
         }
         Ok(())
     });
     let _ = std::fs::remove_file(&pending_ot);
     let _ = std::fs::remove_file(&best_tmp);
     run_res
+}
+
+fn write_cliff_metrics_json(path: &Path, summary: &CliffEvalSummary) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(summary)?)?;
+    Ok(())
 }
 
 fn sample_categorical(log_probs: &[f32], mask: &[bool], rng: &mut Rng) -> usize {
@@ -2298,4 +2428,127 @@ fn sample_categorical(log_probs: &[f32], mask: &[bool], rng: &mut Rng) -> usize 
         }
     }
     fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ppo_rollout_env_milestone_rewind_and_survival_harvesting() {
+        let data = GameData::load_default().unwrap();
+        let bank = SnapshotBank::new();
+        let params = RolloutParams {
+            data: &data,
+            snapshot_bank: &bank,
+            snapshot_mode: SnapshotMode::V9,
+            cliff_target: None,
+            rollout_steps: 32,
+            gae_lambda: 0.95,
+        };
+        let mut env = RolloutEnv::new(&data, 100);
+        let mut rng = Rng::new(777);
+        let mut next_seed = 1000u64;
+        let mut pending_twin = None;
+        let mut obs = [0.0f32; OBS_DIM];
+        let mut mask = [false; NUM_ACTIONS];
+        let mut ev = WorkerEvents::default();
+
+        // Advance a fresh episode via random legal steps until it dies and triggers a reset,
+        // verifying round_history stays bounded <= 16 and rewind/survival milestones are harvested.
+        let mut saw_done = false;
+        let mut max_history_seen = 0usize;
+        for _ in 0..10_000 {
+            env.st.write_obs(&data, &mut obs);
+            env.st.legal_action_mask(&data, &mut mask);
+            let legal: Vec<usize> = mask
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &ok)| ok.then_some(i))
+                .collect();
+            let act = legal[rng.gen_range(legal.len())];
+            let was_fresh = env.is_fresh_ep;
+            let (res, _, _) = step_rollout_env(
+                &mut env,
+                &obs,
+                act,
+                &data,
+                &mut rng,
+                &mut next_seed,
+                &mut pending_twin,
+                &params,
+                &mut ev,
+            );
+            max_history_seen = max_history_seen.max(env.round_history.len());
+            assert!(env.round_history.len() <= ROUND_HISTORY_CAP);
+            if res.done && was_fresh {
+                saw_done = true;
+                assert!(env.round_history.is_empty());
+                assert_eq!(env.round_history_last_round, 0);
+                break;
+            }
+        }
+        assert!(saw_done);
+        assert!(max_history_seen > 0);
+        for (st, src) in &ev.new_milestones {
+            assert!(!st.is_terminal());
+            match src {
+                SnapshotSource::MilestoneRewind => assert!((1..=99).contains(&st.round)),
+                SnapshotSource::MilestoneSurvival => assert!(st.round >= 10),
+                _ => panic!("unexpected milestone source: {src:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ppo_rollout_env_crn_twin_pair_preserves_shared_rng() {
+        let data = GameData::load_default().unwrap();
+        let mut bank = SnapshotBank::new();
+        for st in generate_explore_random(&data, 12, 54321) {
+            bank.push_explore(st, 0);
+        }
+        let mut env_a = RolloutEnv::new(&data, 1);
+        let mut env_b = RolloutEnv::new(&data, 2);
+        let mut rng = Rng::new(98765);
+        let mut next_seed = 500u64;
+        let mut pending_twin = None;
+
+        // Sample until TwinPair is produced (V9 explore=0.30..0.35, twin=0.35..0.45).
+        let mut paired = false;
+        for _ in 0..200 {
+            env_a.reset(
+                &data,
+                &mut rng,
+                &mut next_seed,
+                &mut pending_twin,
+                &bank,
+                SnapshotMode::V9,
+                None,
+            );
+            if pending_twin.is_some() {
+                assert!(!env_a.is_fresh_ep);
+                assert!(env_a.prefix_target_round.is_none());
+                let base_rng = env_a.st.rng;
+                let base_souls = env_a.st.owned_unique_souls;
+
+                env_b.reset(
+                    &data,
+                    &mut rng,
+                    &mut next_seed,
+                    &mut pending_twin,
+                    &bank,
+                    SnapshotMode::V9,
+                    None,
+                );
+                assert!(pending_twin.is_none());
+                assert!(!env_b.is_fresh_ep);
+                assert!(env_b.prefix_target_round.is_none());
+                assert_eq!(env_b.st.rng, base_rng);
+                assert_ne!(env_b.st.owned_unique_souls, base_souls);
+                paired = true;
+                break;
+            }
+        }
+        assert!(paired, "expected TwinPair reset within 200 V9 resets");
+    }
 }

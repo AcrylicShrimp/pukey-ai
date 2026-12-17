@@ -19,16 +19,16 @@ pub const MAX_BANK_JSONL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_BANK_ENTRIES_SAVED: usize = 4608;
 
 const SNAPSHOT_RNG_MIX: u64 = 0xa5a5_5a5a_1122_3344;
-const BASELINE_CRISIS_MIN_POOL: usize = 32;
+const BASELINE_CRISIS_MIN_POOL: usize = 16;
 const BASELINE_CRISIS_FRAC: f32 = 0.25;
-const BASELINE_PREFIX_THRESHOLD: f32 = 0.40;
+const BASELINE_PREFIX_THRESHOLD: f32 = 0.55;
 const BANK_LINE_OVERHEAD_BYTES: usize = 4096;
 const EXPLORE_MIN_ROUND: usize = 5;
 const EXPLORE_MAX_ROUND: usize = 80;
 const EXPLORE_MAX_STEPS_PER_EPISODE: usize = 4096;
 
 /// Snapshot replay scheduling mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum SnapshotMode {
     Baseline,
     #[default]

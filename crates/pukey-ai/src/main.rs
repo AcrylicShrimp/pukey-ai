@@ -19,6 +19,7 @@ use tch::{Device, Tensor};
 use crate::distill::{DistillConfig, run_distillation};
 use crate::eval::{AgentMode, diagnose_model, eval_agent};
 use crate::model::{ModelArch, PolicyValueNet, cpu_net_from_model, select_device};
+use crate::snapshot_bank::SnapshotMode;
 use crate::train::{TrainConfig, run_training};
 
 #[derive(Parser)]
@@ -92,6 +93,12 @@ enum Command {
         resume: Option<PathBuf>,
         #[arg(long, default_value = "checkpoints/challenge")]
         out_dir: PathBuf,
+        #[arg(long, value_enum, default_value_t = SnapshotMode::V9)]
+        snapshot_mode: SnapshotMode,
+        #[arg(long)]
+        snapshot_bank: Option<PathBuf>,
+        #[arg(long)]
+        cliff_bench: Option<PathBuf>,
     },
     /// Distill Belief Expectimax Search oracle via AlphaZero Policy+Value Iteration (PVI).
     Distill {
@@ -416,11 +423,19 @@ fn main() -> Result<()> {
             arch,
             resume,
             out_dir,
+            snapshot_mode,
+            snapshot_bank,
+            cliff_bench,
         } => {
             let dev = select_device(&device)?;
             let model_arch = arch.map(ModelArch::from);
+            let cliff_states = match cliff_bench {
+                Some(ref p) => crate::snapshot_bank::load_cliff_bench_jsonl(p, &data)?,
+                None => Vec::new(),
+            };
             println!(
-                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}, arch={arch:?}"
+                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}, arch={arch:?}, snapshot_mode={snapshot_mode:?}, cliff_bench={}",
+                cliff_states.len()
             );
             let cfg = TrainConfig {
                 total_steps: steps,
@@ -441,6 +456,9 @@ fn main() -> Result<()> {
                 seed,
                 arch: model_arch,
                 out_dir,
+                snapshot_mode,
+                snapshot_bank_path: snapshot_bank,
+                cliff_states,
             };
             run_training(&data, &cfg, resume.as_deref())?;
         }
@@ -738,11 +756,79 @@ mod tests {
             seed: 77,
             arch: None,
             out_dir: tmp_dir.clone(),
+            snapshot_mode: SnapshotMode::Baseline,
+            snapshot_bank_path: None,
+            cliff_states: Vec::new(),
         };
         run_training(&data, &cfg, None).expect("ppo smoke training completes");
         let ckpt = tmp_dir.join("best.ot");
         assert!(ckpt.exists());
         run_training(&data, &cfg, Some(&ckpt)).expect("ppo resume training completes");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ppo_v9_snapshot_bank_twins_and_cliff_eval_smoke() {
+        let data = GameData::load_default().unwrap();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("pukey_ppo_v9_smoke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let cliff_states = crate::snapshot_bank::generate_explore_random(&data, 8, 999);
+        assert!(!cliff_states.is_empty());
+        let expected_cliff_n = cliff_states.len();
+
+        let cfg = TrainConfig {
+            total_steps: 1024,
+            num_envs: 8,
+            rollout_steps: 64,
+            device: Device::Cpu,
+            lr: 3e-4,
+            gae_lambda: 0.95,
+            epochs: 2,
+            minibatch_size: 128,
+            clip_eps: 0.2,
+            value_coef: 1.0,
+            clear_coef: 1.0,
+            ent_start: 0.01,
+            ent_end: 0.01,
+            eval_every_updates: 1,
+            eval_episodes: 2,
+            seed: 88,
+            arch: None,
+            out_dir: tmp_dir.clone(),
+            snapshot_mode: SnapshotMode::V9,
+            snapshot_bank_path: None,
+            cliff_states: cliff_states.clone(),
+        };
+        run_training(&data, &cfg, None).expect("v9 ppo smoke training completes");
+
+        let bank_path = tmp_dir.join("snapshot_bank.jsonl");
+        let best_ot = tmp_dir.join("best.ot");
+        let cliff_metrics_path = tmp_dir.join("cliff_metrics.json");
+        let latest_cliff_metrics_path = tmp_dir.join("latest_cliff_metrics.json");
+        assert!(best_ot.exists());
+        assert!(bank_path.exists());
+        assert!(cliff_metrics_path.exists());
+        assert!(latest_cliff_metrics_path.exists());
+
+        let reloaded_bank =
+            crate::snapshot_bank::SnapshotBank::load_jsonl(&bank_path, &data).unwrap();
+        assert_eq!(reloaded_bank.explore_random_len(), 256);
+
+        let cliff_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cliff_metrics_path).unwrap()).unwrap();
+        assert_eq!(
+            cliff_json["snapshots"].as_u64().unwrap() as usize,
+            expected_cliff_n
+        );
+
+        let resume_cfg = TrainConfig {
+            total_steps: 512,
+            snapshot_bank_path: Some(bank_path),
+            ..cfg
+        };
+        run_training(&data, &resume_cfg, Some(&best_ot))
+            .expect("v9 ppo training with preloaded snapshot_bank completes");
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
