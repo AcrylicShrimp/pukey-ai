@@ -144,6 +144,11 @@ pub(crate) struct MoeResBlock {
 }
 
 impl MoeResBlock {
+    #[inline]
+    pub(crate) const fn arch(&self) -> ModelArch {
+        self.arch
+    }
+
     fn new(p: &nn::Path, arch: ModelArch, out_gain: f64) -> Self {
         let hd = arch.hidden_dim;
         let n_exp = arch.moe_experts;
@@ -264,6 +269,11 @@ pub(crate) struct EquivariantTrunk {
 }
 
 impl EquivariantTrunk {
+    #[inline]
+    pub(crate) const fn arch(&self) -> ModelArch {
+        self.arch
+    }
+
     fn new(p: &nn::Path, arch: ModelArch) -> Self {
         let ed = arch.entity_dim;
         let hd = arch.hidden_dim;
@@ -1118,7 +1128,7 @@ fn moe_from_tch(m: &MoeResBlock) -> CpuMoeBlock {
         linear_from_tch(&m.router),
         linear_from_tch(&m.fc1),
         linear_from_tch(&m.fc2),
-        m.arch,
+        m.arch(),
     )
     .expect("valid tch moe block")
 }
@@ -1138,7 +1148,7 @@ fn trunk_from_tch(t: &EquivariantTrunk) -> CpuTrunk {
         moe_from_tch(&t.moe1),
         moe_from_tch(&t.moe2),
         ln_from_tch(&t.final_ln),
-        t.arch,
+        t.arch(),
     )
     .expect("valid tch trunk")
 }
@@ -1447,6 +1457,167 @@ mod tests {
         assert_eq!(student_net.actor_board.ws.kind(), Kind::Float);
         assert_eq!(
             f32::try_from(&(&student_net.actor_board.ws - &before_board_w).abs().max()).unwrap(),
+            0.0
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn checkpoint_rejects_int64_arch_with_wrong_shape_before_allocation() {
+        let tmp_dir = std::env::temp_dir().join("pukey_model_neg_arch_shape");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let bad_shape_path = tmp_dir.join("arch_shape_7.ot");
+        let bad_arch_t = Tensor::from_slice(&[256i64, 64, 4, 128, 64, 128, 4]);
+        assert_eq!(bad_arch_t.kind(), Kind::Int64);
+        assert_eq!(bad_arch_t.size(), [7]);
+        Tensor::save_multi(&[(ARCH_TENSOR_NAME, &bad_arch_t)], &bad_shape_path).unwrap();
+
+        let loaded = load_checkpoint_map(&bad_shape_path).unwrap();
+        let err_validate = validate_checkpoint_map(&loaded, &bad_shape_path, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_validate.contains(ARCH_TENSOR_NAME)
+                && err_validate.contains("shape")
+                && err_validate.contains("[7]"),
+            "unexpected validate error for Int64 [7] __arch__: {err_validate}"
+        );
+
+        let err_load_new = PolicyValueNet::load_from_path(&bad_shape_path, Device::Cpu, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_load_new.contains(ARCH_TENSOR_NAME)
+                && err_load_new.contains("shape")
+                && err_load_new.contains("[7]"),
+            "unexpected load_from_path error for Int64 [7] __arch__: {err_load_new}"
+        );
+
+        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let before_board_w = net.actor_board.ws.shallow_clone();
+        let err_in_place = net.load(&bad_shape_path).unwrap_err().to_string();
+        assert!(
+            err_in_place.contains(ARCH_TENSOR_NAME)
+                && err_in_place.contains("shape")
+                && err_in_place.contains("[7]"),
+            "unexpected load error for Int64 [7] __arch__: {err_in_place}"
+        );
+        assert_eq!(
+            f32::try_from(&(&net.actor_board.ws - &before_board_w).abs().max()).unwrap(),
+            0.0
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn checkpoint_rejects_missing_and_wrong_shape_late_weight_before_allocation() {
+        let tmp_dir = std::env::temp_dir().join("pukey_model_neg_late_weight");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        tch::manual_seed(203);
+        let src_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let valid_ckpt = tmp_dir.join("student_valid.ot");
+        src_net.save(&valid_ckpt).unwrap();
+
+        let mut dst_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let before_board_w = dst_net.actor_board.ws.shallow_clone();
+
+        // 1. Missing late parameter `critic.survival_fc2.bias` (while shifting an earlier weight).
+        let missing_late_path = tmp_dir.join("missing_survival_bias.ot");
+        let mut missing_map = Tensor::load_multi_with_device(&valid_ckpt, Device::Cpu).unwrap();
+        assert!(
+            missing_map
+                .iter()
+                .any(|(k, _)| k == "critic.survival_fc2.bias")
+        );
+        for (k, v) in &mut missing_map {
+            if k == "actor.board.weight" {
+                *v = &*v + 1.0;
+            }
+        }
+        missing_map.retain(|(k, _)| k != "critic.survival_fc2.bias");
+        let missing_refs: Vec<(&str, &Tensor)> =
+            missing_map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Tensor::save_multi(&missing_refs, &missing_late_path).unwrap();
+
+        let loaded_missing = load_checkpoint_map(&missing_late_path).unwrap();
+        let err_val_missing = format!(
+            "{:#}",
+            validate_checkpoint_map(&loaded_missing, &missing_late_path, None).unwrap_err()
+        );
+        assert!(
+            err_val_missing.contains("Missing tensor")
+                && err_val_missing.contains("critic.survival_fc2.bias"),
+            "unexpected validate error for missing late weight: {err_val_missing}"
+        );
+
+        let err_new_missing = format!(
+            "{:#}",
+            PolicyValueNet::load_from_path(&missing_late_path, Device::Cpu, None).unwrap_err()
+        );
+        assert!(
+            err_new_missing.contains("Missing tensor")
+                && err_new_missing.contains("critic.survival_fc2.bias"),
+            "unexpected load_from_path error for missing late weight: {err_new_missing}"
+        );
+
+        let err_in_place_missing = format!("{:#}", dst_net.load(&missing_late_path).unwrap_err());
+        assert!(
+            err_in_place_missing.contains("Missing tensor")
+                && err_in_place_missing.contains("critic.survival_fc2.bias"),
+            "unexpected load error for missing late weight: {err_in_place_missing}"
+        );
+        assert_eq!(
+            f32::try_from(&(&dst_net.actor_board.ws - &before_board_w).abs().max()).unwrap(),
+            0.0
+        );
+
+        // 2. Wrong-shaped late parameter `critic.survival_fc2.bias` (`[2]` instead of `[3]`).
+        let bad_shape_late_path = tmp_dir.join("bad_shape_survival_bias.ot");
+        let mut shape_map = Tensor::load_multi_with_device(&valid_ckpt, Device::Cpu).unwrap();
+        for (k, v) in &mut shape_map {
+            if k == "actor.board.weight" {
+                *v = &*v + 1.0;
+            } else if k == "critic.survival_fc2.bias" {
+                *v = Tensor::zeros([2], (Kind::Float, Device::Cpu));
+            }
+        }
+        let shape_refs: Vec<(&str, &Tensor)> =
+            shape_map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Tensor::save_multi(&shape_refs, &bad_shape_late_path).unwrap();
+
+        let loaded_shape = load_checkpoint_map(&bad_shape_late_path).unwrap();
+        let err_val_shape = validate_checkpoint_map(&loaded_shape, &bad_shape_late_path, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_val_shape.contains("Shape mismatch")
+                && err_val_shape.contains("critic.survival_fc2.bias"),
+            "unexpected validate error for wrong-shaped late weight: {err_val_shape}"
+        );
+
+        let err_new_shape = PolicyValueNet::load_from_path(&bad_shape_late_path, Device::Cpu, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_new_shape.contains("Shape mismatch")
+                && err_new_shape.contains("critic.survival_fc2.bias"),
+            "unexpected load_from_path error for wrong-shaped late weight: {err_new_shape}"
+        );
+
+        let err_in_place_shape = dst_net.load(&bad_shape_late_path).unwrap_err().to_string();
+        assert!(
+            err_in_place_shape.contains("Shape mismatch")
+                && err_in_place_shape.contains("critic.survival_fc2.bias"),
+            "unexpected load error for wrong-shaped late weight: {err_in_place_shape}"
+        );
+        assert_eq!(
+            f32::try_from(&(&dst_net.actor_board.ws - &before_board_w).abs().max()).unwrap(),
             0.0
         );
 

@@ -1254,4 +1254,184 @@ mod tests {
     fn gpu_eval_server_teacher_512_matches_cpu_net_and_sees_inplace_updates() {
         run_gpu_eval_server_parity(pukey_engine::ModelArch::TEACHER_512);
     }
+
+    #[test]
+    fn gpu_eval_server_bf16_autocast_capture_and_replay_stays_fp32() {
+        if !pukey_cuda::is_available() || !pukey_cuda::has_fused_kernels() {
+            return;
+        }
+        tch::manual_seed(303);
+        let dev = Device::Cuda(0);
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(dev, pukey_engine::ModelArch::TEACHER_512);
+
+        const B: usize = 16;
+        const N_TOTAL: usize = 2 * B;
+        let mut obs = vec![0.0f32; N_TOTAL * OBS_DIM];
+        let mut mask = vec![false; N_TOTAL * NUM_ACTIONS];
+        let mut rng = Rng::new(54321);
+        let mut st = ChallengeState::new(&data, 1);
+        for i in 0..N_TOTAL {
+            if i == B {
+                st = ChallengeState::new(&data, 777);
+                for _ in 0..5 {
+                    if st.is_terminal() {
+                        break;
+                    }
+                    let mut tmp_mask = [false; NUM_ACTIONS];
+                    st.legal_action_mask(&data, &mut tmp_mask);
+                    let legal: Vec<usize> = tmp_mask
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(a, &ok)| ok.then_some(a))
+                        .collect();
+                    st.step(&data, legal[rng.gen_range(legal.len())]);
+                }
+            }
+            if st.is_terminal() {
+                st = ChallengeState::new(&data, 100 + i as u64);
+            }
+            st.write_obs(&data, &mut obs[i * OBS_DIM..(i + 1) * OBS_DIM]);
+            st.legal_action_mask(&data, &mut mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]);
+            let legal: Vec<usize> = mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]
+                .iter()
+                .enumerate()
+                .filter_map(|(a, &ok)| ok.then_some(a))
+                .collect();
+            st.step(&data, legal[rng.gen_range(legal.len())]);
+        }
+
+        // Compute eager FP32 references outside any BF16 autocast scope.
+        let mut ref_lp = Vec::with_capacity(2);
+        let mut ref_crit = Vec::with_capacity(2);
+        for batch_idx in 0..2 {
+            let off = batch_idx * B;
+            let obs_t = Tensor::from_slice(&obs[off * OBS_DIM..(off + B) * OBS_DIM])
+                .view([B as i64, OBS_DIM as i64])
+                .to_device(dev);
+            let mask_t = Tensor::from_slice(&mask[off * NUM_ACTIONS..(off + B) * NUM_ACTIONS])
+                .view([B as i64, NUM_ACTIONS as i64])
+                .to_device(dev);
+            let (lp_t, _, vals_t, rnd_t, clr_t, nd_t) =
+                tch::no_grad(|| net.forward_all(&obs_t, &mask_t));
+            let crit_t = Tensor::stack(
+                &[&vals_t, &rnd_t.sigmoid(), &clr_t.sigmoid(), &nd_t.sigmoid()],
+                -1,
+            );
+            ref_lp.push(Vec::<f32>::try_from(&lp_t.to_device(Device::Cpu).flatten(0, -1)).unwrap());
+            ref_crit
+                .push(Vec::<f32>::try_from(&crit_t.to_device(Device::Cpu).flatten(0, -1)).unwrap());
+        }
+
+        let _bf16 = pukey_cuda::AutocastBf16Guard::enter();
+        let probe = Tensor::ones([2, 4], (Kind::Float, dev));
+        assert_eq!(probe.matmul(&probe.tr()).kind(), Kind::BFloat16);
+
+        let mut server = GpuEvalServer::capture(0, &net, CaptureMode::WithFull(B));
+        assert_eq!(
+            probe.matmul(&probe.tr()).kind(),
+            Kind::BFloat16,
+            "outer BF16 autocast must remain active after GpuEvalServer::capture"
+        );
+
+        let mut actor_runs = Vec::with_capacity(2);
+        let mut critic_runs = Vec::with_capacity(2);
+        let mut full_runs = Vec::with_capacity(2);
+        for batch_idx in 0..2 {
+            let off = batch_idx * B;
+            let obs_batch = &obs[off * OBS_DIM..(off + B) * OBS_DIM];
+            let mask_batch = &mask[off * NUM_ACTIONS..(off + B) * NUM_ACTIONS];
+
+            // 1. Actor graph replay under outer BF16 autocast.
+            {
+                let (o, m) = server.stage_inputs_mut(B);
+                o.copy_from_slice(obs_batch);
+                m.copy_from_slice(mask_batch);
+            }
+            let actor_out = server.run_actor_staged(B).to_vec();
+            assert_eq!(probe.matmul(&probe.tr()).kind(), Kind::BFloat16);
+            assert!(actor_out.iter().all(|v| v.is_finite()));
+            let actor_lp_diff = actor_out
+                .iter()
+                .zip(ref_lp[batch_idx].iter())
+                .zip(mask_batch.iter())
+                .filter(|&(_, &ok)| ok)
+                .map(|((a, b), _)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                actor_lp_diff < 1.0e-4,
+                "batch {batch_idx} BF16-captured actor graph mismatch vs eager FP32: {actor_lp_diff}"
+            );
+            actor_runs.push(actor_out);
+
+            // 2. Critic graph replay under outer BF16 autocast.
+            server.stage_obs_mut(B).copy_from_slice(obs_batch);
+            let critic_out = server.run_critic_staged(B).to_vec();
+            assert_eq!(probe.matmul(&probe.tr()).kind(), Kind::BFloat16);
+            assert!(critic_out.iter().all(|v| v.is_finite()));
+            let critic_diff = critic_out
+                .iter()
+                .zip(ref_crit[batch_idx].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                critic_diff < 1.0e-4,
+                "batch {batch_idx} BF16-captured critic graph mismatch vs eager FP32: {critic_diff}"
+            );
+            critic_runs.push(critic_out);
+
+            // 3. Full Actor||Critic graph replay under outer BF16 autocast.
+            {
+                let (o, m) = server.stage_inputs_mut(B);
+                o.copy_from_slice(obs_batch);
+                m.copy_from_slice(mask_batch);
+            }
+            let full_out = server.run_full_staged(B).to_vec();
+            assert_eq!(probe.matmul(&probe.tr()).kind(), Kind::BFloat16);
+            assert!(full_out.iter().all(|v| v.is_finite()));
+            let mut full_lp_diff = 0.0f32;
+            let mut full_crit_diff = 0.0f32;
+            for i in 0..B {
+                let base = i * FULL_OUT_STRIDE;
+                for a in 0..NUM_ACTIONS {
+                    if mask_batch[i * NUM_ACTIONS + a] {
+                        let d = (full_out[base + a] - ref_lp[batch_idx][i * NUM_ACTIONS + a]).abs();
+                        full_lp_diff = full_lp_diff.max(d);
+                    }
+                }
+                for c in 0..CRITIC_OUT_STRIDE {
+                    let d = (full_out[base + NUM_ACTIONS + c]
+                        - ref_crit[batch_idx][i * CRITIC_OUT_STRIDE + c])
+                        .abs();
+                    full_crit_diff = full_crit_diff.max(d);
+                }
+            }
+            assert!(
+                full_lp_diff < 1.0e-4 && full_crit_diff < 1.0e-4,
+                "batch {batch_idx} BF16-captured full graph mismatch vs eager FP32: lp={full_lp_diff}, crit={full_crit_diff}"
+            );
+            full_runs.push(full_out);
+        }
+
+        // Verify replay updates outputs across the two distinct observation batches.
+        let actor_delta = actor_runs[0]
+            .iter()
+            .zip(actor_runs[1].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let critic_delta = critic_runs[0]
+            .iter()
+            .zip(critic_runs[1].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let full_delta = full_runs[0]
+            .iter()
+            .zip(full_runs[1].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            actor_delta > 1.0e-3 && critic_delta > 1.0e-3 && full_delta > 1.0e-3,
+            "expected distinct replay outputs across batches: actor={actor_delta}, critic={critic_delta}, full={full_delta}"
+        );
+    }
 }
