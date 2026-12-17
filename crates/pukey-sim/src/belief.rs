@@ -87,6 +87,50 @@ impl BoardBelief {
         Ok(())
     }
 
+    /// Verifies that at least one surviving world matches `glass_drinks` after overrides,
+    /// that every opened glass agrees with all surviving worlds, and that overridden slots are opened.
+    pub fn validate_against_board(
+        &self,
+        glass_drinks: &[u8; 3],
+        glass_opened: &[bool; 3],
+    ) -> Result<(), String> {
+        let mut matches_board = false;
+        for (p, perm) in PERMS.iter().enumerate() {
+            if (self.valid_mask & (1 << p)) == 0 {
+                continue;
+            }
+            let mut world_matches_all = true;
+            for slot in 0..3 {
+                let expected = self.overridden[slot].unwrap_or(self.multiset_drinks[perm[slot]]);
+                if expected != glass_drinks[slot] {
+                    world_matches_all = false;
+                }
+                if glass_opened[slot] && expected != glass_drinks[slot] {
+                    return Err(format!(
+                        "opened glass[{slot}] = {} contradicts surviving belief world perm[{p}] (expected {expected})",
+                        glass_drinks[slot]
+                    ));
+                }
+            }
+            if world_matches_all {
+                matches_board = true;
+            }
+        }
+        if !matches_board {
+            return Err(format!(
+                "BoardBelief has no surviving world matching glass_drinks {glass_drinks:?}"
+            ));
+        }
+        for slot in 0..3 {
+            if self.overridden[slot].is_some() && !glass_opened[slot] {
+                return Err(format!(
+                    "overridden glass[{slot}] must be marked glass_opened"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_dealt(mut drinks: [u8; 3]) -> Self {
         drinks.sort_unstable();
         Self {
