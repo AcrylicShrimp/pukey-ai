@@ -485,15 +485,19 @@ int pukey_cuda_memcpy_d2h_sync(void* dst_host, const void* src_gpu, size_t bytes
 #ifdef PUKEY_HAS_CUDA_KERNELS
 cudaError_t pukey_launch_build_tokens(
     const float* obs, const float* tok_g, const float* tok_s, const float* tok_o,
-    float* out_tokens, uint8_t* out_valid, int batch, cudaStream_t stream);
+    float* out_tokens, uint8_t* out_valid, int batch, int entity_dim, cudaStream_t stream);
 cudaError_t pukey_launch_attn7(
-    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int batch, cudaStream_t stream);
+    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int batch,
+    int entity_dim, int attn_heads, cudaStream_t stream);
 cudaError_t pukey_launch_residual_mask(
-    const float* a, const float* b_in, const uint8_t* tok_valid, float* out, int batch, cudaStream_t stream);
+    const float* a, const float* b_in, const uint8_t* tok_valid, float* out, int batch,
+    int entity_dim, cudaStream_t stream);
 cudaError_t pukey_launch_entity_pool_cat(
-    const float* obs, const float* tokens, const uint8_t* tok_valid, float* out_cat, int batch, cudaStream_t stream);
+    const float* obs, const float* tokens, const uint8_t* tok_valid, float* out_cat, int batch,
+    int entity_dim, cudaStream_t stream);
 cudaError_t pukey_launch_moe_gate_silu(
-    const float* router_logits, const float* fc1_out, float* out_comb, int batch, cudaStream_t stream);
+    const float* router_logits, const float* fc1_out, float* out_comb, int batch,
+    int hidden_dim, int moe_experts, int moe_expert_dim, cudaStream_t stream);
 cudaError_t pukey_launch_actor_heads_lsm(
     const float* raw_b, const float* raw_tf, const float* raw_slot, const float* raw_disc,
     const float* raw_fr, const float* raw_sd, const float* raw_off, const uint8_t* mask,
@@ -504,11 +508,16 @@ cudaError_t pukey_launch_critic_pack(
 
 int pukey_cuda_build_tokens(
     const float* obs, const float* tok_g, const float* tok_s, const float* tok_o,
-    float* out_tokens, uint8_t* out_valid, int batch, int dev_idx) {
+    float* out_tokens, uint8_t* out_valid, int batch, int entity_dim, int dev_idx) {
+  if (batch < 0 || entity_dim <= 0) {
+    std::fprintf(stderr, "pukey_cuda_build_tokens invalid batch=%d entity_dim=%d\n", batch, entity_dim);
+    return 1;
+  }
   try {
     c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
-    cudaError_t err = pukey_launch_build_tokens(obs, tok_g, tok_s, tok_o, out_tokens, out_valid, batch, st.stream());
+    cudaError_t err = pukey_launch_build_tokens(
+        obs, tok_g, tok_s, tok_o, out_tokens, out_valid, batch, entity_dim, st.stream());
     if (err != cudaSuccess) {
       std::fprintf(stderr, "pukey_launch_build_tokens failed: %s\n", cudaGetErrorString(err));
       return 1;
@@ -524,11 +533,23 @@ int pukey_cuda_build_tokens(
 }
 
 int pukey_cuda_attn7(
-    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int batch, int dev_idx) {
+    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int batch,
+    int entity_dim, int attn_heads, int dev_idx) {
+  if (batch < 0 || entity_dim <= 0 || attn_heads <= 0 || attn_heads > 16 ||
+      entity_dim % attn_heads != 0 || (entity_dim / attn_heads) > 64) {
+    std::fprintf(
+        stderr,
+        "pukey_cuda_attn7 invalid batch=%d entity_dim=%d attn_heads=%d\n",
+        batch,
+        entity_dim,
+        attn_heads);
+    return 1;
+  }
   try {
     c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
-    cudaError_t err = pukey_launch_attn7(qkv, tok_valid, out_ctx, batch, st.stream());
+    cudaError_t err = pukey_launch_attn7(
+        qkv, tok_valid, out_ctx, batch, entity_dim, attn_heads, st.stream());
     if (err != cudaSuccess) {
       std::fprintf(stderr, "pukey_launch_attn7 failed: %s\n", cudaGetErrorString(err));
       return 1;
@@ -544,11 +565,17 @@ int pukey_cuda_attn7(
 }
 
 int pukey_cuda_residual_mask(
-    const float* a, const float* b_in, const uint8_t* tok_valid, float* out, int batch, int dev_idx) {
+    const float* a, const float* b_in, const uint8_t* tok_valid, float* out, int batch,
+    int entity_dim, int dev_idx) {
+  if (batch < 0 || entity_dim <= 0) {
+    std::fprintf(stderr, "pukey_cuda_residual_mask invalid batch=%d entity_dim=%d\n", batch, entity_dim);
+    return 1;
+  }
   try {
     c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
-    cudaError_t err = pukey_launch_residual_mask(a, b_in, tok_valid, out, batch, st.stream());
+    cudaError_t err = pukey_launch_residual_mask(
+        a, b_in, tok_valid, out, batch, entity_dim, st.stream());
     if (err != cudaSuccess) {
       std::fprintf(stderr, "pukey_launch_residual_mask failed: %s\n", cudaGetErrorString(err));
       return 1;
@@ -564,11 +591,21 @@ int pukey_cuda_residual_mask(
 }
 
 int pukey_cuda_entity_pool_cat(
-    const float* obs, const float* tokens, const uint8_t* tok_valid, float* out_cat, int batch, int dev_idx) {
+    const float* obs, const float* tokens, const uint8_t* tok_valid, float* out_cat, int batch,
+    int entity_dim, int dev_idx) {
+  if (batch < 0 || entity_dim <= 0) {
+    std::fprintf(
+        stderr,
+        "pukey_cuda_entity_pool_cat invalid batch=%d entity_dim=%d\n",
+        batch,
+        entity_dim);
+    return 1;
+  }
   try {
     c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
-    cudaError_t err = pukey_launch_entity_pool_cat(obs, tokens, tok_valid, out_cat, batch, st.stream());
+    cudaError_t err = pukey_launch_entity_pool_cat(
+        obs, tokens, tok_valid, out_cat, batch, entity_dim, st.stream());
     if (err != cudaSuccess) {
       std::fprintf(stderr, "pukey_launch_entity_pool_cat failed: %s\n", cudaGetErrorString(err));
       return 1;
@@ -584,11 +621,24 @@ int pukey_cuda_entity_pool_cat(
 }
 
 int pukey_cuda_moe_gate_silu(
-    const float* router_logits, const float* fc1_out, float* out_comb, int batch, int dev_idx) {
+    const float* router_logits, const float* fc1_out, float* out_comb, int batch,
+    int hidden_dim, int moe_experts, int moe_expert_dim, int dev_idx) {
+  if (batch < 0 || hidden_dim <= 0 || moe_experts < 1 || moe_experts > 16 ||
+      moe_expert_dim <= 0 || hidden_dim % moe_expert_dim != 0) {
+    std::fprintf(
+        stderr,
+        "pukey_cuda_moe_gate_silu invalid batch=%d hidden_dim=%d moe_experts=%d moe_expert_dim=%d\n",
+        batch,
+        hidden_dim,
+        moe_experts,
+        moe_expert_dim);
+    return 1;
+  }
   try {
     c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
-    cudaError_t err = pukey_launch_moe_gate_silu(router_logits, fc1_out, out_comb, batch, st.stream());
+    cudaError_t err = pukey_launch_moe_gate_silu(
+        router_logits, fc1_out, out_comb, batch, hidden_dim, moe_experts, moe_expert_dim, st.stream());
     if (err != cudaSuccess) {
       std::fprintf(stderr, "pukey_launch_moe_gate_silu failed: %s\n", cudaGetErrorString(err));
       return 1;
