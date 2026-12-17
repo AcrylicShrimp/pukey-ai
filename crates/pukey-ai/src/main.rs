@@ -84,6 +84,8 @@ enum Command {
         envs: usize,
         #[arg(long, default_value_t = 512)]
         rollout_steps: usize,
+        #[arg(long, default_value_t = 2048)]
+        minibatch_size: usize,
         #[arg(long, default_value = "auto")]
         device: String,
         #[arg(long, default_value_t = 3e-4)]
@@ -231,8 +233,69 @@ enum Command {
     },
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_cgroup_v2_cpu_max(content: &str) -> Option<usize> {
+    let mut parts = content.split_ascii_whitespace();
+    let quota_str = parts.next()?;
+    let period_str = parts.next()?;
+    if parts.next().is_some() || quota_str == "max" {
+        return None;
+    }
+    let quota: u64 = quota_str.parse().ok()?;
+    let period: u64 = period_str.parse().ok()?;
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    usize::try_from(quota.div_ceil(period)).ok()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_cgroup_v1_cpu_quota(quota_str: &str, period_str: &str) -> Option<usize> {
+    let quota: i64 = quota_str.trim().parse().ok()?;
+    let period: i64 = period_str.trim().parse().ok()?;
+    if quota <= 0 || period <= 0 {
+        return None;
+    }
+    usize::try_from((quota as u64).div_ceil(period as u64)).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn detect_cgroup_cpu_limit() -> Option<usize> {
+    if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
+        && let Some(limit) = parse_cgroup_v2_cpu_max(&s)
+    {
+        return Some(limit);
+    }
+    let q = std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").ok()?;
+    let p = std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us").ok()?;
+    parse_cgroup_v1_cpu_quota(&q, &p)
+}
+
+fn configure_rayon_pool_from_cgroup() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("RAYON_NUM_THREADS").is_none()
+        && let Some(limit) = detect_cgroup_cpu_limit()
+    {
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let threads = limit.clamp(1, avail);
+        if threads < avail
+            && rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build_global()
+                .is_ok()
+        {
+            eprintln!(
+                "Cgroup CPU quota detected: capping Rayon global pool to {threads} threads (host reports {avail})"
+            );
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    configure_rayon_pool_from_cgroup();
     let data = GameData::load_default()?;
 
     match cli.cmd {
@@ -478,6 +541,7 @@ fn main() -> Result<()> {
             steps,
             envs,
             rollout_steps,
+            minibatch_size,
             device,
             lr,
             ent_start,
@@ -499,7 +563,7 @@ fn main() -> Result<()> {
                 None => Vec::new(),
             };
             println!(
-                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}, arch={arch:?}, snapshot_mode={snapshot_mode:?}, cliff_bench={}",
+                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}, mb={minibatch_size}, arch={arch:?}, snapshot_mode={snapshot_mode:?}, cliff_bench={}",
                 cliff_states.len()
             );
             let cfg = TrainConfig {
@@ -510,7 +574,7 @@ fn main() -> Result<()> {
                 lr,
                 gae_lambda: 0.95,
                 epochs: 3,
-                minibatch_size: 2048,
+                minibatch_size,
                 clip_eps: 0.2,
                 value_coef: 1.0,
                 clear_coef: 1.0,
@@ -3069,5 +3133,39 @@ mod tests {
         let mut bad_legal_diff = lp_rel.clone();
         bad_legal_diff[1] = lp_orig[1] + 2e-6;
         assert!(check_pukey_parity(&mask, &lp_orig, &bad_legal_diff, crit_orig, crit_rel).is_err());
+    }
+
+    #[test]
+    fn parse_cgroup_cpu_quota_v2_and_v1_cases() {
+        assert_eq!(parse_cgroup_v2_cpu_max("3071999 100000\n"), Some(31));
+        assert_eq!(parse_cgroup_v2_cpu_max("50000 100000"), Some(1));
+        assert_eq!(parse_cgroup_v2_cpu_max("max 100000\n"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max("0 100000"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max("100000 0"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max("-1 100000"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max("100 100 extra"), None);
+        assert_eq!(parse_cgroup_v2_cpu_max(""), None);
+
+        assert_eq!(parse_cgroup_v1_cpu_quota("3071999\n", "100000\n"), Some(31));
+        assert_eq!(parse_cgroup_v1_cpu_quota("50000", "100000"), Some(1));
+        assert_eq!(parse_cgroup_v1_cpu_quota("-1\n", "100000\n"), None);
+        assert_eq!(parse_cgroup_v1_cpu_quota("0", "100000"), None);
+        assert_eq!(parse_cgroup_v1_cpu_quota("100000", "0"), None);
+    }
+
+    #[test]
+    fn train_cli_parses_minibatch_size_default_and_override() {
+        let default_cli = Cli::try_parse_from(["pukey-ai", "train"]).unwrap();
+        match default_cli.cmd {
+            Command::Train { minibatch_size, .. } => assert_eq!(minibatch_size, 2048),
+            _ => panic!("expected Command::Train"),
+        }
+
+        let override_cli =
+            Cli::try_parse_from(["pukey-ai", "train", "--minibatch-size", "4096"]).unwrap();
+        match override_cli.cmd {
+            Command::Train { minibatch_size, .. } => assert_eq!(minibatch_size, 4096),
+            _ => panic!("expected Command::Train"),
+        }
     }
 }

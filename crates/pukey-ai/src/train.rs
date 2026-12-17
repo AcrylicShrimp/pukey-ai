@@ -1,5 +1,7 @@
-use anyhow::Result;
-use pukey_cuda::{AutocastBf16Guard, CudaEvent, CudaGraph, CudaStream, GraphPool};
+use anyhow::{Result, bail};
+use pukey_cuda::{
+    AutocastBf16Guard, CudaEvent, CudaGraph, CudaStream, GraphPool, PinnedBoolBuf, PinnedF32Buf,
+};
 use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA, Rng};
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -1308,6 +1310,32 @@ fn run_rollout_workers_cpu(
 }
 
 pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Path>) -> Result<()> {
+    if cfg.num_envs == 0 {
+        bail!("num_envs must be >= 1");
+    }
+    if cfg.rollout_steps == 0 {
+        bail!("rollout_steps must be >= 1");
+    }
+    if cfg.minibatch_size < 2 {
+        bail!("minibatch_size must be >= 2 (got {})", cfg.minibatch_size);
+    }
+    if cfg.eval_every_updates == 0 {
+        bail!("eval_every_updates must be >= 1");
+    }
+    if cfg.epochs == 0 {
+        bail!("epochs must be >= 1");
+    }
+    let batch_n = cfg
+        .num_envs
+        .checked_mul(cfg.rollout_steps)
+        .ok_or_else(|| anyhow::anyhow!("batch_n overflow"))?;
+    let batch_obs_elems = batch_n
+        .checked_mul(OBS_DIM)
+        .ok_or_else(|| anyhow::anyhow!("batch_obs_elems overflow"))?;
+    let batch_mask_elems = batch_n
+        .checked_mul(NUM_ACTIONS)
+        .ok_or_else(|| anyhow::anyhow!("batch_mask_elems overflow"))?;
+
     std::fs::create_dir_all(&cfg.out_dir)?;
     tch::manual_seed(cfg.seed as i64);
     let net = match resume_path {
@@ -1324,17 +1352,14 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     let mut actor_opt = FlatAdamW::new(&net.actor_vs, 1.0e-4);
     let mut critic_opt = FlatAdamW::new(&net.critic_vs, 1.0e-4);
 
-    let batch_n = cfg.num_envs * cfg.rollout_steps;
-    let mb_default = cfg.minibatch_size.min(batch_n).max(1);
+    let mb = cfg.minibatch_size.min(batch_n).max(1);
     let mut ppo_graphs = match cfg.device {
-        Device::Cuda(dev_idx)
-            if pukey_cuda::is_available() && batch_n >= mb_default && mb_default >= 2 =>
-        {
-            let mc_mb = (mb_default / 2).max(1) as i64;
+        Device::Cuda(dev_idx) if pukey_cuda::is_available() && batch_n >= mb && mb >= 2 => {
+            let graph_mc_mb = (mb / 2).max(1) as i64;
             Some(PpoCudaGraphs::capture(
                 dev_idx,
-                mb_default as i64,
-                mc_mb,
+                mb as i64,
+                graph_mc_mb,
                 cfg.clip_eps,
                 &net,
                 &mut actor_opt,
@@ -1343,6 +1368,24 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
         }
         _ => None,
     };
+    let use_graph = ppo_graphs.is_some();
+    // When CUDA graphs are enabled, drop any partial tail minibatch (`len < mb`) so all
+    // graph steps stay 2-stream and have identical actor/critic schedules and numerics.
+    let n_mbs = if use_graph {
+        (batch_n / mb).max(1)
+    } else {
+        batch_n.div_ceil(mb).max(1)
+    };
+    let mc_mb = (mb / 2).max(1);
+    let mc_batch_n = if use_graph {
+        n_mbs * mc_mb
+    } else {
+        (batch_n / 2).max(1)
+    };
+    let mc_obs_elems = mc_batch_n
+        .checked_mul(OBS_DIM)
+        .ok_or_else(|| anyhow::anyhow!("mc_obs_elems overflow"))?;
+
     let mut gpu_eval = match cfg.device {
         Device::Cuda(dev_idx) if pukey_cuda::is_available() && cfg.num_envs <= MAX_GPU_BATCH => {
             Some(GpuEvalServer::capture(
@@ -1420,8 +1463,40 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
     let mut mc_rnd_cursor: usize = 0;
     let mut completed_mc_eps: usize = 0;
 
-    let mut obs_buf = vec![0.0f32; batch_n * OBS_DIM];
-    let mut mask_buf = vec![false; batch_n * NUM_ACTIONS];
+    let use_cuda_dma = matches!(cfg.device, Device::Cuda(_)) && pukey_cuda::is_available();
+    // Drop order invariant: GPU destination tensors MUST be declared before pinned host buffers
+    // so `Pinned*Buf::drop` waits for any in-flight async H2D DMA while the GPU tensors live.
+    let obs_gpu = use_cuda_dma
+        .then(|| Tensor::empty([batch_n as i64, OBS_DIM as i64], (Kind::Float, cfg.device)));
+    let mask_gpu = use_cuda_dma.then(|| {
+        Tensor::empty(
+            [batch_n as i64, NUM_ACTIONS as i64],
+            (Kind::Bool, cfg.device),
+        )
+    });
+    let mc_rnd_obs_gpu = use_cuda_dma.then(|| {
+        Tensor::empty(
+            [mc_batch_n as i64, OBS_DIM as i64],
+            (Kind::Float, cfg.device),
+        )
+    });
+    let mc_ep_obs_gpu = use_cuda_dma.then(|| {
+        Tensor::empty(
+            [mc_batch_n as i64, OBS_DIM as i64],
+            (Kind::Float, cfg.device),
+        )
+    });
+
+    let mut obs_pin = use_cuda_dma.then(|| PinnedF32Buf::new(batch_obs_elems));
+    let mut mask_pin = use_cuda_dma.then(|| PinnedBoolBuf::new(batch_mask_elems));
+    let mut mc_rnd_obs_pin = use_cuda_dma.then(|| PinnedF32Buf::new(mc_obs_elems));
+    let mut mc_ep_obs_pin = use_cuda_dma.then(|| PinnedF32Buf::new(mc_obs_elems));
+
+    let mut obs_heap = (!use_cuda_dma).then(|| vec![0.0f32; batch_obs_elems]);
+    let mut mask_heap = (!use_cuda_dma).then(|| vec![false; batch_mask_elems]);
+    let mut mc_rnd_obs_heap = (!use_cuda_dma).then(|| vec![0.0f32; mc_obs_elems]);
+    let mut mc_ep_obs_heap = (!use_cuda_dma).then(|| vec![0.0f32; mc_obs_elems]);
+
     let mut act_buf = vec![0i64; batch_n];
     let mut old_lp_buf = vec![0.0f32; batch_n];
     let mut phase_buf = vec![0u8; batch_n];
@@ -1461,9 +1536,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
         t_upd: f64,
     }
 
-    let print_eval = |snap: &EvalSnapshot, summary: &EvalSummary, ev_dur: f64, ev_wait: f64| {
+    let print_eval = |snap: &EvalSnapshot, summary: &EvalSummary, ev_dur: f64| {
         println!(
-            "upd={:4}/{} steps={:8} ({:6.0} s/s) bank=({:4},{:4},{:3}) cliff=R{:2} mc={:6}/{:6} tr={:5.2}({:4.1}%) ev={:5.2} clr={:5.1}% nd={:5.1}% lp={:.2} t/R={:.2} lvl={:4.1} pg={:+.4} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} kl={:.4} ent={:.3} [roll={:.1}s upd={:.1}s ev={:.1}s/w={:.1}s]",
+            "upd={:4}/{} steps={:8} ({:6.0} s/s) bank=({:4},{:4},{:3}) cliff=R{:2} mc={:6}/{:6} tr={:5.2}({:4.1}%) ev={:5.2} clr={:5.1}% nd={:5.1}% lp={:.2} t/R={:.2} lvl={:4.1} pg={:+.4} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} kl={:.4} ent={:.3} [roll={:.1}s upd={:.1}s ev={:.1}s]",
             snap.update_num,
             total_updates,
             snap.steps_done,
@@ -1492,11 +1567,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             snap.t_roll,
             snap.t_upd,
             ev_dur,
-            ev_wait,
         );
     };
 
-    let pending_ot = cfg.out_dir.join("eval_pending.ot");
     let best_ot = cfg.out_dir.join("best.ot");
     let best_tmp = cfg.out_dir.join("best.ot.tmp");
     let best_metrics_path = cfg.out_dir.join("best_metrics.json");
@@ -1509,10 +1582,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                            summary: EvalSummary,
                            cliff_sum: Option<CliffEvalSummary>,
                            ev_dur: f64,
-                           ev_wait: f64,
                            src_ot: &Path|
      -> Result<()> {
-        print_eval(snap, &summary, ev_dur, ev_wait);
+        print_eval(snap, &summary, ev_dur);
         if let Some(ref cs) = cliff_sum {
             println!("  {}", format_cliff_summary(cs));
             write_cliff_metrics_json(&latest_cliff_metrics_path, cs)?;
@@ -1531,28 +1603,11 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
         }
         Ok(())
     };
-    // Bounded Rayon pool for background CPU eval so it overlaps cleanly with GPU updates and
-    // leaves headroom for 8-thread rollout workers on dual-CCD CPUs.
-    let eval_threads = if gpu_eval.is_some() {
-        (rayon::current_num_threads() / 2).clamp(1, 16)
-    } else {
-        rayon::current_num_threads()
-    };
-    let eval_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(eval_threads)
-        .build()
-        .expect("failed to build PPO background eval pool");
-
-    type EvalOutcome = (EvalSummary, Option<CliffEvalSummary>, f64);
 
     let start = Instant::now();
     let mut t_roll_acc = 0.0f64;
     let mut t_upd_acc = 0.0f64;
-    let run_res = std::thread::scope(|eval_scope| -> Result<()> {
-        let mut running_eval: Option<(
-            EvalSnapshot,
-            std::thread::ScopedJoinHandle<'_, EvalOutcome>,
-        )> = None;
+    let run_res: Result<()> = (|| -> Result<()> {
         for update in 0..total_updates {
             let progress = (update as f64) / (total_updates.max(1) as f64);
             let cur_lr = if warmup_updates > 0 && update < warmup_updates {
@@ -1591,45 +1646,58 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 rollout_steps: cfg.rollout_steps,
                 gae_lambda: cfg.gae_lambda,
             };
-            let events: Vec<WorkerEvents> = if let Some(ref mut server) = gpu_eval {
-                run_rollout_gpu_direct(
-                    &mut workers,
-                    server,
-                    &rollout_params,
-                    cfg.num_envs,
-                    worker_chunk_envs,
-                    worker_step_chunk,
-                    &mut obs_buf,
-                    &mut mask_buf,
-                    &mut act_buf,
-                    &mut old_lp_buf,
-                    &mut phase_buf,
-                    &mut choice_buf,
-                    &mut adv_buf,
-                    &mut adv_round_buf,
-                    &mut adv_clear_buf,
-                    &mut adv_nd_buf,
-                    &mut ret_buf,
-                )
-            } else {
-                let cpu_net = cpu_net_from_model(&net);
-                run_rollout_workers_cpu(
-                    &mut workers,
-                    EvalBackend::Cpu(&cpu_net),
-                    &rollout_params,
-                    worker_step_chunk,
-                    &mut obs_buf,
-                    &mut mask_buf,
-                    &mut act_buf,
-                    &mut old_lp_buf,
-                    &mut phase_buf,
-                    &mut choice_buf,
-                    &mut adv_buf,
-                    &mut adv_round_buf,
-                    &mut adv_clear_buf,
-                    &mut adv_nd_buf,
-                    &mut ret_buf,
-                )
+            let events: Vec<WorkerEvents> = {
+                let (obs_buf, mask_buf) = if use_cuda_dma {
+                    (
+                        obs_pin.as_mut().unwrap().as_mut_slice(),
+                        mask_pin.as_mut().unwrap().as_mut_slice(),
+                    )
+                } else {
+                    (
+                        obs_heap.as_mut().unwrap().as_mut_slice(),
+                        mask_heap.as_mut().unwrap().as_mut_slice(),
+                    )
+                };
+                if let Some(ref mut server) = gpu_eval {
+                    run_rollout_gpu_direct(
+                        &mut workers,
+                        server,
+                        &rollout_params,
+                        cfg.num_envs,
+                        worker_chunk_envs,
+                        worker_step_chunk,
+                        obs_buf,
+                        mask_buf,
+                        &mut act_buf,
+                        &mut old_lp_buf,
+                        &mut phase_buf,
+                        &mut choice_buf,
+                        &mut adv_buf,
+                        &mut adv_round_buf,
+                        &mut adv_clear_buf,
+                        &mut adv_nd_buf,
+                        &mut ret_buf,
+                    )
+                } else {
+                    let cpu_net = cpu_net_from_model(&net);
+                    run_rollout_workers_cpu(
+                        &mut workers,
+                        EvalBackend::Cpu(&cpu_net),
+                        &rollout_params,
+                        worker_step_chunk,
+                        obs_buf,
+                        mask_buf,
+                        &mut act_buf,
+                        &mut old_lp_buf,
+                        &mut phase_buf,
+                        &mut choice_buf,
+                        &mut adv_buf,
+                        &mut adv_round_buf,
+                        &mut adv_clear_buf,
+                        &mut adv_nd_buf,
+                        &mut ret_buf,
+                    )
+                }
             };
 
             for ev in events {
@@ -1755,63 +1823,90 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             let t_upd = Instant::now();
 
             // 3. Upload rollout tensors + fresh MC clear targets and run pre-shuffled PPO updates.
+            // Kick off async H2D DMA for `obs_t` and `mask_t` FIRST so PCIe transfers overlap
+            // with parallel CPU MC ring gathering below.
             let dev = cfg.device;
-            let obs_t = Tensor::from_slice(&obs_buf)
-                .view([batch_n as i64, OBS_DIM as i64])
-                .to_device(dev);
-            let mask_t = Tensor::from_slice(&mask_buf)
-                .view([batch_n as i64, NUM_ACTIONS as i64])
-                .to_device(dev);
-            let act_t = Tensor::from_slice(&act_buf).to_device(dev);
-            let old_lp_t = Tensor::from_slice(&old_lp_buf).to_device(dev);
-            let adv_t = Tensor::from_slice(&adv_buf).to_device(dev);
-            let ret_t = Tensor::from_slice(&ret_buf).to_device(dev);
-            let target_probs_t = hl_gauss_targets(&ret_t, &bin_edges_t);
-            let choice_f_t = Tensor::from_slice(&choice_f_buf).to_device(dev);
+            let (obs_t, mask_t) = if use_cuda_dma {
+                let o_gpu = obs_gpu.as_ref().unwrap();
+                let m_gpu = mask_gpu.as_ref().unwrap();
+                obs_pin
+                    .as_ref()
+                    .unwrap()
+                    .copy_to_tensor_async(o_gpu, batch_obs_elems);
+                mask_pin
+                    .as_ref()
+                    .unwrap()
+                    .copy_to_tensor_async(m_gpu, batch_mask_elems);
+                (o_gpu.shallow_clone(), m_gpu.shallow_clone())
+            } else {
+                (
+                    Tensor::from_slice(obs_heap.as_ref().unwrap())
+                        .view([batch_n as i64, OBS_DIM as i64])
+                        .to_device(dev),
+                    Tensor::from_slice(mask_heap.as_ref().unwrap())
+                        .view([batch_n as i64, NUM_ACTIONS as i64])
+                        .to_device(dev),
+                )
+            };
 
-            let mb = cfg.minibatch_size.min(batch_n).max(1);
-            let use_graph = ppo_graphs.is_some();
-            // When CUDA graphs are enabled, drop any partial tail minibatch (`len < mb`) so all
-            // graph steps stay 2-stream and have identical actor/critic schedules and numerics.
-            let n_mbs = if use_graph {
-                (batch_n / mb).max(1)
-            } else {
-                batch_n.div_ceil(mb).max(1)
-            };
-            let mc_mb = (mb / 2).max(1);
-            let mc_batch_n = if use_graph {
-                n_mbs * mc_mb
-            } else {
-                (batch_n / 2).max(1)
-            };
-            let sample_rnd_ring = |ring_obs: &[f32], ring_y: &[f32], rng: &mut Rng| {
+            let mut sample_rnd_ring = |ring_obs: &[f32], ring_y: &[f32], rng: &mut Rng| {
                 let n_ring = ring_y.len();
                 let take_n = if use_graph {
                     mc_batch_n
                 } else {
                     n_ring.min(mc_batch_n)
                 };
-                let mut s_obs = Vec::with_capacity(take_n * OBS_DIM);
-                let mut s_y = Vec::with_capacity(take_n);
-                if take_n == n_ring {
-                    s_obs.extend_from_slice(&ring_obs[..n_ring * OBS_DIM]);
-                    s_y.extend_from_slice(ring_y);
+                let s_y_opt = if take_n == n_ring {
+                    let dst_obs = if use_cuda_dma {
+                        mc_rnd_obs_pin.as_mut().unwrap().as_mut_slice()
+                    } else {
+                        mc_rnd_obs_heap.as_mut().unwrap().as_mut_slice()
+                    };
+                    dst_obs[..take_n * OBS_DIM]
+                        .par_chunks_mut(OBS_DIM)
+                        .zip(ring_obs[..n_ring * OBS_DIM].par_chunks_exact(OBS_DIM))
+                        .for_each(|(dst, src)| dst.copy_from_slice(src));
+                    None
                 } else {
+                    let mut idxs = Vec::with_capacity(take_n);
+                    let mut s_y = Vec::with_capacity(take_n);
                     for _ in 0..take_n {
                         let idx = rng.gen_range(n_ring);
-                        s_obs.extend_from_slice(&ring_obs[idx * OBS_DIM..(idx + 1) * OBS_DIM]);
+                        idxs.push(idx);
                         s_y.push(ring_y[idx]);
                     }
-                }
-                (
-                    Tensor::from_slice(&s_obs)
+                    let dst_obs = if use_cuda_dma {
+                        mc_rnd_obs_pin.as_mut().unwrap().as_mut_slice()
+                    } else {
+                        mc_rnd_obs_heap.as_mut().unwrap().as_mut_slice()
+                    };
+                    dst_obs[..take_n * OBS_DIM]
+                        .par_chunks_mut(OBS_DIM)
+                        .zip(idxs.par_iter())
+                        .for_each(|(dst, &idx)| {
+                            dst.copy_from_slice(&ring_obs[idx * OBS_DIM..(idx + 1) * OBS_DIM]);
+                        });
+                    Some(s_y)
+                };
+                let obs_out = if use_cuda_dma {
+                    let dst_view = mc_rnd_obs_gpu.as_ref().unwrap().narrow(0, 0, take_n as i64);
+                    mc_rnd_obs_pin
+                        .as_ref()
+                        .unwrap()
+                        .copy_to_tensor_async(&dst_view, take_n * OBS_DIM);
+                    dst_view
+                } else {
+                    Tensor::from_slice(&mc_rnd_obs_heap.as_ref().unwrap()[..take_n * OBS_DIM])
                         .view([take_n as i64, OBS_DIM as i64])
-                        .to_device(dev),
-                    Tensor::from_slice(&s_y).to_device(dev),
-                    take_n,
-                )
+                        .to_device(dev)
+                };
+                let y_out = match s_y_opt {
+                    None => Tensor::from_slice(ring_y).to_device(dev),
+                    Some(ref s_y) => Tensor::from_slice(s_y).to_device(dev),
+                };
+                (obs_out, y_out, take_n)
             };
-            let sample_ep_ring = |rng: &mut Rng| {
+            let mut sample_ep_ring = |rng: &mut Rng| {
                 let n_ring = mc_ep_clr_ring.len();
                 let take_n = if use_graph {
                     mc_batch_n
@@ -1828,24 +1923,45 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                     round_buckets.iter().filter(|b| !b.is_empty()).collect();
                 let n_active = active_rounds.len();
 
-                let mut s_obs = Vec::with_capacity(take_n * OBS_DIM);
+                let mut idxs = Vec::with_capacity(take_n);
                 let mut s_vr = Vec::with_capacity(take_n);
                 let mut s_clr = Vec::with_capacity(take_n);
                 let mut s_nd = Vec::with_capacity(take_n);
                 for _ in 0..take_n {
                     let bucket = active_rounds[rng.gen_range(n_active)];
                     let idx = bucket[rng.gen_range(bucket.len())];
-                    s_obs.extend_from_slice(&mc_ep_obs_ring[idx * OBS_DIM..(idx + 1) * OBS_DIM]);
+                    idxs.push(idx);
                     s_vr.push(mc_ep_vr_ring[idx]);
                     s_clr.push(mc_ep_clr_ring[idx]);
                     s_nd.push(mc_ep_nd_ring[idx]);
                 }
+                let dst_obs = if use_cuda_dma {
+                    mc_ep_obs_pin.as_mut().unwrap().as_mut_slice()
+                } else {
+                    mc_ep_obs_heap.as_mut().unwrap().as_mut_slice()
+                };
+                dst_obs[..take_n * OBS_DIM]
+                    .par_chunks_mut(OBS_DIM)
+                    .zip(idxs.par_iter())
+                    .for_each(|(dst, &idx)| {
+                        dst.copy_from_slice(&mc_ep_obs_ring[idx * OBS_DIM..(idx + 1) * OBS_DIM]);
+                    });
+                let obs_out = if use_cuda_dma {
+                    let dst_view = mc_ep_obs_gpu.as_ref().unwrap().narrow(0, 0, take_n as i64);
+                    mc_ep_obs_pin
+                        .as_ref()
+                        .unwrap()
+                        .copy_to_tensor_async(&dst_view, take_n * OBS_DIM);
+                    dst_view
+                } else {
+                    Tensor::from_slice(&mc_ep_obs_heap.as_ref().unwrap()[..take_n * OBS_DIM])
+                        .view([take_n as i64, OBS_DIM as i64])
+                        .to_device(dev)
+                };
                 let vr_t = Tensor::from_slice(&s_vr).to_device(dev);
                 let vr_probs_t = hl_gauss_targets(&vr_t, &bin_edges_t);
                 (
-                    Tensor::from_slice(&s_obs)
-                        .view([take_n as i64, OBS_DIM as i64])
-                        .to_device(dev),
+                    obs_out,
                     vr_probs_t,
                     Tensor::from_slice(&s_clr).to_device(dev),
                     Tensor::from_slice(&s_nd).to_device(dev),
@@ -1856,6 +1972,13 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 .then(|| sample_rnd_ring(&mc_rnd_obs_ring, &mc_rnd_y_ring, &mut action_rng));
             let mc_ep_tensors = (completed_mc_eps >= min_mc_eps && !mc_ep_clr_ring.is_empty())
                 .then(|| sample_ep_ring(&mut action_rng));
+
+            let act_t = Tensor::from_slice(&act_buf).to_device(dev);
+            let old_lp_t = Tensor::from_slice(&old_lp_buf).to_device(dev);
+            let adv_t = Tensor::from_slice(&adv_buf).to_device(dev);
+            let ret_t = Tensor::from_slice(&ret_buf).to_device(dev);
+            let target_probs_t = hl_gauss_targets(&ret_t, &bin_edges_t);
+            let choice_f_t = Tensor::from_slice(&choice_f_buf).to_device(dev);
 
             let mut pg_acc = Tensor::zeros([], (Kind::Float, dev));
             let mut vf_acc = Tensor::zeros([], (Kind::Float, dev));
@@ -2232,28 +2355,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
             };
             t_upd_acc += t_upd.elapsed().as_secs_f64();
 
-            if running_eval.as_ref().is_some_and(|(_, h)| h.is_finished())
-                && let Some((snap, handle)) = running_eval.take()
-            {
-                let t_wait = Instant::now();
-                let (summary, cliff_sum, ev_dur) =
-                    handle.join().expect("background eval thread panicked");
-                let ev_wait = t_wait.elapsed().as_secs_f64();
-                record_eval(&snap, summary, cliff_sum, ev_dur, ev_wait, &pending_ot)?;
-            }
-
             let steps_done = ((update + 1) * batch_n).min(cfg.total_steps);
             let is_last = update + 1 == total_updates;
             if (update + 1).is_multiple_of(cfg.eval_every_updates) || is_last {
-                // Join any still-running prior background eval before overwriting `pending_ot`.
-                if let Some((snap, handle)) = running_eval.take() {
-                    let t_wait = Instant::now();
-                    let (summary, cliff_sum, ev_dur) =
-                        handle.join().expect("background eval thread panicked");
-                    let ev_wait = t_wait.elapsed().as_secs_f64();
-                    record_eval(&snap, summary, cliff_sum, ev_dur, ev_wait, &pending_ot)?;
-                }
-
                 if !snapshot_bank.is_empty() {
                     snapshot_bank.save_jsonl(&snapshot_bank_path)?;
                 }
@@ -2297,97 +2401,48 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume_path: Option<&Pat
                 recent_eps = 0;
 
                 net.save(&latest_ot)?;
-                if !is_last {
-                    // Unified non-blocking eval across all devices: snapshot `CpuNet` and overlap
-                    // with the next `eval_every_updates` rollout/update window on idle CPU cores.
-                    std::fs::copy(&latest_ot, &pending_ot)?;
-                    let eval_cpu = cpu_net_from_model(&net);
-                    let eval_eps = cfg.eval_episodes;
-                    let pool_ref = &eval_pool;
-                    let handle = eval_scope.spawn(move || {
-                        let t_ev = Instant::now();
-                        let (summary, cliff_sum) = pool_ref.install(|| {
-                            let (summary, _) = eval_greedy_policy(
-                                data,
-                                EvalBackend::Cpu(&eval_cpu),
-                                eval_eps,
-                                PPO_VAL_SEED,
-                                None,
-                            );
-                            let cliff_sum = (!cliff_states.is_empty()).then(|| {
-                                eval_cliff_snapshots_gpu(
-                                    data,
-                                    EvalBackend::Cpu(&eval_cpu),
-                                    cliff_states,
-                                    AgentMode::Policy,
-                                    PPO_VAL_SEED,
-                                )
-                            });
-                            (summary, cliff_sum)
-                        });
-                        (summary, cliff_sum, t_ev.elapsed().as_secs_f64())
-                    });
-                    running_eval = Some((snap, handle));
-                } else {
-                    let t_eval = Instant::now();
-                    let (summary, cliff_sum) = if let Some(ref mut server) = gpu_eval {
-                        let (summary, _) = eval_greedy_policy_gpu(
-                            data,
-                            server,
-                            cfg.eval_episodes,
-                            PPO_VAL_SEED,
-                            None,
-                        );
-                        let cliff_sum = (!cliff_states.is_empty()).then(|| {
-                            server.serve_while(|client| {
-                                eval_cliff_snapshots_gpu(
-                                    data,
-                                    EvalBackend::Gpu(client),
-                                    cliff_states,
-                                    AgentMode::Policy,
-                                    PPO_VAL_SEED,
-                                )
-                            })
-                        });
-                        (summary, cliff_sum)
-                    } else {
-                        let eval_cpu = cpu_net_from_model(&net);
-                        let (summary, _) = eval_greedy_policy(
-                            data,
-                            EvalBackend::Cpu(&eval_cpu),
-                            cfg.eval_episodes,
-                            PPO_VAL_SEED,
-                            None,
-                        );
-                        let cliff_sum = (!cliff_states.is_empty()).then(|| {
+                let t_eval = Instant::now();
+                let (summary, cliff_sum) = if let Some(ref mut server) = gpu_eval {
+                    let (summary, _) =
+                        eval_greedy_policy_gpu(data, server, cfg.eval_episodes, PPO_VAL_SEED, None);
+                    let cliff_sum = (!cliff_states.is_empty()).then(|| {
+                        server.serve_while(|client| {
                             eval_cliff_snapshots_gpu(
                                 data,
-                                EvalBackend::Cpu(&eval_cpu),
+                                EvalBackend::Gpu(client),
                                 cliff_states,
                                 AgentMode::Policy,
                                 PPO_VAL_SEED,
                             )
-                        });
-                        (summary, cliff_sum)
-                    };
-                    let ev_dur = t_eval.elapsed().as_secs_f64();
-                    record_eval(&snap, summary, cliff_sum, ev_dur, ev_dur, &latest_ot)?;
-                }
+                        })
+                    });
+                    (summary, cliff_sum)
+                } else {
+                    let eval_cpu = cpu_net_from_model(&net);
+                    let (summary, _) = eval_greedy_policy(
+                        data,
+                        EvalBackend::Cpu(&eval_cpu),
+                        cfg.eval_episodes,
+                        PPO_VAL_SEED,
+                        None,
+                    );
+                    let cliff_sum = (!cliff_states.is_empty()).then(|| {
+                        eval_cliff_snapshots_gpu(
+                            data,
+                            EvalBackend::Cpu(&eval_cpu),
+                            cliff_states,
+                            AgentMode::Policy,
+                            PPO_VAL_SEED,
+                        )
+                    });
+                    (summary, cliff_sum)
+                };
+                let ev_dur = t_eval.elapsed().as_secs_f64();
+                record_eval(&snap, summary, cliff_sum, ev_dur, &latest_ot)?;
             }
         }
-        if let Some((snap, handle)) = running_eval.take() {
-            let t_wait = Instant::now();
-            let (summary, cliff_sum, ev_dur) =
-                handle.join().expect("background eval thread panicked");
-            let ev_wait = t_wait.elapsed().as_secs_f64();
-            record_eval(&snap, summary, cliff_sum, ev_dur, ev_wait, &pending_ot)?;
-        }
-        if !snapshot_bank.is_empty() {
-            snapshot_bank.save_jsonl(&snapshot_bank_path)?;
-        }
         Ok(())
-    });
-    let _ = std::fs::remove_file(&pending_ot);
+    })();
     let _ = std::fs::remove_file(&best_tmp);
     run_res
 }
@@ -2668,5 +2723,100 @@ mod tests {
             seen_rounds.insert(rewinds[0]);
         }
         assert!(seen_rounds.contains(&5) && seen_rounds.contains(&17));
+    }
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), id));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn base_test_train_config(out_dir: PathBuf) -> TrainConfig {
+        TrainConfig {
+            total_steps: 512,
+            num_envs: 16,
+            rollout_steps: 16,
+            device: Device::Cpu,
+            lr: 3e-4,
+            gae_lambda: 0.95,
+            epochs: 2,
+            minibatch_size: 64,
+            clip_eps: 0.2,
+            value_coef: 1.0,
+            clear_coef: 1.0,
+            ent_start: 0.015,
+            ent_end: 0.002,
+            eval_every_updates: 1,
+            eval_episodes: 4,
+            seed: 42,
+            arch: Some(ModelArch::TEACHER_512),
+            out_dir,
+            snapshot_mode: SnapshotMode::V9,
+            snapshot_bank_path: None,
+            cliff_states: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn run_training_rejects_invalid_dimensions() {
+        let data = GameData::load_default().unwrap();
+        let tmp = TempDir::new("pukey_train_invalid_dims");
+
+        let mut cfg_mb = base_test_train_config(tmp.path.clone());
+        cfg_mb.minibatch_size = 1;
+        assert!(run_training(&data, &cfg_mb, None).is_err());
+
+        let mut cfg_envs = base_test_train_config(tmp.path.clone());
+        cfg_envs.num_envs = 0;
+        assert!(run_training(&data, &cfg_envs, None).is_err());
+
+        let mut cfg_roll = base_test_train_config(tmp.path.clone());
+        cfg_roll.rollout_steps = 0;
+        assert!(run_training(&data, &cfg_roll, None).is_err());
+
+        let mut cfg_eval = base_test_train_config(tmp.path.clone());
+        cfg_eval.eval_every_updates = 0;
+        assert!(run_training(&data, &cfg_eval, None).is_err());
+
+        let mut cfg_epochs = base_test_train_config(tmp.path.clone());
+        cfg_epochs.epochs = 0;
+        assert!(run_training(&data, &cfg_epochs, None).is_err());
+    }
+
+    #[test]
+    fn run_training_cuda_pinned_dma_and_gpu_eval_smoke() {
+        if !pukey_cuda::is_available() {
+            return;
+        }
+        let data = GameData::load_default().unwrap();
+        let tmp = TempDir::new("pukey_train_cuda_smoke");
+        let mut cfg = base_test_train_config(tmp.path.clone());
+        cfg.device = Device::Cuda(0);
+        cfg.cliff_states = generate_explore_random(&data, 4, 9999);
+
+        run_training(&data, &cfg, None).unwrap();
+
+        assert!(tmp.path.join("best.ot").exists());
+        assert!(tmp.path.join("latest.ot").exists());
+        assert!(tmp.path.join("best_metrics.json").exists());
+        assert!(tmp.path.join("cliff_metrics.json").exists());
+        assert!(tmp.path.join("latest_cliff_metrics.json").exists());
+        assert!(tmp.path.join("snapshot_bank.jsonl").exists());
+        assert!(!tmp.path.join("eval_pending.ot").exists());
     }
 }
