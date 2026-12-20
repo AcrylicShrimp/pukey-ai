@@ -190,6 +190,14 @@ fn strip_enum_prefix(raw: &str) -> String {
         .to_string()
 }
 
+fn opt_enum_str(map: &Map<String, Value>, key: &str, default: &str) -> Result<String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default.to_string()),
+        Some(Value::String(s)) => Ok(strip_enum_prefix(s)),
+        Some(other) => bail!("expected enum string for '{key}', got {other}"),
+    }
+}
+
 fn root_props(pkg: &Value) -> Result<&Map<String, Value>> {
     pkg.get("exports")
         .and_then(|e| e.get(0))
@@ -304,6 +312,41 @@ fn opt_array<'a>(map: &'a Map<String, Value>, key: &str) -> &'a [Value] {
         .unwrap_or(&[])
 }
 
+fn opt_object_strict<'a>(
+    map: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a Map<String, Value>>> {
+    let Some(val) = map.get(key) else {
+        return Ok(None);
+    };
+    val.as_object()
+        .map(Some)
+        .with_context(|| format!("expected JSON object for '{key}', got {val}"))
+}
+
+fn opt_array_strict<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a [Value]> {
+    let Some(val) = map.get(key) else {
+        return Ok(&[]);
+    };
+    val.as_array()
+        .map(Vec::as_slice)
+        .with_context(|| format!("expected JSON array for '{key}', got {val}"))
+}
+
+fn opt_f32_strict(map: &Map<String, Value>, key: &str, default: f32) -> Result<f32> {
+    let Some(val) = map.get(key) else {
+        return Ok(default);
+    };
+    let n = val
+        .as_f64()
+        .with_context(|| format!("expected finite number for '{key}', got {val}"))?;
+    let f = n as f32;
+    if !f.is_finite() {
+        bail!("non-finite f32 for '{key}': {n}");
+    }
+    Ok(f)
+}
+
 fn parse_id_list(map: &Map<String, Value>, key: &str) -> Result<Vec<i32>> {
     opt_array(map, key)
         .iter()
@@ -311,6 +354,18 @@ fn parse_id_list(map: &Map<String, Value>, key: &str) -> Result<Vec<i32>> {
             let s = v
                 .as_str()
                 .with_context(|| format!("expected string entry in '{key}'"))?;
+            parse_trailing_int(s)
+        })
+        .collect()
+}
+
+fn parse_id_list_strict(map: &Map<String, Value>, key: &str) -> Result<Vec<i32>> {
+    opt_array_strict(map, key)?
+        .iter()
+        .map(|v| {
+            let s = v
+                .as_str()
+                .with_context(|| format!("expected string entry in '{key}', got {v}"))?;
             parse_trailing_int(s)
         })
         .collect()
@@ -341,6 +396,9 @@ struct CleanMainGameRule {
     FamRuleGaugeMax: i32,
     HandDiscardCoinPerCard: i32,
     HardFamAlcoholMaxMultiplier: f32,
+    HardFamSkillComboWeightMultipliers: Vec<CleanFamSkillWeightMultiplier>,
+    HardFamSkillWeightMultipliers: Vec<CleanFamSkillWeightMultiplier>,
+    HardFamSkillsIgnoringFamAlcoholCondition: Vec<i32>,
     InitialAlcoholMax: i32,
     InitialUnlockedDrinkIDs: Vec<i32>,
     MaxAlcoholMax: i32,
@@ -354,6 +412,13 @@ struct CleanMainGameRule {
     SpecialDrinkRatePerKind: i32,
     StrongSpecialDrinkWeight: i32,
     WeakSpecialDrinkWeight: i32,
+}
+
+#[derive(Serialize)]
+#[allow(non_snake_case)]
+struct CleanFamSkillWeightMultiplier {
+    SkillID: i32,
+    Multiplier: f32,
 }
 
 #[derive(Serialize)]
@@ -385,6 +450,67 @@ struct CleanPlayerLevelRow {
     TrickCount: i32,
     XPToThisLevel: i32,
     XPToThisLevelHard: i32,
+}
+
+struct ParsedHardModifiers {
+    fam_alcohol_max_multiplier: f32,
+    fam_skill_combo_weight_multipliers: Vec<CleanFamSkillWeightMultiplier>,
+    fam_skill_weight_multipliers: Vec<CleanFamSkillWeightMultiplier>,
+    fam_skills_ignoring_fam_alcohol_condition: Vec<i32>,
+}
+
+fn parse_hard_skill_weight_mults(
+    hard_mods: Option<&Map<String, Value>>,
+    key: &str,
+) -> Result<Vec<CleanFamSkillWeightMultiplier>> {
+    let Some(m) = hard_mods else {
+        return Ok(Vec::new());
+    };
+    opt_array_strict(m, key)?
+        .iter()
+        .map(|entry| {
+            let obj = entry
+                .as_object()
+                .with_context(|| format!("{key} entry must be an object, got {entry}"))?;
+            let skill_ref = obj
+                .get("SkillItem")
+                .and_then(Value::as_str)
+                .with_context(|| format!("{key} missing SkillItem"))?;
+            let mult = opt_f32_strict(obj, "Multiplier", 1.0)?;
+            if mult < 0.0 {
+                bail!("invalid {key} Multiplier {mult}");
+            }
+            Ok(CleanFamSkillWeightMultiplier {
+                SkillID: parse_trailing_int(skill_ref)?,
+                Multiplier: mult,
+            })
+        })
+        .collect()
+}
+
+fn parse_hard_modifiers(mgr: &Map<String, Value>) -> Result<ParsedHardModifiers> {
+    let hard_mods = opt_object_strict(mgr, "HardModifiers")?;
+    let fam_alcohol_max_multiplier = match hard_mods {
+        Some(m) => opt_f32_strict(m, "FamAlcoholMaxMultiplier", 1.0)?,
+        None => 1.0,
+    };
+    if fam_alcohol_max_multiplier <= 0.0 {
+        bail!("invalid HardModifiers.FamAlcoholMaxMultiplier {fam_alcohol_max_multiplier}");
+    }
+    let fam_skill_combo_weight_multipliers =
+        parse_hard_skill_weight_mults(hard_mods, "FamSkillComboWeightMultipliers")?;
+    let fam_skill_weight_multipliers =
+        parse_hard_skill_weight_mults(hard_mods, "FamSkillWeightMultipliers")?;
+    let fam_skills_ignoring_fam_alcohol_condition = match hard_mods {
+        Some(m) => parse_id_list_strict(m, "FamSkillsIgnoringFamAlcoholCondition")?,
+        None => Vec::new(),
+    };
+    Ok(ParsedHardModifiers {
+        fam_alcohol_max_multiplier,
+        fam_skill_combo_weight_multipliers,
+        fam_skill_weight_multipliers,
+        fam_skills_ignoring_fam_alcohol_condition,
+    })
 }
 
 fn write_main_game_rule(decoded: &BTreeMap<String, Value>, out: &Path) -> Result<()> {
@@ -431,6 +557,7 @@ fn write_main_game_rule(decoded: &BTreeMap<String, Value>, out: &Path) -> Result
         .get("SelfDestructTrick")
         .and_then(Value::as_str)
         .context("DA_MainGameRule missing SelfDestructTrick")?;
+    let parsed_hard_mods = parse_hard_modifiers(mgr)?;
 
     let main_game_rule = CleanMainGameRule {
         BaseDrinkMinRate: opt_i32(mgr, "BaseDrinkMinRate", 60),
@@ -438,10 +565,11 @@ fn write_main_game_rule(decoded: &BTreeMap<String, Value>, out: &Path) -> Result
         DrinkDeckPatterns: deck_patterns,
         DrinkTransformRules: transform_rules,
         FamRuleGaugeMax: opt_i32(mgr, "FamRuleGaugeMax", 3),
-        HardFamAlcoholMaxMultiplier: mgr
-            .get("HardModifiers")
-            .and_then(Value::as_object)
-            .map_or(1.0, |m| opt_f32(m, "FamAlcoholMaxMultiplier", 1.0)),
+        HardFamAlcoholMaxMultiplier: parsed_hard_mods.fam_alcohol_max_multiplier,
+        HardFamSkillComboWeightMultipliers: parsed_hard_mods.fam_skill_combo_weight_multipliers,
+        HardFamSkillWeightMultipliers: parsed_hard_mods.fam_skill_weight_multipliers,
+        HardFamSkillsIgnoringFamAlcoholCondition: parsed_hard_mods
+            .fam_skills_ignoring_fam_alcohol_condition,
         HandDiscardCoinPerCard: opt_i32(mgr, "HandDiscardCoinPerCard", 20),
         InitialAlcoholMax: opt_i32(mgr, "InitialAlcoholMax", 10),
         InitialUnlockedDrinkIDs: parse_id_list(mgr, "InitialUnlockedDrinks")?,
@@ -642,10 +770,7 @@ fn write_decks(decoded: &BTreeMap<String, Value>, out: &Path) -> Result<()> {
                         .get("SkillItem")
                         .and_then(Value::as_str)
                         .context("FamSkillItems missing SkillItem")?;
-                    let scaling = obj
-                        .get("WeightScaling")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| "None".to_string(), strip_enum_prefix);
+                    let scaling = opt_enum_str(obj, "WeightScaling", "None")?;
                     Ok(CleanFamTableEntry {
                         SkillID: parse_trailing_int(skill_ref)?,
                         Weight: opt_f32(obj, "Weight", 1.0),
@@ -667,10 +792,7 @@ fn write_decks(decoded: &BTreeMap<String, Value>, out: &Path) -> Result<()> {
                         Some(s) => Some(parse_trailing_int(s)?),
                         None => None,
                     };
-                    let scaling = obj
-                        .get("WeightScaling")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| "None".to_string(), strip_enum_prefix);
+                    let scaling = opt_enum_str(obj, "WeightScaling", "None")?;
                     Ok(CleanFamComboEntry {
                         SkillID: skill_id,
                         PartnerSkillID: partner_skill_id,
@@ -768,10 +890,7 @@ fn write_tricks(
                 v.as_i64()
                     .context("RankRequiredAlcohol entry must be integer")? as i32;
         }
-        let rank_mode = props
-            .get("RankRequiredAlcoholMode")
-            .and_then(Value::as_str)
-            .map_or_else(|| "Fixed".to_string(), strip_enum_prefix);
+        let rank_mode = opt_enum_str(&props, "RankRequiredAlcoholMode", "Fixed")?;
 
         let active_data = opt_array(&props, "SkillDataMap")
             .first()
@@ -979,14 +1098,8 @@ fn write_souls(
         };
 
         // Verified CDO defaults from BCS_SoulDataAsset constructor (0x144d122f0).
-        let category = props
-            .get("Category")
-            .and_then(Value::as_str)
-            .map_or_else(|| "Common".to_string(), strip_enum_prefix);
-        let appear_on = props
-            .get("AppearOn")
-            .and_then(Value::as_str)
-            .map_or_else(|| "Win".to_string(), strip_enum_prefix);
+        let category = opt_enum_str(props, "Category", "Common")?;
+        let appear_on = opt_enum_str(props, "AppearOn", "Win")?;
         let draw_series_id = props
             .get("DrawSeriesID")
             .and_then(Value::as_str)
@@ -1118,4 +1231,130 @@ fn write_souls(
     }
     souls.sort_by(|a, b| a.SoulID.cmp(&b.SoulID));
     write_json(out, &SoulsFile { souls })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn opt_enum_str_fails_closed_on_non_string_values() {
+        let mut map = Map::new();
+        assert_eq!(opt_enum_str(&map, "Mode", "Fixed").unwrap(), "Fixed");
+        map.insert("Mode".into(), Value::Null);
+        assert_eq!(opt_enum_str(&map, "Mode", "Fixed").unwrap(), "Fixed");
+        map.insert("Mode".into(), json!("EBCS_Mode::OffsetFromAlcoholMax"));
+        assert_eq!(
+            opt_enum_str(&map, "Mode", "Fixed").unwrap(),
+            "OffsetFromAlcoholMax"
+        );
+        map.insert("Mode".into(), json!(1));
+        assert!(opt_enum_str(&map, "Mode", "Fixed").is_err());
+    }
+
+    #[test]
+    fn parse_hard_modifiers_uses_omitted_defaults_only_when_absent() {
+        let omitted = Map::new();
+        let parsed = parse_hard_modifiers(&omitted).expect("omitted HardModifiers defaults");
+        assert_eq!(parsed.fam_alcohol_max_multiplier, 1.0);
+        assert!(parsed.fam_skill_combo_weight_multipliers.is_empty());
+        assert!(parsed.fam_skill_weight_multipliers.is_empty());
+        assert!(parsed.fam_skills_ignoring_fam_alcohol_condition.is_empty());
+
+        let mut empty_hard = Map::new();
+        empty_hard.insert("HardModifiers".into(), json!({}));
+        let parsed_empty =
+            parse_hard_modifiers(&empty_hard).expect("empty HardModifiers fields default");
+        assert_eq!(parsed_empty.fam_alcohol_max_multiplier, 1.0);
+        assert!(parsed_empty.fam_skill_combo_weight_multipliers.is_empty());
+        assert!(parsed_empty.fam_skill_weight_multipliers.is_empty());
+        assert!(
+            parsed_empty
+                .fam_skills_ignoring_fam_alcohol_condition
+                .is_empty()
+        );
+
+        let mut omitted_mult = Map::new();
+        omitted_mult.insert(
+            "HardModifiers".into(),
+            json!({
+                "FamSkillComboWeightMultipliers": [
+                    { "SkillItem": "DA_SkillItem_6.DA_SkillItem_6" }
+                ]
+            }),
+        );
+        let parsed_mult = parse_hard_modifiers(&omitted_mult).expect("omitted Multiplier defaults");
+        assert_eq!(parsed_mult.fam_skill_combo_weight_multipliers.len(), 1);
+        assert_eq!(
+            parsed_mult.fam_skill_combo_weight_multipliers[0].Multiplier,
+            1.0
+        );
+    }
+
+    #[test]
+    fn parse_hard_modifiers_fails_closed_on_null_or_wrong_json_types() {
+        for bad_hard in [Value::Null, json!(42), json!([])] {
+            let mut mgr = Map::new();
+            mgr.insert("HardModifiers".into(), bad_hard);
+            assert!(parse_hard_modifiers(&mgr).is_err());
+        }
+
+        for bad_alc in [Value::Null, json!("1.5"), json!(0.0), json!(-1.0)] {
+            let mut mgr = Map::new();
+            mgr.insert(
+                "HardModifiers".into(),
+                json!({ "FamAlcoholMaxMultiplier": bad_alc }),
+            );
+            assert!(parse_hard_modifiers(&mgr).is_err());
+        }
+
+        for key in [
+            "FamSkillComboWeightMultipliers",
+            "FamSkillWeightMultipliers",
+            "FamSkillsIgnoringFamAlcoholCondition",
+        ] {
+            for bad_arr in [Value::Null, json!(123), json!({})] {
+                let mut hard = Map::new();
+                hard.insert(key.into(), bad_arr);
+                let mut mgr = Map::new();
+                mgr.insert("HardModifiers".into(), Value::Object(hard));
+                assert!(parse_hard_modifiers(&mgr).is_err(), "{key}");
+            }
+        }
+
+        for bad_elem in [Value::Null, json!(6)] {
+            let mut mgr = Map::new();
+            mgr.insert(
+                "HardModifiers".into(),
+                json!({ "FamSkillsIgnoringFamAlcoholCondition": [bad_elem] }),
+            );
+            assert!(parse_hard_modifiers(&mgr).is_err());
+        }
+
+        for key in [
+            "FamSkillComboWeightMultipliers",
+            "FamSkillWeightMultipliers",
+        ] {
+            for bad_mult in [
+                json!(f32::NAN),
+                json!(f32::INFINITY),
+                Value::Null,
+                json!("2.0"),
+                json!(-0.5),
+            ] {
+                let mut hard = Map::new();
+                hard.insert(
+                    key.into(),
+                    json!([{
+                        "SkillItem": "DA_SkillItem_6.DA_SkillItem_6",
+                        "Multiplier": bad_mult,
+                    }]),
+                );
+                let mut mgr = Map::new();
+                mgr.insert("HardModifiers".into(), Value::Object(hard));
+                assert!(parse_hard_modifiers(&mgr).is_err(), "{key}: {bad_mult}");
+            }
+        }
+    }
 }

@@ -8,6 +8,8 @@ pub const NUM_DRINKS: usize = 12;
 pub const NUM_ACTIVE_TRICKS: usize = 10;
 pub const NUM_FAM_SKILLS: usize = 19;
 
+const _: () = assert!(NUM_FAM_SKILLS <= u32::BITS as usize);
+
 pub const WATER_DRINK_ID: i32 = 30;
 pub const HELLSPIRYTUS_DRINK_ID: i32 = 40;
 pub const ASTAQUILA_DRINK_ID: i32 = 120;
@@ -258,6 +260,9 @@ pub struct GameData {
     pub challenge_initial_coins: i32,
     pub fam_rule_gauge_max: i32,
     pub hard_fam_alcohol_max_multiplier: f32,
+    pub hard_fam_skill_weight_mult: [f32; NUM_FAM_SKILLS],
+    pub hard_fam_skill_combo_weight_mult: [f32; NUM_FAM_SKILLS],
+    pub hard_fam_skills_ignore_alcohol_mask: u32,
     pub hand_discard_coin_per_card: i32,
     pub max_alcohol_max: i32,
     pub max_coins: i32,
@@ -289,6 +294,32 @@ impl GameData {
         (raw as f64 * self.hard_fam_alcohol_max_multiplier as f64)
             .floor()
             .max(1.0) as i32
+    }
+
+    #[inline]
+    pub fn hard_fam_ignores_alcohol_cond(&self, skill_idx: usize) -> bool {
+        skill_idx < NUM_FAM_SKILLS
+            && (self.hard_fam_skills_ignore_alcohol_mask & (1u32 << skill_idx)) != 0
+    }
+
+    #[inline]
+    pub fn hard_fam_single_weight_mult(&self, skill_idx: usize) -> f64 {
+        self.hard_fam_skill_weight_mult
+            .get(skill_idx)
+            .copied()
+            .map_or(1.0, f64::from)
+    }
+
+    /// Matches native 0x144df385f..0x144df38be:
+    /// `single_mult(a) * single_mult(b) * combo_mult(a) * combo_mult(b)`.
+    #[inline]
+    pub fn hard_fam_combo_weight_mult(&self, skill_a: usize, skill_b: usize) -> f64 {
+        hard_fam_combo_weight_mult_from_arrays(
+            &self.hard_fam_skill_weight_mult,
+            &self.hard_fam_skill_combo_weight_mult,
+            skill_a,
+            skill_b,
+        )
     }
 
     pub fn load_default() -> Result<Self> {
@@ -456,6 +487,12 @@ impl GameData {
         let fam_skills: [FamSkillDef; NUM_FAM_SKILLS] = fam_skills_vec
             .try_into()
             .map_err(|_| anyhow::anyhow!("Failed to pack fam_skills array"))?;
+        let mut fam_skill_id_to_idx = HashMap::with_capacity(NUM_FAM_SKILLS);
+        for (idx, fs) in fam_skills.iter().enumerate() {
+            if fam_skill_id_to_idx.insert(fs.id, idx).is_some() {
+                bail!("Duplicate fam skill ID: {}", fs.id);
+            }
+        }
 
         let mut fam_tables_vec: Vec<FamTableDef> = Vec::with_capacity(4);
         let mut challenge_opt: Option<ChallengeDef> = None;
@@ -463,10 +500,27 @@ impl GameData {
         game_levels.sort_by_key(|g| g.level_index);
         for gl in game_levels {
             if (1..=4).contains(&gl.level_index) {
+                if !gl.fam_skill_combo_base_chance.is_finite()
+                    || gl.fam_skill_combo_base_chance < 0.0
+                {
+                    bail!(
+                        "Invalid FamSkillComboBaseChance {} at level {}",
+                        gl.fam_skill_combo_base_chance,
+                        gl.level_index
+                    );
+                }
                 let skills = gl
                     .fam_skill_items
                     .into_iter()
                     .map(|e| {
+                        if !e.weight.is_finite() || e.weight < 0.0 {
+                            bail!(
+                                "Invalid fam table skill weight {} for SkillID {} at level {}",
+                                e.weight,
+                                e.skill_id,
+                                gl.level_index
+                            );
+                        }
                         Ok(FamTableEntry {
                             skill_idx: resolve_skill_idx(
                                 e.skill_id,
@@ -483,6 +537,13 @@ impl GameData {
                     .fam_skill_combos
                     .into_iter()
                     .map(|c| {
+                        if !c.weight.is_finite() || c.weight < 0.0 {
+                            bail!(
+                                "Invalid fam combo weight {} at level {}",
+                                c.weight,
+                                gl.level_index
+                            );
+                        }
                         let a = c
                             .skill_id
                             .map(|id| {
@@ -666,6 +727,36 @@ impl GameData {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        if !mgr.hard_fam_alcohol_max_multiplier.is_finite()
+            || mgr.hard_fam_alcohol_max_multiplier <= 0.0
+        {
+            bail!(
+                "Invalid HardFamAlcoholMaxMultiplier {}",
+                mgr.hard_fam_alcohol_max_multiplier
+            );
+        }
+        let hard_fam_skill_weight_mult = parse_hard_fam_weight_mults(
+            &mgr.hard_fam_skill_weight_mults,
+            &fam_skill_id_to_idx,
+            "HardFamSkillWeightMultipliers",
+        )?;
+        let hard_fam_skill_combo_weight_mult = parse_hard_fam_weight_mults(
+            &mgr.hard_fam_skill_combo_weight_mults,
+            &fam_skill_id_to_idx,
+            "HardFamSkillComboWeightMultipliers",
+        )?;
+        validate_fam_table_weights(
+            &fam_tables,
+            &hard_fam_skill_weight_mult,
+            &hard_fam_skill_combo_weight_mult,
+        )?;
+        let mut hard_fam_skills_ignore_alcohol_mask = 0u32;
+        for &skill_id in &mgr.hard_fam_skills_ignoring_fam_alcohol_condition {
+            let idx = *fam_skill_id_to_idx.get(&skill_id).with_context(|| {
+                format!("Unknown SkillID {skill_id} in HardFamSkillsIgnoringFamAlcoholCondition")
+            })?;
+            hard_fam_skills_ignore_alcohol_mask |= 1u32 << idx;
+        }
         let self_destruct_trick_idx = resolve_skill_idx(
             mgr.self_destruct_trick_id,
             NUM_ACTIVE_TRICKS as i32,
@@ -716,6 +807,9 @@ impl GameData {
             challenge_initial_coins: mgr.challenge_initial_coins,
             fam_rule_gauge_max: mgr.fam_rule_gauge_max,
             hard_fam_alcohol_max_multiplier: mgr.hard_fam_alcohol_max_multiplier,
+            hard_fam_skill_weight_mult,
+            hard_fam_skill_combo_weight_mult,
+            hard_fam_skills_ignore_alcohol_mask,
             hand_discard_coin_per_card: mgr.hand_discard_coin_per_card,
             max_alcohol_max: mgr.max_alcohol_max,
             max_coins: mgr.max_coins,
@@ -948,6 +1042,113 @@ fn parse_scaling(raw: &str) -> Result<WeightScaling> {
     }
 }
 
+#[inline]
+fn hard_fam_combo_weight_mult_from_arrays(
+    single_mult: &[f32; NUM_FAM_SKILLS],
+    combo_mult: &[f32; NUM_FAM_SKILLS],
+    skill_a: usize,
+    skill_b: usize,
+) -> f64 {
+    single_mult.get(skill_a).copied().map_or(1.0, f64::from)
+        * single_mult.get(skill_b).copied().map_or(1.0, f64::from)
+        * combo_mult.get(skill_a).copied().map_or(1.0, f64::from)
+        * combo_mult.get(skill_b).copied().map_or(1.0, f64::from)
+}
+
+#[inline]
+fn scaling_max_factor(scaling: WeightScaling) -> f64 {
+    match scaling {
+        WeightScaling::FamAlcoholHalfDouble => 2.0,
+        WeightScaling::None | WeightScaling::FamAlcoholRatio => 1.0,
+    }
+}
+
+fn validate_fam_table_weights(
+    fam_tables: &[FamTableDef; 4],
+    single_mult: &[f32; NUM_FAM_SKILLS],
+    combo_mult: &[f32; NUM_FAM_SKILLS],
+) -> Result<()> {
+    for table in fam_tables {
+        let mut single_base_sum = 0.0f64;
+        let mut single_mod_sum = 0.0f64;
+        for s in &table.skills {
+            let base_w = f64::from(s.weight) * scaling_max_factor(s.scaling);
+            let mod_w = base_w * f64::from(single_mult[s.skill_idx]);
+            if !base_w.is_finite() || !mod_w.is_finite() {
+                bail!(
+                    "Overflowing fam skill weight at level {} for skill_idx {}",
+                    table.level_index,
+                    s.skill_idx
+                );
+            }
+            single_base_sum += base_w;
+            single_mod_sum += mod_w;
+        }
+        if !single_base_sum.is_finite() || !single_mod_sum.is_finite() {
+            bail!(
+                "Overflowing fam skill weight sum at level {}",
+                table.level_index
+            );
+        }
+
+        let mut combo_base_sum = 0.0f64;
+        let mut combo_mod_sum = 0.0f64;
+        for c in &table.combos {
+            let base_w = f64::from(c.weight) * scaling_max_factor(c.scaling);
+            let mult = match (c.random_pair, c.skill_a, c.skill_b) {
+                (false, Some(a), Some(b)) => {
+                    hard_fam_combo_weight_mult_from_arrays(single_mult, combo_mult, a, b)
+                }
+                _ => 1.0,
+            };
+            let mod_w = base_w * mult;
+            if !base_w.is_finite() || !mod_w.is_finite() {
+                bail!(
+                    "Overflowing fam combo weight at level {}",
+                    table.level_index
+                );
+            }
+            combo_base_sum += base_w;
+            combo_mod_sum += mod_w;
+        }
+        if !combo_base_sum.is_finite() || !combo_mod_sum.is_finite() {
+            bail!(
+                "Overflowing fam combo weight sum at level {}",
+                table.level_index
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_hard_fam_weight_mults(
+    entries: &[CleanFamSkillWeightMultiplier],
+    fam_skill_id_to_idx: &HashMap<i32, usize>,
+    label: &str,
+) -> Result<[f32; NUM_FAM_SKILLS]> {
+    let mut out = [1.0f32; NUM_FAM_SKILLS];
+    let mut seen = 0u32;
+    for entry in entries {
+        if !entry.multiplier.is_finite() || entry.multiplier < 0.0 {
+            bail!(
+                "Invalid {label} multiplier {} for SkillID {}",
+                entry.multiplier,
+                entry.skill_id
+            );
+        }
+        let idx = *fam_skill_id_to_idx
+            .get(&entry.skill_id)
+            .with_context(|| format!("Unknown SkillID {} in {label}", entry.skill_id))?;
+        let bit = 1u32 << idx;
+        if (seen & bit) != 0 {
+            bail!("Duplicate SkillID {} in {label}", entry.skill_id);
+        }
+        seen |= bit;
+        out[idx] = entry.multiplier;
+    }
+    Ok(out)
+}
+
 #[derive(Deserialize)]
 struct MainGameRuleFile {
     main_game_rule: CleanMainGameRule,
@@ -955,9 +1156,23 @@ struct MainGameRuleFile {
 }
 
 #[derive(Deserialize)]
+struct CleanFamSkillWeightMultiplier {
+    #[serde(rename = "SkillID")]
+    skill_id: i32,
+    #[serde(rename = "Multiplier")]
+    multiplier: f32,
+}
+
+#[derive(Deserialize)]
 struct CleanMainGameRule {
     #[serde(rename = "HardFamAlcoholMaxMultiplier")]
     hard_fam_alcohol_max_multiplier: f32,
+    #[serde(rename = "HardFamSkillComboWeightMultipliers")]
+    hard_fam_skill_combo_weight_mults: Vec<CleanFamSkillWeightMultiplier>,
+    #[serde(rename = "HardFamSkillWeightMultipliers")]
+    hard_fam_skill_weight_mults: Vec<CleanFamSkillWeightMultiplier>,
+    #[serde(rename = "HardFamSkillsIgnoringFamAlcoholCondition")]
+    hard_fam_skills_ignoring_fam_alcohol_condition: Vec<i32>,
     #[serde(rename = "BaseDrinkMinRate")]
     base_drink_min_rate: i32,
     #[serde(rename = "ChallengeInitialCoins")]
@@ -1480,6 +1695,123 @@ mod tests {
             data.soul_tech_trees
                 .iter()
                 .all(|t| !t.souls().contains(&standalone))
+        );
+    }
+
+    fn load_with_modified_main_game_rule(
+        mutate: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<GameData> {
+        let mut val: serde_json::Value =
+            serde_json::from_str(include_str!("../../../data/main_game_rule.json"))?;
+        mutate(
+            val.get_mut("main_game_rule")
+                .expect("main_game_rule object"),
+        );
+        let rule_str = serde_json::to_string(&val)?;
+        GameData::load_from_strs(
+            &rule_str,
+            include_str!("../../../data/drinks.json"),
+            include_str!("../../../data/tricks.json"),
+            include_str!("../../../data/fam_ai.json"),
+            include_str!("../../../data/decks.json"),
+            include_str!("../../../data/souls.json"),
+        )
+    }
+
+    fn load_with_modified_decks(mutate: impl FnOnce(&mut serde_json::Value)) -> Result<GameData> {
+        let mut val: serde_json::Value =
+            serde_json::from_str(include_str!("../../../data/decks.json"))?;
+        mutate(&mut val);
+        let decks_str = serde_json::to_string(&val)?;
+        GameData::load_from_strs(
+            include_str!("../../../data/main_game_rule.json"),
+            include_str!("../../../data/drinks.json"),
+            include_str!("../../../data/tricks.json"),
+            include_str!("../../../data/fam_ai.json"),
+            &decks_str,
+            include_str!("../../../data/souls.json"),
+        )
+    }
+
+    #[test]
+    fn hard_modifiers_validation_rejects_invalid_entries() {
+        let err = load_with_modified_main_game_rule(|mgr| {
+            mgr["HardFamSkillComboWeightMultipliers"] =
+                serde_json::json!([{"SkillID": 6, "Multiplier": -1.0}]);
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Invalid HardFamSkillComboWeightMultipliers"),
+            "{err}"
+        );
+
+        let err = load_with_modified_main_game_rule(|mgr| {
+            mgr["HardFamSkillComboWeightMultipliers"] =
+                serde_json::json!([{"SkillID": 999, "Multiplier": 2.0}]);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Unknown SkillID 999"), "{err}");
+
+        let err = load_with_modified_main_game_rule(|mgr| {
+            mgr["HardFamSkillComboWeightMultipliers"] = serde_json::json!([
+                {"SkillID": 6, "Multiplier": 2.0},
+                {"SkillID": 6, "Multiplier": 3.0}
+            ]);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Duplicate SkillID 6"), "{err}");
+
+        let err = load_with_modified_main_game_rule(|mgr| {
+            mgr["HardFamSkillsIgnoringFamAlcoholCondition"] = serde_json::json!([999]);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Unknown SkillID 999"), "{err}");
+
+        let err = load_with_modified_decks(|decks| {
+            decks["game_levels"][0]["FamSkillItems"][0]["Weight"] = serde_json::json!(-1.0);
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid fam table skill weight"),
+            "{err}"
+        );
+
+        let err = load_with_modified_decks(|decks| {
+            decks["game_levels"][2]["FamSkillCombos"][0]["Weight"] = serde_json::json!(-1.0);
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Invalid fam combo weight"),
+            "{err}"
+        );
+
+        let data_extreme = load_with_modified_main_game_rule(|mgr| {
+            mgr["HardFamSkillWeightMultipliers"] = serde_json::json!([
+                {"SkillID": 6, "Multiplier": 1.0e20},
+                {"SkillID": 13, "Multiplier": 1.0e20}
+            ]);
+            mgr["HardFamSkillComboWeightMultipliers"] = serde_json::json!([
+                {"SkillID": 6, "Multiplier": 1.0e20},
+                {"SkillID": 13, "Multiplier": 1.0e20}
+            ]);
+        })
+        .expect("1e20 f64 combo product must stay finite and load cleanly");
+        let idx_6 = data_extreme
+            .fam_skills
+            .iter()
+            .position(|s| s.id == 6)
+            .unwrap();
+        let idx_13 = data_extreme
+            .fam_skills
+            .iter()
+            .position(|s| s.id == 13)
+            .unwrap();
+        let mult = data_extreme.hard_fam_combo_weight_mult(idx_6, idx_13);
+        assert!(mult.is_finite(), "expected finite mult, got {mult}");
+        assert!(
+            (mult - 1.0e80).abs() / 1.0e80 < 1.0e-5,
+            "expected ~1e80 mult, got {mult}"
         );
     }
 

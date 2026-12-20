@@ -2365,7 +2365,9 @@ impl ChallengeState {
         if !def.is_enabled {
             return false;
         }
-        if self.fam_alcohol * 100 < def.req_fam_alcohol_pct * self.fam_alcohol_max {
+        if !data.hard_fam_ignores_alcohol_cond(skill_idx)
+            && self.fam_alcohol * 100 < def.req_fam_alcohol_pct * self.fam_alcohol_max
+        {
             return false;
         }
         if self.unlocked_special_drink_count(data) < def.req_unlocked_special_count {
@@ -2379,6 +2381,74 @@ impl ChallengeState {
         true
     }
 
+    fn collect_eligible_fam_singles(
+        &self,
+        data: &GameData,
+        fam_alc: i32,
+        fam_max: i32,
+        table: &crate::data::FamTableDef,
+    ) -> Vec<(usize, i32, f32)> {
+        let mut raw = Vec::with_capacity(table.skills.len());
+        let mut sum_base = 0.0f64;
+        let mut sum_mod = 0.0f64;
+        for s in &table.skills {
+            let base_w = eval_fam_weight(fam_alc, fam_max, s.weight, s.scaling).max(0.0);
+            if base_w > 0.0 && self.fam_rule_eligible(data, s.skill_idx) {
+                let mod_w = (base_w * data.hard_fam_single_weight_mult(s.skill_idx)).max(0.0);
+                sum_base += base_w;
+                sum_mod += mod_w;
+                raw.push(((s.skill_idx, s.change_cost), base_w, mod_w));
+            }
+        }
+        select_and_normalize_fam_weights(raw, sum_base, sum_mod)
+            .into_iter()
+            .map(|((skill_idx, change_cost), prob)| (skill_idx, change_cost, prob))
+            .collect()
+    }
+
+    fn collect_eligible_fam_combos(
+        &self,
+        data: &GameData,
+        fam_alc: i32,
+        fam_max: i32,
+        table: &crate::data::FamTableDef,
+        singles: &[(usize, i32, f32)],
+    ) -> Vec<(usize, f32)> {
+        let has_compat_pair = singles.iter().enumerate().any(|(i, a)| {
+            singles[i + 1..]
+                .iter()
+                .any(|b| fam_rules_compatible(a.0, b.0))
+        });
+        let mut raw = Vec::with_capacity(table.combos.len());
+        let mut sum_base = 0.0f64;
+        let mut sum_mod = 0.0f64;
+        for (c_idx, c) in table.combos.iter().enumerate() {
+            let base_w = eval_fam_weight(fam_alc, fam_max, c.weight, c.scaling).max(0.0);
+            if base_w <= 0.0 {
+                continue;
+            }
+            let (valid, mult) = if c.random_pair {
+                (has_compat_pair, 1.0)
+            } else if let (Some(a), Some(b)) = (c.skill_a, c.skill_b) {
+                (
+                    fam_rules_compatible(a, b)
+                        && self.fam_rule_eligible(data, a)
+                        && self.fam_rule_eligible(data, b),
+                    data.hard_fam_combo_weight_mult(a, b),
+                )
+            } else {
+                (false, 1.0)
+            };
+            if valid {
+                let mod_w = (base_w * mult).max(0.0);
+                sum_base += base_w;
+                sum_mod += mod_w;
+                raw.push((c_idx, base_w, mod_w));
+            }
+        }
+        select_and_normalize_fam_weights(raw, sum_base, sum_mod)
+    }
+
     fn roll_fam_suggestion(&mut self, data: &GameData) {
         let fam_alc = self.fam_alcohol;
         let fam_max = self.fam_alcohol_max;
@@ -2387,45 +2457,15 @@ impl ChallengeState {
         let p_combo = table.combo_base_chance.clamp(0.0, 1.0)
             * (fam_alc as f32 / fam_max.max(1) as f32).clamp(0.0, 1.0);
 
-        let mut pool = [(0usize, 0i32, 0f32); 32];
-        let mut n = 0;
-        for s in &table.skills {
-            let w = eval_fam_weight(fam_alc, fam_max, s.weight, s.scaling);
-            if n < pool.len() && w > 0.0 && self.fam_rule_eligible(data, s.skill_idx) {
-                pool[n] = (s.skill_idx, s.change_cost, w);
-                n += 1;
-            }
-        }
-        let singles = &pool[..n];
+        let singles = self.collect_eligible_fam_singles(data, fam_alc, fam_max, table);
 
         if !table.combos.is_empty() && self.rng.chance_f32(p_combo) {
-            let mut valid_combos = [(0usize, 0.0f32); 32];
-            let mut n_combos = 0usize;
-            for (c_idx, c) in table.combos.iter().enumerate() {
-                if n_combos >= valid_combos.len() {
-                    break;
-                }
-                let valid = if c.random_pair {
-                    singles.iter().enumerate().any(|(i, a)| {
-                        singles[i + 1..]
-                            .iter()
-                            .any(|b| fam_rules_compatible(a.0, b.0))
-                    })
-                } else if let (Some(a), Some(b)) = (c.skill_a, c.skill_b) {
-                    fam_rules_compatible(a, b)
-                        && self.fam_rule_eligible(data, a)
-                        && self.fam_rule_eligible(data, b)
-                } else {
-                    false
-                };
-                let w = eval_fam_weight(fam_alc, fam_max, c.weight, c.scaling);
-                if valid && w > 0.0 {
-                    valid_combos[n_combos] = (c_idx, w);
-                    n_combos += 1;
-                }
-            }
-            if n_combos > 0 {
-                let pick = self.rng.weighted_index(n_combos, |i| valid_combos[i].1);
+            let valid_combos =
+                self.collect_eligible_fam_combos(data, fam_alc, fam_max, table, &singles);
+            if !valid_combos.is_empty() {
+                let pick = self
+                    .rng
+                    .weighted_index(valid_combos.len(), |i| valid_combos[i].1);
                 let c = &table.combos[valid_combos[pick].0];
                 if !c.random_pair {
                     self.set_pending_fam_rules(&[c.skill_a.unwrap(), c.skill_b.unwrap()]);
@@ -2433,7 +2473,7 @@ impl ChallengeState {
                     return;
                 }
                 if let Some((pair, cost)) =
-                    sample_fam_pair(&mut self.rng, singles, table.random_pair_cost_pct)
+                    sample_fam_pair(&mut self.rng, &singles, table.random_pair_cost_pct)
                 {
                     self.set_pending_fam_rules(&pair);
                     self.pending_fam_base_cost = cost;
@@ -2442,8 +2482,8 @@ impl ChallengeState {
             }
         }
 
-        if n > 0 {
-            let (id, cost, _) = singles[self.rng.weighted_index(n, |i| singles[i].2)];
+        if !singles.is_empty() {
+            let (id, cost, _) = singles[self.rng.weighted_index(singles.len(), |i| singles[i].2)];
             self.set_pending_fam_rules(&[id]);
             self.pending_fam_base_cost = cost;
         }
@@ -3445,54 +3485,45 @@ impl ChallengeState {
                 * (fam_alc as f32 / fam_max.max(1) as f32).clamp(0.0, 1.0)
         };
 
-        let mut singles: Vec<(usize, i32, f32)> = Vec::with_capacity(16);
-        let mut sum_singles = 0.0f32;
-        for s in &table.skills {
-            if self.fam_rule_eligible(data, s.skill_idx) {
-                let w = eval_fam_weight(fam_alc, fam_max, s.weight, s.scaling).max(0.0);
-                if w > 0.0 {
-                    singles.push((s.skill_idx, s.change_cost, w));
-                    sum_singles += w;
-                }
-            }
-        }
+        let singles = self.collect_eligible_fam_singles(data, fam_alc, fam_max, table);
+        let sum_singles: f64 = singles.iter().map(|s| f64::from(s.2)).sum();
 
-        let mut combos: Vec<([usize; 2], i32, f32)> = Vec::new();
-        let mut sum_combos = 0.0f32;
+        let mut combos: Vec<([usize; 2], i32, f64)> = Vec::new();
+        let mut sum_combos = 0.0f64;
         if p_combo > 0.0 {
-            for (c_idx, c) in table.combos.iter().enumerate() {
-                let w = eval_fam_weight(fam_alc, fam_max, c.weight, c.scaling).max(0.0);
-                if w <= 0.0 {
-                    continue;
-                }
+            let combo_pool =
+                self.collect_eligible_fam_combos(data, fam_alc, fam_max, table, &singles);
+            for &(c_idx, w) in &combo_pool {
+                let w64 = f64::from(w);
+                let c = &table.combos[c_idx];
                 if c.random_pair {
                     let mut prng =
                         Rng::new(root_crn ^ ((c_idx as u64 + 1).wrapping_mul(0x7777_1234)));
-                    if let Some((pair, cost)) =
+                    if let Some((pair, pair_cost)) =
                         sample_fam_pair(&mut prng, &singles, table.random_pair_cost_pct)
                     {
-                        combos.push((pair, cost, w));
-                        sum_combos += w;
+                        combos.push((pair, pair_cost, w64));
+                        sum_combos += w64;
                     }
-                } else if let (Some(a), Some(b)) = (c.skill_a, c.skill_b)
-                    && fam_rules_compatible(a, b)
-                    && self.fam_rule_eligible(data, a)
-                    && self.fam_rule_eligible(data, b)
-                {
-                    combos.push(([a, b], c.change_cost, w));
-                    sum_combos += w;
+                } else if let (Some(a), Some(b)) = (c.skill_a, c.skill_b) {
+                    combos.push(([a, b], c.change_cost, w64));
+                    sum_combos += w64;
                 }
             }
         }
 
-        let eff_p_combo = if sum_combos > 0.0 { p_combo } else { 0.0 };
-        let mut proposals: Vec<(f32, [usize; 2], usize, i32)> =
+        let eff_p_combo = if sum_combos > 0.0 {
+            f64::from(p_combo)
+        } else {
+            0.0
+        };
+        let mut proposals: Vec<(f64, [usize; 2], usize, i32)> =
             Vec::with_capacity(singles.len() + combos.len());
         if sum_singles > 0.0 && eff_p_combo < 1.0 {
             let p_single_pool = 1.0 - eff_p_combo;
-            for (skill_idx, change_cost, w) in singles {
+            for &(skill_idx, change_cost, w) in &singles {
                 proposals.push((
-                    p_single_pool * (w / sum_singles),
+                    p_single_pool * (f64::from(w) / sum_singles),
                     [skill_idx, 0],
                     1,
                     change_cost,
@@ -3514,7 +3545,7 @@ impl ChallengeState {
 
         proposals.sort_by(|a, b| b.0.total_cmp(&a.0));
         proposals.truncate(max_proposals.max(1));
-        let keep_sum: f32 = proposals.iter().map(|p| p.0).sum::<f32>().max(1.0e-8);
+        let keep_sum: f64 = proposals.iter().map(|p| p.0).sum::<f64>().max(1.0e-12);
 
         proposals
             .into_iter()
@@ -3524,7 +3555,7 @@ impl ChallengeState {
                 st.fam_change_count += 1;
                 st.set_pending_fam_rules(&rules[..r_len]);
                 st.pending_fam_base_cost = base_cost;
-                (p / keep_sum, st)
+                ((p / keep_sum) as f32, st)
             })
             .collect()
     }
@@ -3682,17 +3713,40 @@ impl ChallengeState {
     }
 }
 
-fn eval_fam_weight(fam_alc: i32, fam_max: i32, base_w: f32, scaling: WeightScaling) -> f32 {
+fn select_and_normalize_fam_weights<K: Copy>(
+    raw: Vec<(K, f64, f64)>,
+    sum_base: f64,
+    sum_mod: f64,
+) -> Vec<(K, f32)> {
+    let use_mod = sum_mod > 0.0;
+    let total = if use_mod { sum_mod } else { sum_base };
+    if !total.is_finite() || total <= 0.0 {
+        return Vec::new();
+    }
+    raw.into_iter()
+        .filter_map(|(key, base_w, mod_w)| {
+            let w = if use_mod { mod_w } else { base_w };
+            if w <= 0.0 {
+                return None;
+            }
+            let prob = (w / total) as f32;
+            (prob.is_finite() && prob > 0.0).then_some((key, prob))
+        })
+        .collect()
+}
+
+fn eval_fam_weight(fam_alc: i32, fam_max: i32, base_w: f32, scaling: WeightScaling) -> f64 {
+    let w = f64::from(base_w);
     match scaling {
-        WeightScaling::None => base_w,
+        WeightScaling::None => w,
         WeightScaling::FamAlcoholRatio => {
-            base_w * (fam_alc as f32 / fam_max.max(1) as f32).clamp(0.0, 1.0)
+            w * (f64::from(fam_alc) / f64::from(fam_max.max(1))).clamp(0.0, 1.0)
         }
         WeightScaling::FamAlcoholHalfDouble => {
             if 2 * fam_alc >= fam_max {
-                base_w * 2.0
+                w * 2.0
             } else {
-                base_w
+                w
             }
         }
     }
@@ -6431,5 +6485,250 @@ mod tests {
         let bytes_bt = serde_json::to_vec(&st_bt).unwrap();
         let restored_bt = ChallengeState::from_json_bounded(&bytes_bt, &data).unwrap();
         assert_eq!(restored_bt, st_bt);
+    }
+
+    #[test]
+    fn hard_modifiers_astaquila_ignores_fam_alcohol_pct_and_doubles_combo_weight() {
+        let data = GameData::load_embedded().unwrap();
+        assert!(data.hard_fam_ignores_alcohol_cond(FAM_ASTAQUILA));
+        assert!(
+            (data.hard_fam_combo_weight_mult(FAM_DEMONS_DECREE, FAM_ASTAQUILA) - 2.0).abs()
+                <= 1.0e-6
+        );
+
+        let mut st = ChallengeState::new(&data, 7);
+        st.round = 55;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 15;
+        assert_eq!(st.effective_fam_table_level(&data), 3);
+
+        // Without Drink 120 unlocked, Astaquila remains ineligible and never rolled.
+        st.unlocked_drinks &= !(1u16 << data.astaquila_idx);
+        assert!(!st.fam_rule_eligible(&data, FAM_ASTAQUILA));
+        for seed in 0..64u64 {
+            let mut roll_st = st.clone();
+            roll_st.rng = Rng::new(seed + 1);
+            roll_st.roll_fam_suggestion(&data);
+            assert!(
+                !roll_st.pending_fam_rules[..roll_st.pending_fam_rules_len as usize]
+                    .contains(&(FAM_ASTAQUILA as u8))
+            );
+        }
+
+        // With Drink 120 unlocked, HardModifiers ignores the 50% fam_alcohol gate even at 0
+        // in both eligibility and roll_fam_suggestion.
+        st.unlocked_drinks |= 1u16 << data.astaquila_idx;
+        assert!(st.fam_rule_eligible(&data, FAM_ASTAQUILA));
+        let rolled_asta = (0..128u64).any(|seed| {
+            let mut roll_st = st.clone();
+            roll_st.rng = Rng::new(seed + 1);
+            roll_st.roll_fam_suggestion(&data);
+            roll_st.pending_fam_rules[..roll_st.pending_fam_rules_len as usize]
+                == [FAM_ASTAQUILA as u8]
+        });
+        assert!(
+            rolled_asta,
+            "expected roll_fam_suggestion at fam_alcohol=0 to suggest FAM_ASTAQUILA"
+        );
+
+        // Remove random_pair from Level 3 combos so (13,6) vs (2,12) verifies exact 2.0 ratio
+        // in belief_fam_change_branches without random_pair variance.
+        let mut exact_data = data.clone();
+        exact_data.fam_tables[2].combos.retain(|c| !c.random_pair);
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 10;
+        st.unlocked_drinks = (1u16 << NUM_DRINKS) - 1;
+        let branches = st.belief_fam_change_branches(&exact_data, 42, 64);
+
+        let mut prob_asta_combo = 0.0f32;
+        let mut prob_base_combo = 0.0f32;
+        let a_bits = (1u32 << FAM_DEMONS_DECREE) | (1u32 << FAM_ASTAQUILA);
+        let b_bits = (1u32 << FAM_TRIPLE) | (1u32 << FAM_LIMIT);
+        for (p, next) in &branches {
+            if next.pending_fam_rules_len == 2 {
+                let mask =
+                    (1u32 << next.pending_fam_rules[0]) | (1u32 << next.pending_fam_rules[1]);
+                if mask == a_bits {
+                    prob_asta_combo += *p;
+                } else if mask == b_bits {
+                    prob_base_combo += *p;
+                }
+            }
+        }
+        assert!(
+            prob_base_combo > 0.0,
+            "expected Triple+Limit combo in Level 3"
+        );
+        assert!(
+            (prob_asta_combo - 2.0 * prob_base_combo).abs() <= 1.0e-5,
+            "prob_asta_combo={prob_asta_combo}, prob_base_combo={prob_base_combo}"
+        );
+    }
+
+    #[test]
+    fn hard_modifiers_zero_sum_fallback_extreme_finite_and_33rd_combo() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let base_data = GameData::load_embedded().unwrap();
+
+        let mut base_st = ChallengeState::new(&base_data, 17);
+        base_st.round = 55;
+        base_st.phase = Phase::FamRuleSuggest;
+        base_st.fam_alcohol = 10;
+        base_st.fam_alcohol_max = 15;
+        base_st.unlocked_drinks = (1u16 << NUM_DRINKS) - 1;
+
+        // 1. All-zero single multipliers fall back to positive base weights in both roll & belief.
+        let mut zero_single_data = base_data.clone();
+        zero_single_data.hard_fam_skill_weight_mult = [0.0; NUM_FAM_SKILLS];
+        let branches_zero_s = base_st.belief_fam_change_branches(&zero_single_data, 42, 64);
+        assert!(
+            branches_zero_s
+                .iter()
+                .any(|(p, st)| st.pending_fam_rules_len == 1 && *p > 0.0),
+            "expected single fallback branches when all single mults are 0"
+        );
+        let mut roll_zero_s = base_st.clone();
+        roll_zero_s.roll_fam_suggestion(&zero_single_data);
+        assert!(roll_zero_s.pending_fam_rules_len >= 1);
+
+        // 2. All-zero combo multipliers (without random_pair) fall back to positive base combo weights.
+        let mut zero_combo_data = base_data.clone();
+        zero_combo_data.fam_tables[2]
+            .combos
+            .retain(|c| !c.random_pair);
+        zero_combo_data.hard_fam_skill_combo_weight_mult = [0.0; NUM_FAM_SKILLS];
+        let branches_zero_c = base_st.belief_fam_change_branches(&zero_combo_data, 42, 64);
+        let a_bits = (1u32 << FAM_DEMONS_DECREE) | (1u32 << FAM_ASTAQUILA);
+        let b_bits = (1u32 << FAM_TRIPLE) | (1u32 << FAM_LIMIT);
+        let p_a: f32 = branches_zero_c
+            .iter()
+            .filter(|(_, s)| {
+                s.pending_fam_rules_len == 2
+                    && ((1u32 << s.pending_fam_rules[0]) | (1u32 << s.pending_fam_rules[1]))
+                        == a_bits
+            })
+            .map(|(p, _)| *p)
+            .sum();
+        let p_b: f32 = branches_zero_c
+            .iter()
+            .filter(|(_, s)| {
+                s.pending_fam_rules_len == 2
+                    && ((1u32 << s.pending_fam_rules[0]) | (1u32 << s.pending_fam_rules[1]))
+                        == b_bits
+            })
+            .map(|(p, _)| *p)
+            .sum();
+        assert!(
+            p_a > 0.0 && (p_a - p_b).abs() <= 1.0e-5,
+            "p_a={p_a}, p_b={p_b}"
+        );
+
+        // 3. Nontrivial single multiplier (3.0) scales single probability by 3x relative to unscaled.
+        let mut single3_data = base_data.clone();
+        single3_data.fam_tables[2].skills = vec![
+            FamTableEntry {
+                skill_idx: FAM_TRIPLE,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 60,
+            },
+            FamTableEntry {
+                skill_idx: FAM_ASTAQUILA,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 80,
+            },
+        ];
+        single3_data.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        single3_data.hard_fam_skill_weight_mult[FAM_ASTAQUILA] = 3.0;
+        let mut st_single3 = base_st.clone();
+        st_single3.fam_alcohol = 0; // p_combo == 0
+        let branches_s3 = st_single3.belief_fam_change_branches(&single3_data, 42, 64);
+        let p_triple: f32 = branches_s3
+            .iter()
+            .filter(|(_, s)| {
+                s.pending_fam_rules[..s.pending_fam_rules_len as usize] == [FAM_TRIPLE as u8]
+            })
+            .map(|(p, _)| *p)
+            .sum();
+        let p_asta: f32 = branches_s3
+            .iter()
+            .filter(|(_, s)| {
+                s.pending_fam_rules[..s.pending_fam_rules_len as usize] == [FAM_ASTAQUILA as u8]
+            })
+            .map(|(p, _)| *p)
+            .sum();
+        assert!(
+            p_triple > 0.0 && (p_asta - 3.0 * p_triple).abs() <= 1.0e-5,
+            "p_asta={p_asta}, p_triple={p_triple}"
+        );
+
+        // 4. Extreme 1.0e20 single + combo multipliers on a compatible pair stay finite and sum to 1.0.
+        let mut extreme_data = base_data.clone();
+        extreme_data.fam_tables[2].combos.retain(|c| !c.random_pair);
+        extreme_data.fam_tables[2].combo_base_chance = 1.0;
+        extreme_data.hard_fam_skill_weight_mult[FAM_DEMONS_DECREE] = 1.0e20;
+        extreme_data.hard_fam_skill_weight_mult[FAM_ASTAQUILA] = 1.0e20;
+        extreme_data.hard_fam_skill_combo_weight_mult[FAM_DEMONS_DECREE] = 1.0e20;
+        extreme_data.hard_fam_skill_combo_weight_mult[FAM_ASTAQUILA] = 1.0e20;
+
+        let mut st_extreme = base_st.clone();
+        st_extreme.fam_alcohol = st_extreme.fam_alcohol_max;
+        st_extreme.roll_fam_suggestion(&extreme_data);
+        assert_eq!(
+            ((1u32 << st_extreme.pending_fam_rules[0]) | (1u32 << st_extreme.pending_fam_rules[1])),
+            a_bits
+        );
+        let branches_extreme = st_extreme.belief_fam_change_branches(&extreme_data, 42, 64);
+        assert!(!branches_extreme.is_empty());
+        let sum_extreme: f32 = branches_extreme
+            .iter()
+            .map(|(p, _)| {
+                assert!(p.is_finite() && *p >= 0.0, "non-finite prob {p}");
+                *p
+            })
+            .sum();
+        assert!((sum_extreme - 1.0).abs() <= 1.0e-5, "sum={sum_extreme}");
+
+        // 5. 33rd eligible combo after 32 zeroed-out eligible combos is not truncated.
+        let mut uncapped_data = base_data.clone();
+        uncapped_data.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        uncapped_data.hard_fam_skill_combo_weight_mult[FAM_TRIPLE] = 0.0;
+        let zeroed_combo = FamComboEntry {
+            skill_a: Some(FAM_TRIPLE),
+            skill_b: Some(FAM_LIMIT),
+            random_pair: false,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 100,
+        };
+        let target_combo = FamComboEntry {
+            skill_a: Some(FAM_DEMONS_DECREE),
+            skill_b: Some(FAM_ASTAQUILA),
+            random_pair: false,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 120,
+        };
+        uncapped_data.fam_tables[2].combos = vec![zeroed_combo; 32];
+        uncapped_data.fam_tables[2].combos.push(target_combo);
+        uncapped_data.fam_tables[2].combo_base_chance = 1.0;
+
+        let table3 = &uncapped_data.fam_tables[2];
+        let singles3 = base_st.collect_eligible_fam_singles(&uncapped_data, 15, 15, table3);
+        let combos3 =
+            base_st.collect_eligible_fam_combos(&uncapped_data, 15, 15, table3, &singles3);
+        assert_eq!(combos3.len(), 1, "expected 33rd combo only: {combos3:?}");
+        assert_eq!(combos3[0].0, 32);
+        assert!((combos3[0].1 - 1.0).abs() <= 1.0e-6);
+
+        let mut st_33 = base_st.clone();
+        st_33.fam_alcohol = 15;
+        st_33.roll_fam_suggestion(&uncapped_data);
+        assert_eq!(
+            ((1u32 << st_33.pending_fam_rules[0]) | (1u32 << st_33.pending_fam_rules[1])),
+            a_bits
+        );
     }
 }

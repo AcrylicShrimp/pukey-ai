@@ -140,6 +140,18 @@ mod tests {
             Some(20)
         );
         assert_eq!(rule["main_game_rule"]["InitialAlcoholMax"], json!(14));
+        assert_eq!(
+            rule["main_game_rule"]["HardFamSkillComboWeightMultipliers"],
+            json!([{"SkillID": 6, "Multiplier": 2.0}])
+        );
+        assert_eq!(
+            rule["main_game_rule"]["HardFamSkillWeightMultipliers"],
+            json!([])
+        );
+        assert_eq!(
+            rule["main_game_rule"]["HardFamSkillsIgnoringFamAlcoholCondition"],
+            json!([6])
+        );
         export_data::validate_clean_json(&rule, "main_game_rule.json")
             .expect("clean main_game_rule.json");
 
