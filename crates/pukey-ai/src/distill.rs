@@ -385,7 +385,6 @@ fn replay_round_tail_on_bust(
     round_start: &ChallengeState,
     round_actions: &[usize],
     cool_act: usize,
-    cool_limit: u8,
     out_harvested: &mut Vec<ChallengeState>,
 ) {
     let mut rep = round_start.clone();
@@ -396,7 +395,7 @@ fn replay_round_tail_on_bust(
         let legal_count = mask.iter().filter(|&&ok| ok).count();
         if legal_count > 1 {
             let fatal_cool = rep.phase == Phase::TrickPhase
-                && rep.cool_off_uses + 1 >= cool_limit
+                && rep.cool_off_would_self_destruct(data)
                 && mask[cool_act];
             if !fatal_cool {
                 candidates.push(rep.clone());
@@ -537,7 +536,6 @@ fn step_pol_ep(
     act: usize,
     is_perturb_step: bool,
     cool_act: usize,
-    cool_limit: u8,
     mc_stride: usize,
 ) {
     let cur_round = ep.st.round;
@@ -560,7 +558,7 @@ fn step_pol_ep(
     if is_unperturbed {
         if ep.legal_count > 1
             && ep.st.phase == Phase::TrickPhase
-            && ep.st.cool_off_uses + 1 >= cool_limit
+            && ep.st.cool_off_would_self_destruct(data)
             && ep.step_mask[cool_act]
         {
             ep.harvested.push(ep.st.clone());
@@ -619,7 +617,6 @@ fn step_pol_ep(
                 &ep.round_start_snap,
                 &ep.round_actions,
                 cool_act,
-                cool_limit,
                 &mut ep.harvested,
             );
             ep.round_start_snap = ep.st.clone();
@@ -649,13 +646,7 @@ fn step_pol_ep(
 /// Fast-forwards forced (`legal_count <= 1`) steps on a policy episode until either a real choice
 /// (`legal_count > 1`) is reached (with `ep.step_obs` and `ep.step_mask` populated) or terminal.
 #[inline]
-fn fast_forward_pol_ep(
-    data: &GameData,
-    ep: &mut PolEpState,
-    cool_act: usize,
-    cool_limit: u8,
-    mc_stride: usize,
-) {
+fn fast_forward_pol_ep(data: &GameData, ep: &mut PolEpState, cool_act: usize, mc_stride: usize) {
     while !ep.st.is_terminal() {
         ep.st.legal_action_mask(data, &mut ep.step_mask);
         let mut cnt = 0usize;
@@ -679,7 +670,7 @@ fn fast_forward_pol_ep(
         if should_capture_mc(ep, mc_stride, false) {
             ep.st.write_obs(data, &mut ep.step_obs);
         }
-        step_pol_ep(data, ep, first, false, cool_act, cool_limit, mc_stride);
+        step_pol_ep(data, ep, first, false, cool_act, mc_stride);
     }
 }
 
@@ -898,7 +889,6 @@ fn collect_policy_episodes_gpu(
         };
     }
     let cool_act = Action::UseCoolOff.to_index();
-    let cool_limit = data.self_destruct_use_count;
     let mc_stride = if episodes <= 64 { 1 } else { 8 };
 
     let slot_cap = episodes.min(MAX_GPU_BATCH);
@@ -913,7 +903,7 @@ fn collect_policy_episodes_gpu(
             let idx = *next;
             *next += 1;
             let mut ep = spec.make_ep(data, idx);
-            fast_forward_pol_ep(data, &mut ep, cool_act, cool_limit, mc_stride);
+            fast_forward_pol_ep(data, &mut ep, cool_act, mc_stride);
             if ep.st.is_terminal() {
                 fin.push((idx, ep));
             } else {
@@ -943,7 +933,7 @@ fn collect_policy_episodes_gpu(
         active.push((idx, spec.make_ep(data, idx)));
     }
     active.par_iter_mut().with_min_len(128).for_each(|(_, ep)| {
-        fast_forward_pol_ep(data, ep, cool_act, cool_limit, mc_stride);
+        fast_forward_pol_ep(data, ep, cool_act, mc_stride);
     });
     if sweep_done(&mut active, &mut finished) {
         refill_and_prep(&mut active, &mut finished, &mut next_ep);
@@ -980,15 +970,15 @@ fn collect_policy_episodes_gpu(
                 .with_min_len(64)
                 .for_each(|((_, ep), lp)| {
                     let (act, is_p) = choose_pol_action(ep, lp);
-                    step_pol_ep(data, ep, act, is_p, cool_act, cool_limit, mc_stride);
-                    fast_forward_pol_ep(data, ep, cool_act, cool_limit, mc_stride);
+                    step_pol_ep(data, ep, act, is_p, cool_act, mc_stride);
+                    fast_forward_pol_ep(data, ep, cool_act, mc_stride);
                 });
         } else {
             for (row, (_, ep)) in active.iter_mut().enumerate() {
                 let lp = &lp_src[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
                 let (act, is_p) = choose_pol_action(ep, lp);
-                step_pol_ep(data, ep, act, is_p, cool_act, cool_limit, mc_stride);
-                fast_forward_pol_ep(data, ep, cool_act, cool_limit, mc_stride);
+                step_pol_ep(data, ep, act, is_p, cool_act, mc_stride);
+                fast_forward_pol_ep(data, ep, cool_act, mc_stride);
             }
         }
         if sweep_done(&mut active, &mut finished) {
@@ -1018,7 +1008,6 @@ fn collect_policy_episodes_batched(
         };
     }
     let cool_act = Action::UseCoolOff.to_index();
-    let cool_limit = data.self_destruct_use_count;
     let mc_stride = if episodes <= 64 { 1 } else { 8 };
 
     // Dynamic-refill outer-parallel batching for CPU/MPS policy rollouts.
@@ -1050,7 +1039,7 @@ fn collect_policy_episodes_batched(
             loop {
                 let mut any_done = false;
                 for (_, ep) in &mut active {
-                    fast_forward_pol_ep(data, ep, cool_act, cool_limit, mc_stride);
+                    fast_forward_pol_ep(data, ep, cool_act, mc_stride);
                     if ep.st.is_terminal() {
                         any_done = true;
                     }
@@ -1088,7 +1077,7 @@ fn collect_policy_episodes_batched(
             for (row, (_, ep)) in active.iter_mut().enumerate() {
                 let lp_row = &batch_lp[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
                 let (act, is_p) = choose_pol_action(ep, lp_row);
-                step_pol_ep(data, ep, act, is_p, cool_act, cool_limit, mc_stride);
+                step_pol_ep(data, ep, act, is_p, cool_act, mc_stride);
             }
             let mut slot = 0usize;
             while slot < active.len() {

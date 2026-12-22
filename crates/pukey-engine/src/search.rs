@@ -187,11 +187,12 @@ struct RootCtx {
     w_bust: f32,
     charge_bust: bool,
     crn: u64,
+    trip_death_chance: f32,
 }
 
 impl RootCtx {
     #[inline]
-    fn from_state(state: &ChallengeState) -> Self {
+    fn from_state(data: &GameData, state: &ChallengeState) -> Self {
         Self {
             round: state.round,
             root_turn: state.effective_turn_in_round(),
@@ -201,6 +202,7 @@ impl RootCtx {
             w_bust: w_bust_for_lp(state.lp),
             charge_bust: true,
             crn: state.root_crn_seed(),
+            trip_death_chance: data.trip_death_chance.clamp(0.0, 1.0),
         }
     }
 
@@ -772,6 +774,30 @@ fn terminal_or_outcome_node(
             p_nd,
         }))
     } else if st.total_busts > ctx.busts {
+        if st.trip_death_pending && ctx.trip_death_chance > 0.0 {
+            let death_eval = TreeEval {
+                bust: bust_flag,
+                v_round: 0.0,
+                v_rounds: 0.0,
+                p_clear: 0.0,
+                p_nd: 0.0,
+            };
+            if ctx.trip_death_chance >= 1.0 {
+                return Some(SearchNode::Terminal(death_eval));
+            }
+            let mut survive_st = st.clone();
+            survive_st.trip_death_pending = false;
+            let idx = leaf_states.len();
+            leaf_states.push(survive_st);
+            return Some(SearchNode::Chance(vec![
+                (ctx.trip_death_chance, 0.0, SearchNode::Terminal(death_eval)),
+                (
+                    1.0 - ctx.trip_death_chance,
+                    0.0,
+                    SearchNode::BustLeaf(idx, bust_flag),
+                ),
+            ]));
+        }
         let idx = leaf_states.len();
         leaf_states.push(st.clone());
         Some(SearchNode::BustLeaf(idx, bust_flag))
@@ -932,7 +958,7 @@ fn trick_root_candidates(
         for a in 18..21 {
             maybe_push(a);
         }
-        if state.cool_off_uses + 1 < data.self_destruct_use_count {
+        if !state.cool_off_would_self_destruct(data) {
             maybe_push(Action::UseCoolOff.to_index());
         }
     }
@@ -983,7 +1009,7 @@ fn trick_inner_candidates(
             maybe_push(reset_act);
         }
         maybe_push(Action::UsePukeyKiss.to_index());
-        if state.cool_off_uses + 1 < data.self_destruct_use_count {
+        if !state.cool_off_would_self_destruct(data) {
             maybe_push(Action::UseCoolOff.to_index());
         }
         if let Some(a) = best_slot_in_range(mask, lp, 15..18) {
@@ -1462,7 +1488,7 @@ fn search_select_glass<B: SearchBackend>(
     cache: &mut LeafCache,
     trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(state);
+    let ctx = RootCtx::from_state(data, state);
     let enable_turn2 = should_expand_second_turn(state);
     let mut seen: Vec<SlotSig> = Vec::with_capacity(3);
     let mut root_branches = Vec::with_capacity(3);
@@ -1503,7 +1529,7 @@ fn search_trick_phase<B: SearchBackend>(
     cache: &mut LeafCache,
     trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(state);
+    let ctx = RootCtx::from_state(data, state);
     let enable_turn2 = should_expand_second_turn(state);
     let candidates = trick_root_candidates(data, state, obs, lp, mask);
     let mut bufs = SearchTreeBufs::default();
@@ -1572,7 +1598,7 @@ fn search_board_reroll<B: SearchBackend>(
     cache: &mut LeafCache,
     trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(state);
+    let ctx = RootCtx::from_state(data, state);
     let accept_act = Action::AcceptBoard.to_index();
     let reroll_act = Action::RerollBoard.to_index();
 
@@ -1678,7 +1704,7 @@ fn search_fam_rule_suggest<B: SearchBackend>(
     cache: &mut LeafCache,
     trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(state);
+    let ctx = RootCtx::from_state(data, state);
     let accept_act = Action::AcceptFamRule.to_index();
     let change_act = Action::ChangeFamRule.to_index();
 
@@ -1809,7 +1835,7 @@ fn search_discard_excess<B: SearchBackend>(
     cache: &mut LeafCache,
     trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(state);
+    let ctx = RootCtx::from_state(data, state);
     let keep_target = state.hand_limit as usize;
     if state.hand.len() <= keep_target {
         let act = legal[0];
@@ -2069,7 +2095,7 @@ fn search_soul_shop<B: SearchBackend>(
     cache: &mut LeafCache,
     trace: Option<&mut SearchTrace>,
 ) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(state);
+    let ctx = RootCtx::from_state(data, state);
     let leave_act = Action::LeaveSoulShop.to_index();
     let valid_subsets = valid_shop_subsets(data, state);
 
@@ -2078,10 +2104,17 @@ fn search_soul_shop<B: SearchBackend>(
         return (act, one_hot_action(act));
     }
 
+    let trip_pending = state.shop_is_lose && state.trip_death_pending;
+    let p_td = if trip_pending {
+        ctx.trip_death_chance
+    } else {
+        0.0
+    };
     let mut leaf_states = Vec::with_capacity(32);
     let mut subset_nodes: Vec<(usize, SearchNode)> = Vec::with_capacity(valid_subsets.len());
     for &sub_mask in &valid_subsets {
         let mut next_st = state.clone();
+        next_st.trip_death_pending = false;
         next_st.rng = Rng::new(ctx.crn);
         for slot in 0..3 {
             if (sub_mask & (1 << slot)) != 0 {
@@ -2104,7 +2137,24 @@ fn search_soul_shop<B: SearchBackend>(
         } else {
             push_leaf(ctx, &mut leaf_states, next_st)
         };
-        subset_nodes.push((sub_mask, SearchNode::Chance(vec![(1.0, r1, inner)])));
+        let death_eval = TreeEval {
+            bust: 0.0,
+            v_round: 0.0,
+            v_rounds: 0.0,
+            p_clear: 0.0,
+            p_nd: 0.0,
+        };
+        let node = if p_td >= 1.0 {
+            SearchNode::Terminal(death_eval)
+        } else if p_td > 0.0 {
+            SearchNode::Chance(vec![
+                (p_td, 0.0, SearchNode::Terminal(death_eval)),
+                (1.0 - p_td, r1, inner),
+            ])
+        } else {
+            SearchNode::Chance(vec![(1.0, r1, inner)])
+        };
+        subset_nodes.push((sub_mask, node));
     }
     let leaves = eval_leaves_batch(data, backend, &leaf_states, cache);
     let subset_evals: Vec<(usize, TreeEval)> = subset_nodes
@@ -2567,7 +2617,7 @@ mod tests {
         let r = st.transition_round_reward(&retry_st);
         assert!(r.abs() < 1e-6);
 
-        let ctx = RootCtx::from_state(&st);
+        let ctx = RootCtx::from_state(&data, &st);
         let mut leaf_states = Vec::new();
         let node = terminal_or_outcome_node(ctx, &retry_st, &mut leaf_states)
             .expect("expected BustLeaf on continuing retry");
@@ -2743,6 +2793,7 @@ mod tests {
             is_win_shop: false,
             w_bust: W_BUST_NONFATAL,
             charge_bust: true,
+            trip_death_chance: data.trip_death_chance,
             crn: 1,
         };
         let mut leaf_states = Vec::new();
@@ -2786,7 +2837,7 @@ mod tests {
         assert!(should_expand_second_turn(&st));
 
         // Expanding UseDoping -> EndTrickPhase -> SelectGlass queues Turn t+1 boards with one Demon's Liver.
-        let ctx = RootCtx::from_state(&st);
+        let ctx = RootCtx::from_state(&data, &st);
         let mut bufs = SearchTreeBufs::default();
         let (_, mut doping_st) = st
             .belief_trick_branches(&data, Action::UseDoping.to_index(), ctx.crn, 1)
@@ -2865,7 +2916,7 @@ mod tests {
 
         // Turn 1 (`charge_bust = true`): all 60 frontiers (including 12 overflowing frontier_cap=48)
         // must resolve SelectGlass -> Cheer and pay `bust == 1.0` with no fake `bust == 0.0` escape.
-        let ctx_t1 = RootCtx::from_state(&base);
+        let ctx_t1 = RootCtx::from_state(&data, &base);
         assert!(ctx_t1.charge_bust);
         let mut bufs_t1 = SearchTreeBufs::default();
         let mut slots_t1 = Vec::new();
@@ -3073,7 +3124,7 @@ mod tests {
         win_next.step(&data, leave_act);
         assert_eq!(win_next.round, 4);
         assert_eq!(win_next.turn_in_round, 1);
-        let win_ctx = RootCtx::from_state(&win_shop);
+        let win_ctx = RootCtx::from_state(&data, &win_shop);
         assert!((win_ctx.leaf_turn_disc(&win_next) - ROUND_TURN_GAMMA.powi(1)).abs() < 1e-6);
 
         let mut cache = LeafCache::new();
@@ -3090,10 +3141,10 @@ mod tests {
             ROUND_TURN_GAMMA.powi(1)
         );
 
-        // 2. Lose-shop (turn t=3) -> LeaveSoulShop -> Round r Turn 4 applies ROUND_TURN_GAMMA^1.
+        // 2. Lose-shop (turn 0 after StartFromLose reset) -> LeaveSoulShop -> Round r Turn 1 applies ROUND_TURN_GAMMA^1.
         let mut lose_shop = ChallengeState::new(&data, 405);
         lose_shop.round = 3;
-        lose_shop.turn_in_round = 3;
+        lose_shop.turn_in_round = 0;
         lose_shop.lp = 1;
         lose_shop.max_lp = 1;
         lose_shop.phase = Phase::SoulShop;
@@ -3105,8 +3156,8 @@ mod tests {
         let mut lose_next = lose_shop.clone();
         lose_next.step(&data, leave_act);
         assert_eq!(lose_next.round, 3);
-        assert_eq!(lose_next.turn_in_round, 4);
-        let lose_ctx = RootCtx::from_state(&lose_shop);
+        assert_eq!(lose_next.turn_in_round, 1);
+        let lose_ctx = RootCtx::from_state(&data, &lose_shop);
         assert!((lose_ctx.leaf_turn_disc(&lose_next) - ROUND_TURN_GAMMA.powi(1)).abs() < 1e-6);
 
         let lose_adv = advise_cached(&data, UnitRoundBackend, &lose_shop, &mut cache);
@@ -3142,7 +3193,7 @@ mod tests {
 
         let mut combat_next = combat.clone();
         combat_next.step(&data, Action::SelectGlass(0).to_index());
-        let combat_ctx = RootCtx::from_state(&combat);
+        let combat_ctx = RootCtx::from_state(&data, &combat);
         assert!(is_round_won(
             combat_ctx.round,
             combat_ctx.is_win_shop,
@@ -3161,5 +3212,132 @@ mod tests {
             "same-turn win v_round={} expected 1.0",
             glass0.v_round
         );
+    }
+
+    #[test]
+    fn search_prices_trip_death_and_cool_off_zero_max_filter() {
+        use pukey_sim::data::SoulAppearOn;
+        use pukey_sim::state::{
+            HandBuf, HandCard, TRICK_BELL_OF_CONFUSION, TRICK_COOL_OFF, TRICK_DOUBLE_FIST,
+            TRICK_PUKEY_KISS,
+        };
+
+        let data = GameData::load_default().unwrap();
+        let hell = data.hellspirytus_idx as u8;
+        let mouth = 0u8;
+
+        // 1. terminal_or_outcome_node splits overkill bust 50/50 into Terminal death vs BustLeaf.
+        let mut st = ChallengeState::new(&data, 501);
+        st.round = 5;
+        st.lp = 2;
+        st.max_lp = 2;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 100;
+        st.player_alcohol = st.player_alcohol_max + data.overkill_alcohol_margin - 9; // +9 -> overkill
+        st.phase = Phase::SelectGlass;
+        st.glass_drinks = [hell, mouth, mouth];
+        st.glass_opened = [true; 3];
+        st.glass_intact = [true; 3];
+        let mut overkill_st = st.clone();
+        overkill_st.step(&data, Action::SelectGlass(0).to_index());
+        assert!(overkill_st.trip_death_pending);
+        let ctx = RootCtx::from_state(&data, &st);
+        let mut leaf_states = Vec::new();
+        let node = terminal_or_outcome_node(ctx, &overkill_st, &mut leaf_states)
+            .expect("TripDeath Chance node");
+        assert_eq!(leaf_states.len(), 1);
+        assert!(!leaf_states[0].trip_death_pending);
+        let leaves = LeafEvals {
+            v_rounds: vec![40.0],
+            v_round: vec![0.8],
+            p_clear: vec![0.6],
+            p_nd: vec![0.0],
+        };
+        let ev = eval_tree(&node, &leaves, &[], ctx.w_bust);
+        assert!((ev.v_rounds - 20.0).abs() < 1e-5);
+        assert!((ev.p_clear - 0.3).abs() < 1e-5);
+        assert!((ev.bust - 1.0).abs() < 1e-5);
+
+        // 2. search_soul_shop discounts Lose-shop utility by (1 - trip_death_chance).
+        let offer_idx = data
+            .souls
+            .iter()
+            .position(|s| s.is_enabled && s.appear_on == SoulAppearOn::Lose)
+            .expect("lose soul");
+        let leave_act = Action::LeaveSoulShop.to_index();
+        let mut lose_shop = ChallengeState::new(&data, 502);
+        lose_shop.round = 3;
+        lose_shop.turn_in_round = 0;
+        lose_shop.lp = 1;
+        lose_shop.max_lp = 1;
+        lose_shop.phase = Phase::SoulShop;
+        lose_shop.shop_is_lose = true;
+        lose_shop.trip_death_pending = true;
+        lose_shop.shop_searches_left = 1;
+        lose_shop.coins = 100;
+        lose_shop.shop_offers = [Some(offer_idx), None, None];
+        let mut cache = LeafCache::new();
+        let td_adv = advise_cached(&data, UnitRoundBackend, &lose_shop, &mut cache);
+        let td_leave = td_adv
+            .candidates
+            .iter()
+            .find(|c| c.action == leave_act)
+            .expect("leave candidate");
+        assert!((td_leave.p_clear - 0.25).abs() < 1e-5);
+
+        // 3. trick_root_candidates skips force-adding UseCoolOff only when it drives alcohol_max <= 0.
+        let mut cool_st = ChallengeState::new(&data, 503);
+        cool_st.phase = Phase::TrickPhase;
+        cool_st.player_alcohol = 12;
+        cool_st.fam_alcohol_max = 100;
+        cool_st.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_COOL_OFF as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BELL_OF_CONFUSION as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_DOPING as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_PUKEY_KISS as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+        cool_st.glass_drinks = [hell, hell, hell];
+        cool_st.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        let mut obs = [0.0f32; OBS_DIM];
+        let mut mask = [false; NUM_ACTIONS];
+        let mut lp = [0.0f32; NUM_ACTIONS];
+        // Push UseCoolOff below the top-4 prior slice so inclusion tests the defensive branch.
+        lp[Action::UseCoolOff.to_index()] = -10.0;
+        cool_st.write_obs(&data, &mut obs);
+        cool_st.legal_action_mask(&data, &mut mask);
+        assert!(mask[Action::UseCoolOff.to_index()]);
+        assert!(board_bust_risk(&obs).1 > 0.0);
+        let cands_safe = trick_root_candidates(&data, &cool_st, &obs, &lp, &mask);
+        assert!(cands_safe.contains(&Action::UseCoolOff.to_index()));
+
+        cool_st.persistent_alcohol_max_bonus = -12; // 15 - 12 = 3 -> Cool Off drives to 0
+        cool_st.recompute_player_alcohol_max(&data);
+        cool_st.write_obs(&data, &mut obs);
+        cool_st.legal_action_mask(&data, &mut mask);
+        assert!(mask[Action::UseCoolOff.to_index()]);
+        assert!(board_bust_risk(&obs).1 > 0.0);
+        let cands_fatal = trick_root_candidates(&data, &cool_st, &obs, &lp, &mask);
+        assert!(!cands_fatal.contains(&Action::UseCoolOff.to_index()));
     }
 }

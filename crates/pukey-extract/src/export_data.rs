@@ -408,9 +408,9 @@ struct CleanMainGameRule {
     OverkillCoinPerAlcohol: i32,
     SearchAvailableCountDenominator: i32,
     SelfDestructTrickID: i32,
-    SelfDestructUseCount: i32,
     SpecialDrinkRatePerKind: i32,
     StrongSpecialDrinkWeight: i32,
+    TripDeathChance: f32,
     WeakSpecialDrinkWeight: i32,
 }
 
@@ -558,6 +558,10 @@ fn write_main_game_rule(decoded: &BTreeMap<String, Value>, out: &Path) -> Result
         .and_then(Value::as_str)
         .context("DA_MainGameRule missing SelfDestructTrick")?;
     let parsed_hard_mods = parse_hard_modifiers(mgr)?;
+    let trip_death_chance = opt_f32_strict(mgr, "TripDeathChance", 0.5)?;
+    if !(0.0..=1.0).contains(&trip_death_chance) {
+        bail!("invalid TripDeathChance {trip_death_chance} (expected 0.0..=1.0)");
+    }
 
     let main_game_rule = CleanMainGameRule {
         BaseDrinkMinRate: opt_i32(mgr, "BaseDrinkMinRate", 60),
@@ -580,9 +584,9 @@ fn write_main_game_rule(decoded: &BTreeMap<String, Value>, out: &Path) -> Result
         OverkillCoinPerAlcohol: opt_i32(mgr, "OverkillCoinPerAlcohol", 5),
         SearchAvailableCountDenominator: opt_i32(mgr, "SearchAvailableCountDenominator", 3),
         SelfDestructTrickID: parse_trailing_int(self_destruct_str)?,
-        SelfDestructUseCount: opt_i32(mgr, "SelfDestructUseCount", 3),
         SpecialDrinkRatePerKind: opt_i32(mgr, "SpecialDrinkRatePerKind", 10),
         StrongSpecialDrinkWeight: opt_i32(mgr, "StrongSpecialDrinkWeight", 50),
+        TripDeathChance: trip_death_chance,
         WeakSpecialDrinkWeight: opt_i32(mgr, "WeakSpecialDrinkWeight", 50),
     };
 

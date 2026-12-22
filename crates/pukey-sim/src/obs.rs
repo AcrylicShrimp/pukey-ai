@@ -30,7 +30,7 @@ impl ChallengeState {
         let mut i = 0usize;
 
         let is_board = self.is_board_phase();
-        let is_win_shop = self.phase == Phase::SoulShop && !self.shop_is_lose;
+        let is_shop = self.phase == Phase::SoulShop;
 
         // Single pass over hand for counts, offsets, and O(1) usability checks.
         let mut active_counts = [0.0f32; NUM_ACTIVE_TRICKS];
@@ -93,14 +93,20 @@ impl ChallengeState {
         i += 6;
 
         // 2. Core round, progression & resource scalars (32)
-        let (eff_player_alc, eff_player_max, eff_fam_alc, eff_fam_max) = if is_win_shop {
+        let (eff_player_alc, eff_player_max, eff_fam_alc, eff_fam_max) = if is_shop {
             let lvl_max = data.player_level(self.player_level).alcohol_max;
             let nxt_pmax = (lvl_max
                 + self.passive_alcohol_max_bonus
                 + self.persistent_alcohol_max_bonus
                 + self.next_round_alc_bonus)
-                .clamp(1, data.max_alcohol_max);
-            let nxt_fmax = data.challenge_fam_alcohol_max(self.round + 1);
+                .clamp(0, data.max_alcohol_max)
+                .max(1);
+            let upcoming_round = if self.shop_is_lose {
+                self.round
+            } else {
+                self.round + 1
+            };
+            let nxt_fmax = data.challenge_fam_alcohol_max(upcoming_round);
             (0, nxt_pmax, 0, nxt_fmax)
         } else {
             (
@@ -132,7 +138,7 @@ impl ChallengeState {
             0.0
         };
         out[i + 4] = (self.next_round_fam_table_level(data) as f32) / 4.0;
-        out[i + 5] = if !is_win_shop {
+        out[i + 5] = if !is_shop {
             (self.turn_in_round as f32 / 80.0).clamp(0.0, 1.5)
         } else {
             0.0
@@ -153,7 +159,7 @@ impl ChallengeState {
         out[i + 18] = if self.lp == 0 { 1.0 } else { 0.0 };
         out[i + 19] = (self.coins as f32) / 999.0;
         out[i + 20] = (self.persistent_alcohol_max_bonus as f32 / 30.0).clamp(-2.0, 2.0);
-        out[i + 21] = if !is_win_shop {
+        out[i + 21] = if !is_shop {
             (self.fam_rule_gauge as f32) / (data.fam_rule_gauge_max.max(1) as f32)
         } else {
             0.0
@@ -163,7 +169,7 @@ impl ChallengeState {
         } else {
             0.0
         };
-        out[i + 23] = if !is_win_shop {
+        out[i + 23] = if !is_shop {
             (self.free_changes_left as f32) / 5.0
         } else {
             0.0
@@ -192,8 +198,10 @@ impl ChallengeState {
             out[i + 6] = (self.req_alcohol_addition as f32) / 20.0;
             out[i + 7] = (self.trick_coin_cost as f32) / 100.0;
         }
-        if !is_win_shop {
-            out[i + 5] = (self.cool_off_uses as f32) / (data.self_destruct_use_count.max(1) as f32);
+        if is_shop && self.shop_is_lose && self.trip_death_pending {
+            out[i + 5] = 1.0;
+        }
+        if !is_shop {
             out[i + 8] = (self.round_req_alcohol_offset as f32) / -6.0;
             out[i + 9] = self.round_coin_multiplier / 2.0;
             out[i + 11] = (self
@@ -215,7 +223,7 @@ impl ChallengeState {
         };
         if self.phase == Phase::FamRuleSuggest {
             out[i + 13] = (self.current_fam_change_cost() as f32 / 500.0).clamp(0.0, 2.0);
-            out[i + 14] = (self.fam_change_count as f32) / 4.0;
+            out[i + 14] = ((self.fam_change_count as f32) / 4.0).clamp(0.0, 2.0);
         }
         if self.phase == Phase::SoulShop {
             out[i + 15] = (self.shop_searches_left as f32) / 4.0;
@@ -297,7 +305,7 @@ impl ChallengeState {
         i += NUM_DRINKS;
 
         // 8. Round / next-round drink boosts (12)
-        let boosts = if is_win_shop {
+        let boosts = if is_shop {
             &self.next_round_drink_boosts
         } else {
             &self.round_drink_boosts
@@ -457,7 +465,7 @@ impl ChallengeState {
                                 p_femme_penalty += branch_p;
                                 let eff_max = (self.player_alcohol_max
                                     - FEMME_BLESSING_MAX_PENALTY)
-                                    .clamp(1, data.max_alcohol_max);
+                                    .clamp(0, data.max_alcohol_max);
                                 if next_pl >= eff_max {
                                     pl_busted = true;
                                 }

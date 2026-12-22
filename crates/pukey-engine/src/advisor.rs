@@ -125,8 +125,6 @@ pub struct LiveStateSnapshot {
     #[serde(default)]
     pub free_changes_left: i32,
     #[serde(default)]
-    pub cool_off_uses: u8,
-    #[serde(default)]
     pub double_fist_remaining: u8,
     #[serde(default)]
     pub double_fist_proc_pct: u8,
@@ -684,17 +682,17 @@ impl AdvisorSession {
 
         let base_alc_max =
             (lvl_def.alcohol_max + st.passive_alcohol_max_bonus + st.persistent_alcohol_max_bonus)
-                .clamp(1, data.max_alcohol_max);
+                .clamp(0, data.max_alcohol_max);
         let pre_femme = (lvl_def.alcohol_max
             + st.passive_alcohol_max_bonus
             + st.persistent_alcohol_max_bonus
             + st.round_alc_bonus)
-            .clamp(1, data.max_alcohol_max);
+            .clamp(0, data.max_alcohol_max);
         st.base_player_alcohol_max = base_alc_max;
         st.round_femme_penalty = snap
             .round_femme_penalty
             .unwrap_or_else(|| (pre_femme - snap.player_alcohol_max).max(0));
-        st.player_alcohol_max = snap.player_alcohol_max.clamp(1, data.max_alcohol_max);
+        st.player_alcohol_max = snap.player_alcohol_max.clamp(0, data.max_alcohol_max);
 
         st.hand_limit = snap
             .hand_limit
@@ -706,7 +704,6 @@ impl AdvisorSession {
         st.fam_rule_gauge = snap.fam_rule_gauge.max(0);
         st.reroll_count = snap.reroll_count.max(0);
         st.free_changes_left = snap.free_changes_left.max(0);
-        st.cool_off_uses = snap.cool_off_uses;
 
         st.clear_active_fam_rules();
         for &r_id in &snap.active_fam_rule_ids {
@@ -728,7 +725,7 @@ impl AdvisorSession {
             .unwrap_or_else(|| infer_fam_base_cost(data, &st, &pending));
 
         st.hand = HandBuf::new();
-        if phase != Phase::SoulShop || snap.shop_is_lose {
+        if phase != Phase::SoulShop {
             for hc in &snap.hand {
                 if let Some(kind) = card_kind_from_skill_id(data, hc.skill_id) {
                     st.hand.push(HandCard {
@@ -1349,7 +1346,6 @@ pub fn snapshot_from_challenge_state(
         fam_rule_gauge: st.fam_rule_gauge,
         reroll_count: st.reroll_count,
         free_changes_left: st.free_changes_left,
-        cool_off_uses: st.cool_off_uses,
         double_fist_remaining: st.double_fist_remaining,
         double_fist_proc_pct: st.double_fist_proc_pct,
         first_player_pick: st.first_player_pick,
@@ -1451,7 +1447,6 @@ mod tests {
             fam_rule_gauge: 0,
             reroll_count: 0,
             free_changes_left: 0,
-            cool_off_uses: 0,
             double_fist_remaining: 0,
             double_fist_proc_pct: 0,
             first_player_pick: None,
@@ -1957,7 +1952,7 @@ mod tests {
         assert_eq!(session.belief.valid_mask, 0b0011_1111);
         assert_eq!(session.belief.overridden, [None; 3]);
 
-        // 3. Win SoulShop clears stale carried-over hand; Lose SoulShop preserves hand.
+        // 3. Both Win and Lose SoulShop clear stale carried-over hand.
         let mut shop_snap = snapshot_from_challenge_state(&data, &st, 5, 1);
         shop_snap.phase = "SoulShop".to_string();
         shop_snap.hand = vec![LiveHandCard {
@@ -1975,7 +1970,7 @@ mod tests {
         let lose_shop = session
             .reconstruct_state(&data, &shop_snap, Phase::SoulShop)
             .unwrap();
-        assert_eq!(lose_shop.hand.len(), 1);
+        assert!(lose_shop.hand.is_empty());
     }
 
     #[test]

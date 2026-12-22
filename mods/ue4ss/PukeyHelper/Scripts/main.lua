@@ -87,7 +87,6 @@ local tracker = {
     hook_events = {},
     last_written_phase = "Idle",
     pending_doping_casts = { 0, 0, 0, 0 },
-    cool_off_uses = 0,
     double_fist_remaining = 0,
     bell_of_confusion_active = false,
     skip_player_pick = false,
@@ -495,7 +494,6 @@ end
 local function reset_round_state(is_fresh_run, preserve_board_reroll)
     local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
     tracker.last_round = is_fresh_run and 1 or math.max(1, math.min(99, read_win_count(prog_sub) + 1))
-    tracker.cool_off_uses = 0
     tracker.fam_change_count = 0
     tracker.fam_suggest_turn = -1
     tracker.reroll_in_progress_round = nil
@@ -533,7 +531,6 @@ local function on_new_shop_room(is_lose, assignments_ready)
     tracker.shop_slot_order = {}
     tracker.shop_scanned_by_point = {}
     tracker.shop_bought_by_point = {}
-    tracker.cool_off_uses = 0
     tracker.last_turn = -1
     tracker.last_dealt_round = 0
     tracker.last_dealt_turn = -1
@@ -566,8 +563,6 @@ end
 local function revert_canceled_trick(sk_id, prev_val)
     if sk_id == 2 then
         tracker.double_fist_remaining = type(prev_val) == "number" and prev_val or 0
-    elseif sk_id == 3 then
-        tracker.cool_off_uses = type(prev_val) == "number" and prev_val or math.max(0, tracker.cool_off_uses - 1)
     elseif sk_id == 5 then
         tracker.bell_of_confusion_active = (prev_val == true)
     elseif sk_id == 6 then
@@ -860,10 +855,6 @@ local function install_native_hooks()
                 tracker.hoh_window_active = false
                 tracker.pending_trick_prev_val = tracker.double_fist_remaining
                 tracker.double_fist_remaining = 2
-            elseif sk_id == 3 then
-                tracker.hoh_window_active = false
-                tracker.pending_trick_prev_val = tracker.cool_off_uses
-                tracker.cool_off_uses = tracker.cool_off_uses + 1
             elseif sk_id == 5 then
                 tracker.hoh_window_active = false
                 tracker.pending_trick_prev_val = tracker.bell_of_confusion_active
@@ -1556,7 +1547,6 @@ local function build_live_snapshot()
         tracker.last_round = round
         tracker.fam_change_count = 0
         tracker.fam_suggest_turn = -1
-        tracker.cool_off_uses = 0
         if not (in_combat and tracker.phase == "BoardReroll") then
             tracker.turn_rerolls_used = 0
             tracker.last_turn = -1
@@ -1577,7 +1567,6 @@ local function build_live_snapshot()
         tracker.board_ability_turn = -1
         tracker.fam_change_count = 0
         tracker.fam_suggest_turn = -1
-        tracker.cool_off_uses = 0
         tracker.last_turn = turn_in_round
         clear_turn_trick_flags()
     end
@@ -1815,12 +1804,14 @@ local function build_live_snapshot()
         end)
     end
 
-    -- `GetRerollCost` charges `max(0, TurnDelta - FreeChangeCountBonus) * BaseCost`,
-    -- so every turn grants 1 base free board reroll plus any Soul bonus.
+    -- `GetRerollCost` charges `max(0, TurnDelta - FreeChangeCountBonus) * BaseCost`.
+    -- Every turn grants 1 base free reroll plus Soul bonuses, and turns with active Fam rules
+    -- grant +1 extra free reroll because SuggestChangeRules transitions to PlayDrinkToBoard
+    -- via a delayed callback (AbilityScopeLockCount == 0) before K2_OnEndAbility increments CurrentTurn.
     local bonus_free = is_valid_uobj(main_sub)
         and math.max(0, math.floor(safe_call(main_sub, "GetFreeChangeCountPerTurn") or 0))
         or 0
-    local total_free = 1 + bonus_free
+    local total_free = 1 + (#active_fam > 0 and 1 or 0) + bonus_free
     local ui_cost
     if effective_phase == "BoardReroll" and not is_valid_uobj(tracker.board_ability) then
         tracker.board_ability = find_active_board_ability()
@@ -1880,7 +1871,7 @@ local function build_live_snapshot()
         total_battle_xp = math.max(0, math.floor(safe_get(prog_sub, "CurrentTotalXP") or 0)),
         run_alcohol_consumed = math.max(0, math.floor(safe_get(prog_sub, "CurrentRunAlcoholConsumed") or 0)),
         player_alcohol = math.max(0, math.floor(p_alc)),
-        player_alcohol_max = math.max(1, math.floor(p_alc_max)),
+        player_alcohol_max = math.max(0, math.floor(p_alc_max)),
         persistent_alcohol_max_bonus = math.floor(safe_get(prog_sub, "PersistentAlcoholMaxBonus") or 0),
         fam_alcohol = math.max(0, math.floor(f_alc)),
         fam_alcohol_max = type(f_alc_max) == "number" and math.max(1, math.floor(f_alc_max)) or json.null,
@@ -1893,7 +1884,6 @@ local function build_live_snapshot()
         reroll_count = paid_rerolls,
         free_changes_left = free_changes_left,
         ui_reroll_cost = (finite(ui_cost) and ui_cost >= 0) and math.floor(ui_cost) or json.null,
-        cool_off_uses = math.min(255, math.max(0, math.floor(tracker.cool_off_uses))),
         double_fist_remaining = double_fist_rem,
         double_fist_proc_pct = 0,
         first_player_pick = first_player_pick,

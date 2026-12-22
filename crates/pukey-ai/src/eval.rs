@@ -88,7 +88,7 @@ pub struct FailureRecord {
     pub unlocked_sp: i32,
     pub rank_sum: usize,
     pub turn_in_round: u16,
-    pub cool_off_uses: u8,
+    pub end06_self_destruct: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -357,8 +357,7 @@ impl EpTracker {
                 }
             }
             Phase::FamRuleSuggest => {
-                let can_reroll =
-                    st.fam_change_count < 4 && st.coins >= st.current_fam_change_cost();
+                let can_reroll = st.coins >= st.current_fam_change_cost();
                 match action {
                     Some(Action::AcceptFamRule) if can_reroll => {
                         for &r in st.pending_fam_rules_slice() {
@@ -573,7 +572,7 @@ impl EpTracker {
                 unlocked_sp: sp,
                 rank_sum,
                 turn_in_round: st.turn_in_round,
-                cool_off_uses: st.cool_off_uses,
+                end06_self_destruct: st.player_alcohol_max <= 0,
             }),
         }
     }
@@ -2793,10 +2792,7 @@ fn print_autopsy(data: &GameData, agent: &str, diags: &[EpisodeDiag]) {
     let nf = failed.len() as f64;
     let milestones = failed.iter().filter(|f| f.is_milestone).count();
     let timeouts = failed.iter().filter(|f| f.turn_in_round >= 80).count();
-    let cool_off_deaths = failed
-        .iter()
-        .filter(|f| f.cool_off_uses >= data.self_destruct_use_count)
-        .count();
+    let end06_deaths = failed.iter().filter(|f| f.end06_self_destruct).count();
     let b1 = failed.iter().filter(|f| f.round <= 26).count();
     let b2 = failed
         .iter()
@@ -2817,7 +2813,7 @@ fn print_autopsy(data: &GameData, agent: &str, diags: &[EpisodeDiag]) {
         failed.iter().map(|f| f.turn_in_round as f64).sum::<f64>() / nf,
     );
     println!(
-        "  DEATH BINS: R1-26={b1}, R27-53={b2}, R54-80={b3}, R81-99={b4} | milestones={milestones}/{} | timeouts(>=80)={timeouts} | cool_off_3={cool_off_deaths}",
+        "  DEATH BINS: R1-26={b1}, R27-53={b2}, R54-80={b3}, R81-99={b4} | milestones={milestones}/{} | timeouts(>=80)={timeouts} | end06={end06_deaths}",
         failed.len()
     );
     let mut fam_counts = [0usize; 19];
@@ -2838,7 +2834,7 @@ fn print_autopsy(data: &GameData, agent: &str, diags: &[EpisodeDiag]) {
     println!("  FAM RULES ON DEATH TURN (1-based ID: count): {fam_pairs:?}");
     for f in failed.iter().take(12) {
         println!(
-            "    fail seed={} R{}{} lv={} pl={}/{} fam={}/{} coins={} hand={} sp={} rsum={} turn={} cool={} fam_rules={:?}",
+            "    fail seed={} R{}{} lv={} pl={}/{} fam={}/{} coins={} hand={} sp={} rsum={} turn={} end06={} fam_rules={:?}",
             f.seed,
             f.round,
             if f.is_milestone { "*" } else { "" },
@@ -2852,7 +2848,7 @@ fn print_autopsy(data: &GameData, agent: &str, diags: &[EpisodeDiag]) {
             f.unlocked_sp,
             f.rank_sum,
             f.turn_in_round,
-            f.cool_off_uses,
+            f.end06_self_destruct,
             f.active_fam_rules
                 .iter()
                 .map(|&r| r + 1)

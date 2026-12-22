@@ -271,8 +271,8 @@ pub struct GameData {
     pub overkill_coin_per_alcohol: i32,
     pub search_count_denom: i32,
     pub self_destruct_trick_idx: usize,
-    pub self_destruct_use_count: u8,
     pub strong_special_drink_weight: i32,
+    pub trip_death_chance: f32,
     pub weak_special_drink_weight: i32,
     pub special_drink_rate_per_kind: i32,
     pub initial_unlocked_drinks: Vec<usize>,
@@ -762,6 +762,11 @@ impl GameData {
             NUM_ACTIVE_TRICKS as i32,
             "self-destruct trick",
         )?;
+        anyhow::ensure!(
+            mgr.trip_death_chance.is_finite() && (0.0..=1.0).contains(&mgr.trip_death_chance),
+            "invalid TripDeathChance {} (expected finite 0.0..=1.0)",
+            mgr.trip_death_chance
+        );
         let mut player_levels = rule_raw.player_level_status;
         player_levels.sort_by_key(|p| p.level);
 
@@ -818,8 +823,8 @@ impl GameData {
             overkill_coin_per_alcohol: mgr.overkill_coin_per_alcohol,
             search_count_denom: mgr.search_available_count_denominator,
             self_destruct_trick_idx,
-            self_destruct_use_count: mgr.self_destruct_use_count as u8,
             strong_special_drink_weight: mgr.strong_special_drink_weight,
+            trip_death_chance: mgr.trip_death_chance,
             weak_special_drink_weight: mgr.weak_special_drink_weight,
             special_drink_rate_per_kind: mgr.special_drink_rate_per_kind,
             initial_unlocked_drinks,
@@ -1201,12 +1206,12 @@ struct CleanMainGameRule {
     search_available_count_denominator: i32,
     #[serde(rename = "SelfDestructTrickID")]
     self_destruct_trick_id: i32,
-    #[serde(rename = "SelfDestructUseCount")]
-    self_destruct_use_count: i32,
     #[serde(rename = "SpecialDrinkRatePerKind")]
     special_drink_rate_per_kind: i32,
     #[serde(rename = "StrongSpecialDrinkWeight")]
     strong_special_drink_weight: i32,
+    #[serde(rename = "TripDeathChance")]
+    trip_death_chance: f32,
     #[serde(rename = "WeakSpecialDrinkWeight")]
     weak_special_drink_weight: i32,
 }

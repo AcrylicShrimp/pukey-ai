@@ -306,10 +306,10 @@ impl Stats {
                 + p.alcohol_max_bonus
                 + s.persistent_alcohol_max_bonus
                 + s.round_mods.alcohol_max_bonus)
-                .clamp(1, data.max_alcohol_max);
+                .clamp(0, data.max_alcohol_max);
             let delta = base - s.player_alcohol_max;
-            let step_ok = s.player_alcohol_max >= 1
-                && (s.player_alcohol_max == 1 || delta % FEMME_BLESSING_MAX_PENALTY == 0);
+            let step_ok = s.player_alcohol_max >= 0
+                && (s.player_alcohol_max == 0 || delta % FEMME_BLESSING_MAX_PENALTY == 0);
             if !(self.round_started_mid_round && delta > 0 && step_ok) {
                 let max_penalty = self.femme_resolutions * FEMME_BLESSING_MAX_PENALTY;
                 if !(delta >= 0 && delta <= max_penalty && step_ok) {
@@ -397,12 +397,21 @@ impl Stats {
             (phase, "SoulShop") if phase != "SoulShop" => {
                 if s.shop_is_lose {
                     self.check(s, "LoseShop.shop_searches_left", s.shop_searches_left, 1);
-                    if p.phase != "Resolving" {
-                        self.check(s, "lp", s.lp, p.lp - 1);
-                    } else if let Some(pre) = pre_resolving {
-                        self.check(s, "lp", s.lp, pre.lp - 1);
+                    let ref_snap = if p.phase != "Resolving" {
+                        Some(p)
                     } else {
-                        self.range(s, "lp", s.lp, p.lp - 1, p.lp);
+                        pre_resolving
+                    };
+                    if let Some(pre) = ref_snap {
+                        let delta_lp = (data.player_level(s.player_level).lp
+                            - data.player_level(pre.player_level).lp)
+                            .max(0);
+                        self.check(s, "lp", s.lp, pre.lp - 1 + delta_lp);
+                    } else {
+                        let delta_lp = (data.player_level(s.player_level).lp
+                            - data.player_level(p.player_level).lp)
+                            .max(0);
+                        self.range(s, "lp", s.lp, p.lp - 1 + delta_lp, p.lp + delta_lp);
                     }
                     self.transition_checks += 2;
                     if p.hook_events

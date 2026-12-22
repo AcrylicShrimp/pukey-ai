@@ -63,9 +63,9 @@
     "OverkillCoinPerAlcohol": 5,
     "SearchAvailableCountDenominator": 5,
     "SelfDestructTrickID": 3,
-    "SelfDestructUseCount": 3,
     "SpecialDrinkRatePerKind": 10,
     "StrongSpecialDrinkWeight": 50,
+    "TripDeathChance": 0.5,
     "WeakSpecialDrinkWeight": 50
   },
   "player_level_status": [

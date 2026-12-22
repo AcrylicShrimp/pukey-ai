@@ -152,6 +152,8 @@ mod tests {
             rule["main_game_rule"]["HardFamSkillsIgnoringFamAlcoholCondition"],
             json!([6])
         );
+        assert_eq!(rule["main_game_rule"]["TripDeathChance"], json!(0.5));
+        assert!(rule["main_game_rule"].get("SelfDestructUseCount").is_none());
         export_data::validate_clean_json(&rule, "main_game_rule.json")
             .expect("clean main_game_rule.json");
 
