@@ -526,9 +526,7 @@ impl PpoCudaGraphs {
                 let mc_nd_logits = all_nd_logits
                     .narrow(0, mb + mc_mb, mc_mb)
                     .to_kind(Kind::Float);
-                let nd_loss = (mc_nd_logits.clamp_min(0.0) - &mc_nd_logits * &c_nd_y
-                    + (-mc_nd_logits.abs()).exp().log1p())
-                .mean(Kind::Float);
+                let nd_loss = crate::model::conditional_nd_nll(&mc_nd_logits, &c_clr_y, &c_nd_y);
 
                 let w_td = c_weights_gpu.narrow(0, 0, 1).squeeze_dim(0);
                 let w_mc = c_weights_gpu.narrow(0, 1, 1).squeeze_dim(0);
@@ -1396,7 +1394,7 @@ fn run_training_inner(
             n
         }
         None => {
-            PolicyValueNet::new_with_arch(cfg.device, cfg.arch.unwrap_or(ModelArch::STUDENT_256))
+            PolicyValueNet::new_with_arch(cfg.device, cfg.arch.unwrap_or(ModelArch::V11_DEFAULT))
         }
     };
 
@@ -2357,9 +2355,8 @@ fn run_training_inner(
                             .mean(Kind::Float);
 
                             let mc_nd_logits = all_nd_logits.narrow(0, offset, *sl);
-                            let nd_loss = (mc_nd_logits.clamp_min(0.0) - &mc_nd_logits * b_mc_nd
-                                + (-mc_nd_logits.abs()).exp().log1p())
-                            .mean(Kind::Float);
+                            let nd_loss =
+                                crate::model::conditional_nd_nll(&mc_nd_logits, b_mc_clr, b_mc_nd);
 
                             critic_loss = &critic_loss
                                 + (0.5 * cfg.value_coef) * &mc_val_loss
@@ -2913,7 +2910,7 @@ mod tests {
             eval_every_updates: 1,
             eval_episodes: 4,
             seed: 42,
-            arch: Some(ModelArch::TEACHER_512),
+            arch: Some(ModelArch::V11_DEFAULT),
             out_dir,
             snapshot_mode: SnapshotMode::V9,
             snapshot_bank_path: None,

@@ -1345,8 +1345,7 @@ impl DistillCudaGraphs {
                 let clr_loss =
                     (cl.clamp_min(0.0) - &cl * &c_yc + (-cl.abs()).exp().log1p()).mean(Kind::Float);
                 let nl = nd_logits.to_kind(Kind::Float);
-                let nd_loss = (nl.clamp_min(0.0) - &nl * &c_ynd + (-nl.abs()).exp().log1p())
-                    .mean(Kind::Float);
+                let nd_loss = crate::model::conditional_nd_nll(&nl, &c_yc, &c_ynd);
                 let critic_loss = &value_loss + &rnd_loss + &clr_loss + &nd_loss;
                 (critic_loss, value_loss, rnd_loss, clr_loss, nd_loss)
             };
@@ -1888,9 +1887,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
                         let clr_loss = (clear_logits.clamp_min(0.0) - &clear_logits * &b_yc
                             + (-clear_logits.abs()).exp().log1p())
                         .mean(Kind::Float);
-                        let nd_loss = (nd_logits.clamp_min(0.0) - &nd_logits * &b_ynd
-                            + (-nd_logits.abs()).exp().log1p())
-                        .mean(Kind::Float);
+                        let nd_loss = crate::model::conditional_nd_nll(&nd_logits, &b_yc, &b_ynd);
                         let critic_loss = &value_loss + &rnd_loss + &clr_loss + &nd_loss;
 
                         critic_opt.backward_step(&critic_loss, c_lr, 0.5);

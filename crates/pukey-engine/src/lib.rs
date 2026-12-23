@@ -3,103 +3,102 @@ pub mod cpu_infer;
 pub mod search;
 
 use anyhow::{Result, bail};
-use pukey_sim::{GLOBAL_DIM, OFFER_DIM, SLOT_DIM};
+use pukey_sim::data::NUM_ACTIVE_TRICKS;
+use pukey_sim::{
+    COND_DIM, FAM_RULE_DIM, OFFER_DIM, OFFER_FOURIER_INDICES, SLOT_DIM, SLOT_FOURIER_INDICES,
+    STATUS_DIM, STATUS_FOURIER_INDICES, TRICK_DIM,
+};
 
 pub const MAX_PUKEY_BYTES: u64 = 512 * 1024 * 1024;
+pub const COND_EMB_DIM: i64 = 64;
+pub const NUM_TOKEN_TYPES: usize = 5;
+
+/// Unique active trick indices used by the targeted `Trick x Slot` relational pair head:
+/// `[Check(0), DemonsBlessing(3), Breakthrough(5), HeavenOrHell(7)]`.
+pub const TARGETED_UNIQUE_TRICKS: [usize; 4] = [0, 3, 5, 7];
+/// Maps each targeted action family (`Check`, `DemonsBlessing`, `Breakthrough`, `HoH_Water`,
+/// `HoH_Hell`) to its index inside [`TARGETED_UNIQUE_TRICKS`].
+pub const TARGETED_FAM_TO_UNIQUE: [usize; 5] = [0, 1, 2, 3, 3];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelArch {
-    pub hidden_dim: i64,
-    pub entity_dim: i64,
+    pub d_model: i64,
+    pub num_layers: i64,
     pub attn_heads: i64,
-    pub token_ffn_dim: i64,
-    pub entity_head_hidden: i64,
+    pub ffn_dim: i64,
+    pub pair_head_hidden: i64,
     pub critic_head_hidden: i64,
-    pub moe_experts: i64,
-    pub moe_expert_dim: i64,
+    pub fourier_freqs: i64,
 }
 
 impl ModelArch {
-    pub const STUDENT_256: Self = Self {
-        hidden_dim: 256,
-        entity_dim: 64,
-        attn_heads: 4,
-        token_ffn_dim: 128,
-        entity_head_hidden: 64,
-        critic_head_hidden: 128,
-        moe_experts: 4,
-        moe_expert_dim: 64,
-    };
-
-    pub const TEACHER_512: Self = Self {
-        hidden_dim: 512,
-        entity_dim: 128,
-        attn_heads: 8,
-        token_ffn_dim: 256,
-        entity_head_hidden: 128,
-        critic_head_hidden: 256,
-        moe_experts: 4,
-        moe_expert_dim: 128,
+    pub const V11_DEFAULT: Self = Self {
+        d_model: 192,
+        num_layers: 4,
+        attn_heads: 6,
+        ffn_dim: 384,
+        pair_head_hidden: 96,
+        critic_head_hidden: 192,
+        fourier_freqs: 6,
     };
 
     #[inline]
     pub const fn head_dim(self) -> i64 {
-        self.entity_dim / self.attn_heads
+        self.d_model / self.attn_heads
     }
 
     #[inline]
-    pub const fn moe_spec_dim(self) -> i64 {
-        self.moe_experts * self.moe_expert_dim
+    pub const fn status_enc_in_dim(self) -> i64 {
+        STATUS_DIM as i64 + (STATUS_FOURIER_INDICES.len() as i64) * 2 * self.fourier_freqs
     }
 
     #[inline]
-    pub const fn moe_total_dim(self) -> i64 {
-        self.hidden_dim + self.moe_spec_dim()
+    pub const fn slot_enc_in_dim(self) -> i64 {
+        SLOT_DIM as i64 + (SLOT_FOURIER_INDICES.len() as i64) * 2 * self.fourier_freqs
     }
 
     #[inline]
-    pub const fn trunk_in_dim(self) -> i64 {
-        GLOBAL_DIM as i64 + 5 * self.entity_dim
+    pub const fn offer_enc_in_dim(self) -> i64 {
+        OFFER_DIM as i64 + (OFFER_FOURIER_INDICES.len() as i64) * 2 * self.fourier_freqs
     }
 
     pub fn validate(self) -> Result<()> {
-        if self.hidden_dim <= 0
-            || self.entity_dim <= 0
+        if self.d_model <= 0
+            || self.num_layers <= 0
             || self.attn_heads <= 0
-            || self.token_ffn_dim <= 0
-            || self.entity_head_hidden <= 0
+            || self.ffn_dim <= 0
+            || self.pair_head_hidden <= 0
             || self.critic_head_hidden <= 0
-            || self.moe_experts <= 0
-            || self.moe_expert_dim <= 0
+            || self.fourier_freqs <= 0
         {
             bail!("all ModelArch dimensions must be > 0, got {self:?}");
         }
-        if self.entity_dim > 512 {
-            bail!("entity_dim {} exceeds max 512", self.entity_dim);
+        if self.d_model > 1024 {
+            bail!("d_model {} exceeds max 1024", self.d_model);
         }
-        if self.hidden_dim > 2048 {
-            bail!("hidden_dim {} exceeds max 2048", self.hidden_dim);
+        if self.num_layers > 24 {
+            bail!("num_layers {} exceeds max 24", self.num_layers);
         }
-        if self.attn_heads > 16 {
-            bail!("attn_heads {} exceeds max 16", self.attn_heads);
+        if self.attn_heads > 32 {
+            bail!("attn_heads {} exceeds max 32", self.attn_heads);
         }
-        if self.entity_dim % self.attn_heads != 0 {
+        if self.d_model % self.attn_heads != 0 {
             bail!(
-                "entity_dim {} must be divisible by attn_heads {}",
-                self.entity_dim,
+                "d_model {} must be divisible by attn_heads {}",
+                self.d_model,
                 self.attn_heads
             );
         }
-        if self.head_dim() > 64 {
-            bail!("head_dim {} exceeds max 64", self.head_dim());
+        if self.head_dim() > 128 {
+            bail!("head_dim {} exceeds max 128", self.head_dim());
         }
-        if self.token_ffn_dim > 4096 {
-            bail!("token_ffn_dim {} exceeds max 4096", self.token_ffn_dim);
+        if self.ffn_dim > 4096 {
+            bail!("ffn_dim {} exceeds max 4096", self.ffn_dim);
         }
-        if self.entity_head_hidden > 1024 {
+        if self.pair_head_hidden > 1024 {
             bail!(
-                "entity_head_hidden {} exceeds max 1024",
-                self.entity_head_hidden
+                "pair_head_hidden {} exceeds max 1024",
+                self.pair_head_hidden
             );
         }
         if self.critic_head_hidden > 2048 {
@@ -108,15 +107,8 @@ impl ModelArch {
                 self.critic_head_hidden
             );
         }
-        if self.moe_experts > 16 {
-            bail!("moe_experts {} exceeds max 16", self.moe_experts);
-        }
-        if self.hidden_dim % self.moe_expert_dim != 0 {
-            bail!(
-                "hidden_dim {} must be divisible by moe_expert_dim {}",
-                self.hidden_dim,
-                self.moe_expert_dim
-            );
+        if self.fourier_freqs > 32 {
+            bail!("fourier_freqs {} exceeds max 32", self.fourier_freqs);
         }
         Ok(())
     }
@@ -135,59 +127,71 @@ impl ModelArch {
     }
 
     fn expected_pukey_bytes_u64(self) -> Option<u64> {
-        let hd = u64::try_from(self.hidden_dim).ok()?;
-        let ed = u64::try_from(self.entity_dim).ok()?;
-        let ffn_d = u64::try_from(self.token_ffn_dim).ok()?;
-        let eh = u64::try_from(self.entity_head_hidden).ok()?;
+        let d = u64::try_from(self.d_model).ok()?;
+        let nl = u64::try_from(self.num_layers).ok()?;
+        let ffn_d = u64::try_from(self.ffn_dim).ok()?;
+        let ph = u64::try_from(self.pair_head_hidden).ok()?;
         let ch = u64::try_from(self.critic_head_hidden).ok()?;
-        let n_exp = u64::try_from(self.moe_experts).ok()?;
-        let exp_d = u64::try_from(self.moe_expert_dim).ok()?;
-        let moe_d = n_exp.checked_mul(exp_d).and_then(|s| hd.checked_add(s))?;
-        let cat_d = (GLOBAL_DIM as u64).checked_add(ed.checked_mul(5)?)?;
+        let k = u64::try_from(self.fourier_freqs).ok()?;
+        let ce = u64::try_from(COND_EMB_DIM).ok()?;
         let nb = u64::try_from(NUM_VALUE_BINS).ok()?;
 
+        let status_in = u64::try_from(self.status_enc_in_dim()).ok()?;
+        let slot_in = u64::try_from(self.slot_enc_in_dim()).ok()?;
+        let offer_in = u64::try_from(self.offer_enc_in_dim()).ok()?;
+
+        let matrix = |rows: u64, cols: u64| -> Option<u64> {
+            8u64.checked_add(rows.checked_mul(cols)?.checked_mul(4)?)
+        };
         let linear = |in_d: u64, out_d: u64| -> Option<u64> {
-            let weights = in_d.checked_mul(out_d)?;
-            let elems = weights.checked_add(out_d)?;
+            let elems = in_d.checked_mul(out_d)?.checked_add(out_d)?;
             8u64.checked_add(elems.checked_mul(4)?)
         };
-        let ln = |d: u64| -> Option<u64> { 4u64.checked_add(d.checked_mul(8)?) };
+        let ln = |dim: u64| -> Option<u64> { 4u64.checked_add(dim.checked_mul(8)?) };
 
-        let moe_bytes = ln(hd)?
-            .checked_add(linear(hd, n_exp)?)?
-            .checked_add(linear(hd, moe_d)?)?
-            .checked_add(linear(moe_d, hd)?)?;
+        let block_bytes = linear(ce, d.checked_mul(6)?)?
+            .checked_add(linear(d, d.checked_mul(3)?)?)?
+            .checked_add(linear(d, d)?)?
+            .checked_add(linear(d, ffn_d.checked_mul(2)?)?)?
+            .checked_add(linear(ffn_d, d)?)?;
 
-        let trunk_bytes = linear(GLOBAL_DIM as u64, ed)?
-            .checked_add(linear(SLOT_DIM as u64, ed)?)?
-            .checked_add(linear(OFFER_DIM as u64, ed)?)?
-            .checked_add(ln(ed)?)?
-            .checked_add(linear(ed, ed.checked_mul(3)?)?)?
-            .checked_add(linear(ed, ed)?)?
-            .checked_add(ln(ed)?)?
-            .checked_add(linear(ed, ffn_d)?)?
-            .checked_add(linear(ffn_d, ed)?)?
-            .checked_add(linear(cat_d, hd)?)?
-            .checked_add(moe_bytes.checked_mul(2)?)?
-            .checked_add(ln(hd)?)?;
+        let trunk_bytes = matrix(STATUS_FOURIER_INDICES.len() as u64, k)?
+            .checked_add(linear(status_in, d)?)?
+            .checked_add(matrix(SLOT_FOURIER_INDICES.len() as u64, k)?)?
+            .checked_add(linear(slot_in, d)?)?
+            .checked_add(matrix(OFFER_FOURIER_INDICES.len() as u64, k)?)?
+            .checked_add(linear(offer_in, d)?)?
+            .checked_add(linear(TRICK_DIM as u64, d)?)?
+            .checked_add(matrix(NUM_ACTIVE_TRICKS as u64, d)?)?
+            .checked_add(linear(FAM_RULE_DIM as u64, d)?)?
+            .checked_add(matrix(NUM_TOKEN_TYPES as u64, d)?)?
+            .checked_add(linear(COND_DIM as u64, ce)?)?
+            .checked_add(linear(ce, ce)?)?
+            .checked_add(block_bytes.checked_mul(nl)?)?
+            .checked_add(ln(d)?)?;
 
-        let ent_in = hd.checked_add(ed)?;
-        let actor_heads = linear(hd, 2)?
-            .checked_add(linear(hd, 12)?)?
-            .checked_add(linear(ent_in, eh)?)?
-            .checked_add(linear(eh, 6)?)?
-            .checked_add(linear(hd, 15)?)?
-            .checked_add(linear(hd, 2)?)?
-            .checked_add(linear(hd, 2)?)?
-            .checked_add(linear(ent_in, eh)?)?
-            .checked_add(linear(eh, 1)?)?;
+        let d2 = d.checked_mul(2)?;
+        let d4 = d.checked_mul(4)?;
+        let actor_heads = linear(d, 2)?
+            .checked_add(linear(d, 12)?)?
+            .checked_add(linear(d4, ph)?)?
+            .checked_add(linear(ph, 5)?)?
+            .checked_add(linear(d2, ph)?)?
+            .checked_add(linear(ph, 1)?)?
+            .checked_add(linear(d2, ph)?)?
+            .checked_add(linear(ph, 1)?)?
+            .checked_add(linear(d, 5)?)?
+            .checked_add(linear(d2, 2)?)?
+            .checked_add(linear(d, 2)?)?
+            .checked_add(linear(d2, ph)?)?
+            .checked_add(linear(ph, 1)?)?;
 
-        let critic_heads = linear(hd, ch)?
+        let critic_heads = linear(d, ch)?
             .checked_add(linear(ch, nb)?)?
-            .checked_add(linear(hd, ch)?)?
+            .checked_add(linear(d, ch)?)?
             .checked_add(linear(ch, 3)?)?;
 
-        let header_bytes = 8u64 + 4 + 14 * 4;
+        let header_bytes = 8u64 + 4 + 15 * 4;
         let bin_center_bytes = nb.checked_mul(4)?;
         let csum_bytes = 8u64;
 

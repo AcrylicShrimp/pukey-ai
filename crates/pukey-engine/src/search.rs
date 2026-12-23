@@ -5,8 +5,8 @@ use pukey_sim::action::CardKind;
 use pukey_sim::data::NUM_DRINKS;
 use pukey_sim::state::TRICK_DOPING;
 use pukey_sim::{
-    Action, ChallengeState, GLOBAL_DIM, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA,
-    Rng, SLOT_DIM, SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,
+    Action, ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA, Rng, SLOT_DIM,
+    SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET, SLOTS_OFFSET,
 };
 
 use crate::cpu_infer::CpuNet;
@@ -267,7 +267,7 @@ pub fn board_bust_risk(obs: &[f32]) -> (f32, f32) {
     let mut max_bust = 0.0f32;
     let mut any = false;
     for s in 0..3 {
-        let base = GLOBAL_DIM + s * SLOT_DIM;
+        let base = SLOTS_OFFSET + s * SLOT_DIM;
         if obs[base + SLOT_INTACT_OFFSET] > 0.5 && obs[base + SLOT_FIRST_PICK_OFFSET] <= 0.5 {
             let pb = obs[base + SLOT_P_BUST_OFFSET];
             min_bust = min_bust.min(pb);

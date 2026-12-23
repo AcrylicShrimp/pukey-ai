@@ -32,12 +32,10 @@ fn find_cudart_so(nvidia_root: &Path) -> Option<(PathBuf, String)> {
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_cuda_graph)");
-    println!("cargo::rustc-check-cfg=cfg(has_cuda_kernels)");
     println!("cargo:rerun-if-env-changed=LIBTORCH");
     println!("cargo:rerun-if-env-changed=LIBTORCH_CXX11_ABI");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-changed=src/bridge.cpp");
-    println!("cargo:rerun-if-changed=src/kernels.cu");
 
     #[cfg(target_os = "linux")]
     {
@@ -102,43 +100,6 @@ fn main() {
                 "cargo:warning=pukey-cuda: cuda_runtime.h not found; building without CUDA Graph support"
             );
             return;
-        }
-
-        let nvcc_path = std::env::var_os("CUDA_HOME")
-            .map(|h| PathBuf::from(h).join("bin/nvcc"))
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                let p = PathBuf::from("/usr/local/cuda/bin/nvcc");
-                p.is_file().then_some(p)
-            });
-        if let Some(nvcc) = nvcc_path {
-            let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR set"));
-            let obj = out_dir.join("pukey_cuda_kernels.o");
-            let status = std::process::Command::new(&nvcc)
-                .args([
-                    "-c",
-                    "src/kernels.cu",
-                    "-o",
-                    obj.to_str().expect("utf8 path"),
-                    "-O3",
-                    "--use_fast_math",
-                    "-Xcompiler",
-                    "-fPIC",
-                    "-gencode",
-                    "arch=compute_80,code=sm_80",
-                    "-gencode",
-                    "arch=compute_86,code=sm_86",
-                    "-gencode",
-                    "arch=compute_89,code=sm_89",
-                    "-gencode",
-                    "arch=compute_89,code=compute_89",
-                ])
-                .status()
-                .expect("failed to invoke nvcc");
-            assert!(status.success(), "nvcc failed compiling src/kernels.cu");
-            build.object(&obj);
-            build.define("PUKEY_HAS_CUDA_KERNELS", "1");
-            println!("cargo:rustc-cfg=has_cuda_kernels");
         }
 
         build.compile("pukey_cuda_bridge");

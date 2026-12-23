@@ -2,9 +2,7 @@ mod bridge;
 
 pub use bridge::{
     AutocastBf16Guard, CudaAutocastDisableGuard, CudaEvent, CudaGraph, CudaStream, GraphPool,
-    PinnedBoolBuf, PinnedF32Buf, device_synchronize, enable_tf32, fused_actor_heads_lsm,
-    fused_attn7, fused_build_tokens, fused_critic_pack, fused_entity_pool_cat, fused_moe_gate_silu,
-    fused_residual_mask, has_fused_kernels, is_available,
+    PinnedBoolBuf, PinnedF32Buf, device_synchronize, enable_tf32, is_available,
 };
 
 #[cfg(test)]

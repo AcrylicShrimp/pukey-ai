@@ -5,7 +5,6 @@ mod mcts;
 mod model;
 mod optim;
 mod snapshot_bank;
-mod student_distill;
 mod train;
 
 use anyhow::{Result, bail};
@@ -28,7 +27,6 @@ use crate::model::{
 use crate::snapshot_bank::{
     SnapshotMode, generate_explore_random, load_cliff_bench_jsonl, save_cliff_bench_jsonl,
 };
-use crate::student_distill::{StudentDistillConfig, run_student_distillation};
 use crate::train::{TrainConfig, run_training};
 
 pub(crate) const MAX_CLIFF_BENCH_COUNT: usize = 4096;
@@ -52,29 +50,12 @@ enum EvalModeArg {
     All,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum ArchArg {
-    Student,
-    Teacher,
-}
-
-impl From<ArchArg> for ModelArch {
-    fn from(arg: ArchArg) -> Self {
-        match arg {
-            ArchArg::Student => ModelArch::STUDENT_256,
-            ArchArg::Teacher => ModelArch::TEACHER_512,
-        }
-    }
-}
-
 #[derive(Subcommand)]
 enum Command {
-    /// Benchmark simulator speed and CPU vs MPS network inference throughput.
+    /// Benchmark simulator speed and CPU vs MPS/CUDA network inference throughput.
     Bench {
         #[arg(long, default_value_t = 500)]
         episodes: usize,
-        #[arg(long, value_enum, default_value = "student")]
-        arch: ArchArg,
     },
     /// Train the PPO policy+value network in 99-round Challenge Mode (starting Lv.1).
     Train {
@@ -100,8 +81,6 @@ enum Command {
         eval_episodes: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        #[arg(long, value_enum)]
-        arch: Option<ArchArg>,
         #[arg(long)]
         resume: Option<PathBuf>,
         #[arg(long, default_value = "checkpoints/challenge")]
@@ -143,39 +122,6 @@ enum Command {
         snapshot_bank: Option<PathBuf>,
         #[arg(long)]
         cliff_bench: Option<PathBuf>,
-    },
-    /// Stationary Teacher -> Student distillation (Stage 3).
-    DistillStudent {
-        #[arg(long)]
-        teacher: PathBuf,
-        #[arg(long, value_enum, default_value = "student")]
-        student_arch: ArchArg,
-        #[arg(long)]
-        resume_student: Option<PathBuf>,
-        #[arg(long, default_value_t = 4)]
-        rounds: usize,
-        #[arg(long, default_value_t = 256)]
-        episodes: usize,
-        #[arg(long, default_value_t = 4)]
-        epochs: usize,
-        #[arg(long, default_value_t = 2048)]
-        batch_size: usize,
-        #[arg(long, default_value = "auto")]
-        device: String,
-        #[arg(long, default_value_t = 1e-3)]
-        lr: f64,
-        #[arg(long, default_value_t = 256)]
-        eval_episodes: usize,
-        #[arg(long, default_value_t = 700_000)]
-        seed: u64,
-        #[arg(long, default_value = "checkpoints/student_distill")]
-        out_dir: PathBuf,
-        #[arg(long)]
-        snapshot_bank: Option<PathBuf>,
-        #[arg(long)]
-        cliff_bench: Option<PathBuf>,
-        #[arg(long)]
-        export_pukey: Option<PathBuf>,
     },
     /// Evaluate Random, Policy, Belief Expectimax Search, and/or Belief MCTS agents over fixed seeds.
     Eval {
@@ -504,11 +450,15 @@ fn main() -> Result<()> {
     let data = GameData::load_default()?;
 
     match cli.cmd {
-        Command::Bench { episodes, arch } => {
-            let model_arch: ModelArch = arch.into();
+        Command::Bench { episodes } => {
+            let model_arch = ModelArch::V11_DEFAULT;
             println!(
-                "NN bench arch: {arch:?} (hidden={}, entity={}, heads={})",
-                model_arch.hidden_dim, model_arch.entity_dim, model_arch.attn_heads
+                "NN bench arch: V11_DEFAULT (d_model={}, layers={}, heads={}, ffn={}, fourier={})",
+                model_arch.d_model,
+                model_arch.num_layers,
+                model_arch.attn_heads,
+                model_arch.ffn_dim,
+                model_arch.fourier_freqs
             );
             let start = Instant::now();
             let stats: Vec<(usize, usize)> = (0..episodes)
@@ -754,7 +704,6 @@ fn main() -> Result<()> {
             eval_every,
             eval_episodes,
             seed,
-            arch,
             resume,
             out_dir,
             snapshot_mode,
@@ -762,13 +711,12 @@ fn main() -> Result<()> {
             cliff_bench,
         } => {
             let dev = select_device(&device)?;
-            let model_arch = arch.map(ModelArch::from);
             let cliff_states = match cliff_bench {
                 Some(ref p) => crate::snapshot_bank::load_cliff_bench_jsonl(p, &data)?,
                 None => Vec::new(),
             };
             println!(
-                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}, mb={minibatch_size}, arch={arch:?}, snapshot_mode={snapshot_mode:?}, cliff_bench={}",
+                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}, mb={minibatch_size}, arch=V11_DEFAULT, snapshot_mode={snapshot_mode:?}, cliff_bench={}",
                 cliff_states.len()
             );
             let cfg = TrainConfig {
@@ -788,7 +736,11 @@ fn main() -> Result<()> {
                 eval_every_updates: eval_every,
                 eval_episodes,
                 seed,
-                arch: model_arch,
+                arch: if resume.is_some() {
+                    None
+                } else {
+                    Some(ModelArch::V11_DEFAULT)
+                },
                 out_dir,
                 snapshot_mode,
                 snapshot_bank_path: snapshot_bank,
@@ -844,70 +796,6 @@ fn main() -> Result<()> {
                 cliff_states,
             };
             run_distillation(&data, &cfg, &resume)?;
-        }
-        Command::DistillStudent {
-            teacher,
-            student_arch,
-            resume_student,
-            rounds,
-            episodes,
-            epochs,
-            batch_size,
-            device,
-            lr,
-            eval_episodes,
-            seed,
-            out_dir,
-            snapshot_bank,
-            cliff_bench,
-            export_pukey,
-        } => {
-            let dev = select_device(&device)?;
-            let cliff_states = if let Some(ref p) = cliff_bench {
-                let states = load_cliff_bench_jsonl(p, &data)?;
-                println!(
-                    "Loaded {} Track-B cliff bench states from {}",
-                    states.len(),
-                    p.display()
-                );
-                states
-            } else {
-                Vec::new()
-            };
-            let s_arch: ModelArch = student_arch.into();
-            println!(
-                "Starting Stage-3 stationary Student distillation on {dev:?}: rounds={rounds}, episodes={episodes}, epochs={epochs}, batch_size={batch_size}, student_arch={student_arch:?}, teacher={}",
-                teacher.display()
-            );
-            let cfg = StudentDistillConfig {
-                teacher_path: teacher,
-                student_arch: s_arch,
-                resume_student,
-                rounds,
-                episodes,
-                epochs,
-                batch_size,
-                device: dev,
-                lr,
-                eval_episodes,
-                seed,
-                out_dir,
-                snapshot_bank_path: snapshot_bank,
-                cliff_states,
-                export_pukey,
-            };
-            let report = run_student_distillation(&data, &cfg)?;
-            println!(
-                "Student distillation finished: teacher_clr={:.1}% best_stu_clr={:.1}% kl={:.4}->{:.4} crit={:.4}->{:.4} top1={:.1}% dataset={}",
-                report.teacher_eval.clear_rate * 100.0,
-                report.best_student_eval.clear_rate * 100.0,
-                report.initial_actor_kl,
-                report.final_actor_kl,
-                report.initial_critic_loss,
-                report.final_critic_loss,
-                report.final_top1_agree * 100.0,
-                report.dataset_size,
-            );
         }
         Command::Eval {
             mode,
@@ -1327,12 +1215,14 @@ mod tests {
 
     #[test]
     fn model_forward_shapes_and_masking() {
-        use crate::model::NUM_VALUE_BINS;
+        use crate::model::{NUM_VALUE_BINS, randomize_ada_proj_for_test};
         use pukey_sim::{
-            GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
+            OFFER_DIM, OFFER_PRESENT_OFFSET, OFFERS_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
+            SLOTS_OFFSET,
         };
 
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
+        randomize_ada_proj_for_test(&net, 99);
         let obs = Tensor::randn([4, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
         let mut mask_raw = [false; 4 * NUM_ACTIONS];
         mask_raw[0] = true;
@@ -1358,28 +1248,35 @@ mod tests {
         let illegal_prob = probs.double_value(&[0, 1]);
         assert!(illegal_prob < 1e-6);
 
-        // Verify slot & offer permutation equivariance across both PolicyValueNet and CpuNet,
-        // plus GROUP_DECAY (2D weights) vs GROUP_NO_DECAY (biases & LayerNorms).
+        // Verify GROUP_DECAY (2D linear weights) vs GROUP_NO_DECAY (biases, LayerNorms, freqs, embeddings).
         for vs in [&net.actor_vs, &net.critic_vs] {
             let vars = vs.variables_.lock().unwrap();
-            for v in &vars.trainable_variables {
-                let expected_group = if v.tensor.size().len() >= 2 {
+            for (name, var) in &vars.named_variables {
+                let is_no_decay_2d = name.ends_with("_freqs")
+                    || name.ends_with(".trick_id_emb")
+                    || name.ends_with(".type_emb");
+                let expected_group = if var.size().len() >= 2 && !is_no_decay_2d {
                     crate::model::GROUP_DECAY
                 } else {
                     crate::model::GROUP_NO_DECAY
                 };
-                assert_eq!(v.group, expected_group);
+                let entry = vars
+                    .trainable_variables
+                    .iter()
+                    .find(|tv| tv.tensor.data_ptr() == var.data_ptr())
+                    .unwrap();
+                assert_eq!(entry.group, expected_group, "var {name} group mismatch");
             }
         }
 
         let mut obs_vec = vec![0.2f32; OBS_DIM];
         for s in 0..3 {
-            let base = GLOBAL_DIM + s * SLOT_DIM;
+            let base = SLOTS_OFFSET + s * SLOT_DIM;
             for j in 0..SLOT_DIM {
                 obs_vec[base + j] = (s as f32 + 1.0) * 0.1 + (j as f32) * 0.01;
             }
             obs_vec[base + SLOT_INTACT_OFFSET] = 1.0;
-            let ob = GLOBAL_DIM + 3 * SLOT_DIM + s * OFFER_DIM;
+            let ob = OFFERS_OFFSET + s * OFFER_DIM;
             for j in 0..OFFER_DIM {
                 obs_vec[ob + j] = (s as f32 + 1.0) * 0.05 + (j as f32) * 0.005;
             }
@@ -1387,14 +1284,11 @@ mod tests {
         }
         let mut swapped_slot = obs_vec.clone();
         for j in 0..SLOT_DIM {
-            swapped_slot.swap(GLOBAL_DIM + j, GLOBAL_DIM + 2 * SLOT_DIM + j);
+            swapped_slot.swap(SLOTS_OFFSET + j, SLOTS_OFFSET + 2 * SLOT_DIM + j);
         }
         let mut swapped_offer = obs_vec.clone();
         for j in 0..OFFER_DIM {
-            swapped_offer.swap(
-                GLOBAL_DIM + 3 * SLOT_DIM + j,
-                GLOBAL_DIM + 3 * SLOT_DIM + 2 * OFFER_DIM + j,
-            );
+            swapped_offer.swap(OFFERS_OFFSET + j, OFFERS_OFFSET + 2 * OFFER_DIM + j);
         }
         let all_legal = [true; NUM_ACTIONS * 3];
         let mut tri_obs = Vec::with_capacity(OBS_DIM * 3);
@@ -1572,7 +1466,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            ModelArch::V11_DEFAULT,
         ));
 
         // Round 99 (final round, lp = 0): Slot 0 is guaranteed suicide -> P_clear = 0.0.
@@ -1609,7 +1503,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            ModelArch::V11_DEFAULT,
         ));
 
         // Reproduce guaranteed bust without Pukey Kiss: pl=64/69 with 3x +5 drinks.
@@ -1654,7 +1548,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            ModelArch::V11_DEFAULT,
         ));
 
         // Even with lp=3 (full lives), Zero-Death search marks any bust branch p_nd=0.0,
@@ -1687,7 +1581,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            ModelArch::V11_DEFAULT,
         ));
         let mut mask = [false; NUM_ACTIONS];
 
@@ -1748,7 +1642,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            ModelArch::V11_DEFAULT,
         ));
         let mut mask = [false; NUM_ACTIONS];
 
@@ -1788,7 +1682,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let tmp = UniqueTempDir::new("pukey_distill_smoke");
 
-        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
         let probe = Tensor::zeros([1, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
         let mask_probe = Tensor::ones([1, NUM_ACTIONS as i64], (tch::Kind::Bool, Device::Cpu));
         let resume = tmp.path().join("init.ot");
@@ -1815,7 +1709,7 @@ mod tests {
         assert!(tmp.path().join("best_metrics.json").exists());
         assert!(tmp.path().join("snapshot_bank.jsonl").exists());
 
-        let mut after_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut after_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
         after_net.load(&tmp.path().join("latest.ot")).unwrap();
         let (lp, vl, v, r, c, nd) = tch::no_grad(|| after_net.forward_all(&probe, &mask_probe));
         assert!(bool::try_from(&lp.isfinite().all()).unwrap());
@@ -1831,7 +1725,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let tmp = UniqueTempDir::new("pukey_distill_v9_cliff_smoke");
 
-        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
         let resume = tmp.path().join("init.ot");
         init_net.save(&resume).unwrap();
 
@@ -1894,7 +1788,7 @@ mod tests {
             st.validate(&data).unwrap();
         }
 
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
         let rand_sum = eval_cliff_snapshots(&data, None, &loaded, AgentMode::Random, 42);
         let pol_sum = eval_cliff_snapshots(&data, Some(&net), &loaded, AgentMode::Policy, 42);
         for s in [&rand_sum, &pol_sum] {
@@ -1963,7 +1857,7 @@ mod tests {
 
         // Shortfall after model harvesting (rewind_cap=4, crisis_cap=2 => <=6 < 8) must also fail
         // without creating the destination file.
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
         let model_path = tmp.path().join("init.ot");
         net.save(&model_path).unwrap();
         let shortfall_model_out = tmp.path().join("shortfall_after_model.jsonl");
@@ -1985,7 +1879,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            ModelArch::V11_DEFAULT,
         ));
 
         // Reproduce R9 T4 danger DiscardExcess: lv=1, pl=13/15, lp=0, hand_limit=2,
@@ -2051,7 +1945,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            ModelArch::V11_DEFAULT,
         ));
 
         // Reproduce R9 T5 lethal BoardReroll: lv=1, pl=13/15, lp=0, coins=310,
@@ -2101,7 +1995,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            ModelArch::V11_DEFAULT,
         ));
 
         // Reproduce seed=20038 R1 T3: lv=1, pl=10/15, lp=0, coins=300,
@@ -2144,7 +2038,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            ModelArch::V11_DEFAULT,
         ));
 
         // Three unopened identical Water glasses have exact equal utility and identical class
@@ -2177,7 +2071,7 @@ mod tests {
         tch::manual_seed(777);
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            ModelArch::V11_DEFAULT,
         ));
 
         // pl=14/15, lp=0, fam=253/258 (R99), board=[Water(-3), +1, +5] all unopened,
@@ -2228,7 +2122,7 @@ mod tests {
     #[test]
     fn fam_rule_suggest_no_fake_zero_bust_exploit() {
         let data = GameData::load_default().unwrap();
-        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
         // Slightly bias AcceptFamRule over ChangeFamRule when both outcomes have equal bust=1.0.
         tch::no_grad(|| {
             if let Some(bs) = &mut net.actor_fam_rule.bs {
@@ -2281,7 +2175,7 @@ mod tests {
     #[test]
     fn soul_shop_credits_all_slots_and_no_log_gap_pruning() {
         let data = GameData::load_default().unwrap();
-        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
         // Heavily bias actor toward LeaveSoulShop (-0.03 vs Buy -4.2) — far beyond old 2.3 gap.
         tch::no_grad(|| {
             let _ = net.actor_shop_decision.ws.fill_(0.0);
@@ -2314,11 +2208,12 @@ mod tests {
     #[test]
     fn no_additive_head_collapse_select_glass_and_soul_shop() {
         use pukey_sim::{
-            GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
+            OFFER_DIM, OFFER_PRESENT_OFFSET, OFFERS_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
+            SLOTS_OFFSET,
         };
         use tch::nn::OptimizerConfig;
 
-        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
 
         // 1. SelectGlass: keep slot features identical, vary only global context.
         let mut obs_a = vec![0.0f32; OBS_DIM];
@@ -2330,7 +2225,7 @@ mod tests {
         obs_b[6..22].fill(0.9);
         obs_b[22..38].fill(0.1);
         for s in 0..3 {
-            let base = GLOBAL_DIM + s * SLOT_DIM;
+            let base = SLOTS_OFFSET + s * SLOT_DIM;
             obs_a[base + SLOT_INTACT_OFFSET] = 1.0;
             obs_a[base + 20] = (s as f32) * 0.25;
             obs_a[base + 21] = (2 - s) as f32 * 0.3;
@@ -2347,16 +2242,16 @@ mod tests {
         sg_pair.extend_from_slice(&obs_a);
         sg_pair.extend_from_slice(&obs_b);
 
-        // Verify SelectGlass produces non-zero gradient on actor_trunk.in_proj weights.
+        // Verify SelectGlass produces non-zero gradient on actor_trunk.status_enc weights.
         let obs_t = Tensor::from_slice(&obs_a).view([1, OBS_DIM as i64]);
         let mask_t = Tensor::from_slice(&sg_mask[..NUM_ACTIONS]).view([1, NUM_ACTIONS as i64]);
         let lp_t = net.forward_actor(&obs_t, &mask_t);
         let loss = lp_t.select(1, 24).sum(tch::Kind::Float);
-        net.actor_trunk.in_proj.ws.zero_grad();
+        net.actor_trunk.status_enc.ws.zero_grad();
         loss.backward();
         let trunk_grad = net
             .actor_trunk
-            .in_proj
+            .status_enc
             .ws
             .grad()
             .abs()
@@ -2377,7 +2272,7 @@ mod tests {
         shop_b[6..22].fill(0.85);
         shop_b[22..38].fill(0.15);
         for k in 0..3 {
-            let ob = GLOBAL_DIM + 3 * SLOT_DIM + k * OFFER_DIM;
+            let ob = OFFERS_OFFSET + k * OFFER_DIM;
             shop_a[ob + OFFER_PRESENT_OFFSET] = 1.0;
             shop_a[ob + 2] = (k as f32 + 1.0) * 0.3;
             shop_a[ob + 12 + k] = 1.0;
@@ -2435,25 +2330,21 @@ mod tests {
 
     #[test]
     fn masked_padding_zero_leakage() {
+        use crate::model::randomize_ada_proj_for_test;
+        use pukey_sim::data::NUM_ACTIVE_TRICKS;
         use pukey_sim::{
-            GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
+            FAM_RULE_DIM, FAM_RULE_PRESENT_OFFSET, FAM_RULES_OFFSET, OFFER_DIM,
+            OFFER_PRESENT_OFFSET, OFFERS_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET, SLOTS_OFFSET,
+            TRICK_DIM, TRICK_PRESENT_OFFSET, TRICKS_OFFSET,
         };
 
         tch::manual_seed(202);
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
-        // Explicitly set non-zero LayerNorm biases to test worst-case LayerNorm(bias) leakage.
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
+        randomize_ada_proj_for_test(&net, 203);
         tch::no_grad(|| {
             for trunk in [&net.actor_trunk, &net.critic_trunk] {
-                for ln in [
-                    &trunk.attn_ln,
-                    &trunk.tok_ffn_ln,
-                    &trunk.moe1.ln,
-                    &trunk.moe2.ln,
-                    &trunk.final_ln,
-                ] {
-                    if let Some(bs) = &ln.bs {
-                        let _ = bs.shallow_clone().fill_(0.75);
-                    }
+                if let Some(bs) = &trunk.final_ln.bs {
+                    let _ = bs.shallow_clone().fill_(0.75);
                 }
             }
         });
@@ -2461,27 +2352,43 @@ mod tests {
         let mut clean = vec![0.0f32; OBS_DIM];
         clean[5] = 1.0;
         clean[10] = 0.4;
-        // Offers 0 and 1 present; offer 2 absent; all 3 slots absent.
+        // Offers 0 and 1 present; offer 2 absent; all 3 slots, all 10 tricks, and both fam_rules absent.
         for k in 0..2 {
-            let ob = GLOBAL_DIM + 3 * SLOT_DIM + k * OFFER_DIM;
+            let ob = OFFERS_OFFSET + k * OFFER_DIM;
             clean[ob + OFFER_PRESENT_OFFSET] = 1.0;
             clean[ob + 2] = 0.5;
         }
 
         let mut dirty = clean.clone();
-        // Inject extreme garbage into inactive slots (0..3) and inactive offer 2, keeping flags = 0.
+        // Inject extreme garbage (including NaN/Inf) into ALL 4 optional token groups where flags = 0.
         for s in 0..3 {
-            let sb = GLOBAL_DIM + s * SLOT_DIM;
+            let sb = SLOTS_OFFSET + s * SLOT_DIM;
             for j in 0..SLOT_DIM {
                 if j != SLOT_INTACT_OFFSET {
-                    dirty[sb + j] = if (s + j) % 2 == 0 { 123.4 } else { -987.6 };
+                    dirty[sb + j] = if (s + j) % 2 == 0 { f32::NAN } else { -987.6 };
                 }
             }
         }
-        let ob2 = GLOBAL_DIM + 3 * SLOT_DIM + 2 * OFFER_DIM;
+        let ob2 = OFFERS_OFFSET + 2 * OFFER_DIM;
         for j in 0..OFFER_DIM {
             if j != OFFER_PRESENT_OFFSET {
-                dirty[ob2 + j] = 42.0;
+                dirty[ob2 + j] = f32::INFINITY;
+            }
+        }
+        for t in 0..NUM_ACTIVE_TRICKS {
+            let tb = TRICKS_OFFSET + t * TRICK_DIM;
+            for j in 0..TRICK_DIM {
+                if j != TRICK_PRESENT_OFFSET {
+                    dirty[tb + j] = if j % 2 == 0 { f32::NAN } else { 321.0 };
+                }
+            }
+        }
+        for r in 0..2 {
+            let fb = FAM_RULES_OFFSET + r * FAM_RULE_DIM;
+            for j in 0..FAM_RULE_DIM {
+                if j != FAM_RULE_PRESENT_OFFSET {
+                    dirty[fb + j] = -654.3;
+                }
             }
         }
 
@@ -2558,13 +2465,13 @@ mod tests {
         let mut board_clean = vec![0.0f32; OBS_DIM];
         board_clean[2] = 1.0;
         for s in 0..3 {
-            let sb = GLOBAL_DIM + s * SLOT_DIM;
+            let sb = SLOTS_OFFSET + s * SLOT_DIM;
             board_clean[sb + SLOT_INTACT_OFFSET] = 1.0;
             board_clean[sb + 20] = 0.2 * (s as f32);
         }
         let mut board_dirty = board_clean.clone();
         for k in 0..3 {
-            let ob = GLOBAL_DIM + 3 * SLOT_DIM + k * OFFER_DIM;
+            let ob = OFFERS_OFFSET + k * OFFER_DIM;
             for j in 0..OFFER_DIM {
                 if j != OFFER_PRESENT_OFFSET {
                     board_dirty[ob + j] = if (k + j) % 2 == 0 { 88.8 } else { -777.7 };
@@ -2611,7 +2518,7 @@ mod tests {
         use crate::model::select_greedy_action;
 
         tch::manual_seed(303);
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
         let mut obs = vec![0.0f32; OBS_DIM];
         obs[1] = 1.0;
 
@@ -2656,16 +2563,11 @@ mod tests {
     fn cpu_net_matches_tch_across_all_phases() {
         let data = GameData::load_default().unwrap();
         tch::manual_seed(404);
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
-        // Perturb all LayerNorm biases slightly so LN parity is thoroughly stressed.
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
+        crate::model::randomize_ada_proj_for_test(&net, 405);
+        // Perturb final LayerNorm biases slightly so LN parity is thoroughly stressed.
         tch::no_grad(|| {
             for trunk in [&net.actor_trunk, &net.critic_trunk] {
-                if let Some(bs) = &trunk.attn_ln.bs {
-                    let _ = bs.shallow_clone().fill_(0.15);
-                }
-                if let Some(bs) = &trunk.tok_ffn_ln.bs {
-                    let _ = bs.shallow_clone().fill_(-0.12);
-                }
                 if let Some(bs) = &trunk.final_ln.bs {
                     let _ = bs.shallow_clone().fill_(0.08);
                 }
@@ -3015,7 +2917,7 @@ mod tests {
             assert!((mix_exp - 70.0).abs() < 0.05, "mix_exp={mix_exp}");
 
             // Check backward gradients across all 6 phases + all-false empty mask row.
-            let net = PolicyValueNet::new_with_arch(dev, ModelArch::STUDENT_256);
+            let net = PolicyValueNet::new_with_arch(dev, ModelArch::V11_DEFAULT);
             let obs = Tensor::randn([7, OBS_DIM as i64], (tch::Kind::Float, dev));
             let mut m = [false; 7 * NUM_ACTIONS];
             m[0] = true;
@@ -3044,6 +2946,8 @@ mod tests {
             let actor_loss = -(&lp * &mask_t.to_kind(tch::Kind::Float))
                 .where_self(&mask_t, &zero_t)
                 .mean(tch::Kind::Float);
+            let y_half = Tensor::full([7], 0.5f64, (tch::Kind::Float, dev));
+            let y_quarter = Tensor::full([7], 0.25f64, (tch::Kind::Float, dev));
             let critic_loss = -(tgt * v_logits.log_softmax(-1, tch::Kind::Float))
                 .sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float)
                 .mean(tch::Kind::Float)
@@ -3051,8 +2955,7 @@ mod tests {
                     .mean(tch::Kind::Float)
                 + (clr_l.clamp_min(0.0) - &clr_l * 0.5 + (-clr_l.abs()).exp().log1p())
                     .mean(tch::Kind::Float)
-                + (nd_l.clamp_min(0.0) - &nd_l * 0.5 + (-nd_l.abs()).exp().log1p())
-                    .mean(tch::Kind::Float);
+                + crate::model::conditional_nd_nll(&nd_l, &y_half, &y_quarter);
 
             actor_loss.backward();
             critic_loss.backward();
@@ -3074,7 +2977,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("pukey_ckpt_roundtrip.ot");
         let _ = std::fs::remove_file(&tmp);
 
-        let net1 = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net1 = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
         let obs = Tensor::randn([3, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
         let mut m = [false; 3 * NUM_ACTIONS];
         m[0] = true;
@@ -3086,7 +2989,7 @@ mod tests {
         let (lp1, vl1, v1, r1, c1, nd1) = tch::no_grad(|| net1.forward_all(&obs, &mask_t));
 
         net1.save(&tmp).expect("save joint actor+critic checkpoint");
-        let mut net2 = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut net2 = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
         net2.load(&tmp).expect("load joint actor+critic checkpoint");
         let (lp2, vl2, v2, r2, c2, nd2) = tch::no_grad(|| net2.forward_all(&obs, &mask_t));
 
@@ -3101,18 +3004,29 @@ mod tests {
     }
 
     #[test]
-    fn teacher_512_cpu_net_parity_and_pukey_interleaved_tls() {
+    fn multi_arch_cpu_net_parity_and_pukey_interleaved_tls() {
+        const SMALL_ARCH: ModelArch = ModelArch {
+            d_model: 64,
+            num_layers: 2,
+            attn_heads: 4,
+            ffn_dim: 128,
+            pair_head_hidden: 32,
+            critic_head_hidden: 64,
+            fourier_freqs: 4,
+        };
         let data = GameData::load_default().unwrap();
-        let tmp_dir = std::env::temp_dir().join("pukey_512_parity_tls");
+        let tmp_dir = std::env::temp_dir().join("pukey_v11_parity_tls");
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
-        let student = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
-        let teacher = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
-        let s_cpu = cpu_net_from_model(&student);
-        let t_cpu = cpu_net_from_model(&teacher);
-        assert_eq!(s_cpu.arch(), ModelArch::STUDENT_256);
-        assert_eq!(t_cpu.arch(), ModelArch::TEACHER_512);
+        let small = PolicyValueNet::new_with_arch(Device::Cpu, SMALL_ARCH);
+        let default_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
+        crate::model::randomize_ada_proj_for_test(&small, 701);
+        crate::model::randomize_ada_proj_for_test(&default_net, 702);
+        let s_cpu = cpu_net_from_model(&small);
+        let t_cpu = cpu_net_from_model(&default_net);
+        assert_eq!(s_cpu.arch(), SMALL_ARCH);
+        assert_eq!(t_cpu.arch(), ModelArch::V11_DEFAULT);
 
         let n = 12usize;
         let mut obs_flat = vec![0.0f32; n * OBS_DIM];
@@ -3136,9 +3050,9 @@ mod tests {
             st.step(&data, legal[rng.gen_range(legal.len())]);
         }
 
-        // 1. TEACHER_512 CpuNet vs PolicyValueNet parity (< 1e-4).
+        // 1. V11_DEFAULT CpuNet vs PolicyValueNet parity (< 1e-4).
         let (tch_lp, tch_v, tch_r, tch_c, tch_nd) =
-            teacher.infer_batch_full(&obs_flat, &mask_flat, n);
+            default_net.infer_batch_full(&obs_flat, &mask_flat, n);
         let mut t_lp = vec![0.0f32; n * NUM_ACTIONS];
         let mut t_v = vec![0.0f32; n];
         let mut t_r = vec![0.0f32; n];
@@ -3162,17 +3076,17 @@ mod tests {
             }
         }
 
-        // 2. `.pukey` round-trip for both STUDENT_256 and TEACHER_512.
+        // 2. `.pukey` round-trip for both SMALL_ARCH and V11_DEFAULT.
         let s_pukey = tmp_dir.join("student.pukey");
         let t_pukey = tmp_dir.join("teacher.pukey");
         s_cpu.save_pukey(&s_pukey).unwrap();
         t_cpu.save_pukey(&t_pukey).unwrap();
         let s_reloaded = CpuNet::load_pukey(&s_pukey).unwrap();
         let t_reloaded = CpuNet::load_pukey(&t_pukey).unwrap();
-        assert_eq!(s_reloaded.arch(), ModelArch::STUDENT_256);
-        assert_eq!(t_reloaded.arch(), ModelArch::TEACHER_512);
+        assert_eq!(s_reloaded.arch(), SMALL_ARCH);
+        assert_eq!(t_reloaded.arch(), ModelArch::V11_DEFAULT);
 
-        // 3. Isolated vs same-thread interleaved STUDENT_256 / TEACHER_512 TLS inference parity (< 1e-5).
+        // 3. Isolated vs same-thread interleaved SMALL_ARCH / V11_DEFAULT TLS inference parity (< 1e-5).
         let mut iso_s_lp = vec![0.0f32; n * NUM_ACTIONS];
         let mut iso_s_v = vec![0.0f32; n];
         let mut iso_s_r = vec![0.0f32; n];

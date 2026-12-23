@@ -7,8 +7,8 @@ use pukey_sim::action::CardKind;
 use pukey_sim::belief::BoardBelief;
 use pukey_sim::data::{NUM_ACTIVE_TRICKS, NUM_DRINKS, SoulCategory};
 use pukey_sim::obs::{
-    GLOBAL_DIM, OBS_DIM, SLOT_CERTAIN_OFFSET, SLOT_DIM, SLOT_EXP_ALC_OFFSET,
-    SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET, SLOT_P_FAM_KILL_OFFSET,
+    OBS_DIM, SLOT_CERTAIN_OFFSET, SLOT_DIM, SLOT_EXP_ALC_OFFSET, SLOT_FIRST_PICK_OFFSET,
+    SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET, SLOT_P_FAM_KILL_OFFSET, SLOTS_OFFSET,
 };
 use pukey_sim::state::{
     ChallengeState, HandBuf, HandCard, TRICK_BELL_OF_CONFUSION, TRICK_DOUBLE_FIST, TRICK_PUKEY_KISS,
@@ -865,7 +865,7 @@ impl AdvisorSession {
         let slots = if st.is_board_phase() {
             (0..3)
                 .map(|s| {
-                    let base = GLOBAL_DIM + s * SLOT_DIM;
+                    let base = SLOTS_OFFSET + s * SLOT_DIM;
                     let intact = obs[base + SLOT_INTACT_OFFSET] > 0.5;
                     let first_pick = obs[base + SLOT_FIRST_PICK_OFFSET] > 0.5;
                     let dist = &obs[base..base + NUM_DRINKS];

@@ -4202,7 +4202,7 @@ mod tests {
         st.belief.observe_original_slot(0, mouth);
         st.belief.observe_original_slot(1, quila);
         st.write_obs(&data, &mut obs);
-        let p_bust_slot0 = obs[crate::obs::GLOBAL_DIM + crate::obs::SLOT_P_BUST_OFFSET];
+        let p_bust_slot0 = obs[crate::obs::SLOTS_OFFSET + crate::obs::SLOT_P_BUST_OFFSET];
         assert!(
             (p_bust_slot0 - 1.0).abs() < 1e-4,
             "p_bust_slot0={p_bust_slot0}"
@@ -4223,7 +4223,7 @@ mod tests {
         st2.belief.observe_original_slot(1, quila);
         st2.write_obs(&data, &mut obs);
         let p_bust_slot1 =
-            obs[crate::obs::GLOBAL_DIM + crate::obs::SLOT_DIM + crate::obs::SLOT_P_BUST_OFFSET];
+            obs[crate::obs::SLOTS_OFFSET + crate::obs::SLOT_DIM + crate::obs::SLOT_P_BUST_OFFSET];
         assert!(
             (p_bust_slot1 - 1.0).abs() < 1e-4,
             "p_bust_slot1={p_bust_slot1}"
@@ -4445,7 +4445,7 @@ mod tests {
 
     #[test]
     fn obs_world_previews_match_double_fist_femme_pukey_and_cheer_order() {
-        use crate::obs::{GLOBAL_DIM, SLOT_DIM, SLOT_P_BUST_OFFSET};
+        use crate::obs::{SLOT_DIM, SLOT_P_BUST_OFFSET, SLOTS_OFFSET};
         let data = GameData::load_default().unwrap();
         let mouth = 0u8; // +1
         let quila = 1u8; // +5
@@ -4470,9 +4470,9 @@ mod tests {
         st.glass_opened = [false, false, false];
         st.belief = BoardBelief::from_dealt([mouth, quila, quila]);
         st.write_obs(&data, &mut obs);
-        assert!((obs[GLOBAL_DIM + SLOT_P_BUST_OFFSET]).abs() < 1e-5);
-        assert!((obs[GLOBAL_DIM + SLOT_DIM + SLOT_P_BUST_OFFSET] - 1.0 / 3.0).abs() < 1e-4);
-        assert!((obs[GLOBAL_DIM + 2 * SLOT_DIM + SLOT_P_BUST_OFFSET] - 1.0 / 3.0).abs() < 1e-4);
+        assert!((obs[SLOTS_OFFSET + SLOT_P_BUST_OFFSET]).abs() < 1e-5);
+        assert!((obs[SLOTS_OFFSET + SLOT_DIM + SLOT_P_BUST_OFFSET] - 1.0 / 3.0).abs() < 1e-4);
+        assert!((obs[SLOTS_OFFSET + 2 * SLOT_DIM + SLOT_P_BUST_OFFSET] - 1.0 / 3.0).abs() < 1e-4);
 
         // 1b. Double-Fist 2nd pick deterministic pair [Water(-3), +1(open), +9]:
         // slot 0 opened (+1); picking slot 2 after first_pick=1 guarantees -3 + 9 = +6.
@@ -4491,11 +4491,11 @@ mod tests {
         st_det.player_alcohol = 11;
         st_det.player_alcohol_max = 17;
         st_det.write_obs(&data, &mut obs);
-        assert!((obs[GLOBAL_DIM + 2 * SLOT_DIM + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-4);
+        assert!((obs[SLOTS_OFFSET + 2 * SLOT_DIM + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-4);
 
         st_det.player_alcohol = 10;
         st_det.write_obs(&data, &mut obs);
-        assert!(obs[GLOBAL_DIM + 2 * SLOT_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5);
+        assert!(obs[SLOTS_OFFSET + 2 * SLOT_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5);
 
         // 2. Femme's Blessing on unopened [+1, +1, +5], pl=10/22 (eff_max=12): true p_bust == 0.0.
         let mut st_fem = ChallengeState::new(&data, 12);
@@ -4511,7 +4511,7 @@ mod tests {
         st_fem.write_obs(&data, &mut obs);
         for s in 0..3 {
             assert!(
-                obs[GLOBAL_DIM + s * SLOT_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5,
+                obs[SLOTS_OFFSET + s * SLOT_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5,
                 "slot {s} false femme bust"
             );
         }
@@ -4529,8 +4529,8 @@ mod tests {
         st_pk.belief = BoardBelief::from_dealt([mouth, mouth, hell]);
         st_pk.belief.observe_original_slot(0, hell);
         st_pk.write_obs(&data, &mut obs);
-        assert!(obs[GLOBAL_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5);
-        assert!((obs[GLOBAL_DIM + 21] - 1.0).abs() < 1e-4);
+        assert!(obs[SLOTS_OFFSET + SLOT_P_BUST_OFFSET].abs() < 1e-5);
+        assert!((obs[SLOTS_OFFSET + 21] - 1.0).abs() < 1e-4);
 
         // 4a. Fam-drinks-first alone: pl=13/15, fam=5/6, known [+1, +5, +5] -> picking slot 0 kills Fam only!
         let mut st_ff = ChallengeState::new(&data, 14);
@@ -4544,14 +4544,16 @@ mod tests {
         st_ff.belief = BoardBelief::from_dealt([mouth, quila, quila]);
         st_ff.belief.observe_original_slot(0, mouth);
         st_ff.write_obs(&data, &mut obs);
-        assert!(obs[GLOBAL_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5);
-        assert!((obs[GLOBAL_DIM + 21] - 1.0).abs() < 1e-4);
+        assert!(obs[SLOTS_OFFSET + SLOT_P_BUST_OFFSET].abs() < 1e-5);
+        assert!((obs[SLOTS_OFFSET + 21] - 1.0).abs() < 1e-4);
 
-        // 4b. Simultaneous double-bust: pl=14/15, fam=5/6 -> Draw rematch (neither kill nor bust).
+        // 4b. Simultaneous double-bust: pl=14/15, fam=5/6 -> Draw rematch (neither kill nor bust, p_both_bust=1).
         st_ff.player_alcohol = 14;
         st_ff.write_obs(&data, &mut obs);
-        assert!(obs[GLOBAL_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5);
-        assert!(obs[GLOBAL_DIM + 21].abs() < 1e-5);
+        assert!(obs[SLOTS_OFFSET + SLOT_P_BUST_OFFSET].abs() < 1e-5);
+        assert!(obs[SLOTS_OFFSET + 21].abs() < 1e-5);
+        assert!((obs[SLOTS_OFFSET + crate::obs::SLOT_P_BOTH_BUST_OFFSET] - 1.0).abs() < 1e-4);
+        assert!(obs[SLOTS_OFFSET + crate::obs::SLOT_P_OVERKILL_OFFSET].abs() < 1e-5);
 
         // 5. Demon's Decree sign inversion: known [+9, +9, +1], fam=10/100 -> picking slot 2
         // forces Fam to drink +9, which heals Fam by -9.
@@ -4565,12 +4567,12 @@ mod tests {
         st_dd.belief = BoardBelief::from_dealt([mouth, hell, hell]);
         st_dd.belief.observe_original_slot(2, mouth);
         st_dd.write_obs(&data, &mut obs);
-        let slot2_exp_fam_net = obs[GLOBAL_DIM + 2 * SLOT_DIM + 19];
+        let slot2_exp_fam_net = obs[SLOTS_OFFSET + 2 * SLOT_DIM + 19];
         assert!(
             (slot2_exp_fam_net - (-9.0 / 99.0)).abs() < 1e-4,
             "slot2_exp_fam_net={slot2_exp_fam_net}"
         );
-        let slot0_intrinsic = obs[GLOBAL_DIM + 17];
+        let slot0_intrinsic = obs[SLOTS_OFFSET + 17];
         assert!((slot0_intrinsic - (9.0 / 99.0)).abs() < 1e-4);
 
         // 6. Double-Fist 1st-pick (`double_fist_remaining == 2`) on [+5, +5, +5], pl=9/15:
@@ -4587,14 +4589,19 @@ mod tests {
         st_df1.glass_drinks = [quila, quila, quila];
         st_df1.belief = BoardBelief::from_dealt([quila, quila, quila]);
         st_df1.write_obs(&data, &mut obs);
-        assert!((obs[GLOBAL_DIM + 18] - (10.0 / 99.0)).abs() < 1e-4);
-        assert!((obs[GLOBAL_DIM + 19] - (5.0 / 99.0)).abs() < 1e-4);
-        assert!((obs[GLOBAL_DIM + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-4);
+        assert!((obs[SLOTS_OFFSET + 18] - (10.0 / 99.0)).abs() < 1e-4);
+        assert!((obs[SLOTS_OFFSET + 19] - (5.0 / 99.0)).abs() < 1e-4);
+        assert!((obs[SLOTS_OFFSET + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-4);
     }
 
     #[test]
     fn obs_clears_stale_phase_state_and_separates_soul_channels() {
-        use crate::obs::{GLOBAL_DIM, OFFER_DIM, SLOT_DIM};
+        use crate::obs::{
+            COND_INDICES, FAM_RULE_DIM, FAM_RULE_PRESENT_OFFSET, FAM_RULES_OFFSET,
+            OFFER_COINS_AFTER_BUY_OFFSET, OFFER_DIM, OFFERS_OFFSET, SLOT_DIM,
+            SLOT_P_BOTH_BUST_OFFSET, SLOT_P_BUST_OFFSET, SLOT_P_OVERKILL_OFFSET, SLOTS_OFFSET,
+            STATUS_DRINK_BOOSTS_OFFSET, TRICK_DIM, TRICK_PRESENT_OFFSET, TRICKS_OFFSET,
+        };
         let data = GameData::load_default().unwrap();
         let mut obs = [0.0f32; OBS_DIM];
 
@@ -4618,6 +4625,17 @@ mod tests {
                 sealed: false,
             }; 3],
         );
+        // Active FamRule token is present before turn-end cleanup; pending token is inactive.
+        st.write_obs(&data, &mut obs);
+        assert_eq!(obs[FAM_RULES_OFFSET + FAM_RULE_PRESENT_OFFSET], 1.0);
+        assert_eq!(obs[FAM_RULES_OFFSET + 1], 0.0);
+        assert_eq!(obs[FAM_RULES_OFFSET + 2 + FAM_BRAIN_FOG], 1.0);
+        assert_eq!(obs[FAM_RULES_OFFSET + 2 + FAM_TRICK_TAX], 1.0);
+        assert!(
+            obs[FAM_RULES_OFFSET + FAM_RULE_DIM..OBS_DIM]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
         st.resolve_draw_card(&data, &[]);
         assert_eq!(st.phase, Phase::DiscardExcess);
         assert_eq!(st.req_alcohol_addition, 0);
@@ -4626,40 +4644,87 @@ mod tests {
         st.write_obs(&data, &mut obs);
         // Slots strictly zeroed outside board phases.
         assert!(
-            obs[GLOBAL_DIM..GLOBAL_DIM + 3 * SLOT_DIM]
+            obs[SLOTS_OFFSET..SLOTS_OFFSET + 3 * SLOT_DIM]
                 .iter()
                 .all(|&v| v == 0.0)
         );
-        // Check is reported usable for next turn (index: phase(6)+core(32)+meta(22)+usable_off(10)+TRICK_CHECK).
-        assert_eq!(obs[6 + 32 + 22 + 10 + TRICK_CHECK], 1.0);
+        // Only held trick (TRICK_CHECK) is active in combat/discard phases; all others zeroed.
+        let check_base = TRICKS_OFFSET + TRICK_CHECK * TRICK_DIM;
+        assert_eq!(obs[check_base + TRICK_PRESENT_OFFSET], 1.0);
+        assert_eq!(obs[check_base + 2], 1.0); // usable
+        for t in 0..NUM_ACTIVE_TRICKS {
+            if t != TRICK_CHECK {
+                let tb = TRICKS_OFFSET + t * TRICK_DIM;
+                assert!(obs[tb..tb + TRICK_DIM].iter().all(|&v| v == 0.0));
+            }
+        }
+        // Both FamRule tokens are cleared on turn end (`resolve_draw_card`).
+        assert!(obs[FAM_RULES_OFFSET..OBS_DIM].iter().all(|&v| v == 0.0));
 
-        // 2. SoulShop separates unlock_drinks [12..24] and next_drink_boosts [24..36].
-        let unlock_idx = data
-            .souls
-            .iter()
-            .position(|s| !s.unlock_drinks.is_empty())
-            .unwrap();
-        let boost_idx = data
-            .souls
-            .iter()
-            .position(|s| !s.next_drink_boosts.is_empty())
-            .unwrap();
+        // 2. SoulShop separates unlock_drinks [12..24] and next_drink_boosts [24..36],
+        // emits derived offer flags, and activates ALL 10 Trick tokens with permanent ranks.
         let mut st_shop = ChallengeState::new(&data, 21);
         st_shop.phase = Phase::SoulShop;
         st_shop.shop_is_lose = false;
         st_shop.shop_searches_left = 2;
         st_shop.coins = 500;
-        st_shop.shop_offers = [Some(unlock_idx), Some(boost_idx), None];
+        let boost_idx = data
+            .souls
+            .iter()
+            .position(|s| !s.next_drink_boosts.is_empty())
+            .unwrap();
+        let boosted_drink = data.souls[boost_idx].next_drink_boosts[0].0;
+        st_shop.set_drink_unlocked(boosted_drink);
+        let unlock_idx = data
+            .souls
+            .iter()
+            .position(|s| {
+                s.unlock_drinks
+                    .iter()
+                    .any(|&d| !st_shop.is_drink_unlocked(d))
+            })
+            .unwrap();
+        let rank_idx = data
+            .souls
+            .iter()
+            .position(|s| !s.rank_up_skills.is_empty() && s.rank_up_to >= 2)
+            .unwrap();
+        let ranked_skill = data.souls[rank_idx].rank_up_skills[0];
+        st_shop.skill_ranks[ranked_skill] = 1;
+        st_shop.shop_offers = [Some(unlock_idx), Some(boost_idx), Some(rank_idx)];
         st_shop.write_obs(&data, &mut obs);
 
-        let o0 = GLOBAL_DIM + 3 * SLOT_DIM;
+        let o0 = OFFERS_OFFSET;
         let o1 = o0 + OFFER_DIM;
         let o2 = o1 + OFFER_DIM;
         assert!(obs[o0 + 12..o0 + 24].iter().any(|&v| v > 0.5));
         assert!(obs[o0 + 24..o0 + 36].iter().all(|&v| v == 0.0));
+        assert_eq!(obs[o0 + 49], 1.0); // unlocks_new_drink
+        assert!(
+            (obs[o0 + OFFER_COINS_AFTER_BUY_OFFSET]
+                - ((500 - data.souls[unlock_idx].required_coin) as f32 / 999.0).clamp(-1.0, 2.0))
+            .abs()
+                < 1e-5
+        );
         assert!(obs[o1 + 12..o1 + 24].iter().all(|&v| v == 0.0));
         assert!(obs[o1 + 24..o1 + 36].iter().any(|&v| v > 0.1));
-        assert_eq!(obs[o2..o2 + OFFER_DIM].iter().sum::<f32>(), 0.0);
+        assert_eq!(obs[o1 + 50], 1.0); // boosts_unlocked_drink
+        assert_eq!(obs[o2 + 51], 1.0); // rank_up_useful
+
+        // Negative coins_after_buy when unaffordable.
+        st_shop.coins = 0;
+        st_shop.write_obs(&data, &mut obs);
+        if data.souls[unlock_idx].required_coin > 0 {
+            assert!(obs[o0 + OFFER_COINS_AFTER_BUY_OFFSET] < 0.0);
+        }
+
+        // All 10 trick tokens active in SoulShop with usable == 0.0 and permanent skill_ranks.
+        for t in 0..NUM_ACTIVE_TRICKS {
+            let tb = TRICKS_OFFSET + t * TRICK_DIM;
+            assert_eq!(obs[tb + TRICK_PRESENT_OFFSET], 1.0);
+            assert_eq!(obs[tb + 2], 0.0);
+        }
+        assert!((obs[TRICKS_OFFSET + ranked_skill * TRICK_DIM + 4] - 1.0 / 3.0).abs() < 1e-5);
 
         // 3. Buying permanent +5 Virtue vs 1-round +6 Drunkard produces distinct base_player_alcohol_max at R2 T1.
         let virtue_idx = data
@@ -4702,7 +4767,7 @@ mod tests {
         assert!((obs_perm[6 + 9] - 20.0 / 99.0).abs() < 1e-5);
         assert!((obs_temp[6 + 9] - 15.0 / 99.0).abs() < 1e-5);
 
-        // 4. Lose SoulShop behaves as between-battle: exposes next_round_drink_boosts in global [170..182].
+        // 4. Lose SoulShop behaves as between-battle: exposes next_round_drink_boosts at STATUS_DRINK_BOOSTS_OFFSET.
         let mut st_lose = ChallengeState::new(&data, 23);
         st_lose.round = 10;
         st_lose.lp = 1;
@@ -4712,7 +4777,67 @@ mod tests {
         assert_eq!(st_lose.phase, Phase::SoulShop);
         assert!(st_lose.shop_is_lose);
         st_lose.write_obs(&data, &mut obs);
-        assert!((obs[170 + 1] - 1.0).abs() < 1e-5);
+        assert!((obs[STATUS_DRINK_BOOSTS_OFFSET + 1] - 1.0).abs() < 1e-5);
+        assert_eq!(obs[COND_INDICES[5]], 1.0); // SoulShop
+        assert_eq!(obs[COND_INDICES[9]], 1.0); // shop_is_lose
+
+        // 5. Overkill bust & Femme-induced overkill bust populate SLOT_P_OVERKILL_OFFSET.
+        let hell = data.hellspirytus_idx as u8; // +9
+        let mouth = 0u8; // +1
+        let margin = data.overkill_alcohol_margin.max(1);
+        let mut st_ok = ChallengeState::new(&data, 24);
+        st_ok.phase = Phase::SelectGlass;
+        st_ok.player_alcohol_max = 15;
+        st_ok.player_alcohol = 15 + margin - 9; // +9 hits exact overkill boundary
+        st_ok.fam_alcohol = 0;
+        st_ok.fam_alcohol_max = 100;
+        st_ok.glass_drinks = [hell, mouth, mouth];
+        st_ok.glass_opened = [true, true, true];
+        st_ok.belief = BoardBelief::from_dealt([hell, mouth, mouth]);
+        st_ok.belief.observe_original_slot(0, hell);
+        st_ok.write_obs(&data, &mut obs);
+        assert!((obs[SLOTS_OFFSET + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-4);
+        assert!((obs[SLOTS_OFFSET + SLOT_P_OVERKILL_OFFSET] - 1.0).abs() < 1e-4);
+        assert!(obs[SLOTS_OFFSET + SLOT_P_BOTH_BUST_OFFSET].abs() < 1e-5);
+        assert!((obs[38] - ((15 + margin - st_ok.player_alcohol) as f32 / 99.0)).abs() < 1e-5);
+
+        // One below overkill boundary -> bust=1, overkill=0.
+        st_ok.player_alcohol -= 1;
+        st_ok.write_obs(&data, &mut obs);
+        assert!((obs[SLOTS_OFFSET + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-4);
+        assert!(obs[SLOTS_OFFSET + SLOT_P_OVERKILL_OFFSET].abs() < 1e-5);
+
+        // Femme penalty reduces effective max by 10, pushing +9 into overkill.
+        let mut st_fok = ChallengeState::new(&data, 25);
+        st_fok.phase = Phase::SelectGlass;
+        st_fok.add_active_fam_rule(FAM_FEMMES_BLESSING);
+        st_fok.player_alcohol_max = 25;
+        st_fok.player_alcohol = 15 + margin - 1; // +1 vs Fam +9 triggers Femme (eff_max=15)
+        st_fok.fam_alcohol = 0;
+        st_fok.fam_alcohol_max = 100;
+        st_fok.glass_drinks = [mouth, hell, hell];
+        st_fok.glass_opened = [true, true, true];
+        st_fok.belief = BoardBelief::from_dealt([mouth, hell, hell]);
+        st_fok.belief.observe_original_slot(0, mouth);
+        st_fok.write_obs(&data, &mut obs);
+        assert!((obs[SLOTS_OFFSET + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-4);
+        assert!((obs[SLOTS_OFFSET + SLOT_P_OVERKILL_OFFSET] - 1.0).abs() < 1e-4);
+
+        // 6. Pending FamRule token carries cost and change_count during FamRuleSuggest.
+        let mut st_fr = ChallengeState::new(&data, 26);
+        st_fr.phase = Phase::FamRuleSuggest;
+        st_fr.add_active_fam_rule(FAM_DOUBLE);
+        st_fr.set_pending_fam_rules(&[FAM_TRIPLE]);
+        st_fr.pending_fam_base_cost = 100;
+        st_fr.fam_change_count = 2;
+        st_fr.write_obs(&data, &mut obs);
+        let pbase = FAM_RULES_OFFSET + FAM_RULE_DIM;
+        assert_eq!(obs[FAM_RULES_OFFSET + FAM_RULE_PRESENT_OFFSET], 1.0);
+        assert_eq!(obs[pbase + FAM_RULE_PRESENT_OFFSET], 1.0);
+        assert_eq!(obs[pbase + 1], 1.0);
+        assert_eq!(obs[pbase + 2 + FAM_TRIPLE], 1.0);
+        assert!((obs[pbase + 21] - (st_fr.current_fam_change_cost() as f32 / 500.0)).abs() < 1e-5);
+        assert!((obs[pbase + 22] - 0.5).abs() < 1e-5);
     }
 
     #[test]
@@ -5358,9 +5483,9 @@ mod tests {
             assert_eq!(st.double_fist_proc_pct, 50);
             let mut obs = [0.0f32; OBS_DIM];
             st.write_obs(&data, &mut obs);
-            assert!((obs[6 + 32 + 1] - 0.5).abs() < 1e-6);
+            assert!((obs[6 + 33 + 1] - 0.5).abs() < 1e-6);
             assert!(
-                (obs[crate::obs::GLOBAL_DIM + crate::obs::SLOT_P_BUST_OFFSET] - 0.5).abs() < 1e-4
+                (obs[crate::obs::SLOTS_OFFSET + crate::obs::SLOT_P_BUST_OFFSET] - 0.5).abs() < 1e-4
             );
             if seed == 0 {
                 first_obs = obs;
@@ -5388,7 +5513,7 @@ mod tests {
         assert_eq!(st_bell.bell_proc_pct, 50);
         let mut obs_bell = [0.0f32; OBS_DIM];
         st_bell.write_obs(&data, &mut obs_bell);
-        assert!((obs_bell[6 + 32 + 3] - 0.5).abs() < 1e-6);
+        assert!((obs_bell[6 + 33 + 3] - 0.5).abs() < 1e-6);
         let br_bell =
             st_bell.belief_select_glass_branches(&data, Action::SelectGlass(0).to_index(), 88);
         assert_eq!(br_bell.len(), 2);

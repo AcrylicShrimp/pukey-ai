@@ -549,7 +549,7 @@ impl GpuEvalServer {
                 2,
                 || {
                     tch::no_grad(|| {
-                        net.forward_actor_fused_into(
+                        net.forward_actor_into(
                             &obs_gpu.narrow(0, 0, bi),
                             &mask_gpu.narrow(0, 0, bi),
                             &lp_gpu.narrow(0, 0, bi),
@@ -558,7 +558,7 @@ impl GpuEvalServer {
                 },
                 || {
                     tch::no_grad(|| {
-                        net.forward_actor_fused_into(
+                        net.forward_actor_into(
                             &obs_gpu.narrow(0, 0, bi),
                             &mask_gpu.narrow(0, 0, bi),
                             &lp_gpu.narrow(0, 0, bi),
@@ -580,7 +580,7 @@ impl GpuEvalServer {
                     2,
                     || {
                         tch::no_grad(|| {
-                            net.forward_critic_fused_into(
+                            net.forward_critic_into(
                                 &obs_gpu.narrow(0, 0, bi),
                                 &crit_gpu.narrow(0, 0, bi),
                             );
@@ -588,7 +588,7 @@ impl GpuEvalServer {
                     },
                     || {
                         tch::no_grad(|| {
-                            net.forward_critic_fused_into(
+                            net.forward_critic_into(
                                 &obs_gpu.narrow(0, 0, bi),
                                 &crit_gpu.narrow(0, 0, bi),
                             );
@@ -613,10 +613,10 @@ impl GpuEvalServer {
                     let lp_s = lp_gpu.narrow(0, 0, bi);
                     let crit_s = crit_gpu.narrow(0, 0, bi);
                     fork_ev.record_current(dev_idx);
-                    net.forward_actor_fused_into(&obs_s, &mask_s, &lp_s);
+                    net.forward_actor_into(&obs_s, &mask_s, &lp_s);
                     critic_stream.with_current(|| {
                         fork_ev.wait_on_current(dev_idx);
-                        net.forward_critic_fused_into(&obs_s, &crit_s);
+                        net.forward_critic_into(&obs_s, &crit_s);
                         join_ev.record_current(dev_idx);
                     });
                     join_ev.wait_on_current(dev_idx);
@@ -1247,23 +1247,32 @@ mod tests {
 
     #[test]
     fn gpu_eval_server_matches_cpu_net_and_sees_inplace_updates() {
-        run_gpu_eval_server_parity(pukey_engine::ModelArch::STUDENT_256);
+        run_gpu_eval_server_parity(pukey_engine::ModelArch::V11_DEFAULT);
     }
 
     #[test]
-    fn gpu_eval_server_teacher_512_matches_cpu_net_and_sees_inplace_updates() {
-        run_gpu_eval_server_parity(pukey_engine::ModelArch::TEACHER_512);
+    fn gpu_eval_server_small_arch_matches_cpu_net_and_sees_inplace_updates() {
+        run_gpu_eval_server_parity(pukey_engine::ModelArch {
+            d_model: 64,
+            num_layers: 2,
+            attn_heads: 4,
+            ffn_dim: 128,
+            pair_head_hidden: 32,
+            critic_head_hidden: 64,
+            fourier_freqs: 4,
+        });
     }
 
     #[test]
     fn gpu_eval_server_bf16_autocast_capture_and_replay_stays_fp32() {
-        if !pukey_cuda::is_available() || !pukey_cuda::has_fused_kernels() {
+        if !pukey_cuda::is_available() {
             return;
         }
         tch::manual_seed(303);
         let dev = Device::Cuda(0);
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(dev, pukey_engine::ModelArch::TEACHER_512);
+        let net = PolicyValueNet::new_with_arch(dev, pukey_engine::ModelArch::V11_DEFAULT);
+        crate::model::randomize_ada_proj_for_test(&net, 304);
 
         const B: usize = 16;
         const N_TOTAL: usize = 2 * B;
@@ -1312,12 +1321,11 @@ mod tests {
             let mask_t = Tensor::from_slice(&mask[off * NUM_ACTIONS..(off + B) * NUM_ACTIONS])
                 .view([B as i64, NUM_ACTIONS as i64])
                 .to_device(dev);
-            let (lp_t, _, vals_t, rnd_t, clr_t, nd_t) =
+            let (lp_t, _, vals_t, rnd_t, clr_t, nd_cond_t) =
                 tch::no_grad(|| net.forward_all(&obs_t, &mask_t));
-            let crit_t = Tensor::stack(
-                &[&vals_t, &rnd_t.sigmoid(), &clr_t.sigmoid(), &nd_t.sigmoid()],
-                -1,
-            );
+            let pc_t = clr_t.sigmoid();
+            let pnd_t = &pc_t * nd_cond_t.sigmoid();
+            let crit_t = Tensor::stack(&[&vals_t, &rnd_t.sigmoid(), &pc_t, &pnd_t], -1);
             ref_lp.push(Vec::<f32>::try_from(&lp_t.to_device(Device::Cpu).flatten(0, -1)).unwrap());
             ref_crit
                 .push(Vec::<f32>::try_from(&crit_t.to_device(Device::Cpu).flatten(0, -1)).unwrap());

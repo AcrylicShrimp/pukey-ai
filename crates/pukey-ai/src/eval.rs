@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use tch::Device;
 
-use pukey_engine::cpu_infer::CpuScratch;
 use pukey_engine::search::{
     LeafCache, select_action_for_distill_cached, select_best_action_cached,
 };
@@ -2168,7 +2167,7 @@ impl OracleMatrix {
 }
 
 /// Runs Inner/Outer Critic calibration (`v_rounds`, `v_round`, `p_clear`, `p_nd` vs empirical
-/// returns/outcomes) plus MoE Block-1/Block-2 expert routing breakdown and Policy-vs-Search disagreement matrix.
+/// returns/outcomes) and Policy-vs-Search disagreement matrix.
 pub fn diagnose_model(
     data: &GameData,
     net: &PolicyValueNet,
@@ -2192,14 +2191,6 @@ pub fn diagnose_model(
         let mut pc_vec = Vec::new();
         let mut pnd_vec = Vec::new();
         let mut bins: Vec<CalibAgg> = vec![CalibAgg::default(); 9];
-        let n_exp = cpu_net.arch().moe_experts as usize;
-        let sampled_eps = episodes.min(32);
-        let mut actor_moe1_bins: [Vec<f64>; 10] = std::array::from_fn(|_| vec![0.0f64; n_exp]);
-        let mut actor_moe2_bins: [Vec<f64>; 10] = std::array::from_fn(|_| vec![0.0f64; n_exp]);
-        let mut critic_moe1_bins: [Vec<f64>; 10] = std::array::from_fn(|_| vec![0.0f64; n_exp]);
-        let mut critic_moe2_bins: [Vec<f64>; 10] = std::array::from_fn(|_| vec![0.0f64; n_exp]);
-        let mut moe_counts = [0usize; 10];
-        let mut route_scratch = CpuScratch::new();
         let mut cleared_cnt = 0usize;
         let mut nd_cnt = 0usize;
 
@@ -2240,43 +2231,6 @@ pub fn diagnose_model(
                 let win_turn = st.turn_in_round;
                 let rounds_cleared = st.rounds_cleared();
                 let busts_so_far = st.total_busts;
-                if ep_idx < sampled_eps && traces[ep_idx].len().is_multiple_of(4) {
-                    let [a1, a2, c1, c2] = cpu_net.routing_probs_one(
-                        &obs_buf[row * OBS_DIM..(row + 1) * OBS_DIM],
-                        &mut route_scratch,
-                    );
-                    let r_bin = match round {
-                        1..=8 => 0,
-                        9 => 1,
-                        10..=18 => 2,
-                        19..=50 => 3,
-                        51..=80 => 4,
-                        _ => 5,
-                    };
-                    let lp_bin = if pre_lp == 0 { 6 } else { 7 };
-                    let is_shop = st.phase == Phase::SoulShop;
-                    moe_counts[r_bin] += 1;
-                    moe_counts[lp_bin] += 1;
-                    if is_shop {
-                        moe_counts[8] += 1;
-                    }
-                    moe_counts[9] += 1;
-                    let record = |table: &mut [Vec<f64>; 10], probs: &[f32]| {
-                        for (e, &p) in probs.iter().enumerate() {
-                            let pf = p as f64;
-                            table[r_bin][e] += pf;
-                            table[lp_bin][e] += pf;
-                            if is_shop {
-                                table[8][e] += pf;
-                            }
-                            table[9][e] += pf;
-                        }
-                    };
-                    record(&mut actor_moe1_bins, &a1);
-                    record(&mut actor_moe2_bins, &a2);
-                    record(&mut critic_moe1_bins, &c1);
-                    record(&mut critic_moe2_bins, &c2);
-                }
                 let act = select_greedy_action(
                     &lp_vec[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS],
                     &mask_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS],
@@ -2362,40 +2316,6 @@ pub fn diagnose_model(
         ];
         for (i, label) in labels.iter().enumerate() {
             println!("{}", bins[i].format_row(label));
-        }
-
-        let moe_labels = [
-            "R1-8", "R9*", "R10-18", "R19-50", "R51-80", "R81-99", "LP=0", "LP>=1", "Shop", "ALL",
-        ];
-        println!(
-            "=== SHARED+SOFT MOE SPECIALIST WEIGHT % (E0..E{}, sampled eps={sampled_eps}) ===",
-            n_exp - 1
-        );
-        for (title, table) in [
-            ("Actor  B1", &actor_moe1_bins),
-            ("Actor  B2", &actor_moe2_bins),
-            ("Critic B1", &critic_moe1_bins),
-            ("Critic B2", &critic_moe2_bins),
-        ] {
-            println!("  [{title}]");
-            for (i, label) in moe_labels.iter().enumerate() {
-                let n_cnt = moe_counts[i];
-                if n_cnt == 0 {
-                    continue;
-                }
-                let nf = n_cnt as f64;
-                let mut sum_sq = 0.0f64;
-                let cols: Vec<String> = table[i]
-                    .iter()
-                    .map(|&s| {
-                        let p = s / nf;
-                        sum_sq += p * p;
-                        format!("{:4.1}%", p * 100.0)
-                    })
-                    .collect();
-                let eff_k = 1.0 / sum_sq.max(1.0e-12);
-                println!("    {label:7} | {} | eff_k={eff_k:.2}", cols.join(" "));
-            }
         }
     }
 
@@ -3333,7 +3253,7 @@ mod tests {
     #[test]
     fn cliff_eval_empty_and_terminal_snapshots_are_zeroed_and_finite() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
 
         let empty_rand = eval_cliff_snapshots(&data, None, &[], AgentMode::Random, 42);
         assert_eq!(empty_rand.agent, "random");
@@ -3376,7 +3296,7 @@ mod tests {
     #[test]
     fn cliff_eval_policy_and_search_are_deterministic_and_bounded() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
         let cpu_net = cpu_net_from_model(&net);
 
         let snaps: Vec<ChallengeState> = (0..4)
