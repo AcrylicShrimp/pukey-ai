@@ -36,12 +36,6 @@ pub const OFFER_COINS_AFTER_BUY_OFFSET: usize = 48;
 pub const TRICK_PRESENT_OFFSET: usize = 0;
 pub const FAM_RULE_PRESENT_OFFSET: usize = 0;
 
-/// AdaLN conditioning slice indices extracted from the Status token:
-/// `[phase[0..6], round/99, is_level4_milestone, lp==0, shop_is_lose]`.
-pub const COND_DIM: usize = 10;
-pub const COND_INDICES: [usize; COND_DIM] =
-    [0, 1, 2, 3, 4, 5, 6, 7, 24, STATUS_SHOP_IS_LOSE_OFFSET];
-
 /// Learned Fourier (`PeriodicEmbeddings`) scalar indices in the Status token:
 /// `[round, turn, eff_player_alc, player_headroom, fam_needed, coins, reroll_cost, xp_gap, player_overkill_headroom]`.
 pub const STATUS_FOURIER_INDICES: [usize; 9] = [6, 11, 12, 16, 19, 25, 28, 34, 38];

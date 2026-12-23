@@ -1215,14 +1215,13 @@ mod tests {
 
     #[test]
     fn model_forward_shapes_and_masking() {
-        use crate::model::{NUM_VALUE_BINS, randomize_ada_proj_for_test};
+        use crate::model::NUM_VALUE_BINS;
         use pukey_sim::{
             OFFER_DIM, OFFER_PRESENT_OFFSET, OFFERS_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
             SLOTS_OFFSET,
         };
 
         let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
-        randomize_ada_proj_for_test(&net, 99);
         let obs = Tensor::randn([4, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
         let mut mask_raw = [false; 4 * NUM_ACTIONS];
         mask_raw[0] = true;
@@ -2330,7 +2329,6 @@ mod tests {
 
     #[test]
     fn masked_padding_zero_leakage() {
-        use crate::model::randomize_ada_proj_for_test;
         use pukey_sim::data::NUM_ACTIVE_TRICKS;
         use pukey_sim::{
             FAM_RULE_DIM, FAM_RULE_PRESENT_OFFSET, FAM_RULES_OFFSET, OFFER_DIM,
@@ -2340,7 +2338,6 @@ mod tests {
 
         tch::manual_seed(202);
         let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
-        randomize_ada_proj_for_test(&net, 203);
         tch::no_grad(|| {
             for trunk in [&net.actor_trunk, &net.critic_trunk] {
                 if let Some(bs) = &trunk.final_ln.bs {
@@ -2564,7 +2561,6 @@ mod tests {
         let data = GameData::load_default().unwrap();
         tch::manual_seed(404);
         let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
-        crate::model::randomize_ada_proj_for_test(&net, 405);
         // Perturb final LayerNorm biases slightly so LN parity is thoroughly stressed.
         tch::no_grad(|| {
             for trunk in [&net.actor_trunk, &net.critic_trunk] {
@@ -3021,8 +3017,6 @@ mod tests {
 
         let small = PolicyValueNet::new_with_arch(Device::Cpu, SMALL_ARCH);
         let default_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::V11_DEFAULT);
-        crate::model::randomize_ada_proj_for_test(&small, 701);
-        crate::model::randomize_ada_proj_for_test(&default_net, 702);
         let s_cpu = cpu_net_from_model(&small);
         let t_cpu = cpu_net_from_model(&default_net);
         assert_eq!(s_cpu.arch(), SMALL_ARCH);

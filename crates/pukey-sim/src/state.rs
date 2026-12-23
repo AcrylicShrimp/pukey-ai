@@ -4597,10 +4597,10 @@ mod tests {
     #[test]
     fn obs_clears_stale_phase_state_and_separates_soul_channels() {
         use crate::obs::{
-            COND_INDICES, FAM_RULE_DIM, FAM_RULE_PRESENT_OFFSET, FAM_RULES_OFFSET,
-            OFFER_COINS_AFTER_BUY_OFFSET, OFFER_DIM, OFFERS_OFFSET, SLOT_DIM,
-            SLOT_P_BOTH_BUST_OFFSET, SLOT_P_BUST_OFFSET, SLOT_P_OVERKILL_OFFSET, SLOTS_OFFSET,
-            STATUS_DRINK_BOOSTS_OFFSET, TRICK_DIM, TRICK_PRESENT_OFFSET, TRICKS_OFFSET,
+            FAM_RULE_DIM, FAM_RULE_PRESENT_OFFSET, FAM_RULES_OFFSET, OFFER_COINS_AFTER_BUY_OFFSET,
+            OFFER_DIM, OFFERS_OFFSET, SLOT_DIM, SLOT_P_BOTH_BUST_OFFSET, SLOT_P_BUST_OFFSET,
+            SLOT_P_OVERKILL_OFFSET, SLOTS_OFFSET, STATUS_DRINK_BOOSTS_OFFSET,
+            STATUS_SHOP_IS_LOSE_OFFSET, TRICK_DIM, TRICK_PRESENT_OFFSET, TRICKS_OFFSET,
         };
         let data = GameData::load_default().unwrap();
         let mut obs = [0.0f32; OBS_DIM];
@@ -4778,8 +4778,8 @@ mod tests {
         assert!(st_lose.shop_is_lose);
         st_lose.write_obs(&data, &mut obs);
         assert!((obs[STATUS_DRINK_BOOSTS_OFFSET + 1] - 1.0).abs() < 1e-5);
-        assert_eq!(obs[COND_INDICES[5]], 1.0); // SoulShop
-        assert_eq!(obs[COND_INDICES[9]], 1.0); // shop_is_lose
+        assert_eq!(obs[5], 1.0); // SoulShop
+        assert_eq!(obs[STATUS_SHOP_IS_LOSE_OFFSET], 1.0); // shop_is_lose
 
         // 5. Overkill bust & Femme-induced overkill bust populate SLOT_P_OVERKILL_OFFSET.
         let hell = data.hellspirytus_idx as u8; // +9

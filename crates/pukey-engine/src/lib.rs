@@ -5,12 +5,11 @@ pub mod search;
 use anyhow::{Result, bail};
 use pukey_sim::data::NUM_ACTIVE_TRICKS;
 use pukey_sim::{
-    COND_DIM, FAM_RULE_DIM, OFFER_DIM, OFFER_FOURIER_INDICES, SLOT_DIM, SLOT_FOURIER_INDICES,
-    STATUS_DIM, STATUS_FOURIER_INDICES, TRICK_DIM,
+    FAM_RULE_DIM, OFFER_DIM, OFFER_FOURIER_INDICES, SLOT_DIM, SLOT_FOURIER_INDICES, STATUS_DIM,
+    STATUS_FOURIER_INDICES, TRICK_DIM,
 };
 
 pub const MAX_PUKEY_BYTES: u64 = 512 * 1024 * 1024;
-pub const COND_EMB_DIM: i64 = 64;
 pub const NUM_TOKEN_TYPES: usize = 5;
 
 /// Unique active trick indices used by the targeted `Trick x Slot` relational pair head:
@@ -33,13 +32,13 @@ pub struct ModelArch {
 
 impl ModelArch {
     pub const V11_DEFAULT: Self = Self {
-        d_model: 192,
+        d_model: 128,
         num_layers: 4,
-        attn_heads: 6,
-        ffn_dim: 384,
-        pair_head_hidden: 96,
-        critic_head_hidden: 192,
-        fourier_freqs: 6,
+        attn_heads: 4,
+        ffn_dim: 256,
+        pair_head_hidden: 64,
+        critic_head_hidden: 128,
+        fourier_freqs: 4,
     };
 
     #[inline]
@@ -128,12 +127,12 @@ impl ModelArch {
 
     fn expected_pukey_bytes_u64(self) -> Option<u64> {
         let d = u64::try_from(self.d_model).ok()?;
+        let hd = u64::try_from(self.head_dim()).ok()?;
         let nl = u64::try_from(self.num_layers).ok()?;
         let ffn_d = u64::try_from(self.ffn_dim).ok()?;
         let ph = u64::try_from(self.pair_head_hidden).ok()?;
         let ch = u64::try_from(self.critic_head_hidden).ok()?;
         let k = u64::try_from(self.fourier_freqs).ok()?;
-        let ce = u64::try_from(COND_EMB_DIM).ok()?;
         let nb = u64::try_from(NUM_VALUE_BINS).ok()?;
 
         let status_in = u64::try_from(self.status_enc_in_dim()).ok()?;
@@ -149,9 +148,12 @@ impl ModelArch {
         };
         let ln = |dim: u64| -> Option<u64> { 4u64.checked_add(dim.checked_mul(8)?) };
 
-        let block_bytes = linear(ce, d.checked_mul(6)?)?
+        let block_bytes = ln(d)?
             .checked_add(linear(d, d.checked_mul(3)?)?)?
+            .checked_add(ln(hd)?)?
+            .checked_add(ln(hd)?)?
             .checked_add(linear(d, d)?)?
+            .checked_add(ln(d)?)?
             .checked_add(linear(d, ffn_d.checked_mul(2)?)?)?
             .checked_add(linear(ffn_d, d)?)?;
 
@@ -165,10 +167,10 @@ impl ModelArch {
             .checked_add(matrix(NUM_ACTIVE_TRICKS as u64, d)?)?
             .checked_add(linear(FAM_RULE_DIM as u64, d)?)?
             .checked_add(matrix(NUM_TOKEN_TYPES as u64, d)?)?
-            .checked_add(linear(COND_DIM as u64, ce)?)?
-            .checked_add(linear(ce, ce)?)?
+            .checked_add(ln(d)?)?
             .checked_add(block_bytes.checked_mul(nl)?)?
-            .checked_add(ln(d)?)?;
+            .checked_add(ln(d)?)?
+            .checked_add(linear(d, d)?)?;
 
         let d2 = d.checked_mul(2)?;
         let d4 = d.checked_mul(4)?;

@@ -1272,7 +1272,6 @@ mod tests {
         let dev = Device::Cuda(0);
         let data = GameData::load_default().unwrap();
         let net = PolicyValueNet::new_with_arch(dev, pukey_engine::ModelArch::V11_DEFAULT);
-        crate::model::randomize_ada_proj_for_test(&net, 304);
 
         const B: usize = 16;
         const N_TOTAL: usize = 2 * B;

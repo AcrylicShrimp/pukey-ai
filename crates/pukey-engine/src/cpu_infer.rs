@@ -2,10 +2,10 @@ use anyhow::{Result, bail};
 use pukey_blas::{sgemm_nt, sgemm_nt_add};
 use pukey_sim::data::NUM_ACTIVE_TRICKS;
 use pukey_sim::{
-    COND_DIM, COND_INDICES, FAM_RULE_DIM, FAM_RULE_PRESENT_OFFSET, FAM_RULES_OFFSET, NUM_ACTIONS,
-    NUM_TOKENS, OBS_DIM, OFFER_DIM, OFFER_FOURIER_INDICES, OFFER_PRESENT_OFFSET, OFFERS_OFFSET,
-    SLOT_DIM, SLOT_FOURIER_INDICES, SLOT_INTACT_OFFSET, SLOTS_OFFSET, STATUS_DIM,
-    STATUS_FOURIER_INDICES, TRICK_DIM, TRICK_PRESENT_OFFSET, TRICKS_OFFSET,
+    FAM_RULE_DIM, FAM_RULE_PRESENT_OFFSET, FAM_RULES_OFFSET, NUM_ACTIONS, NUM_TOKENS, OBS_DIM,
+    OFFER_DIM, OFFER_FOURIER_INDICES, OFFER_PRESENT_OFFSET, OFFERS_OFFSET, SLOT_DIM,
+    SLOT_FOURIER_INDICES, SLOT_INTACT_OFFSET, SLOTS_OFFSET, STATUS_DIM, STATUS_FOURIER_INDICES,
+    TRICK_DIM, TRICK_PRESENT_OFFSET, TRICKS_OFFSET,
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -15,12 +15,12 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::{
-    BIN_WIDTH, COND_EMB_DIM, MAX_PUKEY_BYTES, ModelArch, NUM_TOKEN_TYPES, NUM_VALUE_BINS,
-    TARGETED_FAM_TO_UNIQUE, TARGETED_UNIQUE_TRICKS, VALUE_MIN,
+    BIN_WIDTH, MAX_PUKEY_BYTES, ModelArch, NUM_TOKEN_TYPES, NUM_VALUE_BINS, TARGETED_FAM_TO_UNIQUE,
+    TARGETED_UNIQUE_TRICKS, VALUE_MIN,
 };
 
 const PUK_MAGIC: &[u8; 8] = b"PUKEYWT2";
-const PUK_VERSION: u32 = 2;
+const PUK_VERSION: u32 = 3;
 const PUKEY_HEADER_BYTES: usize = 8 + 4 + 15 * 4;
 
 const NEG_MASK_F32: f32 = -1.0e9;
@@ -137,27 +137,34 @@ impl MatrixW {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuTransformerBlock {
     arch: ModelArch,
-    ada_proj: LinearW,
+    ln1: LayerNormW,
     attn_qkv: LinearW,
+    q_norm: LayerNormW,
+    k_norm: LayerNormW,
     attn_out: LinearW,
+    ln2: LayerNormW,
     ffn_w12: LinearW,
     ffn_w3: LinearW,
 }
 
 impl CpuTransformerBlock {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        ada_proj: LinearW,
+        ln1: LayerNormW,
         attn_qkv: LinearW,
+        q_norm: LayerNormW,
+        k_norm: LayerNormW,
         attn_out: LinearW,
+        ln2: LayerNormW,
         ffn_w12: LinearW,
         ffn_w3: LinearW,
         arch: ModelArch,
     ) -> Result<Self> {
         arch.validate()?;
         let d = arch.d_model as usize;
+        let hd = arch.head_dim() as usize;
         let ffn_d = arch.ffn_dim as usize;
-        let ce = COND_EMB_DIM as usize;
-        let check = |l: &LinearW, i: usize, o: usize, name: &str| -> Result<()> {
+        let check_lin = |l: &LinearW, i: usize, o: usize, name: &str| -> Result<()> {
             if l.in_dim != i || l.out_dim != o {
                 bail!(
                     "CpuTransformerBlock {name} shape mismatch: got {}x{}, expected {o}x{i}",
@@ -167,16 +174,31 @@ impl CpuTransformerBlock {
             }
             Ok(())
         };
-        check(&ada_proj, ce, 6 * d, "ada_proj")?;
-        check(&attn_qkv, d, 3 * d, "attn_qkv")?;
-        check(&attn_out, d, d, "attn_out")?;
-        check(&ffn_w12, d, 2 * ffn_d, "ffn_w12")?;
-        check(&ffn_w3, ffn_d, d, "ffn_w3")?;
+        let check_ln = |ln: &LayerNormW, dim: usize, name: &str| -> Result<()> {
+            if ln.dim != dim {
+                bail!(
+                    "CpuTransformerBlock {name} dim mismatch: got {}, expected {dim}",
+                    ln.dim
+                );
+            }
+            Ok(())
+        };
+        check_ln(&ln1, d, "ln1")?;
+        check_lin(&attn_qkv, d, 3 * d, "attn_qkv")?;
+        check_ln(&q_norm, hd, "q_norm")?;
+        check_ln(&k_norm, hd, "k_norm")?;
+        check_lin(&attn_out, d, d, "attn_out")?;
+        check_ln(&ln2, d, "ln2")?;
+        check_lin(&ffn_w12, d, 2 * ffn_d, "ffn_w12")?;
+        check_lin(&ffn_w3, ffn_d, d, "ffn_w3")?;
         Ok(Self {
             arch,
-            ada_proj,
+            ln1,
             attn_qkv,
+            q_norm,
+            k_norm,
             attn_out,
+            ln2,
             ffn_w12,
             ffn_w3,
         })
@@ -184,13 +206,16 @@ impl CpuTransformerBlock {
 
     fn zeros(arch: ModelArch) -> Self {
         let d = arch.d_model as usize;
+        let hd = arch.head_dim() as usize;
         let ffn_d = arch.ffn_dim as usize;
-        let ce = COND_EMB_DIM as usize;
         Self {
             arch,
-            ada_proj: LinearW::zeros(ce, 6 * d),
+            ln1: LayerNormW::ones(d),
             attn_qkv: LinearW::zeros(d, 3 * d),
+            q_norm: LayerNormW::ones(hd),
+            k_norm: LayerNormW::ones(hd),
             attn_out: LinearW::zeros(d, d),
+            ln2: LayerNormW::ones(d),
             ffn_w12: LinearW::zeros(d, 2 * ffn_d),
             ffn_w3: LinearW::zeros(ffn_d, d),
         }
@@ -210,10 +235,10 @@ pub struct CpuEntityTrunk {
     trick_id_emb: MatrixW,
     fam_rule_enc: LinearW,
     type_emb: MatrixW,
-    cond_fc1: LinearW,
-    cond_fc2: LinearW,
+    in_ln: LayerNormW,
     layers: Vec<CpuTransformerBlock>,
     final_ln: LayerNormW,
+    readout_proj: LinearW,
 }
 
 impl CpuEntityTrunk {
@@ -234,16 +259,15 @@ impl CpuEntityTrunk {
         trick_id_emb: MatrixW,
         fam_rule_enc: LinearW,
         type_emb: MatrixW,
-        cond_fc1: LinearW,
-        cond_fc2: LinearW,
+        in_ln: LayerNormW,
         layers: Vec<CpuTransformerBlock>,
         final_ln: LayerNormW,
+        readout_proj: LinearW,
         arch: ModelArch,
     ) -> Result<Self> {
         arch.validate()?;
         let d = arch.d_model as usize;
         let k = arch.fourier_freqs as usize;
-        let ce = COND_EMB_DIM as usize;
         let nl = arch.num_layers as usize;
 
         let check_mat = |m: &MatrixW, r: usize, c: usize, name: &str| -> Result<()> {
@@ -287,8 +311,12 @@ impl CpuEntityTrunk {
         check_mat(&trick_id_emb, NUM_ACTIVE_TRICKS, d, "trick_id_emb")?;
         check_lin(&fam_rule_enc, FAM_RULE_DIM, d, "fam_rule_enc")?;
         check_mat(&type_emb, NUM_TOKEN_TYPES, d, "type_emb")?;
-        check_lin(&cond_fc1, COND_DIM, ce, "cond_fc1")?;
-        check_lin(&cond_fc2, ce, ce, "cond_fc2")?;
+        if in_ln.dim != d {
+            bail!(
+                "CpuEntityTrunk in_ln dim mismatch: got {}, expected {d}",
+                in_ln.dim
+            );
+        }
         if layers.len() != nl {
             bail!(
                 "CpuEntityTrunk layers len mismatch: got {}, expected {nl}",
@@ -306,6 +334,7 @@ impl CpuEntityTrunk {
                 final_ln.dim
             );
         }
+        check_lin(&readout_proj, d, d, "readout_proj")?;
 
         Ok(Self {
             arch,
@@ -319,17 +348,16 @@ impl CpuEntityTrunk {
             trick_id_emb,
             fam_rule_enc,
             type_emb,
-            cond_fc1,
-            cond_fc2,
+            in_ln,
             layers,
             final_ln,
+            readout_proj,
         })
     }
 
     fn zeros(arch: ModelArch) -> Self {
         let d = arch.d_model as usize;
         let k = arch.fourier_freqs as usize;
-        let ce = COND_EMB_DIM as usize;
         let layers = (0..arch.num_layers as usize)
             .map(|_| CpuTransformerBlock::zeros(arch))
             .collect();
@@ -345,10 +373,10 @@ impl CpuEntityTrunk {
             trick_id_emb: MatrixW::zeros(NUM_ACTIVE_TRICKS, d),
             fam_rule_enc: LinearW::zeros(FAM_RULE_DIM, d),
             type_emb: MatrixW::zeros(NUM_TOKEN_TYPES, d),
-            cond_fc1: LinearW::zeros(COND_DIM, ce),
-            cond_fc2: LinearW::zeros(ce, ce),
+            in_ln: LayerNormW::ones(d),
             layers,
             final_ln: LayerNormW::ones(d),
+            readout_proj: LinearW::zeros(d, d),
         }
     }
 
@@ -471,31 +499,22 @@ impl CpuEntityTrunk {
             }
         }
 
-        // AdaLN conditioning embedding
-        let mut cond = [0.0f32; COND_DIM];
-        for (dst, &idx) in cond.iter_mut().zip(COND_INDICES.iter()) {
-            *dst = status[idx];
+        // Normalize initial tokens so all 5 entity schemas enter Layer 0 at unit variance.
+        for &lid in &active_indices[..active_len] {
+            layer_norm_into(
+                &scratch.tokens[lid * d..(lid + 1) * d],
+                &self.in_ln,
+                &mut scratch.tok_d,
+            );
+            scratch.tokens[lid * d..(lid + 1) * d].copy_from_slice(&scratch.tok_d);
         }
-        matvec_bias(&self.cond_fc1, &cond, &mut scratch.cond_h);
-        silu_inplace(&mut scratch.cond_h);
-        matvec_bias(&self.cond_fc2, &scratch.cond_h, &mut scratch.cond_emb);
-        silu_inplace(&mut scratch.cond_emb);
 
-        // Transformer blocks over active tokens only
+        // Pre-Norm + QK-Norm SwiGLU Transformer blocks over active tokens only.
         for blk in &self.layers {
-            matvec_bias(&blk.ada_proj, &scratch.cond_emb, &mut scratch.ada_mods);
-            let shift_a = &scratch.ada_mods[0..d];
-            let scale_a = &scratch.ada_mods[d..2 * d];
-            let gate_a = &scratch.ada_mods[2 * d..3 * d];
-            let shift_f = &scratch.ada_mods[3 * d..4 * d];
-            let scale_f = &scratch.ada_mods[4 * d..5 * d];
-            let gate_f = &scratch.ada_mods[5 * d..6 * d];
-
             for (a, &lid) in active_indices[..active_len].iter().enumerate() {
-                layer_norm_ada_into(
+                layer_norm_into(
                     &scratch.tokens[lid * d..(lid + 1) * d],
-                    shift_a,
-                    scale_a,
+                    &blk.ln1,
                     &mut scratch.tok_d,
                 );
                 matvec_bias(
@@ -510,7 +529,9 @@ impl CpuEntityTrunk {
                 d,
                 n_heads,
                 head_dim,
-                &scratch.qkv,
+                &blk.q_norm,
+                &blk.k_norm,
+                &mut scratch.qkv,
                 &mut scratch.attn_ctx,
             );
 
@@ -521,11 +542,9 @@ impl CpuEntityTrunk {
                     &mut scratch.tok_d,
                 );
                 let tok = &mut scratch.tokens[lid * d..(lid + 1) * d];
-                for ((dst, &g), &v) in tok.iter_mut().zip(gate_a.iter()).zip(scratch.tok_d.iter()) {
-                    *dst += g * v;
-                }
+                add_inplace(tok, &scratch.tok_d);
 
-                layer_norm_ada_into(tok, shift_f, scale_f, &mut scratch.tok_d);
+                layer_norm_into(tok, &blk.ln2, &mut scratch.tok_d);
                 matvec_bias(&blk.ffn_w12, &scratch.tok_d, &mut scratch.ffn_gu);
                 for j in 0..ffn_d {
                     let gv = scratch.ffn_gu[j];
@@ -533,9 +552,7 @@ impl CpuEntityTrunk {
                     scratch.ffn_act[j] = (gv / (1.0f32 + fast_exp_f32(-gv))) * uv;
                 }
                 matvec_bias(&blk.ffn_w3, &scratch.ffn_act, &mut scratch.tok_d);
-                for ((dst, &g), &v) in tok.iter_mut().zip(gate_f.iter()).zip(scratch.tok_d.iter()) {
-                    *dst += g * v;
-                }
+                add_inplace(tok, &scratch.tok_d);
             }
         }
 
@@ -548,20 +565,30 @@ impl CpuEntityTrunk {
             );
             scratch.tokens[lid * d..(lid + 1) * d].copy_from_slice(&scratch.tok_d);
         }
+
+        // Symmetric valid-entity mean readout fused with Status token.
+        scratch.ent_mean.fill(0.0);
+        if active_len > 1 {
+            for &lid in &active_indices[1..active_len] {
+                add_inplace(
+                    &mut scratch.ent_mean,
+                    &scratch.tokens[lid * d..(lid + 1) * d],
+                );
+            }
+            let inv = 1.0f32 / ((active_len - 1) as f32);
+            for v in &mut scratch.ent_mean {
+                *v *= inv;
+            }
+        }
+        matvec_bias(&self.readout_proj, &scratch.ent_mean, &mut scratch.h_out);
+        add_inplace(&mut scratch.h_out, &scratch.tokens[..d]);
     }
 
-    fn forward_batch_blas(
-        &self,
-        obs_flat: &[f32],
-        batch: usize,
-        only_status_final_ln: bool,
-        bs: &mut BlasBatchScratch,
-    ) {
+    fn forward_batch_blas(&self, obs_flat: &[f32], batch: usize, bs: &mut BlasBatchScratch) {
         let d = self.arch.d_model as usize;
         let ffn_d = self.arch.ffn_dim as usize;
         let n_heads = self.arch.attn_heads as usize;
         let head_dim = self.arch.head_dim() as usize;
-        let ce = COND_EMB_DIM as usize;
         let status_in_d = self.arch.status_enc_in_dim() as usize;
         let slot_in_d = self.arch.slot_enc_in_dim() as usize;
         let offer_in_d = self.arch.offer_enc_in_dim() as usize;
@@ -574,7 +601,6 @@ impl CpuEntityTrunk {
         bs.trick_in.clear();
         bs.trick_ids.clear();
         bs.fam_in.clear();
-        bs.tok_sample.clear();
 
         let mut n_toks = 0usize;
         let mut n_slots = 0usize;
@@ -591,17 +617,12 @@ impl CpuEntityTrunk {
                 &self.status_freqs,
                 &mut bs.status_in[i * status_in_d..(i + 1) * status_in_d],
             );
-            let c_dst = &mut bs.cond_in[i * COND_DIM..(i + 1) * COND_DIM];
-            for (dst, &idx) in c_dst.iter_mut().zip(COND_INDICES.iter()) {
-                *dst = status[idx];
-            }
 
             bs.tok_map[i].fill(usize::MAX);
             bs.tok_offset[i] = n_toks;
             let mut len = 0usize;
 
             bs.tok_map[i][0] = n_toks;
-            bs.tok_sample.push(i);
             n_toks += 1;
             len += 1;
 
@@ -618,7 +639,6 @@ impl CpuEntityTrunk {
                         &mut bs.slot_in[old_len..],
                     );
                     bs.tok_map[i][TOK_SLOTS_START + s] = n_toks;
-                    bs.tok_sample.push(i);
                     n_toks += 1;
                     n_slots += 1;
                     len += 1;
@@ -638,7 +658,6 @@ impl CpuEntityTrunk {
                         &mut bs.offer_in[old_len..],
                     );
                     bs.tok_map[i][TOK_OFFERS_START + k] = n_toks;
-                    bs.tok_sample.push(i);
                     n_toks += 1;
                     n_offers += 1;
                     len += 1;
@@ -652,7 +671,6 @@ impl CpuEntityTrunk {
                     bs.trick_in.extend_from_slice(tr);
                     bs.trick_ids.push(t);
                     bs.tok_map[i][TOK_TRICKS_START + t] = n_toks;
-                    bs.tok_sample.push(i);
                     n_toks += 1;
                     n_tricks += 1;
                     len += 1;
@@ -665,7 +683,6 @@ impl CpuEntityTrunk {
                 if fr[FAM_RULE_PRESENT_OFFSET] > 0.5 {
                     bs.fam_in.extend_from_slice(fr);
                     bs.tok_map[i][TOK_FAM_RULES_START + r] = n_toks;
-                    bs.tok_sample.push(i);
                     n_toks += 1;
                     n_fams += 1;
                     len += 1;
@@ -770,41 +787,23 @@ impl CpuEntityTrunk {
             }
         }
 
-        // 3. Conditioning MLP `[batch, COND_DIM] -> [batch, COND_EMB_DIM]`
-        linear_blas(
-            &self.cond_fc1,
-            &bs.cond_in[..batch * COND_DIM],
-            batch,
-            &mut bs.cond_h[..batch * ce],
+        // 3. Normalize initial tokens so all 5 entity schemas enter Layer 0 at unit variance.
+        layer_norm_rows(
+            &bs.all_toks[..n_toks * d],
+            n_toks,
+            &self.in_ln,
+            &mut bs.all_norm[..n_toks * d],
         );
-        silu_inplace(&mut bs.cond_h[..batch * ce]);
-        linear_blas(
-            &self.cond_fc2,
-            &bs.cond_h[..batch * ce],
-            batch,
-            &mut bs.cond_emb[..batch * ce],
-        );
-        silu_inplace(&mut bs.cond_emb[..batch * ce]);
+        bs.all_toks[..n_toks * d].copy_from_slice(&bs.all_norm[..n_toks * d]);
 
-        // 4. AdaLN-Zero Transformer layers
+        // 4. Pre-Norm + QK-Norm SwiGLU Transformer layers
         for blk in &self.layers {
-            linear_blas(
-                &blk.ada_proj,
-                &bs.cond_emb[..batch * ce],
-                batch,
-                &mut bs.ada_mods[..batch * 6 * d],
+            layer_norm_rows(
+                &bs.all_toks[..n_toks * d],
+                n_toks,
+                &blk.ln1,
+                &mut bs.all_norm[..n_toks * d],
             );
-
-            for tid in 0..n_toks {
-                let si = bs.tok_sample[tid];
-                let mods = &bs.ada_mods[si * 6 * d..(si + 1) * 6 * d];
-                layer_norm_ada_into(
-                    &bs.all_toks[tid * d..(tid + 1) * d],
-                    &mods[0..d],
-                    &mods[d..2 * d],
-                    &mut bs.all_norm[tid * d..(tid + 1) * d],
-                );
-            }
             linear_blas(
                 &blk.attn_qkv,
                 &bs.all_norm[..n_toks * d],
@@ -819,7 +818,9 @@ impl CpuEntityTrunk {
                     d,
                     n_heads,
                     head_dim,
-                    &bs.all_qkv[off * 3 * d..(off + len) * 3 * d],
+                    &blk.q_norm,
+                    &blk.k_norm,
+                    &mut bs.all_qkv[off * 3 * d..(off + len) * 3 * d],
                     &mut bs.all_ctx[off * d..(off + len) * d],
                 );
             }
@@ -829,22 +830,14 @@ impl CpuEntityTrunk {
                 n_toks,
                 &mut bs.all_proj[..n_toks * d],
             );
-            for tid in 0..n_toks {
-                let si = bs.tok_sample[tid];
-                let mods = &bs.ada_mods[si * 6 * d..(si + 1) * 6 * d];
-                let gate_a = &mods[2 * d..3 * d];
-                let tok = &mut bs.all_toks[tid * d..(tid + 1) * d];
-                let proj = &bs.all_proj[tid * d..(tid + 1) * d];
-                for ((dst, &g), &v) in tok.iter_mut().zip(gate_a.iter()).zip(proj.iter()) {
-                    *dst += g * v;
-                }
-                layer_norm_ada_into(
-                    tok,
-                    &mods[3 * d..4 * d],
-                    &mods[4 * d..5 * d],
-                    &mut bs.all_norm[tid * d..(tid + 1) * d],
-                );
-            }
+            add_inplace(&mut bs.all_toks[..n_toks * d], &bs.all_proj[..n_toks * d]);
+
+            layer_norm_rows(
+                &bs.all_toks[..n_toks * d],
+                n_toks,
+                &blk.ln2,
+                &mut bs.all_norm[..n_toks * d],
+            );
             linear_blas(
                 &blk.ffn_w12,
                 &bs.all_norm[..n_toks * d],
@@ -866,38 +859,43 @@ impl CpuEntityTrunk {
                 n_toks,
                 &mut bs.all_proj[..n_toks * d],
             );
-            for tid in 0..n_toks {
-                let si = bs.tok_sample[tid];
-                let gate_f = &bs.ada_mods[si * 6 * d + 5 * d..(si + 1) * 6 * d];
-                let tok = &mut bs.all_toks[tid * d..(tid + 1) * d];
-                let proj = &bs.all_proj[tid * d..(tid + 1) * d];
-                for ((dst, &g), &v) in tok.iter_mut().zip(gate_f.iter()).zip(proj.iter()) {
-                    *dst += g * v;
+            add_inplace(&mut bs.all_toks[..n_toks * d], &bs.all_proj[..n_toks * d]);
+        }
+
+        // 5. Final LayerNorm + symmetric valid-entity mean readout fused with Status token.
+        layer_norm_rows(
+            &bs.all_toks[..n_toks * d],
+            n_toks,
+            &self.final_ln,
+            &mut bs.all_norm[..n_toks * d],
+        );
+        for i in 0..batch {
+            let off = bs.tok_offset[i];
+            let len = bs.tok_len[i];
+            let em = &mut bs.ent_mean[i * d..(i + 1) * d];
+            em.fill(0.0);
+            if len > 1 {
+                for tid in (off + 1)..(off + len) {
+                    add_inplace(em, &bs.all_norm[tid * d..(tid + 1) * d]);
+                }
+                let inv = 1.0f32 / ((len - 1) as f32);
+                for v in em.iter_mut() {
+                    *v *= inv;
                 }
             }
         }
-
-        // 5. Final LayerNorm
-        if only_status_final_ln {
-            for i in 0..batch {
-                let tid = bs.tok_offset[i];
-                layer_norm_into(
-                    &bs.all_toks[tid * d..(tid + 1) * d],
-                    &self.final_ln,
-                    &mut bs.h_out[i * d..(i + 1) * d],
-                );
-            }
-        } else {
-            layer_norm_rows(
-                &bs.all_toks[..n_toks * d],
-                n_toks,
-                &self.final_ln,
-                &mut bs.all_norm[..n_toks * d],
+        linear_blas(
+            &self.readout_proj,
+            &bs.ent_mean[..batch * d],
+            batch,
+            &mut bs.h_out[..batch * d],
+        );
+        for i in 0..batch {
+            let off = bs.tok_offset[i];
+            add_inplace(
+                &mut bs.h_out[i * d..(i + 1) * d],
+                &bs.all_norm[off * d..(off + 1) * d],
             );
-            for i in 0..batch {
-                let tid = bs.tok_offset[i];
-                bs.h_out[i * d..(i + 1) * d].copy_from_slice(&bs.all_norm[tid * d..(tid + 1) * d]);
-            }
         }
     }
 }
@@ -937,9 +935,8 @@ pub struct CpuScratch {
     offer_enc_in: Vec<f32>,
     tokens: Vec<f32>,
     tok_valid: [bool; NUM_TOKENS],
-    cond_h: Vec<f32>,
-    cond_emb: Vec<f32>,
-    ada_mods: Vec<f32>,
+    ent_mean: Vec<f32>,
+    h_out: Vec<f32>,
     qkv: Vec<f32>,
     attn_ctx: Vec<f32>,
     tok_d: Vec<f32>,
@@ -969,9 +966,8 @@ impl CpuScratch {
             offer_enc_in: Vec::new(),
             tokens: Vec::new(),
             tok_valid: [false; NUM_TOKENS],
-            cond_h: Vec::new(),
-            cond_emb: Vec::new(),
-            ada_mods: Vec::new(),
+            ent_mean: Vec::new(),
+            h_out: Vec::new(),
             qkv: Vec::new(),
             attn_ctx: Vec::new(),
             tok_d: Vec::new(),
@@ -995,7 +991,6 @@ impl CpuScratch {
         let ffn_d = arch.ffn_dim as usize;
         let ph = arch.pair_head_hidden as usize;
         let ch = arch.critic_head_hidden as usize;
-        let ce = COND_EMB_DIM as usize;
 
         self.arch = Some(arch);
         self.status_enc_in
@@ -1005,9 +1000,8 @@ impl CpuScratch {
         self.offer_enc_in
             .resize(arch.offer_enc_in_dim() as usize, 0.0);
         self.tokens.resize(NUM_TOKENS * d, 0.0);
-        self.cond_h.resize(ce, 0.0);
-        self.cond_emb.resize(ce, 0.0);
-        self.ada_mods.resize(6 * d, 0.0);
+        self.ent_mean.resize(d, 0.0);
+        self.h_out.resize(d, 0.0);
         self.qkv.resize(NUM_TOKENS * 3 * d, 0.0);
         self.attn_ctx.resize(NUM_TOKENS * d, 0.0);
         self.tok_d.resize(d, 0.0);
@@ -1047,10 +1041,6 @@ struct BlasBatchScratch {
     trick_in: Vec<f32>,
     trick_ids: Vec<usize>,
     fam_in: Vec<f32>,
-    cond_in: Vec<f32>,
-    cond_h: Vec<f32>,
-    cond_emb: Vec<f32>,
-    ada_mods: Vec<f32>,
     tok_status: Vec<f32>,
     tok_slot: Vec<f32>,
     tok_offer: Vec<f32>,
@@ -1066,7 +1056,7 @@ struct BlasBatchScratch {
     tok_map: Vec<[usize; NUM_TOKENS]>,
     tok_offset: Vec<usize>,
     tok_len: Vec<usize>,
-    tok_sample: Vec<usize>,
+    ent_mean: Vec<f32>,
     h_out: Vec<f32>,
     zero_tok: Vec<f32>,
     critic_h: Vec<f32>,
@@ -1102,10 +1092,6 @@ impl BlasBatchScratch {
             trick_in: Vec::new(),
             trick_ids: Vec::new(),
             fam_in: Vec::new(),
-            cond_in: Vec::new(),
-            cond_h: Vec::new(),
-            cond_emb: Vec::new(),
-            ada_mods: Vec::new(),
             tok_status: Vec::new(),
             tok_slot: Vec::new(),
             tok_offer: Vec::new(),
@@ -1121,7 +1107,7 @@ impl BlasBatchScratch {
             tok_map: Vec::new(),
             tok_offset: Vec::new(),
             tok_len: Vec::new(),
-            tok_sample: Vec::new(),
+            ent_mean: Vec::new(),
             h_out: Vec::new(),
             zero_tok: Vec::new(),
             critic_h: Vec::new(),
@@ -1156,7 +1142,6 @@ impl BlasBatchScratch {
         let ffn_d = arch.ffn_dim as usize;
         let ph = arch.pair_head_hidden as usize;
         let ch = arch.critic_head_hidden as usize;
-        let ce = COND_EMB_DIM as usize;
         let status_in_d = arch.status_enc_in_dim() as usize;
         let slot_in_d = arch.slot_enc_in_dim() as usize;
         let offer_in_d = arch.offer_enc_in_dim() as usize;
@@ -1173,10 +1158,6 @@ impl BlasBatchScratch {
         self.trick_in.reserve(max_tricks * TRICK_DIM);
         self.trick_ids.reserve(max_tricks);
         self.fam_in.reserve(alloc_cap * 2 * FAM_RULE_DIM);
-        self.cond_in.resize(alloc_cap * COND_DIM, 0.0);
-        self.cond_h.resize(alloc_cap * ce, 0.0);
-        self.cond_emb.resize(alloc_cap * ce, 0.0);
-        self.ada_mods.resize(alloc_cap * 6 * d, 0.0);
         self.tok_status.resize(alloc_cap * d, 0.0);
         self.tok_slot.resize(max_ent3 * d, 0.0);
         self.tok_offer.resize(max_ent3 * d, 0.0);
@@ -1192,7 +1173,7 @@ impl BlasBatchScratch {
         self.tok_map.resize(alloc_cap, [usize::MAX; NUM_TOKENS]);
         self.tok_offset.resize(alloc_cap, 0);
         self.tok_len.resize(alloc_cap, 0);
-        self.tok_sample.reserve(max_toks);
+        self.ent_mean.resize(alloc_cap * d, 0.0);
         self.h_out.resize(alloc_cap * d, 0.0);
         self.zero_tok.resize(d, 0.0);
         self.critic_h.resize(alloc_cap * ch, 0.0);
@@ -1381,7 +1362,7 @@ impl CpuNet {
         Self::new_deterministic_for_test_with_arch(ModelArch::V11_DEFAULT)
     }
 
-    /// Exports all FP32 actor/critic weights to the LibTorch-free `.pukey` v2 binary format
+    /// Exports all FP32 actor/critic weights to the LibTorch-free `.pukey` v3 binary format
     /// with exact header metadata and trailing FNV-1a checksum. Returns the checksum.
     pub fn save_pukey(&self, path: &Path) -> Result<u64> {
         let expected_bytes = self.arch.expected_pukey_bytes()?;
@@ -1440,7 +1421,7 @@ impl CpuNet {
         Ok(csum)
     }
 
-    /// Loads FP32 weights from a verified `.pukey` v2 file without any LibTorch dependency.
+    /// Loads FP32 weights from a verified `.pukey` v3 file without any LibTorch dependency.
     pub fn load_pukey(path: &Path) -> Result<Self> {
         let mut file = fs::File::open(path)?;
         let meta = file.metadata()?;
@@ -1615,7 +1596,7 @@ impl CpuNet {
         scratch.ensure_arch(self.arch);
         self.actor_trunk.forward_one(obs, scratch);
         let d = self.arch.d_model as usize;
-        let h_a = &scratch.tokens[..d];
+        let h_a = &scratch.h_out[..d];
         out_lp.fill(NEG_MASK_F32);
 
         let has_board = mask[0] || mask[1];
@@ -1827,7 +1808,7 @@ impl CpuNet {
         scratch.ensure_arch(self.arch);
         self.critic_trunk.forward_one(obs, scratch);
         let d = self.arch.d_model as usize;
-        let h_c = &scratch.tokens[..d];
+        let h_c = &scratch.h_out[..d];
 
         matvec_bias(&self.value_fc1, h_c, &mut scratch.critic_hidden);
         silu_inplace(&mut scratch.critic_hidden);
@@ -1871,7 +1852,7 @@ impl CpuNet {
         let ph = self.arch.pair_head_hidden as usize;
         let n = lp_c.len() / NUM_ACTIONS;
         BLAS_SCRATCH.with_borrow_mut(|bs| {
-            self.actor_trunk.forward_batch_blas(obs_c, n, false, bs);
+            self.actor_trunk.forward_batch_blas(obs_c, n, bs);
 
             bs.act_pair_in.clear();
             bs.act_slot_in.clear();
@@ -2265,7 +2246,7 @@ impl CpuNet {
         let nb = NUM_VALUE_BINS as usize;
         let n = v_c.len();
         BLAS_SCRATCH.with_borrow_mut(|bs| {
-            self.critic_trunk.forward_batch_blas(obs_c, n, true, bs);
+            self.critic_trunk.forward_batch_blas(obs_c, n, bs);
 
             linear_blas(
                 &self.value_fc1,
@@ -2449,6 +2430,7 @@ impl CpuNet {
 
 fn append_fourier(raw: &[f32], indices: &[usize], freqs: &MatrixW, dst: &mut [f32]) {
     let k = freqs.cols;
+    let scale = 1.0f32 / ((2 * k) as f32).sqrt();
     debug_assert_eq!(indices.len(), freqs.rows);
     debug_assert_eq!(dst.len(), raw.len() + indices.len() * 2 * k);
     dst[..raw.len()].copy_from_slice(raw);
@@ -2458,8 +2440,8 @@ fn append_fourier(raw: &[f32], indices: &[usize], freqs: &MatrixW, dst: &mut [f3
         let frow = &freqs.data[p * k..(p + 1) * k];
         for (j, &freq) in frow.iter().enumerate() {
             let (s, c) = (TAU * val * freq).sin_cos();
-            dst[base + j] = s;
-            dst[base + k + j] = c;
+            dst[base + j] = s * scale;
+            dst[base + k + j] = c * scale;
         }
     }
 }
@@ -2599,28 +2581,6 @@ fn layer_norm_into(x: &[f32], ln: &LayerNormW, out: &mut [f32]) {
     }
 }
 
-fn layer_norm_ada_into(x: &[f32], shift: &[f32], scale: &[f32], out: &mut [f32]) {
-    let n = x.len();
-    debug_assert_eq!(shift.len(), n);
-    debug_assert_eq!(scale.len(), n);
-    debug_assert_eq!(out.len(), n);
-    let nf = n as f32;
-    let mean = x.iter().copied().sum::<f32>() / nf;
-    let mut var = 0.0f32;
-    for &xi in x {
-        let d = xi - mean;
-        var += d * d;
-    }
-    let inv_std = 1.0f32 / (var / nf + 1.0e-5f32).sqrt();
-    for ((dst, &xi), (&sh, &sc)) in out
-        .iter_mut()
-        .zip(x.iter())
-        .zip(shift.iter().zip(scale.iter()))
-    {
-        *dst = ((xi - mean) * inv_std) * (1.0f32 + sc) + sh;
-    }
-}
-
 #[inline(always)]
 fn fast_exp_f32(x: f32) -> f32 {
     let xc = x.clamp(-87.0f32, 87.0f32);
@@ -2675,17 +2635,36 @@ fn dot_small(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attention_active_tokens(
     active_len: usize,
     d: usize,
     n_heads: usize,
     head_dim: usize,
-    qkv: &[f32],
+    q_norm: &LayerNormW,
+    k_norm: &LayerNormW,
+    qkv: &mut [f32],
     attn_ctx: &mut [f32],
 ) {
     debug_assert!(active_len <= NUM_TOKENS);
-    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    debug_assert!(head_dim <= 128);
     let qkv_stride = 3 * d;
+    let mut tmp = [0.0f32; 128];
+    for ta in 0..active_len {
+        let row = &mut qkv[ta * qkv_stride..(ta + 1) * qkv_stride];
+        for head in 0..n_heads {
+            let off = head * head_dim;
+            layer_norm_into(&row[off..off + head_dim], q_norm, &mut tmp[..head_dim]);
+            row[off..off + head_dim].copy_from_slice(&tmp[..head_dim]);
+            layer_norm_into(
+                &row[d + off..d + off + head_dim],
+                k_norm,
+                &mut tmp[..head_dim],
+            );
+            row[d + off..d + off + head_dim].copy_from_slice(&tmp[..head_dim]);
+        }
+    }
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
     for qa in 0..active_len {
         let ctx_row = &mut attn_ctx[qa * d..(qa + 1) * d];
         ctx_row.fill(0.0);
@@ -2816,9 +2795,12 @@ fn write_ln(buf: &mut Vec<u8>, ln: &LayerNormW) -> Result<()> {
 }
 
 fn write_block(buf: &mut Vec<u8>, b: &CpuTransformerBlock) -> Result<()> {
-    write_linear(buf, &b.ada_proj)?;
+    write_ln(buf, &b.ln1)?;
     write_linear(buf, &b.attn_qkv)?;
+    write_ln(buf, &b.q_norm)?;
+    write_ln(buf, &b.k_norm)?;
     write_linear(buf, &b.attn_out)?;
+    write_ln(buf, &b.ln2)?;
     write_linear(buf, &b.ffn_w12)?;
     write_linear(buf, &b.ffn_w3)?;
     Ok(())
@@ -2835,12 +2817,12 @@ fn write_trunk(buf: &mut Vec<u8>, t: &CpuEntityTrunk) -> Result<()> {
     write_matrix(buf, &t.trick_id_emb)?;
     write_linear(buf, &t.fam_rule_enc)?;
     write_matrix(buf, &t.type_emb)?;
-    write_linear(buf, &t.cond_fc1)?;
-    write_linear(buf, &t.cond_fc2)?;
+    write_ln(buf, &t.in_ln)?;
     for blk in &t.layers {
         write_block(buf, blk)?;
     }
     write_ln(buf, &t.final_ln)?;
+    write_linear(buf, &t.readout_proj)?;
     Ok(())
 }
 
@@ -2902,12 +2884,17 @@ fn read_ln(cur: &mut &[u8]) -> Result<LayerNormW> {
 }
 
 fn read_block(cur: &mut &[u8], arch: ModelArch) -> Result<CpuTransformerBlock> {
-    let ada_proj = read_linear(cur)?;
+    let ln1 = read_ln(cur)?;
     let attn_qkv = read_linear(cur)?;
+    let q_norm = read_ln(cur)?;
+    let k_norm = read_ln(cur)?;
     let attn_out = read_linear(cur)?;
+    let ln2 = read_ln(cur)?;
     let ffn_w12 = read_linear(cur)?;
     let ffn_w3 = read_linear(cur)?;
-    CpuTransformerBlock::new(ada_proj, attn_qkv, attn_out, ffn_w12, ffn_w3, arch)
+    CpuTransformerBlock::new(
+        ln1, attn_qkv, q_norm, k_norm, attn_out, ln2, ffn_w12, ffn_w3, arch,
+    )
 }
 
 fn read_trunk(cur: &mut &[u8], arch: ModelArch) -> Result<CpuEntityTrunk> {
@@ -2921,13 +2908,13 @@ fn read_trunk(cur: &mut &[u8], arch: ModelArch) -> Result<CpuEntityTrunk> {
     let trick_id_emb = read_matrix(cur)?;
     let fam_rule_enc = read_linear(cur)?;
     let type_emb = read_matrix(cur)?;
-    let cond_fc1 = read_linear(cur)?;
-    let cond_fc2 = read_linear(cur)?;
+    let in_ln = read_ln(cur)?;
     let mut layers = Vec::with_capacity(arch.num_layers as usize);
     for _ in 0..arch.num_layers as usize {
         layers.push(read_block(cur, arch)?);
     }
     let final_ln = read_ln(cur)?;
+    let readout_proj = read_linear(cur)?;
     CpuEntityTrunk::new(
         status_freqs,
         status_enc,
@@ -2939,10 +2926,10 @@ fn read_trunk(cur: &mut &[u8], arch: ModelArch) -> Result<CpuEntityTrunk> {
         trick_id_emb,
         fam_rule_enc,
         type_emb,
-        cond_fc1,
-        cond_fc2,
+        in_ln,
         layers,
         final_ln,
+        readout_proj,
         arch,
     )
 }
@@ -3007,16 +2994,19 @@ fn seed_trunk_det(trunk: &mut CpuEntityTrunk, state: &mut u64) {
     seed_matrix_det(&mut trunk.trick_id_emb, state, 0.1);
     seed_linear_det(&mut trunk.fam_rule_enc, state);
     seed_matrix_det(&mut trunk.type_emb, state, 0.1);
-    seed_linear_det(&mut trunk.cond_fc1, state);
-    seed_linear_det(&mut trunk.cond_fc2, state);
+    seed_ln_det(&mut trunk.in_ln, state);
     for blk in &mut trunk.layers {
-        seed_linear_det(&mut blk.ada_proj, state);
+        seed_ln_det(&mut blk.ln1, state);
         seed_linear_det(&mut blk.attn_qkv, state);
+        seed_ln_det(&mut blk.q_norm, state);
+        seed_ln_det(&mut blk.k_norm, state);
         seed_linear_det(&mut blk.attn_out, state);
+        seed_ln_det(&mut blk.ln2, state);
         seed_linear_det(&mut blk.ffn_w12, state);
         seed_linear_det(&mut blk.ffn_w3, state);
     }
     seed_ln_det(&mut trunk.final_ln, state);
+    seed_linear_det(&mut trunk.readout_proj, state);
 }
 
 #[cfg(test)]
@@ -3202,6 +3192,16 @@ mod tests {
         let leg_p = tmp_dir.join("legacy.pukey");
         std::fs::write(&leg_p, &legacy).unwrap();
         assert!(CpuNet::load_pukey(&leg_p).is_err());
+
+        // Old v2 format version rejected.
+        let mut v2 = base_bytes;
+        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let v2_csum = fnv1a64(&v2[..v2.len() - 8]);
+        let end = v2.len();
+        v2[end - 8..end].copy_from_slice(&v2_csum.to_le_bytes());
+        let v2_p = tmp_dir.join("old_v2.pukey");
+        std::fs::write(&v2_p, &v2).unwrap();
+        assert!(CpuNet::load_pukey(&v2_p).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
