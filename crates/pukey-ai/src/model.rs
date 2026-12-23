@@ -4,7 +4,7 @@ use pukey_engine::cpu_infer::{
 };
 pub use pukey_engine::{
     BIN_WIDTH, COND_EMB_DIM, HL_GAUSS_SIGMA, ModelArch, NUM_TOKEN_TYPES, NUM_VALUE_BINS,
-    TARGETED_FAM_TO_UNIQUE, VALUE_MAX, VALUE_MIN, select_greedy_action,
+    TARGETED_FAM_TO_UNIQUE, TARGETED_UNIQUE_TRICKS, VALUE_MAX, VALUE_MIN, select_greedy_action,
 };
 use pukey_sim::data::NUM_ACTIVE_TRICKS;
 use pukey_sim::{
@@ -851,7 +851,6 @@ impl PolicyValueNet {
         let b = obs.size()[0];
         let d = self.arch.d_model;
         let ph = self.arch.pair_head_hidden;
-        let dev = obs.device();
         let (h_a, slot_toks, offer_toks, trick_toks, fam_toks) = self.actor_trunk.forward(obs);
 
         // 1. BoardReroll (0..2)
@@ -859,8 +858,12 @@ impl PolicyValueNet {
             masked_log_softmax(&self.actor_board.forward(&h_a), &mask_bool.narrow(1, 0, 2));
 
         // 2. TrickPhase (2..24): log P(family) + log P(slot | family) using Trick x Slot pair head.
-        let u_idx = Tensor::from_slice(&[0i64, 3, 5, 7]).to_device(dev);
-        let t_u = trick_toks.index_select(1, &u_idx);
+        // Stack slices on-device (no CPU->GPU index copy, safe inside CUDA Graph capture).
+        let targeted: Vec<Tensor> = TARGETED_UNIQUE_TRICKS
+            .iter()
+            .map(|&t| trick_toks.select(1, t as i64))
+            .collect();
+        let t_u = Tensor::stack(&targeted, 1);
         let pw = &self.actor_pair_fc1.ws;
         let wh = pw.narrow(1, 0, d);
         let wt = pw.narrow(1, d, d);
