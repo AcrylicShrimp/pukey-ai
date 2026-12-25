@@ -133,25 +133,27 @@ impl ChallengeState {
         i += 6;
 
         // 2. Core round, progression & resource scalars (32)
-        let (eff_player_alc, eff_player_max, eff_fam_alc, eff_fam_max) = if is_shop {
+        let (eff_player_alc, raw_player_max, eff_player_max, eff_fam_alc, eff_fam_max) = if is_shop
+        {
             let lvl_max = data.player_level(self.player_level).alcohol_max;
-            let nxt_pmax = (lvl_max
+            let raw_pmax = (lvl_max
                 + self.passive_alcohol_max_bonus
                 + self.persistent_alcohol_max_bonus
                 + self.next_round_alc_bonus)
-                .clamp(0, data.max_alcohol_max)
-                .max(1);
+                .clamp(0, data.max_alcohol_max);
             let upcoming_round = if self.shop_is_lose {
                 self.round
             } else {
                 self.round + 1
             };
             let nxt_fmax = data.challenge_fam_alcohol_max(upcoming_round);
-            (0, nxt_pmax, 0, nxt_fmax)
+            (0, raw_pmax, raw_pmax.max(1), 0, nxt_fmax)
         } else {
+            let raw_pmax = self.player_alcohol_max.max(0);
             (
                 self.player_alcohol,
-                self.player_alcohol_max.max(1),
+                raw_pmax,
+                raw_pmax.max(1),
                 self.fam_alcohol,
                 self.fam_alcohol_max.max(1),
             )
@@ -391,15 +393,18 @@ impl ChallengeState {
         } else {
             0.0
         };
-        out[i + 7] =
-            ((eff_player_max + data.overkill_alcohol_margin.max(1) - eff_player_alc).max(0) as f32
-                / 99.0)
-                .clamp(0.0, 1.5);
+        out[i + 7] = ((i64::from(raw_player_max) + i64::from(data.overkill_alcohol_margin.max(1))
+            - i64::from(eff_player_alc))
+        .max(0) as f32
+            / 99.0)
+            .clamp(0.0, 1.5);
         out[i + 8] = if self.player_level >= data.player_levels.len() {
             0.0
         } else {
-            ((next_xp - self.total_battle_xp - self.run_alcohol_consumed) as f32 / 200.0)
-                .clamp(-1.0, 1.5)
+            let rem_xp = i64::from(next_xp)
+                - i64::from(self.total_battle_xp)
+                - i64::from(self.run_alcohol_consumed);
+            (rem_xp as f32 / 200.0).clamp(-1.0, 1.5)
         };
         out[i + 9] = ((data.virtue_soul_mask & !self.owned_unique_souls).count_ones() as f32
             / data.total_virtue_souls.max(1) as f32)

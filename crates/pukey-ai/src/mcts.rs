@@ -250,7 +250,7 @@ pub fn select_action_mcts(
     let bust_target_eff_turn = if state.is_board_phase() {
         root_eff_turn
     } else {
-        root_eff_turn + 1
+        root_eff_turn.saturating_add(1)
     };
     let target_round = if root_is_win_shop {
         root_round + 1
@@ -656,5 +656,28 @@ mod tests {
             sig_of(&st_s2),
             "sealed vs unsealed active trick card must produce distinct MCTS signatures"
         );
+    }
+
+    #[test]
+    fn mcts_handles_saturated_round_elapsed_turns_without_overflow() {
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::ModelArch::STUDENT_256);
+        let cpu_net = crate::model::cpu_net_from_model(&net);
+
+        let mut st = ChallengeState::new(&data, 305);
+        st.phase = Phase::FamRuleSuggest;
+        st.coins = 500;
+        st.pending_fam_base_cost = 100;
+        st.set_pending_fam_rules(&[0]);
+        st.turn_in_round = 3;
+        st.round_elapsed_turns = u16::MAX;
+        st.validate(&data).unwrap();
+
+        let mut mask = [false; NUM_ACTIONS];
+        st.legal_action_mask(&data, &mut mask);
+        assert_eq!(mask.iter().filter(|&&ok| ok).count(), 2);
+
+        let act = select_action_mcts(&data, &cpu_net, &st, 4);
+        assert!(mask[act], "MCTS returned illegal action {act}");
     }
 }

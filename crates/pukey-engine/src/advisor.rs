@@ -2094,4 +2094,100 @@ mod tests {
         let restored = session.reconstruct_state(&data, &snap, st.phase).unwrap();
         assert_eq!((restored.max_lp, restored.fam_alcohol_max), (2, 10));
     }
+
+    #[test]
+    fn live_json_lose_shop_trip_death_pending_reconstructs_and_penalizes_search() {
+        #[derive(Clone, Copy)]
+        struct ConstBackend;
+
+        impl SearchBackend for ConstBackend {
+            fn infer_actor_one_tls(self, _obs: &[f32], mask: &[bool], out_lp: &mut [f32]) {
+                let n = mask.iter().filter(|&&b| b).count().max(1) as f32;
+                let lp = -(n.ln());
+                for (&ok, dst) in mask.iter().zip(out_lp.iter_mut()) {
+                    *dst = if ok { lp } else { -1.0e9 };
+                }
+            }
+
+            fn infer_batch_actor_seq(
+                self,
+                _obs_flat: &[f32],
+                mask_flat: &[bool],
+                batch: usize,
+                out_lp: &mut [f32],
+            ) {
+                for row in 0..batch {
+                    let m = &mask_flat
+                        [row * pukey_sim::NUM_ACTIONS..(row + 1) * pukey_sim::NUM_ACTIONS];
+                    let out = &mut out_lp
+                        [row * pukey_sim::NUM_ACTIONS..(row + 1) * pukey_sim::NUM_ACTIONS];
+                    self.infer_actor_one_tls(&[], m, out);
+                }
+            }
+
+            fn infer_batch_critic_seq(
+                self,
+                _obs_flat: &[f32],
+                batch: usize,
+                out_v: &mut [f32],
+                out_pr: &mut [f32],
+                out_pc: &mut [f32],
+                out_pnd: &mut [f32],
+            ) {
+                for i in 0..batch {
+                    out_v[i] = 10.0;
+                    out_pr[i] = 0.5;
+                    out_pc[i] = 0.8;
+                    out_pnd[i] = 0.6;
+                }
+            }
+        }
+
+        let data = GameData::load_default().unwrap();
+        let session = AdvisorSession::new();
+        let common_idx = data
+            .souls
+            .iter()
+            .position(|s| s.category == SoulCategory::Common)
+            .expect("common soul exists");
+        let mut base = ChallengeState::new(&data, 7);
+        base.phase = Phase::SoulShop;
+        base.shop_is_lose = true;
+        base.coins = 500;
+        base.shop_searches_left = 1;
+        base.shop_offers = [Some(common_idx), None, None];
+        let snap = snapshot_from_challenge_state(&data, &base, 1, 1);
+
+        let mut omitted_val = serde_json::to_value(&snap).unwrap();
+        omitted_val
+            .as_object_mut()
+            .unwrap()
+            .remove("trip_death_pending");
+        let omitted_snap: LiveStateSnapshot = serde_json::from_value(omitted_val).unwrap();
+        let normal_st = session
+            .reconstruct_state(&data, &omitted_snap, Phase::SoulShop)
+            .unwrap();
+        assert!(!normal_st.trip_death_pending);
+
+        let mut overkill_val = serde_json::to_value(&snap).unwrap();
+        overkill_val["trip_death_pending"] = serde_json::Value::Bool(true);
+        let overkill_snap: LiveStateSnapshot = serde_json::from_value(overkill_val).unwrap();
+        let overkill_st = session
+            .reconstruct_state(&data, &overkill_snap, Phase::SoulShop)
+            .unwrap();
+        assert!(overkill_st.trip_death_pending);
+
+        let mut cache_n = LeafCache::new();
+        let mut cache_o = LeafCache::new();
+        let normal_adv =
+            crate::search::advise_cached(&data, ConstBackend, &normal_st, &mut cache_n);
+        let overkill_adv =
+            crate::search::advise_cached(&data, ConstBackend, &overkill_st, &mut cache_o);
+        let n_score = normal_adv.candidates[0].utility;
+        let o_score = overkill_adv.candidates[0].utility;
+        assert!(
+            o_score < n_score - 1.0,
+            "expected overkill Lose-Shop utility ({o_score}) well below normal ({n_score})"
+        );
+    }
 }

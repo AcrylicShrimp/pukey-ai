@@ -1274,9 +1274,10 @@ impl ChallengeState {
         } else {
             data.challenge.reroll_cost_base
         };
-        let paid_step = (self.reroll_count + 1).max(1);
-        let mult = self.coin_cost_rule_mult();
-        (((paid_step * base) as f32 * mult).floor() as i32).max(0)
+        let paid_step = (i64::from(self.reroll_count) + 1).max(1);
+        let mult = f64::from(self.coin_cost_rule_mult());
+        let raw = ((paid_step.saturating_mul(i64::from(base)) as f64) * mult).floor();
+        raw.clamp(0.0, i32::MAX as f64) as i32
     }
 
     pub fn current_board_reroll_cost(&self, data: &GameData) -> i32 {
@@ -7567,5 +7568,32 @@ mod tests {
         assert!((obs[perm_base + TRICK_DEMONS_BLESSING] - 1.0).abs() < 1e-5);
         assert!(obs[191] < 1.0);
         assert!(obs[192] < 1.0);
+    }
+
+    #[test]
+    fn obs_v12_zero_max_overkill_headroom_and_extreme_counters() {
+        use crate::obs::OBS_DIM;
+
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 2027);
+        st.phase = Phase::BoardReroll;
+        st.player_alcohol = 0;
+        st.player_alcohol_max = 0;
+        let mut obs = [0.0f32; OBS_DIM];
+        st.write_obs(&data, &mut obs);
+        assert!(
+            (obs[189] - (data.overkill_alcohol_margin.max(1) as f32 / 99.0)).abs() < 1e-6,
+            "expected exact overkill headroom 10/99 at 0/0, got {}",
+            obs[189]
+        );
+
+        st.player_level = 1;
+        st.total_battle_xp = i32::MAX;
+        st.run_alcohol_consumed = 1000;
+        st.reroll_count = i32::MAX;
+        st.write_obs(&data, &mut obs);
+        assert_eq!(obs[183], 2.0);
+        assert_eq!(obs[190], -1.0);
+        assert!(obs.iter().all(|v| v.is_finite()));
     }
 }

@@ -222,7 +222,7 @@ fn collect_slot_sym_classes(
     let mut has_any = false;
     for s in 0..3 {
         let idx = base + s;
-        if !mask[idx] {
+        if idx >= mask.len() || !mask[idx] {
             continue;
         }
         let lp = sanitize_lp(log_probs[idx]);
@@ -267,7 +267,7 @@ fn check_flat_group(
     let mut group_best_lp = f32::NEG_INFINITY;
     for offset in 0..len {
         let idx = start + offset;
-        if mask[idx] {
+        if idx < mask.len() && mask[idx] {
             let lp = sanitize_lp(log_probs[idx]);
             group_lp = logaddexp(group_lp, lp);
             if group_best == usize::MAX || lp > group_best_lp {
@@ -286,6 +286,9 @@ fn check_flat_group(
 /// Hierarchical 2-stage greedy selection on factorized log-probabilities with log-space
 /// symmetry-class probability pooling for `SelectGlass` and targeted `TrickPhase` families.
 pub fn select_greedy_action(state: &ChallengeState, log_probs: &[f32], mask: &[bool]) -> usize {
+    let valid_len = log_probs.len().min(mask.len()).min(pukey_sim::NUM_ACTIONS);
+    let log_probs = &log_probs[..valid_len];
+    let mask = &mask[..valid_len];
     let mut best_lp = f32::NEG_INFINITY;
     let mut has_best = false;
     let mut best_act = mask.iter().position(|&m| m).unwrap_or(0);
@@ -459,5 +462,21 @@ mod tests {
         lp_mixed_tr[10] = f32::NAN;
         lp_mixed_tr[11] = -0.5;
         assert_eq!(select_greedy_action(&st, &lp_mixed_tr, &mask_tr), 11);
+    }
+
+    #[test]
+    fn select_greedy_action_handles_truncated_and_oversized_slices() {
+        let data = GameData::load_default().unwrap();
+        let st = ChallengeState::new(&data, 3);
+
+        let mut short_mask = [false; 11];
+        short_mask[9] = true;
+        let short_lp = [0.0f32; 11];
+        assert_eq!(select_greedy_action(&st, &short_lp, &short_mask), 9);
+
+        let mut long_mask = [false; NUM_ACTIONS + 1];
+        long_mask[NUM_ACTIONS] = true;
+        let long_lp = [0.0f32; NUM_ACTIONS + 1];
+        assert_eq!(select_greedy_action(&st, &long_lp, &long_mask), 0);
     }
 }

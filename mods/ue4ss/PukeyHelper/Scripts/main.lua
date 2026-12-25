@@ -99,6 +99,7 @@ local tracker = {
     pending_trick_prev_val = nil,
     cancel_window_was_open = false,
     shop_is_lose = false,
+    trip_death_pending = false,
     shop_saw_assignments = false,
     shop_assignments_ready = false,
     shop_force_advise = false,
@@ -511,6 +512,7 @@ local function reset_round_state(is_fresh_run, preserve_board_reroll)
         tracker.phase = "Resolving"
         reset_board_state(is_fresh_run)
     end
+    tracker.trip_death_pending = false
     if is_fresh_run then
         tracker.shop_is_lose = false
         tracker.shop_saw_assignments = false
@@ -525,6 +527,9 @@ end
 local function on_new_shop_room(is_lose, assignments_ready)
     tracker.phase = "SoulShop"
     tracker.shop_is_lose = is_lose == true
+    if not tracker.shop_is_lose then
+        tracker.trip_death_pending = false
+    end
     tracker.shop_saw_assignments = false
     tracker.shop_assignments_ready = assignments_ready == true
     tracker.shop_force_advise = false
@@ -1090,6 +1095,7 @@ local bp_hook_specs = {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_BustBoth.GA_MainGameState_BustBoth_C:K2_ActivateAbility",
         cb = function()
             record_hook_event("BP:BustBoth")
+            tracker.trip_death_pending = false
             reset_round_state(false, true)
         end,
     },
@@ -1143,6 +1149,19 @@ local bp_hook_specs = {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_BustPlayer.GA_MainGameState_BustPlayer_C:K2_ActivateAbility",
         cb = function()
             record_hook_event("BP:BustPlayer")
+            local main_sub = find_subsystem("BCS_MainGameSubsystem")
+            local player = is_valid_uobj(main_sub) and safe_get(main_sub, "Player") or nil
+            local p_status = is_valid_uobj(player) and safe_get(player, "DrinkerStatus") or nil
+            local p_alc = safe_get(p_status, "AlcoholCurrent")
+            local p_alc_max = safe_get(p_status, "AlcoholMax")
+            local rule = is_valid_uobj(main_sub)
+                and (safe_get(main_sub, "MainGameRule") or safe_get(main_sub, "MainGameRuleDataAsset"))
+                or nil
+            local raw_margin = safe_get(rule, "OverkillAlcoholMargin")
+            local margin = (type(raw_margin) == "number") and math.max(1, math.floor(raw_margin)) or 10
+            tracker.trip_death_pending = (type(p_alc) == "number" and type(p_alc_max) == "number")
+                and (p_alc >= p_alc_max + margin)
+                or false
             enter_resolving_phase()
         end,
     },
@@ -1150,6 +1169,7 @@ local bp_hook_specs = {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_BustBartender.GA_MainGameState_BustBartender_C:K2_ActivateAbility",
         cb = function()
             record_hook_event("BP:BustBartender")
+            tracker.trip_death_pending = false
             tracker.hoh_window_active = false
             clear_pending_trick_cancel()
             local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
@@ -1171,6 +1191,7 @@ local bp_hook_specs = {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_GameOver.GA_MainGameState_GameOver_C:K2_ActivateAbility",
         cb = function()
             record_hook_event("BP:GameOver")
+            tracker.trip_death_pending = false
             tracker.phase = "TerminalFailed"
             tracker.hoh_window_active = false
             clear_pending_trick_cancel()
@@ -1908,6 +1929,7 @@ local function build_live_snapshot()
         dealt_drink_ids = dealt_ids,
         glasses = glasses,
         shop_is_lose = is_lose,
+        trip_death_pending = (effective_phase == "SoulShop" and is_lose and tracker.trip_death_pending) == true,
         shop_searches_left = math.floor(shop_searches),
         shop_total_offers = shop_total,
         shop_scanned_soul_ids = shop_scanned,

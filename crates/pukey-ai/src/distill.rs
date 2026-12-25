@@ -1583,6 +1583,7 @@ fn make_crn_twin_ep(
     };
 
     let mut st = root.state.clone();
+    st.rng = Rng::new(seed_ik);
     let mut clock = CrnClock::new(seed_ik);
     st.step_crn(data, first_act, &mut clock);
 
@@ -4277,5 +4278,83 @@ mod tests {
         }
         // base_cap from late rounds (50) -> R5=150 (3x), R18=100 (2x), R60=50, R85=50.
         assert_eq!(counts, [150, 100, 50, 50]);
+    }
+
+    #[test]
+    fn crn_make_twin_ep_uses_distinct_rng_across_seeds_for_first_action() {
+        use std::collections::HashSet;
+
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 2026);
+        st.phase = Phase::BoardReroll;
+        st.coins = 500;
+        st.free_changes_left = 1;
+        let mut obs = [0.0f32; OBS_DIM];
+        let mut mask = [false; NUM_ACTIONS];
+        st.write_obs(&data, &mut obs);
+        st.legal_action_mask(&data, &mut mask);
+        assert!(mask[Action::AcceptBoard.to_index()]);
+        assert!(mask[Action::RerollBoard.to_index()]);
+
+        let roots = [CrnCandidate {
+            hash_key: 0,
+            ep_idx: 0,
+            step_count: 0,
+            state: st.clone(),
+            obs,
+            a_greedy: Action::AcceptBoard.to_index(),
+            a_alt: Action::RerollBoard.to_index(),
+            h_norm: 0.5,
+        }];
+        let crn_seeds = 8usize;
+        let base_seed = 9001u64;
+        let iter = 3usize;
+        let mut rng_states: Vec<Rng> = Vec::new();
+        let mut boards = HashSet::new();
+
+        for k in 0..crn_seeds {
+            let twin_idx = crn_seeds + k; // branch = 1 -> RerollBoard
+            let twin = make_crn_twin_ep(&data, &roots, crn_seeds, base_seed, iter, twin_idx);
+
+            let seed_ik = splitmix64_cand(
+                base_seed
+                    ^ ((iter as u64)
+                        .wrapping_add(1)
+                        .wrapping_mul(0x517c_c1b7_2722_0a95))
+                    ^ (k as u64),
+            );
+            let mut expected = st.clone();
+            expected.rng = Rng::new(seed_ik);
+            let mut clock = CrnClock::new(seed_ik);
+            expected.step_crn(&data, Action::RerollBoard.to_index(), &mut clock);
+            let mut exp_obs = [0.0f32; OBS_DIM];
+            let mut exp_mask = [false; NUM_ACTIONS];
+            fast_forward_crn_ep(
+                &data,
+                &mut expected,
+                &mut clock,
+                &mut exp_obs,
+                &mut exp_mask,
+            );
+
+            assert_eq!(twin.st.glass_drinks, expected.glass_drinks);
+            assert_eq!(twin.st.rng, expected.rng);
+            assert_eq!(twin.st.reroll_count, expected.reroll_count);
+            assert_eq!(twin.st.coins, expected.coins);
+
+            if !rng_states.contains(&twin.st.rng) {
+                rng_states.push(twin.st.rng);
+            }
+            boards.insert(twin.st.glass_drinks);
+        }
+
+        assert!(
+            rng_states.len() > 1,
+            "CRN first action must diverge st.rng across seeds"
+        );
+        assert!(
+            boards.len() > 1,
+            "CRN first reroll must produce distinct boards across seeds"
+        );
     }
 }
