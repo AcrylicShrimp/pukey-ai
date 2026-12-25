@@ -175,6 +175,8 @@ pub struct LiveStateSnapshot {
     #[serde(default)]
     pub shop_is_lose: bool,
     #[serde(default)]
+    pub trip_death_pending: bool,
+    #[serde(default)]
     pub shop_searches_left: i32,
     #[serde(default)]
     pub shop_total_offers: Option<usize>,
@@ -811,6 +813,8 @@ impl AdvisorSession {
         st.shop_is_lose = snap.shop_is_lose;
         st.shop_searches_left = snap.shop_searches_left.max(0);
         st.shop_offers = [None; 3];
+        st.trip_death_pending =
+            snap.trip_death_pending && phase == Phase::SoulShop && st.shop_is_lose;
         if phase == Phase::SoulShop {
             for (k, id_opt) in snap.shop_scanned_soul_ids.iter().take(3).enumerate() {
                 if let Some(id) = id_opt
@@ -1373,6 +1377,7 @@ pub fn snapshot_from_challenge_state(
         dealt_drink_ids,
         glasses,
         shop_is_lose: st.shop_is_lose,
+        trip_death_pending: st.trip_death_pending,
         shop_searches_left: st.shop_searches_left,
         shop_total_offers,
         shop_scanned_soul_ids,
@@ -1505,6 +1510,7 @@ mod tests {
                 },
             ],
             shop_is_lose: false,
+            trip_death_pending: false,
             shop_searches_left: 0,
             shop_total_offers: None,
             shop_scanned_soul_ids: Vec::new(),

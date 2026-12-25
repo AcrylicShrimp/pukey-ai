@@ -241,14 +241,16 @@ pub fn select_action_mcts(
 
     let root_round = state.round;
     let root_turn = state.turn_in_round;
+    let root_elapsed = state.round_elapsed_turns;
+    let root_eff_turn = state.effective_turn_in_round();
     let root_busts = state.total_busts;
     let root_is_win_shop = state.phase == Phase::SoulShop && !state.shop_is_lose;
     // Macro phases (`FamRuleSuggest`, `DiscardExcess`, Lose `SoulShop`) call `setup_turn_board`
-    // which increments `turn_in_round` before the upcoming Turn-1 Cheer; match `search.rs`.
-    let bust_target_turn = if state.is_board_phase() {
-        root_turn
+    // which increments `round_elapsed_turns`/`turn_in_round` before the upcoming Turn-1 Cheer; match `search.rs`.
+    let bust_target_eff_turn = if state.is_board_phase() {
+        root_eff_turn
     } else {
-        root_turn + 1
+        root_eff_turn + 1
     };
     let target_round = if root_is_win_shop {
         root_round + 1
@@ -291,7 +293,6 @@ pub fn select_action_mcts(
     let mut path: Vec<(usize, usize, f32)> = Vec::with_capacity(MAX_MCTS_DEPTH);
     let mut sim_mask = [false; NUM_ACTIONS];
     let mut sim_lp = [0.0f32; NUM_ACTIONS];
-    let root_eff_turn = state.effective_turn_in_round();
 
     for sim in 0..sims {
         path.clear();
@@ -323,9 +324,10 @@ pub fn select_action_mcts(
 
             // Step from the current simulated state (zero ChallengeState clone).
             let prev_round = sim_st.round;
-            let prev_turn = sim_st.turn_in_round;
-            let on_bust_turn =
-                !root_is_win_shop && prev_round == root_round && prev_turn == bust_target_turn;
+            let prev_eff_turn = sim_st.effective_turn_in_round();
+            let on_bust_turn = !root_is_win_shop
+                && prev_round == root_round
+                && prev_eff_turn == bust_target_eff_turn;
             let res = sim_st.step(data, act);
             let edge_r = res.reward;
             path.push((node_idx, edge_idx, edge_r));
@@ -333,7 +335,8 @@ pub fn select_action_mcts(
 
             // 1. Terminal, non-fatal bust, round clear, or depth cap -> evaluate immediately.
             let bust_flag = if on_bust_turn { 1.0f32 } else { 0.0f32 };
-            let turn_disc = ROUND_TURN_GAMMA.powi(prev_turn.saturating_sub(root_eff_turn) as i32);
+            let turn_disc =
+                ROUND_TURN_GAMMA.powi(prev_eff_turn.saturating_sub(root_eff_turn) as i32);
             if matches!(sim_st.phase, Phase::Terminal { cleared: true }) {
                 let p_nd = if sim_st.total_busts == root_busts {
                     1.0
@@ -442,6 +445,7 @@ pub fn select_action_mcts(
                 if state.is_board_phase()
                     && sim_st.round == root_round
                     && sim_st.turn_in_round == root_turn
+                    && sim_st.round_elapsed_turns == root_elapsed
                     && sim_st
                         .belief
                         .consistent_worlds()

@@ -344,6 +344,55 @@ impl<'de> serde::Deserialize<'de> for HandBuf {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CrnClock {
+    seed: u64,
+    rematch_seq: u32,
+}
+
+impl CrnClock {
+    pub const fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            rematch_seq: 0,
+        }
+    }
+
+    pub const fn seed(self) -> u64 {
+        self.seed
+    }
+
+    pub const fn rematch_seq(self) -> u32 {
+        self.rematch_seq
+    }
+}
+
+#[inline]
+fn splitmix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn crn_subseed(
+    seed: u64,
+    round: usize,
+    total_busts: u16,
+    rematch_seq: u32,
+    turn: u16,
+    tag: u8,
+    sub: u64,
+) -> u64 {
+    let mut z = splitmix64(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    z = splitmix64(z.wrapping_add(0x9e37_79b9_7f4a_7c15) ^ (round as u64));
+    z = splitmix64(z.wrapping_add(0x9e37_79b9_7f4a_7c15) ^ (total_busts as u64));
+    z = splitmix64(z.wrapping_add(0x9e37_79b9_7f4a_7c15) ^ (rematch_seq as u64));
+    z = splitmix64(z.wrapping_add(0x9e37_79b9_7f4a_7c15) ^ (turn as u64));
+    z = splitmix64(z.wrapping_add(0x9e37_79b9_7f4a_7c15) ^ (tag as u64));
+    splitmix64(z.wrapping_add(0x9e37_79b9_7f4a_7c15) ^ sub) ^ 0x517c_c1b7_2722_0a95
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(remote = "Self")]
 pub struct ChallengeState {
@@ -354,6 +403,9 @@ pub struct ChallengeState {
     /// Current Challenge round (1..=99).
     pub round: usize,
     pub turn_in_round: u16,
+    /// Monotonic elapsed turns within the current round attempt (never rewound on Draw rematches).
+    #[serde(default)]
+    pub round_elapsed_turns: u16,
 
     // Player persistent stats across the Challenge run
     pub total_battle_xp: i32,
@@ -1011,6 +1063,7 @@ impl ChallengeState {
             phase: Phase::BoardReroll,
             round: 1,
             turn_in_round: 0,
+            round_elapsed_turns: 0,
             total_battle_xp: 0,
             run_alcohol_consumed: 0,
             passive_alcohol_max_bonus: 0,
@@ -1075,7 +1128,7 @@ impl ChallengeState {
             shop_offers: [None; 3],
             trip_death_pending: false,
         };
-        state.start_new_round(data, 1);
+        state.start_new_round(data, 1, None);
         state
     }
 
@@ -1214,10 +1267,7 @@ impl ChallengeState {
         (self.unlocked_drinks & data.special_drink_mask).count_ones() as i32
     }
 
-    pub fn current_board_reroll_cost(&self, data: &GameData) -> i32 {
-        if self.free_changes_left > 0 {
-            return 0;
-        }
+    pub fn next_paid_board_reroll_cost(&self, data: &GameData) -> i32 {
         let r = &data.challenge.rounds[(self.round - 1).min(data.challenge.rounds.len() - 1)];
         let base = if r.reroll_cost_override > 0 {
             r.reroll_cost_override
@@ -1227,6 +1277,13 @@ impl ChallengeState {
         let paid_step = (self.reroll_count + 1).max(1);
         let mult = self.coin_cost_rule_mult();
         (((paid_step * base) as f32 * mult).floor() as i32).max(0)
+    }
+
+    pub fn current_board_reroll_cost(&self, data: &GameData) -> i32 {
+        if self.free_changes_left > 0 {
+            return 0;
+        }
+        self.next_paid_board_reroll_cost(data)
     }
 
     #[inline]
@@ -1536,9 +1593,22 @@ impl ChallengeState {
         self.trick_coin_cost = 0;
     }
 
-    fn start_new_round(&mut self, data: &GameData, round: usize) {
+    fn start_new_round(&mut self, data: &GameData, round: usize, mut crn: Option<&mut CrnClock>) {
         self.round = round;
         self.turn_in_round = 0;
+        self.round_elapsed_turns = 0;
+        if let Some(clock) = crn.as_deref_mut() {
+            clock.rematch_seq = 0;
+            self.rng = Rng::new(crn_subseed(
+                clock.seed,
+                self.round,
+                self.total_busts,
+                clock.rematch_seq,
+                0,
+                0,
+                0,
+            ));
+        }
         self.fam_alcohol_max = data.challenge_fam_alcohol_max(round);
 
         self.fam_alcohol = 0;
@@ -1597,11 +1667,26 @@ impl ChallengeState {
             }
         }
 
-        self.setup_turn_board(data);
+        self.setup_turn_board(data, crn);
     }
 
-    fn setup_turn_board(&mut self, data: &GameData) {
+    fn setup_turn_board(&mut self, data: &GameData, crn: Option<&mut CrnClock>) {
+        self.round_elapsed_turns = self
+            .round_elapsed_turns
+            .max(self.turn_in_round)
+            .saturating_add(1);
         self.turn_in_round += 1;
+        if let Some(clock) = crn {
+            self.rng = Rng::new(crn_subseed(
+                clock.seed,
+                self.round,
+                self.total_busts,
+                clock.rematch_seq,
+                self.turn_in_round,
+                2,
+                0,
+            ));
+        }
         let lock = self
             .locked_trick_type
             .filter(|_| self.has_active_fam_rule(FAM_LIMIT));
@@ -1851,6 +1936,24 @@ impl ChallengeState {
     }
 
     pub fn step(&mut self, data: &GameData, action_idx: usize) -> StepResult {
+        self.step_inner(data, action_idx, None)
+    }
+
+    pub fn step_crn(
+        &mut self,
+        data: &GameData,
+        action_idx: usize,
+        crn: &mut CrnClock,
+    ) -> StepResult {
+        self.step_inner(data, action_idx, Some(crn))
+    }
+
+    fn step_inner(
+        &mut self,
+        data: &GameData,
+        action_idx: usize,
+        crn: Option<&mut CrnClock>,
+    ) -> StepResult {
         if self.is_terminal() {
             return StepResult {
                 reward: 0.0,
@@ -1868,7 +1971,7 @@ impl ChallengeState {
         let prev_busts = self.total_busts;
 
         let action = Action::from_index(action_idx).expect("invalid action index");
-        self.apply_action(data, action);
+        self.apply_action(data, action, crn);
 
         let cleared = matches!(self.phase, Phase::Terminal { cleared: true });
         let player_busted = self.total_busts > prev_busts;
@@ -1916,7 +2019,7 @@ impl ChallengeState {
         self.scaled_coin_gain(matched)
     }
 
-    fn apply_action(&mut self, data: &GameData, action: Action) {
+    fn apply_action(&mut self, data: &GameData, action: Action, crn: Option<&mut CrnClock>) {
         match (self.phase, action) {
             (Phase::BoardReroll, Action::AcceptBoard) => {
                 self.coins =
@@ -1937,7 +2040,7 @@ impl ChallengeState {
                 self.phase = Phase::SelectGlass;
             }
             (Phase::TrickPhase, act) => {
-                self.apply_trick_action(data, act);
+                self.apply_trick_action(data, act, crn);
             }
             (Phase::SelectGlass, Action::SelectGlass(slot)) => {
                 if self.double_fist_remaining == 2 {
@@ -1945,10 +2048,10 @@ impl ChallengeState {
                     self.first_player_pick = Some(slot);
                 } else if let Some(first) = self.first_player_pick.take() {
                     let picks = [first, slot];
-                    self.resolve_cheer_and_advance(data, &picks);
+                    self.resolve_cheer_and_advance(data, &picks, crn);
                 } else {
                     let picks = [slot];
-                    self.resolve_cheer_and_advance(data, &picks);
+                    self.resolve_cheer_and_advance(data, &picks, crn);
                 }
             }
             (Phase::DiscardExcess, Action::DiscardCardType(kind)) => {
@@ -1958,20 +2061,20 @@ impl ChallengeState {
                     self.coins = (self.coins + gain).clamp(0, data.max_coins);
                 }
                 if self.hand.len() <= self.hand_limit as usize {
-                    self.after_draw_card_phase(data);
+                    self.after_draw_card_phase(data, crn);
                 }
             }
             (Phase::FamRuleSuggest, Action::AcceptFamRule) => {
                 self.activate_pending_fam_rules(data);
                 self.pending_fam_base_cost = 0;
                 self.fam_change_count = 0;
-                self.setup_turn_board(data);
+                self.setup_turn_board(data, crn);
             }
             (Phase::FamRuleSuggest, Action::ChangeFamRule) => {
                 let cost = self.current_fam_change_cost();
                 self.coins = (self.coins - cost).max(0);
                 self.fam_change_count = self.fam_change_count.saturating_add(1);
-                self.roll_fam_suggestion(data);
+                self.roll_fam_suggestion(data, crn);
             }
             (Phase::SoulShop, Action::BuySoulOffer(k)) => {
                 if let Some(soul_idx) = self.shop_offers[k].take() {
@@ -1980,12 +2083,12 @@ impl ChallengeState {
                     self.apply_bought_soul(data, soul_idx);
                     self.shop_searches_left = (self.shop_searches_left - 1).max(0);
                     if self.shop_searches_left == 0 {
-                        self.finish_shop_phase(data);
+                        self.finish_shop_phase(data, crn);
                     }
                 }
             }
             (Phase::SoulShop, Action::LeaveSoulShop) => {
-                self.finish_shop_phase(data);
+                self.finish_shop_phase(data, crn);
             }
             other => panic!("Illegal action {:?} in phase {:?}", other.1, other.0),
         }
@@ -2000,7 +2103,7 @@ impl ChallengeState {
         }
     }
 
-    fn apply_trick_action(&mut self, data: &GameData, action: Action) {
+    fn apply_trick_action(&mut self, data: &GameData, action: Action, crn: Option<&mut CrnClock>) {
         let trick_idx = match action {
             Action::UseDoubleFist => TRICK_DOUBLE_FIST,
             Action::UseCoolOff => TRICK_COOL_OFF,
@@ -2061,7 +2164,7 @@ impl ChallengeState {
                     return;
                 }
                 if self.player_alcohol >= self.player_alcohol_max {
-                    self.handle_player_bust(data);
+                    self.handle_player_bust(data, crn);
                 }
             }
             Action::UseDemonsBlessing(slot) => {
@@ -2088,7 +2191,7 @@ impl ChallengeState {
                 if count > 0 && self.rng.chance_percent(pct) {
                     self.pending_draw_checks += count;
                 }
-                self.resolve_cheer_and_advance(data, &[]);
+                self.resolve_cheer_and_advance(data, &[], crn);
             }
             Action::UseDoping => {
                 let lvl_idx = eff_rank.min(3);
@@ -2142,7 +2245,12 @@ impl ChallengeState {
         }
     }
 
-    fn resolve_cheer_and_advance(&mut self, data: &GameData, player_picks: &[usize]) {
+    fn resolve_cheer_and_advance(
+        &mut self,
+        data: &GameData,
+        player_picks: &[usize],
+        crn: Option<&mut CrnClock>,
+    ) {
         // Uniform random Fam glass selection over remaining intact slots.
         let mut pool = [0usize; 3];
         let mut pool_len = 0usize;
@@ -2175,7 +2283,14 @@ impl ChallengeState {
 
         let double_fist_halve = self.double_fist_proc_pct > 0
             && self.rng.chance_percent(self.double_fist_proc_pct as i32);
-        self.apply_cheer_outcomes(data, &fam_picks[..fam_len], player_picks, double_fist_halve);
+        self.apply_cheer_outcomes_inner(
+            data,
+            &fam_picks[..fam_len],
+            player_picks,
+            double_fist_halve,
+            false,
+            crn,
+        );
     }
 
     /// Deterministic outcome resolver used both by live `step` and exact Expectimax branches.
@@ -2186,7 +2301,14 @@ impl ChallengeState {
         player_picks: &[usize],
         double_fist_halve: bool,
     ) {
-        self.apply_cheer_outcomes_inner(data, fam_picks, player_picks, double_fist_halve, false);
+        self.apply_cheer_outcomes_inner(
+            data,
+            fam_picks,
+            player_picks,
+            double_fist_halve,
+            false,
+            None,
+        );
     }
 
     fn apply_cheer_outcomes_inner(
@@ -2196,6 +2318,7 @@ impl ChallengeState {
         player_picks: &[usize],
         double_fist_halve: bool,
         defer_empty_lose_trip: bool,
+        crn: Option<&mut CrnClock>,
     ) {
         let rule_mult = self.glass_alcohol_rule_mult();
 
@@ -2269,21 +2392,26 @@ impl ChallengeState {
         // 4. Switch on bust outcomes (`BustBartender` / `BustPlayer` / `BustBoth` / `DrawCard`).
         match (fam_busted, player_busted) {
             (true, false) => {
-                self.handle_fam_bust(data);
+                self.handle_fam_bust(data, crn);
             }
             (false, true) => {
-                self.handle_player_bust_inner(data, defer_empty_lose_trip);
+                self.handle_player_bust_inner(data, defer_empty_lose_trip, crn);
             }
             (true, true) => {
-                self.handle_both_bust(data);
+                self.handle_both_bust(data, crn);
             }
             (false, false) => {
-                self.resolve_draw_card(data, player_drank_drinks);
+                self.resolve_draw_card(data, player_drank_drinks, crn);
             }
         }
     }
 
-    fn resolve_draw_card(&mut self, data: &GameData, player_drank_drinks: &[usize]) {
+    fn resolve_draw_card(
+        &mut self,
+        data: &GameData,
+        player_drank_drinks: &[usize],
+        crn: Option<&mut CrnClock>,
+    ) {
         // Clear end-of-turn temporary seals & expire BuffDebuff timers.
         self.hand.retain_mut(|c| {
             c.sealed = false;
@@ -2359,27 +2487,27 @@ impl ChallengeState {
         if self.hand.len() > self.hand_limit as usize {
             self.phase = Phase::DiscardExcess;
         } else {
-            self.after_draw_card_phase(data);
+            self.after_draw_card_phase(data, crn);
         }
     }
 
-    fn after_draw_card_phase(&mut self, data: &GameData) {
+    fn after_draw_card_phase(&mut self, data: &GameData, mut crn: Option<&mut CrnClock>) {
         self.clear_active_fam_rules();
         if self.turn_in_round >= MAX_TURNS_PER_ROUND {
-            self.handle_player_bust(data);
+            self.handle_player_bust(data, crn);
             return;
         }
         if self.fam_rule_gauge >= data.fam_rule_gauge_max {
             self.fam_rule_gauge -= data.fam_rule_gauge_max;
 
             self.fam_change_count = 0;
-            self.roll_fam_suggestion(data);
+            self.roll_fam_suggestion(data, crn.as_deref_mut());
             if self.pending_fam_rules_len > 0 {
                 self.phase = Phase::FamRuleSuggest;
                 return;
             }
         }
-        self.setup_turn_board(data);
+        self.setup_turn_board(data, crn);
     }
 
     fn fam_rule_eligible(&self, data: &GameData, skill_idx: usize) -> bool {
@@ -2471,7 +2599,18 @@ impl ChallengeState {
         select_and_normalize_fam_weights(raw, sum_base, sum_mod)
     }
 
-    fn roll_fam_suggestion(&mut self, data: &GameData) {
+    fn roll_fam_suggestion(&mut self, data: &GameData, crn: Option<&mut CrnClock>) {
+        if let Some(clock) = crn {
+            self.rng = Rng::new(crn_subseed(
+                clock.seed,
+                self.round,
+                self.total_busts,
+                clock.rematch_seq,
+                self.turn_in_round,
+                3,
+                self.fam_change_count as u64,
+            ));
+        }
         let fam_alc = self.fam_alcohol;
         let fam_max = self.fam_alcohol_max;
         self.clear_pending_fam_rules();
@@ -2632,7 +2771,7 @@ impl ChallengeState {
         }
     }
 
-    fn handle_fam_bust(&mut self, data: &GameData) {
+    fn handle_fam_bust(&mut self, data: &GameData, mut crn: Option<&mut CrnClock>) {
         let mut reward_base = (self.player_alcohol + self.fam_alcohol)
             * data.challenge.victory_coin_multiplier.max(0);
         let overflow = self.fam_alcohol - self.fam_alcohol_max;
@@ -2656,6 +2795,7 @@ impl ChallengeState {
         self.fam_change_count = 0;
         self.hand.clear();
         self.turn_in_round = 0;
+        self.round_elapsed_turns = 0;
         self.fam_rule_gauge = 0;
         self.free_changes_left = 0;
         self.round_alc_bonus = 0;
@@ -2670,20 +2810,37 @@ impl ChallengeState {
         self.shop_is_lose = false;
         self.trip_death_pending = false;
         self.shop_searches_left = searches;
+        if let Some(clock) = crn.as_deref_mut() {
+            clock.rematch_seq = 0;
+            self.rng = Rng::new(crn_subseed(
+                clock.seed,
+                self.round,
+                self.total_busts,
+                clock.rematch_seq,
+                0,
+                1,
+                0,
+            ));
+        }
         self.roll_shop_offers(data, false);
         if self.shop_offers.iter().all(|o| o.is_none()) {
             self.shop_searches_left = 0;
-            self.start_new_round(data, self.round + 1);
+            self.start_new_round(data, self.round + 1, crn);
         } else {
             self.phase = Phase::SoulShop;
         }
     }
 
-    fn handle_player_bust(&mut self, data: &GameData) {
-        self.handle_player_bust_inner(data, false);
+    fn handle_player_bust(&mut self, data: &GameData, crn: Option<&mut CrnClock>) {
+        self.handle_player_bust_inner(data, false, crn);
     }
 
-    fn handle_player_bust_inner(&mut self, data: &GameData, defer_empty_lose_trip: bool) {
+    fn handle_player_bust_inner(
+        &mut self,
+        data: &GameData,
+        defer_empty_lose_trip: bool,
+        mut crn: Option<&mut CrnClock>,
+    ) {
         let player_overkill =
             self.player_alcohol >= self.player_alcohol_max + data.overkill_alcohol_margin.max(1);
         self.total_busts = self.total_busts.saturating_add(1);
@@ -2706,6 +2863,7 @@ impl ChallengeState {
         self.fam_change_count = 0;
         self.hand.clear();
         self.turn_in_round = 0;
+        self.round_elapsed_turns = 0;
         self.fam_rule_gauge = 0;
         self.reroll_count = 0;
         self.free_changes_left = 0;
@@ -2717,6 +2875,10 @@ impl ChallengeState {
         self.round_drink_boosts = [1.0; NUM_DRINKS];
         self.recompute_player_alcohol_max(data);
 
+        if let Some(clock) = crn.as_deref_mut() {
+            clock.rematch_seq = 0;
+        }
+
         self.trip_death_pending = player_overkill;
         self.shop_is_lose = true;
         self.shop_searches_left = 1;
@@ -2725,14 +2887,14 @@ impl ChallengeState {
             if defer_empty_lose_trip && self.trip_death_pending {
                 self.phase = Phase::SoulShop;
             } else {
-                self.finish_shop_phase(data);
+                self.finish_shop_phase(data, crn);
             }
         } else {
             self.phase = Phase::SoulShop;
         }
     }
 
-    fn handle_both_bust(&mut self, data: &GameData) {
+    fn handle_both_bust(&mut self, data: &GameData, mut crn: Option<&mut CrnClock>) {
         // CS_Battle_Draw awards base victory coins (without overkill bonus) before restarting.
         let reward_base = (self.player_alcohol + self.fam_alcohol)
             * data.challenge.victory_coin_multiplier.max(0);
@@ -2752,9 +2914,13 @@ impl ChallengeState {
         self.pending_fam_base_cost = 0;
         self.fam_change_count = 0;
         self.clear_turn_local_state();
+        self.round_elapsed_turns = self.round_elapsed_turns.max(self.turn_in_round);
         self.turn_in_round = 0;
 
-        self.setup_turn_board(data);
+        if let Some(clock) = crn.as_deref_mut() {
+            clock.rematch_seq = clock.rematch_seq.saturating_add(1);
+        }
+        self.setup_turn_board(data, crn);
     }
 
     fn soul_eligible(&self, data: &GameData, s_idx: usize, is_lose: bool) -> bool {
@@ -2980,20 +3146,33 @@ impl ChallengeState {
         applied
     }
 
-    fn finish_shop_phase(&mut self, data: &GameData) {
+    fn finish_shop_phase(&mut self, data: &GameData, mut crn: Option<&mut CrnClock>) {
         let is_lose = self.shop_is_lose;
         let trip_pending = std::mem::take(&mut self.trip_death_pending);
         self.shop_searches_left = 0;
         self.shop_is_lose = false;
         self.shop_offers = [None; 3];
         if is_lose {
-            if trip_pending && self.rng.chance_f32(data.trip_death_chance) {
-                self.phase = Phase::Terminal { cleared: false };
-                return;
+            if trip_pending {
+                if let Some(clock) = crn.as_deref_mut() {
+                    self.rng = Rng::new(crn_subseed(
+                        clock.seed,
+                        self.round,
+                        self.total_busts,
+                        clock.rematch_seq,
+                        0,
+                        5,
+                        0,
+                    ));
+                }
+                if self.rng.chance_f32(data.trip_death_chance) {
+                    self.phase = Phase::Terminal { cleared: false };
+                    return;
+                }
             }
-            self.start_new_round(data, self.round);
+            self.start_new_round(data, self.round, crn);
         } else {
-            self.start_new_round(data, self.round + 1);
+            self.start_new_round(data, self.round + 1, crn);
         }
     }
 
@@ -3028,14 +3207,16 @@ impl ChallengeState {
         }
     }
 
-    /// Turn index within the upcoming/active combat round (`0` during a Win-Shop between rounds,
-    /// `self.turn_in_round` otherwise).
+    /// Turn index within the upcoming/active combat round (`0` during any `SoulShop` since both
+    /// Win-Shop and Lose-Shop reset to 0/0 before starting Turn 1 via `finish_shop_phase`, and
+    /// monotonic `round_elapsed_turns.max(turn_in_round)` otherwise so Draw rematches never rewind
+    /// `ROUND_TURN_GAMMA` discounting).
     #[inline]
     pub fn effective_turn_in_round(&self) -> u16 {
-        if self.phase == Phase::SoulShop && !self.shop_is_lose {
+        if self.phase == Phase::SoulShop {
             0
         } else {
-            self.turn_in_round
+            self.round_elapsed_turns.max(self.turn_in_round)
         }
     }
 
@@ -3074,14 +3255,14 @@ impl ChallengeState {
             | Action::UsePukeyKiss => {
                 let mut st = self.clone();
                 st.rng = Rng::new(root_crn);
-                st.apply_action(data, action);
+                st.apply_action(data, action, None);
                 vec![(1.0, st)]
             }
             Action::UseDemonsBlessing(slot) => {
                 if self.glass_opened[slot] || self.belief.overridden[slot].is_some() {
                     let mut st = self.clone();
                     st.rng = Rng::new(root_crn);
-                    st.apply_action(data, action);
+                    st.apply_action(data, action, None);
                     return vec![(1.0, st)];
                 }
                 let worlds = self.belief.consistent_worlds();
@@ -3314,7 +3495,7 @@ impl ChallengeState {
                         st.rng = Rng::new(
                             root_crn ^ ((idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
                         );
-                        st.apply_action(data, action);
+                        st.apply_action(data, action, None);
                         (w, st)
                     })
                     .collect()
@@ -3379,7 +3560,7 @@ impl ChallengeState {
         match action {
             Action::AcceptBoard => {
                 let mut st = self.clone();
-                st.apply_action(data, action);
+                st.apply_action(data, action, None);
                 vec![(1.0, st)]
             }
             Action::RerollBoard => {
@@ -3450,7 +3631,7 @@ impl ChallengeState {
                     };
                     st.pending_fam_base_cost = 0;
                     st.fam_change_count = 0;
-                    st.setup_turn_board(data);
+                    st.setup_turn_board(data, None);
                     ((cnt as f32) / (n as f32), st)
                 })
                 .collect()
@@ -3477,7 +3658,7 @@ impl ChallengeState {
                 st.rng = Rng::new(
                     root_crn ^ salt ^ ((k as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
                 );
-                st.apply_action(data, Action::AcceptFamRule);
+                st.apply_action(data, Action::AcceptFamRule, None);
                 let sig = canonical_sig(&st);
                 let w = 1.0 / (K as f32);
                 if let Some(pos) = dedup.iter().position(|(_, s, _)| *s == sig) {
@@ -3490,7 +3671,7 @@ impl ChallengeState {
         } else {
             let mut st = self.clone();
             st.rng = Rng::new(root_crn ^ salt);
-            st.apply_action(data, Action::AcceptFamRule);
+            st.apply_action(data, Action::AcceptFamRule, None);
             vec![(1.0, st)]
         };
 
@@ -3587,7 +3768,7 @@ impl ChallengeState {
         if proposals.is_empty() {
             let mut st = self.clone();
             st.rng = Rng::new(root_crn);
-            st.apply_action(data, Action::ChangeFamRule);
+            st.apply_action(data, Action::ChangeFamRule, None);
             return vec![(1.0, st)];
         }
 
@@ -3756,6 +3937,7 @@ impl ChallengeState {
                 picks_slice,
                 entry.key.halve,
                 true,
+                None,
             );
             if st.phase == Phase::SoulShop
                 && st.shop_is_lose
@@ -3772,7 +3954,7 @@ impl ChallengeState {
                 }
                 if p_td < 1.0 {
                     st.trip_death_pending = false;
-                    st.finish_shop_phase(data);
+                    st.finish_shop_phase(data, None);
                     out.push((entry.prob * (1.0 - p_td), st));
                 }
             } else {
@@ -3902,6 +4084,7 @@ mod tests {
                         slot: 0,
                         want_hell: true,
                     },
+                    None,
                 );
                 if st.glass_drinks[0] == hell_idx {
                     hits += 1;
@@ -3935,14 +4118,14 @@ mod tests {
         for expected_max in [12, 9, 6, 3] {
             st.player_alcohol = 10;
             assert!(!st.cool_off_would_self_destruct(&data));
-            st.apply_action(&data, Action::UseCoolOff);
+            st.apply_action(&data, Action::UseCoolOff, None);
             assert!(!st.is_terminal());
             assert_eq!(st.player_alcohol_max, expected_max);
         }
         // 5th use drives alcohol_max 3 -> 0 -> immediate END06 Game Over ignoring LP=2.
         st.player_alcohol = 10;
         assert!(st.cool_off_would_self_destruct(&data));
-        st.apply_action(&data, Action::UseCoolOff);
+        st.apply_action(&data, Action::UseCoolOff, None);
         assert_eq!(st.player_alcohol_max, 0);
         assert_eq!(st.phase, Phase::Terminal { cleared: false });
         assert_eq!(st.lp, 2);
@@ -3967,7 +4150,7 @@ mod tests {
             remain_turns: -1,
             sealed: true,
         }]);
-        st.handle_player_bust(&data);
+        st.handle_player_bust(&data, None);
         assert_eq!(st.round, 10);
         assert_eq!(st.lp, 0);
         assert_eq!(st.total_battle_xp, data.challenge_xp_bounds(3).0 + 20);
@@ -3991,12 +4174,12 @@ mod tests {
         st_lvl.total_battle_xp = data.challenge_xp_bounds(3).0;
         st_lvl.run_alcohol_consumed = data.challenge_xp_bounds(6).0 - st_lvl.total_battle_xp;
         st_lvl.fam_alcohol = 19;
-        st_lvl.handle_player_bust(&data);
+        st_lvl.handle_player_bust(&data, None);
         assert_eq!(st_lvl.player_level, 6);
         assert_eq!(st_lvl.max_lp, 2);
         assert_eq!(st_lvl.lp, 1); // 1 - 1 + (2 - 1) = 1
         // Leaving Lose shop performs full round reset and deals Lv.6 starting hand (TrickCount = 1).
-        st_lvl.apply_action(&data, Action::LeaveSoulShop);
+        st_lvl.apply_action(&data, Action::LeaveSoulShop, None);
         assert_eq!(st_lvl.phase, Phase::BoardReroll);
         assert_eq!(st_lvl.turn_in_round, 1);
         assert_eq!(st_lvl.fam_alcohol, 0);
@@ -4274,14 +4457,14 @@ mod tests {
         // 30 XP stays Lv.1 (Hard Lv.2 = 33); +3 -> 33 reaches Lv.2 (AlcMax=16, HandLimit=3, LP=0).
         st.run_alcohol_consumed += 16;
         st.fam_alcohol = 999;
-        st.handle_fam_bust(&data);
+        st.handle_fam_bust(&data, None);
         assert_eq!(st.total_battle_xp, 30);
         assert_eq!(st.run_alcohol_consumed, 0);
         assert_eq!(st.player_level, 1);
 
         st.run_alcohol_consumed = 3;
         st.fam_alcohol = 999;
-        st.handle_fam_bust(&data);
+        st.handle_fam_bust(&data, None);
         assert_eq!(st.total_battle_xp, 33);
         assert_eq!(st.player_level, 2);
         assert_eq!(st.base_player_alcohol_max, 16);
@@ -4292,7 +4475,7 @@ mod tests {
         // 3. Crossing CumHard=71 reaches Lv.3 (AlcMax=17, max_lp=1, lp=1).
         st.run_alcohol_consumed = 38;
         st.fam_alcohol = 999;
-        st.handle_fam_bust(&data);
+        st.handle_fam_bust(&data, None);
         assert_eq!(st.total_battle_xp, 71);
         assert_eq!(st.player_level, 3);
         assert_eq!(st.base_player_alcohol_max, 17);
@@ -4313,14 +4496,14 @@ mod tests {
         // subsequent level-up to Lv.6 (max_lp 1 -> 2, AlcMax row 20 + 5 = 25, HandLimit=4) adds +1 LP -> lp == 1.
         st.run_alcohol_consumed = 7;
         let xp_before_bust = st.total_battle_xp;
-        st.handle_player_bust(&data);
+        st.handle_player_bust(&data, None);
         assert_eq!(st.total_busts, 1);
         assert_eq!(st.lp, 0);
         assert_eq!(st.run_alcohol_consumed, 0);
         assert_eq!(st.total_battle_xp, xp_before_bust + 7);
         st.run_alcohol_consumed = 222 - st.total_battle_xp;
         st.fam_alcohol = 999;
-        st.handle_fam_bust(&data);
+        st.handle_fam_bust(&data, None);
         assert_eq!(st.player_level, 6);
         assert_eq!(st.base_player_alcohol_max, 25);
         assert_eq!(st.hand_limit, 4);
@@ -4331,7 +4514,7 @@ mod tests {
         // 6. Reaching CumHard=1934 attains Lv.20 (AlcMax=34 + 5 = 39, HandLimit=7, max_lp=3).
         st.run_alcohol_consumed = 1934 - st.total_battle_xp;
         st.fam_alcohol = 999;
-        st.handle_fam_bust(&data);
+        st.handle_fam_bust(&data, None);
         assert_eq!(st.player_level, 20);
         assert_eq!(st.base_player_alcohol_max, 39);
         assert_eq!(st.hand_limit, 7);
@@ -4618,7 +4801,7 @@ mod tests {
                 sealed: false,
             }; 3],
         );
-        st.resolve_draw_card(&data, &[]);
+        st.resolve_draw_card(&data, &[], None);
         assert_eq!(st.phase, Phase::DiscardExcess);
         assert_eq!(st.req_alcohol_addition, 0);
         assert_eq!(st.trick_coin_cost, 0);
@@ -4680,7 +4863,7 @@ mod tests {
         });
         st_win.add_active_fam_rule(FAM_DOUBLE);
         st_win.fam_alcohol = 999;
-        st_win.handle_fam_bust(&data);
+        st_win.handle_fam_bust(&data, None);
         assert!(st_win.hand.is_empty());
         assert_eq!(st_win.active_fam_rules, 0);
 
@@ -4708,7 +4891,7 @@ mod tests {
         st_lose.lp = 1;
         st_lose.round_drink_boosts[1] = 2.0;
         st_lose.next_round_drink_boosts[1] = 3.0;
-        st_lose.handle_player_bust(&data);
+        st_lose.handle_player_bust(&data, None);
         assert_eq!(st_lose.phase, Phase::SoulShop);
         assert!(st_lose.shop_is_lose);
         st_lose.write_obs(&data, &mut obs);
@@ -4729,7 +4912,7 @@ mod tests {
             remain_turns: -1,
             sealed: true,
         }]);
-        st.handle_player_bust(&data);
+        st.handle_player_bust(&data, None);
         assert_eq!(st.lp, 0);
         assert_eq!(st.base_player_alcohol_max, 17);
         assert_eq!(st.round_femme_penalty, 0);
@@ -4921,7 +5104,7 @@ mod tests {
         // New turn resets reroll_count and refreshes per-turn free_changes_left.
         st.clear_active_fam_rules();
         st.round_free_change_bonus = 1;
-        st.setup_turn_board(&data);
+        st.setup_turn_board(&data, None);
         assert_eq!(st.reroll_count, 0);
         assert_eq!(st.free_changes_left, 2);
         assert_eq!(st.current_board_reroll_cost(&data), 0);
@@ -4935,7 +5118,7 @@ mod tests {
         let mut st_lose = ChallengeState::new(&data, 102);
         st_lose.lp = 1;
         st_lose.passive_free_change_bonus = 0;
-        st_lose.handle_player_bust(&data);
+        st_lose.handle_player_bust(&data, None);
         assert_eq!(st_lose.phase, Phase::SoulShop);
         st_lose.shop_offers = [Some(cursed_idx), None, None];
         st_lose.step(&data, Action::BuySoulOffer(0).to_index());
@@ -4957,9 +5140,9 @@ mod tests {
         st_safe.lp = 2;
         st_safe.max_lp = 2;
         st_safe.player_alcohol = st_safe.player_alcohol_max + overkill_margin - 1;
-        st_safe.handle_player_bust(&data);
+        st_safe.handle_player_bust(&data, None);
         assert!(!st_safe.trip_death_pending);
-        st_safe.apply_action(&data, Action::LeaveSoulShop);
+        st_safe.apply_action(&data, Action::LeaveSoulShop, None);
         assert_eq!(st_safe.phase, Phase::BoardReroll);
 
         // Overkill bust (>= max + 10) rolls TripDeath at ~50% ignoring remaining LP.
@@ -4970,9 +5153,9 @@ mod tests {
             st.lp = 2;
             st.max_lp = 2;
             st.player_alcohol = st.player_alcohol_max + overkill_margin;
-            st.handle_player_bust(&data);
+            st.handle_player_bust(&data, None);
             assert!(st.trip_death_pending);
-            st.apply_action(&data, Action::LeaveSoulShop);
+            st.apply_action(&data, Action::LeaveSoulShop, None);
             if matches!(st.phase, Phase::Terminal { cleared: false }) {
                 deaths += 1;
             } else {
@@ -5054,7 +5237,7 @@ mod tests {
             st.pending_fam_base_cost = 50;
             st.legal_action_mask(&data, &mut mask);
             assert!(mask[chg], "change {expected_count} should be legal");
-            st.apply_action(&data, Action::ChangeFamRule);
+            st.apply_action(&data, Action::ChangeFamRule, None);
             assert_eq!(st.fam_change_count, expected_count);
         }
         assert_eq!(st.coins, 0);
@@ -5071,11 +5254,11 @@ mod tests {
         st.passive_free_change_bonus = 1;
         st.round_free_change_bonus = 0;
         st.clear_active_fam_rules();
-        st.setup_turn_board(&data);
+        st.setup_turn_board(&data, None);
         assert_eq!(st.free_changes_left, 2); // 1 base + 1 passive
 
         st.add_active_fam_rule(FAM_DOUBLE);
-        st.setup_turn_board(&data);
+        st.setup_turn_board(&data, None);
         assert_eq!(st.free_changes_left, 3); // 1 base + 1 active-rule + 1 passive
         st.step(&data, Action::RerollBoard.to_index());
         assert_eq!(st.free_changes_left, 2);
@@ -5091,17 +5274,17 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let mut st = ChallengeState::new(&data, 103);
         st.add_active_fam_rule(FAM_TRICK_TAX);
-        st.setup_turn_board(&data);
+        st.setup_turn_board(&data, None);
         assert_eq!(st.trick_coin_cost, 100);
 
         st.add_active_fam_rule(FAM_DOUBLE);
-        st.setup_turn_board(&data);
+        st.setup_turn_board(&data, None);
         assert_eq!(st.trick_coin_cost, 200);
 
         st.clear_active_fam_rules();
         st.add_active_fam_rule(FAM_TRICK_TAX);
         st.add_active_fam_rule(FAM_TRIPLE);
-        st.setup_turn_board(&data);
+        st.setup_turn_board(&data, None);
         assert_eq!(st.trick_coin_cost, 300);
 
         // Victory coins multiply by both round_coin_multiplier and Double/Triple rule multiplier.
@@ -5112,7 +5295,7 @@ mod tests {
         st_win.fam_alcohol = 6;
         st_win.fam_alcohol_max = 6;
         st_win.add_active_fam_rule(FAM_DOUBLE);
-        st_win.handle_fam_bust(&data);
+        st_win.handle_fam_bust(&data, None);
         // base = (5 + 6) * 2 = 22; total mult = 2.0 * 2.0 = 4.0 => 88 coins.
         assert_eq!(st_win.coins, 88);
 
@@ -5123,7 +5306,7 @@ mod tests {
         st_tri.fam_alcohol = 6;
         st_tri.fam_alcohol_max = 6;
         st_tri.add_active_fam_rule(FAM_TRIPLE);
-        st_tri.handle_fam_bust(&data);
+        st_tri.handle_fam_bust(&data, None);
         // base = (4 + 6) * 2 = 20; 3x => 60 coins.
         assert_eq!(st_tri.coins, 60);
     }
@@ -5247,20 +5430,20 @@ mod tests {
             remain_turns: -1,
             sealed: false,
         }]);
-        st.apply_action(&data, Action::UseCoolOff);
+        st.apply_action(&data, Action::UseCoolOff, None);
         assert_eq!(st.persistent_alcohol_max_bonus, -3);
         assert_eq!(st.base_player_alcohol_max, 12);
         assert_eq!(st.player_alcohol_max, 12);
 
         // Survives Lose-retry.
-        st.handle_player_bust(&data);
+        st.handle_player_bust(&data, None);
         assert_eq!(st.persistent_alcohol_max_bonus, -3);
         assert_eq!(st.player_alcohol_max, 12);
 
         // Survives level-up and start_new_round.
         st.run_alcohol_consumed = 33; // Hard Lv.2 (row alcohol_max = 16)
         st.apply_battle_xp(&data);
-        st.start_new_round(&data, 2);
+        st.start_new_round(&data, 2, None);
         assert_eq!(st.player_level, 2);
         assert_eq!(st.persistent_alcohol_max_bonus, -3);
         assert_eq!(st.base_player_alcohol_max, 13);
@@ -5284,15 +5467,15 @@ mod tests {
         st.glass_drinks = [mouth, mouth, mouth];
 
         assert!(st.has_usable_active_trick(&data, TRICK_DOPING));
-        st.apply_action(&data, Action::UseDoping);
+        st.apply_action(&data, Action::UseDoping, None);
         // Must NOT insert Demon's Liver immediately or change current-turn hand offset.
         assert!(st.hand.is_empty());
         assert_eq!(st.hand_alcohol_offset(), 0);
         assert_eq!(st.pending_doping_casts[0], 1);
 
         // Resolve Cheer (+1 -> 6) -> DrawCard spawns one Demon's Liver Lv.1 with remain_turns=2.
-        st.apply_action(&data, Action::EndTrickPhase);
-        st.apply_action(&data, Action::SelectGlass(0));
+        st.apply_action(&data, Action::EndTrickPhase, None);
+        st.apply_action(&data, Action::SelectGlass(0), None);
         let livers: Vec<HandCard> = st
             .hand
             .iter()
@@ -5311,7 +5494,7 @@ mod tests {
         let mut st = ChallengeState::new(&data, 114);
         st.hand.clear();
         // Drink Hellspirytus (TP=2, special=None, additional_skills has 1 card/drink) twice -> 2 draws, no TP-3 bonus card.
-        st.resolve_draw_card(&data, &[hell as usize, hell as usize]);
+        st.resolve_draw_card(&data, &[hell as usize, hell as usize], None);
         assert_eq!(st.hand.len(), 2);
 
         st.persistent_alcohol_max_bonus = -3;
@@ -5354,7 +5537,7 @@ mod tests {
         for seed in 0..10u64 {
             let mut st = base.clone();
             st.rng = Rng::new(seed + 1);
-            st.apply_action(&data, Action::UseDoubleFist);
+            st.apply_action(&data, Action::UseDoubleFist, None);
             assert_eq!(st.double_fist_proc_pct, 50);
             let mut obs = [0.0f32; OBS_DIM];
             st.write_obs(&data, &mut obs);
@@ -5371,8 +5554,8 @@ mod tests {
 
         // Second-pick belief_select_glass_branches splits 50% halve (survives) vs 50% full (busts).
         let mut st_df = base.clone();
-        st_df.apply_action(&data, Action::UseDoubleFist);
-        st_df.apply_action(&data, Action::SelectGlass(0));
+        st_df.apply_action(&data, Action::UseDoubleFist, None);
+        st_df.apply_action(&data, Action::SelectGlass(0), None);
         let br_df =
             st_df.belief_select_glass_branches(&data, Action::SelectGlass(1).to_index(), 77);
         assert_eq!(br_df.len(), 2);
@@ -5384,7 +5567,7 @@ mod tests {
         let mut st_bell = base;
         st_bell.glass_drinks = [mouth, mouth, mouth];
         st_bell.belief = BoardBelief::from_dealt([mouth, mouth, mouth]);
-        st_bell.apply_action(&data, Action::UseBellOfConfusion);
+        st_bell.apply_action(&data, Action::UseBellOfConfusion, None);
         assert_eq!(st_bell.bell_proc_pct, 50);
         let mut obs_bell = [0.0f32; OBS_DIM];
         st_bell.write_obs(&data, &mut obs_bell);
@@ -5405,7 +5588,7 @@ mod tests {
         st.fam_alcohol = 6;
         st.fam_alcohol_max = 6;
         st.player_alcohol = 12;
-        st.handle_fam_bust(&data);
+        st.handle_fam_bust(&data, None);
         assert_eq!(st.phase, Phase::SoulShop);
         assert!(!st.shop_is_lose);
         st.next_round_alc_bonus = 6;
@@ -5504,7 +5687,7 @@ mod tests {
                 st.add_active_fam_rule(FAM_DOUBLE);
             }
             let before = st.coins;
-            st.apply_action(&data, Action::AcceptBoard);
+            st.apply_action(&data, Action::AcceptBoard, None);
             assert_eq!(st.coins - before, expected);
         }
     }
@@ -5519,11 +5702,15 @@ mod tests {
         st_draw.round_coin_multiplier = 2.0;
         st_draw.hand_limit = 3;
         st_draw.hand = HandBuf::from_slice(&[active(TRICK_CHECK); 4]);
-        st_draw.resolve_draw_card(&data, &[]);
+        st_draw.resolve_draw_card(&data, &[], None);
         assert_eq!(st_draw.phase, Phase::DiscardExcess);
         assert_eq!(st_draw.active_fam_rules, 0);
         let before_draw = st_draw.coins;
-        st_draw.apply_action(&data, Action::DiscardCardType(active(TRICK_CHECK).kind));
+        st_draw.apply_action(
+            &data,
+            Action::DiscardCardType(active(TRICK_CHECK).kind),
+            None,
+        );
         assert_eq!(st_draw.coins - before_draw, 40);
 
         // If Double/Triple is active during DiscardExcess, scaled_coin_gain applies both multipliers.
@@ -5539,7 +5726,11 @@ mod tests {
             st.hand_limit = 3;
             st.hand = HandBuf::from_slice(&[active(TRICK_CHECK); 4]);
             let before = st.coins;
-            st.apply_action(&data, Action::DiscardCardType(active(TRICK_CHECK).kind));
+            st.apply_action(
+                &data,
+                Action::DiscardCardType(active(TRICK_CHECK).kind),
+                None,
+            );
             assert_eq!(st.active_fam_rules, 0);
             assert_eq!(st.coins - before, expected);
         }
@@ -5558,10 +5749,10 @@ mod tests {
             st.player_alcohol = 5;
             st.glass_drinks = [0; 3];
             st.hand = HandBuf::from_slice(&[active(TRICK_DOPING), active(trick)]);
-            st.apply_action(&data, Action::UseDoping);
-            st.apply_action(&data, action);
+            st.apply_action(&data, Action::UseDoping, None);
+            st.apply_action(&data, action, None);
             for i in 0..count {
-                st.apply_action(&data, Action::SelectGlass(i));
+                st.apply_action(&data, Action::SelectGlass(i), None);
             }
             assert_eq!(
                 st.hand
@@ -5585,8 +5776,8 @@ mod tests {
         assert_eq!(st.unlocked_special_drink_count(&data), 0);
         assert!(st.soul_eligible(&data, envy, false));
         st.lp = 1;
-        st.handle_player_bust(&data);
-        st.finish_shop_phase(&data);
+        st.handle_player_bust(&data, None);
+        st.finish_shop_phase(&data, None);
         assert_eq!(st.free_changes_left, 1);
     }
 
@@ -5609,7 +5800,7 @@ mod tests {
                 r.gen_range(2) == 0 && r.chance_f32(1.0 / 3.0) && r.gen_range(2) == 1
             })
             .unwrap();
-        st.apply_action(&data, Action::AcceptFamRule);
+        st.apply_action(&data, Action::AcceptFamRule, None);
         assert_eq!(st.locked_trick_type, Some(TRICK_DOPING as u8));
         assert!(st.hand[0].sealed && st.hand[1].sealed && !st.hand[2].sealed);
         assert!(!st.has_usable_active_trick(&data, TRICK_CHECK));
@@ -5634,9 +5825,9 @@ mod tests {
         st.skill_ranks[TRICK_RESETTING_SHOT] = 3;
         st.hand = HandBuf::from_slice(&[active(TRICK_RESETTING_SHOT); 2]);
         st.set_pending_fam_rules(&[FAM_LIMIT]);
-        st.apply_action(&data, Action::AcceptFamRule);
-        st.apply_action(&data, Action::AcceptBoard);
-        st.apply_action(&data, Action::UseResettingShot);
+        st.apply_action(&data, Action::AcceptFamRule, None);
+        st.apply_action(&data, Action::AcceptBoard, None);
+        st.apply_action(&data, Action::UseResettingShot, None);
         assert!(st.hand.len() >= 2);
         assert!(st.hand.iter().all(|c| c.sealed));
     }
@@ -5695,7 +5886,7 @@ mod tests {
             assert_eq!(st.fam_rule_gauge, 3 * n as i32 - 3);
             if n == 2 {
                 st.set_pending_fam_rules(&[FAM_LIMIT]);
-                st.apply_action(&data, Action::AcceptFamRule);
+                st.apply_action(&data, Action::AcceptFamRule, None);
                 st.apply_cheer_outcomes(&data, &[], &[], false);
                 assert_eq!(st.phase, Phase::FamRuleSuggest);
                 assert_eq!(st.fam_rule_gauge, 0);
@@ -5791,7 +5982,7 @@ mod tests {
             assert!(!mask[Action::UseCheck(0).to_index()]);
             assert_eq!(br.belief.valid_mask.count_ones(), 2);
         }
-        st_distinct.apply_action(&data, Action::UseDemonsBlessing(0));
+        st_distinct.apply_action(&data, Action::UseDemonsBlessing(0), None);
         assert_eq!(st_distinct.glass_opened, [true, false, false]);
         assert_eq!(st_distinct.glass_mult[0], expected_mult);
         assert_eq!(st_distinct.belief.valid_mask.count_ones(), 2);
@@ -5839,7 +6030,7 @@ mod tests {
 
         // Ordinary mid-board / shop state round-trip
         let mut st_board = ChallengeState::new(&data, 77);
-        st_board.apply_action(&data, Action::AcceptBoard);
+        st_board.apply_action(&data, Action::AcceptBoard, None);
         let mut st_mod = st_board.clone();
         // Remove a card so dead inline padding beyond inline_len differs if unchecked.
         if !st_mod.hand.is_empty() {
@@ -6067,9 +6258,9 @@ mod tests {
         // Reach genuine Lv.3 (max_lp = 1, lp = 1) via battle XP and leave Win shop if opened.
         st_ice.run_alcohol_consumed = data.challenge_xp_bounds(3).0;
         st_ice.fam_alcohol = 999;
-        st_ice.handle_fam_bust(&data);
+        st_ice.handle_fam_bust(&data, None);
         if st_ice.phase == Phase::SoulShop {
-            st_ice.apply_action(&data, Action::LeaveSoulShop);
+            st_ice.apply_action(&data, Action::LeaveSoulShop, None);
         }
         assert_eq!(st_ice.player_level, 3);
         assert_eq!(st_ice.max_lp, 1);
@@ -6077,12 +6268,12 @@ mod tests {
         assert_eq!(st_ice.apply_tech_tree_prefix(&data, ice_tree, 3), 0);
 
         // Solo bust at Lv.3 -> max_lp = 1, lp = 0, non-terminal playable state.
-        st_ice.handle_player_bust(&data);
+        st_ice.handle_player_bust(&data, None);
         assert_eq!(st_ice.max_lp, 1);
         assert_eq!(st_ice.lp, 0);
         assert!(!st_ice.is_terminal());
         if st_ice.phase == Phase::SoulShop {
-            st_ice.apply_action(&data, Action::LeaveSoulShop);
+            st_ice.apply_action(&data, Action::LeaveSoulShop, None);
         }
         assert_eq!(st_ice.phase, Phase::BoardReroll);
         let init_free = st_ice.free_changes_left;
@@ -6099,9 +6290,9 @@ mod tests {
         // Level up to Lv.6 (max_lp = 2, lp = 1) -> loss budget remains 1 until another loss.
         st_ice.run_alcohol_consumed = data.challenge_xp_bounds(6).0 - st_ice.total_battle_xp;
         st_ice.fam_alcohol = 999;
-        st_ice.handle_fam_bust(&data);
+        st_ice.handle_fam_bust(&data, None);
         if st_ice.phase == Phase::SoulShop {
-            st_ice.apply_action(&data, Action::LeaveSoulShop);
+            st_ice.apply_action(&data, Action::LeaveSoulShop, None);
         }
         assert_eq!(st_ice.player_level, 6);
         assert_eq!(st_ice.max_lp, 2);
@@ -6109,12 +6300,12 @@ mod tests {
         assert_eq!(st_ice.apply_tech_tree_prefix(&data, ice_tree, 3), 0);
 
         // Gain another solo bust after leveling up -> max_lp = 2, lp = 0, playable until next bust.
-        st_ice.handle_player_bust(&data);
+        st_ice.handle_player_bust(&data, None);
         assert_eq!(st_ice.max_lp, 2);
         assert_eq!(st_ice.lp, 0);
         assert!(!st_ice.is_terminal());
         if st_ice.phase == Phase::SoulShop {
-            st_ice.apply_action(&data, Action::LeaveSoulShop);
+            st_ice.apply_action(&data, Action::LeaveSoulShop, None);
         }
         assert_eq!(st_ice.phase, Phase::BoardReroll);
         let init_free_2 = st_ice.free_changes_left;
@@ -6126,7 +6317,7 @@ mod tests {
         assert_eq!(st_ice.passive_free_change_bonus, 2);
 
         // Next solo bust at lp == 0 terminates the run cleanly.
-        st_ice.handle_player_bust(&data);
+        st_ice.handle_player_bust(&data, None);
         assert_eq!(st_ice.phase, Phase::Terminal { cleared: false });
         assert!(!st_ice.apply_unique_soul(&data, charity));
         assert_eq!(st_ice.apply_tech_tree_prefix(&data, lust_tree, 4), 0);
@@ -6321,7 +6512,7 @@ mod tests {
                 sealed: false,
             },
         ]);
-        st_trick.apply_action(&data, Action::AcceptBoard);
+        st_trick.apply_action(&data, Action::AcceptBoard, None);
         assert_eq!(st_trick.phase, Phase::TrickPhase);
 
         let bytes_trick = serde_json::to_vec(&st_trick).unwrap();
@@ -6566,14 +6757,14 @@ mod tests {
         let mut st_lv3_lost = ChallengeState::new(&data, 503);
         st_lv3_lost.run_alcohol_consumed = data.challenge_xp_bounds(3).0;
         st_lv3_lost.fam_alcohol = 999;
-        st_lv3_lost.handle_fam_bust(&data);
+        st_lv3_lost.handle_fam_bust(&data, None);
         if st_lv3_lost.phase == Phase::SoulShop {
-            st_lv3_lost.apply_action(&data, Action::LeaveSoulShop);
+            st_lv3_lost.apply_action(&data, Action::LeaveSoulShop, None);
         }
         assert_eq!(st_lv3_lost.player_level, 3);
         assert_eq!(st_lv3_lost.max_lp, 1);
         assert_eq!(st_lv3_lost.lp, 1);
-        st_lv3_lost.handle_player_bust(&data);
+        st_lv3_lost.handle_player_bust(&data, None);
         assert_eq!(st_lv3_lost.max_lp, 1);
         assert_eq!(st_lv3_lost.lp, 0);
         assert_eq!(st_lv3_lost.phase, Phase::SoulShop);
@@ -6770,7 +6961,7 @@ mod tests {
         for seed in 0..64u64 {
             let mut roll_st = st.clone();
             roll_st.rng = Rng::new(seed + 1);
-            roll_st.roll_fam_suggestion(&data);
+            roll_st.roll_fam_suggestion(&data, None);
             assert!(
                 !roll_st.pending_fam_rules[..roll_st.pending_fam_rules_len as usize]
                     .contains(&(FAM_ASTAQUILA as u8))
@@ -6784,7 +6975,7 @@ mod tests {
         let rolled_asta = (0..128u64).any(|seed| {
             let mut roll_st = st.clone();
             roll_st.rng = Rng::new(seed + 1);
-            roll_st.roll_fam_suggestion(&data);
+            roll_st.roll_fam_suggestion(&data, None);
             roll_st.pending_fam_rules[..roll_st.pending_fam_rules_len as usize]
                 == [FAM_ASTAQUILA as u8]
         });
@@ -6851,7 +7042,7 @@ mod tests {
             "expected single fallback branches when all single mults are 0"
         );
         let mut roll_zero_s = base_st.clone();
-        roll_zero_s.roll_fam_suggestion(&zero_single_data);
+        roll_zero_s.roll_fam_suggestion(&zero_single_data, None);
         assert!(roll_zero_s.pending_fam_rules_len >= 1);
 
         // 2. All-zero combo multipliers (without random_pair) fall back to positive base combo weights.
@@ -6937,7 +7128,7 @@ mod tests {
 
         let mut st_extreme = base_st.clone();
         st_extreme.fam_alcohol = st_extreme.fam_alcohol_max;
-        st_extreme.roll_fam_suggestion(&extreme_data);
+        st_extreme.roll_fam_suggestion(&extreme_data, None);
         assert_eq!(
             ((1u32 << st_extreme.pending_fam_rules[0]) | (1u32 << st_extreme.pending_fam_rules[1])),
             a_bits
@@ -6987,10 +7178,394 @@ mod tests {
 
         let mut st_33 = base_st.clone();
         st_33.fam_alcohol = 15;
-        st_33.roll_fam_suggestion(&uncapped_data);
+        st_33.roll_fam_suggestion(&uncapped_data, None);
         assert_eq!(
             ((1u32 << st_33.pending_fam_rules[0]) | (1u32 << st_33.pending_fam_rules[1])),
             a_bits
         );
+    }
+
+    #[test]
+    fn step_crn_resyncs_next_round_and_shop_across_divergent_rng_consumption() {
+        let data = GameData::load_embedded().unwrap();
+        let base = (0u64..100)
+            .map(|seed| {
+                let mut st = ChallengeState::new(&data, seed);
+                st.start_new_round(&data, 2, None);
+                st.coins = 1000;
+                st.fam_alcohol = st.fam_alcohol_max - 1;
+                st
+            })
+            .find(|st| {
+                let has_lethal_other = |s: &ChallengeState| {
+                    (1..=2).all(|slot| data.drink(s.glass_drinks[slot] as usize).alcohol >= 1)
+                };
+                if !has_lethal_other(st) {
+                    return false;
+                }
+                let mut probe = st.clone();
+                probe.step(&data, Action::RerollBoard.to_index());
+                has_lethal_other(&probe)
+            })
+            .expect("expected a Round 2 state where both pre- and post-reroll boards defeat Fam");
+
+        let mut s1 = base.clone();
+        let mut s2 = base;
+        let mut clk1 = CrnClock::new(12345);
+        let mut clk2 = CrnClock::new(12345);
+
+        s1.step_crn(&data, Action::RerollBoard.to_index(), &mut clk1);
+        assert_ne!(s1.rng, s2.rng);
+
+        for (st, clk) in [(&mut s1, &mut clk1), (&mut s2, &mut clk2)] {
+            st.step_crn(&data, Action::AcceptBoard.to_index(), clk);
+            st.step_crn(&data, Action::EndTrickPhase.to_index(), clk);
+            let res = st.step_crn(&data, Action::SelectGlass(0).to_index(), clk);
+            assert!(res.round_cleared);
+            assert_eq!(st.phase, Phase::SoulShop);
+            assert!(!st.shop_is_lose);
+        }
+
+        assert!(s1.shop_offers.iter().any(|o| o.is_some()));
+        assert_eq!(s1.shop_offers, s2.shop_offers);
+
+        s1.step_crn(&data, Action::LeaveSoulShop.to_index(), &mut clk1);
+        s2.step_crn(&data, Action::LeaveSoulShop.to_index(), &mut clk2);
+
+        assert_eq!(s1.round, 3);
+        assert_eq!(s2.round, 3);
+        assert_eq!(s1.turn_in_round, 1);
+        assert_eq!(s2.turn_in_round, 1);
+        assert_eq!(s1.hand, s2.hand);
+        assert_eq!(s1.glass_drinks, s2.glass_drinks);
+        assert_eq!(s1.rng, s2.rng);
+    }
+
+    #[test]
+    fn step_crn_double_bust_rematch_increments_rematch_seq_and_avoids_identical_loop() {
+        let data = GameData::load_embedded().unwrap();
+        let hell = data.hellspirytus_idx as u8;
+        let mut st = ChallengeState::new(&data, 7);
+        let mut clock = CrnClock::new(98765);
+
+        st.fam_alcohol = st.fam_alcohol_max - 1;
+        st.glass_drinks = [0, hell, hell];
+        st.belief = BoardBelief::from_dealt([0, hell, hell]);
+        st.step_crn(&data, Action::AcceptBoard.to_index(), &mut clock);
+        st.step_crn(&data, Action::EndTrickPhase.to_index(), &mut clock);
+        st.step_crn(&data, Action::SelectGlass(0).to_index(), &mut clock);
+        if st.phase == Phase::SoulShop {
+            st.step_crn(&data, Action::LeaveSoulShop.to_index(), &mut clock);
+        }
+
+        assert_eq!(st.round, 2);
+        assert_eq!(st.turn_in_round, 1);
+        assert_eq!(clock.rematch_seq(), 0);
+        let pre_rematch_rng = st.rng;
+
+        st.player_alcohol = st.player_alcohol_max - 1;
+        st.fam_alcohol = st.fam_alcohol_max - 1;
+        st.glass_drinks = [hell, hell, hell];
+        st.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        st.step_crn(&data, Action::AcceptBoard.to_index(), &mut clock);
+        st.step_crn(&data, Action::EndTrickPhase.to_index(), &mut clock);
+        let res = st.step_crn(&data, Action::SelectGlass(0).to_index(), &mut clock);
+
+        assert!(!res.done);
+        assert!(!res.round_cleared);
+        assert!(!res.player_busted);
+        assert_eq!(st.round, 2);
+        assert_eq!(st.turn_in_round, 1);
+        assert_eq!(st.effective_turn_in_round(), 2);
+        assert_eq!(st.phase, Phase::BoardReroll);
+        assert_eq!(clock.rematch_seq(), 1);
+        assert_ne!(st.rng, pre_rematch_rng);
+    }
+
+    #[test]
+    fn step_crn_resets_rematch_seq_on_win_shop_next_round_and_player_bust_retry() {
+        let data = GameData::load_embedded().unwrap();
+        let hell = data.hellspirytus_idx as u8;
+
+        let mut st_a = ChallengeState::new(&data, 7);
+        let mut clk_a = CrnClock::new(98765);
+        st_a.fam_alcohol = st_a.fam_alcohol_max - 1;
+        st_a.glass_drinks = [0, hell, hell];
+        st_a.belief = BoardBelief::from_dealt([0, hell, hell]);
+        st_a.step_crn(&data, Action::AcceptBoard.to_index(), &mut clk_a);
+        st_a.step_crn(&data, Action::EndTrickPhase.to_index(), &mut clk_a);
+        st_a.step_crn(&data, Action::SelectGlass(0).to_index(), &mut clk_a);
+        if st_a.phase == Phase::SoulShop {
+            st_a.step_crn(&data, Action::LeaveSoulShop.to_index(), &mut clk_a);
+        }
+        assert_eq!(st_a.round, 2);
+        assert_eq!(clk_a.rematch_seq(), 0);
+
+        let mut st_b = st_a.clone();
+        let mut clk_b = clk_a;
+        let pre_rematch_rng = st_b.rng;
+
+        st_b.player_alcohol = st_b.player_alcohol_max - 1;
+        st_b.fam_alcohol = st_b.fam_alcohol_max - 1;
+        st_b.glass_drinks = [hell, hell, hell];
+        st_b.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        st_b.step_crn(&data, Action::AcceptBoard.to_index(), &mut clk_b);
+        st_b.step_crn(&data, Action::EndTrickPhase.to_index(), &mut clk_b);
+        let rematch_res = st_b.step_crn(&data, Action::SelectGlass(0).to_index(), &mut clk_b);
+        assert!(!rematch_res.done && !rematch_res.round_cleared && !rematch_res.player_busted);
+        assert_eq!(clk_b.rematch_seq(), 1);
+        assert_ne!(st_b.rng, pre_rematch_rng);
+
+        for (st, clk) in [(&mut st_a, &mut clk_a), (&mut st_b, &mut clk_b)] {
+            st.player_alcohol = 0;
+            st.fam_alcohol = st.fam_alcohol_max - 1;
+            st.glass_drinks = [0, hell, hell];
+            st.belief = BoardBelief::from_dealt([0, hell, hell]);
+            st.step_crn(&data, Action::AcceptBoard.to_index(), clk);
+            st.step_crn(&data, Action::EndTrickPhase.to_index(), clk);
+            let win_res = st.step_crn(&data, Action::SelectGlass(0).to_index(), clk);
+            assert!(win_res.round_cleared);
+            assert_eq!(st.phase, Phase::SoulShop);
+            assert!(!st.shop_is_lose);
+        }
+
+        assert_eq!(clk_a.rematch_seq(), 0);
+        assert_eq!(clk_b.rematch_seq(), 0);
+        assert_eq!(st_a.rng, st_b.rng);
+        assert_eq!(st_a.shop_offers, st_b.shop_offers);
+
+        st_a.step_crn(&data, Action::LeaveSoulShop.to_index(), &mut clk_a);
+        st_b.step_crn(&data, Action::LeaveSoulShop.to_index(), &mut clk_b);
+        assert_eq!(st_a.round, 3);
+        assert_eq!(st_b.round, 3);
+        assert_eq!(clk_a.rematch_seq(), 0);
+        assert_eq!(clk_b.rematch_seq(), 0);
+        assert_eq!(st_a.rng, st_b.rng);
+        assert_eq!(st_a.glass_drinks, st_b.glass_drinks);
+        assert_eq!(st_a.hand, st_b.hand);
+
+        let mut retry_a = st_a.clone();
+        let mut retry_clk_a = clk_a;
+        let mut retry_b = st_b.clone();
+        let mut retry_clk_b = clk_b;
+
+        retry_b.player_alcohol = retry_b.player_alcohol_max - 1;
+        retry_b.fam_alcohol = retry_b.fam_alcohol_max - 1;
+        retry_b.glass_drinks = [hell, hell, hell];
+        retry_b.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        retry_b.step_crn(&data, Action::AcceptBoard.to_index(), &mut retry_clk_b);
+        retry_b.step_crn(&data, Action::EndTrickPhase.to_index(), &mut retry_clk_b);
+        retry_b.step_crn(&data, Action::SelectGlass(0).to_index(), &mut retry_clk_b);
+        assert_eq!(retry_clk_b.rematch_seq(), 1);
+
+        for (st, clk) in [
+            (&mut retry_a, &mut retry_clk_a),
+            (&mut retry_b, &mut retry_clk_b),
+        ] {
+            st.lp = st.lp.max(1);
+            st.player_alcohol = st.player_alcohol_max - 1;
+            st.fam_alcohol = 0;
+            st.glass_drinks = [hell, 0, 0];
+            st.belief = BoardBelief::from_dealt([hell, 0, 0]);
+            st.step_crn(&data, Action::AcceptBoard.to_index(), clk);
+            st.step_crn(&data, Action::EndTrickPhase.to_index(), clk);
+            let bust_res = st.step_crn(&data, Action::SelectGlass(0).to_index(), clk);
+            assert!(bust_res.player_busted);
+            assert!(!bust_res.done);
+            assert_eq!(clk.rematch_seq(), 0);
+            if st.phase == Phase::SoulShop {
+                st.step_crn(&data, Action::LeaveSoulShop.to_index(), clk);
+            }
+        }
+        assert_eq!(retry_a.round, 3);
+        assert_eq!(retry_b.round, 3);
+        assert_eq!(retry_a.total_busts, retry_b.total_busts);
+        assert_eq!(retry_clk_a.rematch_seq(), 0);
+        assert_eq!(retry_clk_b.rematch_seq(), 0);
+        assert_eq!(retry_a.rng, retry_b.rng);
+        assert_eq!(retry_a.glass_drinks, retry_b.glass_drinks);
+    }
+
+    #[test]
+    fn step_crn_reaches_terminal_with_valid_states() {
+        let data = GameData::load_embedded().unwrap();
+        for seed in [1u64, 7, 42, 99, 123, 456, 789, 2025] {
+            let mut st = ChallengeState::new(&data, seed);
+            let mut clock = CrnClock::new(seed ^ 0x55aa_55aa_55aa_55aa);
+            let mut pick_rng = Rng::new(seed.wrapping_add(1));
+            let mut mask = [false; NUM_ACTIONS];
+
+            for step_idx in 0..10_000 {
+                if st.is_terminal() {
+                    break;
+                }
+                st.legal_action_mask(&data, &mut mask);
+                let legal: Vec<usize> = mask
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &ok)| ok.then_some(i))
+                    .collect();
+                assert!(
+                    !legal.is_empty(),
+                    "seed {seed} step {step_idx}: no legal actions in {:?}",
+                    st.phase
+                );
+                let act = legal[pick_rng.gen_range(legal.len())];
+                let res = st.step_crn(&data, act, &mut clock);
+                st.validate(&data).unwrap();
+                if res.done {
+                    break;
+                }
+            }
+            assert!(st.is_terminal(), "seed {seed} did not reach terminal");
+        }
+    }
+
+    #[test]
+    fn round_elapsed_turns_is_monotonic_across_draw_rematch() {
+        let data = GameData::load_default().unwrap();
+        let hell = data.hellspirytus_idx as u8;
+        let mut st = ChallengeState::new(&data, 13);
+        st.turn_in_round = 5;
+        st.round_elapsed_turns = 5;
+        st.player_alcohol = st.player_alcohol_max - 1;
+        st.fam_alcohol = st.fam_alcohol_max - 1;
+        st.glass_drinks = [hell, hell, hell];
+        st.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        st.phase = Phase::SelectGlass;
+        st.step(&data, Action::SelectGlass(0).to_index());
+        assert_eq!(st.round, 1);
+        assert_eq!(st.turn_in_round, 1);
+        assert_eq!(st.round_elapsed_turns, 6);
+        assert_eq!(st.effective_turn_in_round(), 6);
+    }
+
+    #[test]
+    fn obs_v12_exposes_both_bust_player_overkill_and_femme_promotion() {
+        use crate::obs::{
+            GLOBAL_DIM, SLOT_DIM, SLOT_P_BOTH_BUST_OFFSET, SLOT_P_BUST_OFFSET,
+            SLOT_P_FAM_KILL_OFFSET, SLOT_P_PLAYER_OVERKILL_OFFSET,
+        };
+        let data = GameData::load_default().unwrap();
+        let hell = data.hellspirytus_idx as u8;
+        let mut obs = [0.0f32; OBS_DIM];
+
+        // 1. Guaranteed double-bust: p_both_bust == 1, p_player_bust == 0, p_fam_kill == 0.
+        let mut st_both = ChallengeState::new(&data, 1);
+        st_both.phase = Phase::SelectGlass;
+        st_both.player_alcohol = st_both.player_alcohol_max - 1;
+        st_both.fam_alcohol = st_both.fam_alcohol_max - 1;
+        st_both.glass_drinks = [hell, hell, hell];
+        st_both.glass_opened = [true; 3];
+        st_both.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        st_both.write_obs(&data, &mut obs);
+        let b0 = GLOBAL_DIM;
+        assert!((obs[b0 + SLOT_P_BOTH_BUST_OFFSET] - 1.0).abs() < 1e-5);
+        assert!(obs[b0 + SLOT_P_BUST_OFFSET].abs() < 1e-5);
+        assert!(obs[b0 + SLOT_P_FAM_KILL_OFFSET].abs() < 1e-5);
+
+        // 2. Direct overkill bust: player 15/15 + 10 >= 15 + 10.
+        let quila = 1u8;
+        let mouth = 0u8;
+        let mut st_ok = ChallengeState::new(&data, 2);
+        st_ok.phase = Phase::SelectGlass;
+        st_ok.player_alcohol = 16;
+        st_ok.player_alcohol_max = 15;
+        st_ok.fam_alcohol = 0;
+        st_ok.fam_alcohol_max = 50;
+        st_ok.glass_drinks = [hell, mouth, mouth];
+        st_ok.glass_opened = [true; 3];
+        st_ok.belief = BoardBelief::from_dealt([hell, mouth, mouth]);
+        st_ok.belief.observe_original_slot(0, hell);
+        st_ok.belief.observe_original_slot(1, mouth);
+        st_ok.write_obs(&data, &mut obs);
+        assert!((obs[b0 + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-5);
+        assert!((obs[b0 + SLOT_P_PLAYER_OVERKILL_OFFSET] - 1.0).abs() < 1e-5);
+
+        // 3. Femme's Blessing -10 penalty promotes a regular bust into overkill bust.
+        let mut st_fem = ChallengeState::new(&data, 3);
+        st_fem.phase = Phase::SelectGlass;
+        st_fem.player_alcohol = 19;
+        st_fem.player_alcohol_max = 20;
+        st_fem.fam_alcohol = 0;
+        st_fem.fam_alcohol_max = 50;
+        st_fem.add_active_fam_rule(FAM_FEMMES_BLESSING);
+        st_fem.glass_drinks = [mouth, quila, quila];
+        st_fem.glass_opened = [true; 3];
+        st_fem.belief = BoardBelief::from_dealt([mouth, quila, quila]);
+        st_fem.belief.observe_original_slot(0, mouth);
+        st_fem.belief.observe_original_slot(1, quila);
+        st_fem.write_obs(&data, &mut obs);
+        assert!((obs[b0 + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-5);
+        assert!((obs[b0 + SLOT_P_PLAYER_OVERKILL_OFFSET] - 1.0).abs() < 1e-5);
+        assert!((obs[b0 + SLOT_DIM + SLOT_P_PLAYER_OVERKILL_OFFSET] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn obs_v12_double_fist_first_pick_uses_optimal_partner() {
+        use crate::obs::{GLOBAL_DIM, SLOT_DIM, SLOT_P_BUST_OFFSET};
+        let data = GameData::load_default().unwrap();
+        let mouth = 0u8; // +1
+        let quila = 1u8; // +5
+        let mut st = ChallengeState::new(&data, 42);
+        st.phase = Phase::SelectGlass;
+        st.double_fist_remaining = 2;
+        st.first_player_pick = None;
+        st.double_fist_proc_pct = 0;
+        st.player_alcohol = 10;
+        st.player_alcohol_max = 15; // +1+1=12 safe, +1+5=16 bust
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 50;
+        st.glass_drinks = [mouth, mouth, quila];
+        st.glass_opened = [true; 3];
+        st.belief = BoardBelief::from_dealt([mouth, mouth, quila]);
+        st.belief.observe_original_slot(0, mouth);
+        st.belief.observe_original_slot(1, mouth);
+        let mut obs = [0.0f32; OBS_DIM];
+        st.write_obs(&data, &mut obs);
+        assert!(obs[GLOBAL_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5);
+        assert!(obs[GLOBAL_DIM + SLOT_DIM + SLOT_P_BUST_OFFSET].abs() < 1e-5);
+        assert!((obs[GLOBAL_DIM + 2 * SLOT_DIM + SLOT_P_BUST_OFFSET] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn obs_v12_shop_and_board_global_features() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 77);
+        st.phase = Phase::BoardReroll;
+        st.free_changes_left = 2;
+        st.round = 1;
+        st.skill_ranks[TRICK_DEMONS_BLESSING] = 3;
+        let expected_bonus = st.calc_board_accept_bonus(&data) as f32 / 200.0;
+        let expected_paid = st.next_paid_board_reroll_cost(&data) as f32 / 300.0;
+        assert!(expected_paid > 0.0);
+        let mut obs = [0.0f32; OBS_DIM];
+        st.write_obs(&data, &mut obs);
+        assert!((obs[182] - expected_bonus.clamp(0.0, 2.0)).abs() < 1e-5);
+        assert!((obs[183] - expected_paid.clamp(0.0, 2.0)).abs() < 1e-5);
+        assert!((obs[191] - 1.0).abs() < 1e-5);
+        assert!((obs[192] - 1.0).abs() < 1e-5);
+
+        let virtue_idx = data
+            .souls
+            .iter()
+            .position(|s| {
+                s.category == SoulCategory::Unique
+                    && s.appear_on == SoulAppearOn::Win
+                    && s.passive_alcohol_max_bonus > 0
+            })
+            .expect("virtue soul exists");
+        st.insert_owned_soul(virtue_idx);
+        st.player_alcohol = 10;
+        st.phase = Phase::SoulShop;
+        st.shop_is_lose = false;
+        st.write_obs(&data, &mut obs);
+        // SoulShop zeroes effective_rank[10] (offset 6+32+22+20 = 80) while keeping skill_ranks[10] (90).
+        let eff_base = 6 + 32 + 22 + 20;
+        let perm_base = 6 + 32 + 22 + 30;
+        assert_eq!(obs[eff_base + TRICK_DEMONS_BLESSING], 0.0);
+        assert!((obs[perm_base + TRICK_DEMONS_BLESSING] - 1.0).abs() < 1e-5);
+        assert!(obs[191] < 1.0);
+        assert!(obs[192] < 1.0);
     }
 }

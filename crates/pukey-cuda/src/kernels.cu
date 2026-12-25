@@ -5,9 +5,9 @@
 
 namespace {
 
-constexpr int kObsDim = 398;
-constexpr int kGlobalDim = 182;
-constexpr int kSlotDim = 24;
+constexpr int kObsDim = 420;
+constexpr int kGlobalDim = 198;
+constexpr int kSlotDim = 26;
 constexpr int kSlotIntactOff = 12;
 constexpr int kOfferDim = 48;
 constexpr int kOfferPresentOff = 0;
@@ -15,9 +15,9 @@ constexpr int kNumActions = 48;
 constexpr int kValueBins = 65;
 constexpr int kMaxEntityDim = 512;
 constexpr int kMaxHiddenDim = 2048;
+constexpr int kMaxFfnDim = 4096;
 constexpr int kMaxAttnHeads = 16;
 constexpr int kMaxHeadDim = 64;
-constexpr int kMaxMoeExperts = 16;
 constexpr int64_t kMaxGridX = 2147483647LL;
 constexpr float kNegMask = -1.0e9f;
 
@@ -78,10 +78,36 @@ __global__ void build_tokens_kernel(
   }
 }
 
+__device__ __forceinline__ void head_layer_norm(
+    const float* src,
+    const float* w,
+    const float* b,
+    float* dst,
+    int dim) {
+  float mean = 0.0f;
+  for (int d = 0; d < dim; ++d) {
+    mean += src[d];
+  }
+  mean /= static_cast<float>(dim);
+  float var = 0.0f;
+  for (int d = 0; d < dim; ++d) {
+    const float diff = src[d] - mean;
+    var = fmaf(diff, diff, var);
+  }
+  const float inv_std = rsqrtf(var / static_cast<float>(dim) + 1.0e-5f);
+  for (int d = 0; d < dim; ++d) {
+    dst[d] = fmaf((src[d] - mean) * inv_std, w[d], b[d]);
+  }
+}
+
 // 1-2 warps per batch row: threads 0..(AttnHeads * 7 - 1) compute (head = tid / 7, q_pos = tid % 7).
 template <int EntityDim, int AttnHeads>
 __global__ void attn7_kernel(
     const float* __restrict__ qkv,
+    const float* __restrict__ q_ln_w,
+    const float* __restrict__ q_ln_b,
+    const float* __restrict__ k_ln_w,
+    const float* __restrict__ k_ln_b,
     const uint8_t* __restrict__ tok_valid,
     float* __restrict__ out_ctx,
     int64_t batch) {
@@ -90,6 +116,7 @@ __global__ void attn7_kernel(
   constexpr int64_t Ed64 = static_cast<int64_t>(EntityDim);
   constexpr int64_t QkvStride = 3LL * Ed64;
   __shared__ uint8_t sv[7];
+  __shared__ float sk[AttnHeads][7][HeadDim];
   const int tid = threadIdx.x;
   const int h = tid / 7;
   const int qi = tid - h * 7;
@@ -101,8 +128,22 @@ __global__ void attn7_kernel(
     }
     __syncthreads();
 
+    const bool any_valid = (sv[0] | sv[1] | sv[2] | sv[3] | sv[4] | sv[5] | sv[6]) != 0;
+    const float* row_qkv = qkv + b * (7LL * QkvStride);
+    float q_reg[HeadDim];
     if (tid < AttnHeads * 7) {
-      const bool any_valid = (sv[0] | sv[1] | sv[2] | sv[3] | sv[4] | sv[5] | sv[6]) != 0;
+      if (any_valid) {
+        const float* q_ptr =
+            row_qkv + static_cast<int64_t>(qi) * QkvStride + static_cast<int64_t>(h * HeadDim);
+        head_layer_norm(q_ptr, q_ln_w, q_ln_b, q_reg, HeadDim);
+        if (sv[qi]) {
+          head_layer_norm(q_ptr + Ed64, k_ln_w, k_ln_b, sk[h][qi], HeadDim);
+        }
+      }
+    }
+    __syncthreads();
+
+    if (tid < AttnHeads * 7) {
       float acc[HeadDim];
       #pragma unroll
       for (int d = 0; d < HeadDim; ++d) {
@@ -110,28 +151,16 @@ __global__ void attn7_kernel(
       }
 
       if (any_valid) {
-        const float* row_qkv = qkv + b * (7LL * QkvStride);
-        const float* q_ptr =
-            row_qkv + static_cast<int64_t>(qi) * QkvStride + static_cast<int64_t>(h * HeadDim);
-
-        float q_reg[HeadDim];
-        #pragma unroll
-        for (int d = 0; d < HeadDim; ++d) {
-          q_reg[d] = q_ptr[d];
-        }
-
         float scores[7];
         float max_s = -INFINITY;
         #pragma unroll
         for (int ki = 0; ki < 7; ++ki) {
           float s;
           if (sv[ki]) {
-            const float* k_ptr = row_qkv + static_cast<int64_t>(ki) * QkvStride + Ed64 +
-                                 static_cast<int64_t>(h * HeadDim);
             float dot = 0.0f;
             #pragma unroll
             for (int d = 0; d < HeadDim; ++d) {
-              dot = fmaf(q_reg[d], k_ptr[d], dot);
+              dot = fmaf(q_reg[d], sk[h][ki][d], dot);
             }
             s = dot * scale;
           } else {
@@ -175,6 +204,10 @@ __global__ void attn7_kernel(
 
 __global__ void attn7_generic_kernel(
     const float* __restrict__ qkv,
+    const float* __restrict__ q_ln_w,
+    const float* __restrict__ q_ln_b,
+    const float* __restrict__ k_ln_w,
+    const float* __restrict__ k_ln_b,
     const uint8_t* __restrict__ tok_valid,
     float* __restrict__ out_ctx,
     int64_t batch,
@@ -210,9 +243,8 @@ __global__ void attn7_generic_kernel(
             row_qkv + static_cast<int64_t>(qi) * qkv_stride + static_cast<int64_t>(h) * hd;
 
         float q_reg[kMaxHeadDim];
-        for (int d = 0; d < head_dim; ++d) {
-          q_reg[d] = q_ptr[d];
-        }
+        float k_reg[kMaxHeadDim];
+        head_layer_norm(q_ptr, q_ln_w, q_ln_b, q_reg, head_dim);
 
         float scores[7];
         float max_s = -INFINITY;
@@ -222,9 +254,10 @@ __global__ void attn7_generic_kernel(
           if (sv[ki]) {
             const float* k_ptr = row_qkv + static_cast<int64_t>(ki) * qkv_stride + ed +
                                  static_cast<int64_t>(h) * hd;
+            head_layer_norm(k_ptr, k_ln_w, k_ln_b, k_reg, head_dim);
             float dot = 0.0f;
             for (int d = 0; d < head_dim; ++d) {
-              dot = fmaf(q_reg[d], k_ptr[d], dot);
+              dot = fmaf(q_reg[d], k_reg[d], dot);
             }
             s = dot * scale;
           } else {
@@ -358,53 +391,24 @@ __global__ void entity_pool_cat_kernel(
   }
 }
 
-__global__ void moe_gate_silu_kernel(
-    const float* __restrict__ router_logits,
-    const float* __restrict__ fc1_out,
-    float* __restrict__ out_comb,
+__global__ void swiglu_kernel(
+    const float* __restrict__ gate_up,
+    float* __restrict__ out,
     int64_t batch,
-    int hidden_dim,
-    int moe_experts,
-    int moe_expert_dim) {
-  __shared__ float sg[kMaxMoeExperts];
-  const int tid = threadIdx.x;
-  const int64_t hd = static_cast<int64_t>(hidden_dim);
-  const int64_t ed = static_cast<int64_t>(moe_expert_dim);
-  const int64_t moe_total_dim = hd + static_cast<int64_t>(moe_experts) * ed;
-  for (int64_t b = static_cast<int64_t>(blockIdx.x); b < batch; b += static_cast<int64_t>(gridDim.x)) {
-    if (tid == 0) {
-      const float* rl = router_logits + b * static_cast<int64_t>(moe_experts);
-      float mx = rl[0];
-      for (int k = 1; k < moe_experts; ++k) {
-        if (rl[k] > mx) mx = rl[k];
-      }
-      float p[kMaxMoeExperts];
-      float s = 0.0f;
-      for (int k = 0; k < moe_experts; ++k) {
-        p[k] = expf(rl[k] - mx);
-        s += p[k];
-      }
-      const float inv_s = 1.0f / s;
-      float sq = 0.0f;
-      for (int k = 0; k < moe_experts; ++k) {
-        p[k] *= inv_s;
-        sq = fmaf(p[k], p[k], sq);
-      }
-      const float inv_l2 = 1.0f / sqrtf(fmaxf(sq, 1.0e-12f));
-      for (int k = 0; k < moe_experts; ++k) {
-        sg[k] = p[k] * inv_l2;
-      }
-    }
-    __syncthreads();
-
-    const int64_t base = b * moe_total_dim;
-    for (int64_t j = tid; j < moe_total_dim; j += blockDim.x) {
-      const float x = fc1_out[base + j];
-      const float act = x / (1.0f + expf(-x));
-      const float g = (j < hd) ? 1.0f : sg[(j - hd) / ed];
-      out_comb[base + j] = act * g;
-    }
-    __syncthreads();
+    int ffn_dim) {
+  const int64_t fd = static_cast<int64_t>(ffn_dim);
+  const int64_t total = batch * fd;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       idx < total;
+       idx += stride) {
+    const int64_t b = idx / fd;
+    const int64_t d = idx - b * fd;
+    const int64_t row_base = b * (2LL * fd);
+    const float g = gate_up[row_base + d];
+    const float u = gate_up[row_base + fd + d];
+    out[idx] = (g / (1.0f + expf(-g))) * u;
   }
 }
 
@@ -544,10 +548,12 @@ __global__ void critic_pack_kernel(
     }
     const int64_t surv_base = b * 3LL;
     const int64_t out_base = b * 4LL;
+    const float pc = 1.0f / (1.0f + expf(-surv_logits[surv_base + 1]));
+    const float pnd_cond = 1.0f / (1.0f + expf(-surv_logits[surv_base + 2]));
     out_crit[out_base + 0] = weighted / sum;
     out_crit[out_base + 1] = 1.0f / (1.0f + expf(-surv_logits[surv_base + 0]));
-    out_crit[out_base + 2] = 1.0f / (1.0f + expf(-surv_logits[surv_base + 1]));
-    out_crit[out_base + 3] = 1.0f / (1.0f + expf(-surv_logits[surv_base + 2]));
+    out_crit[out_base + 2] = pc;
+    out_crit[out_base + 3] = pc * pnd_cond;
   }
 }
 
@@ -574,6 +580,10 @@ cudaError_t pukey_launch_build_tokens(
 
 cudaError_t pukey_launch_attn7(
     const float* qkv,
+    const float* q_ln_w,
+    const float* q_ln_b,
+    const float* k_ln_w,
+    const float* k_ln_b,
     const uint8_t* tok_valid,
     float* out_ctx,
     int64_t batch,
@@ -588,15 +598,18 @@ cudaError_t pukey_launch_attn7(
   if (batch == 0) return cudaSuccess;
   const unsigned int grid = grid_x_for_rows(batch);
   if (entity_dim == 64 && attn_heads == 4) {
-    attn7_kernel<64, 4><<<grid, 32, 0, stream>>>(qkv, tok_valid, out_ctx, batch);
+    attn7_kernel<64, 4><<<grid, 32, 0, stream>>>(
+        qkv, q_ln_w, q_ln_b, k_ln_w, k_ln_b, tok_valid, out_ctx, batch);
   } else if (entity_dim == 128 && attn_heads == 8) {
-    attn7_kernel<128, 8><<<grid, 64, 0, stream>>>(qkv, tok_valid, out_ctx, batch);
+    attn7_kernel<128, 8><<<grid, 64, 0, stream>>>(
+        qkv, q_ln_w, q_ln_b, k_ln_w, k_ln_b, tok_valid, out_ctx, batch);
   } else if (entity_dim == 128 && attn_heads == 4) {
-    attn7_kernel<128, 4><<<grid, 32, 0, stream>>>(qkv, tok_valid, out_ctx, batch);
+    attn7_kernel<128, 4><<<grid, 32, 0, stream>>>(
+        qkv, q_ln_w, q_ln_b, k_ln_w, k_ln_b, tok_valid, out_ctx, batch);
   } else {
     const int threads = ((attn_heads * 7 + 31) / 32) * 32;
     attn7_generic_kernel<<<grid, threads, 0, stream>>>(
-        qkv, tok_valid, out_ctx, batch, entity_dim, attn_heads);
+        qkv, q_ln_w, q_ln_b, k_ln_w, k_ln_b, tok_valid, out_ctx, batch, entity_dim, attn_heads);
   }
   return cudaGetLastError();
 }
@@ -631,22 +644,20 @@ cudaError_t pukey_launch_entity_pool_cat(
   return cudaGetLastError();
 }
 
-cudaError_t pukey_launch_moe_gate_silu(
-    const float* router_logits,
-    const float* fc1_out,
-    float* out_comb,
+cudaError_t pukey_launch_swiglu(
+    const float* gate_up,
+    float* out,
     int64_t batch,
-    int hidden_dim,
-    int moe_experts,
-    int moe_expert_dim,
+    int ffn_dim,
     cudaStream_t stream) {
-  if (batch < 0 || hidden_dim <= 0 || hidden_dim > kMaxHiddenDim || moe_experts < 1 ||
-      moe_experts > kMaxMoeExperts || moe_expert_dim <= 0 || hidden_dim % moe_expert_dim != 0) {
+  if (batch < 0 || ffn_dim <= 0 || ffn_dim > kMaxFfnDim) {
     return cudaErrorInvalidValue;
   }
   if (batch == 0) return cudaSuccess;
-  moe_gate_silu_kernel<<<grid_x_for_rows(batch), 256, 0, stream>>>(
-      router_logits, fc1_out, out_comb, batch, hidden_dim, moe_experts, moe_expert_dim);
+  const int64_t total = batch * static_cast<int64_t>(ffn_dim);
+  const int64_t blocks = (total - 1LL) / 256LL + 1LL;
+  const unsigned int grid = static_cast<unsigned int>(blocks < kMaxGridX ? blocks : kMaxGridX);
+  swiglu_kernel<<<grid, 256, 0, stream>>>(gate_up, out, batch, ffn_dim);
   return cudaGetLastError();
 }
 

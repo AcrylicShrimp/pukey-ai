@@ -12,10 +12,9 @@
 namespace {
 
 constexpr int kMaxEntityDim = 512;
-constexpr int kMaxHiddenDim = 2048;
+constexpr int kMaxFfnDim = 4096;
 constexpr int kMaxAttnHeads = 16;
 constexpr int kMaxHeadDim = 64;
-constexpr int kMaxMoeExperts = 16;
 
 struct PukeyStreamScope {
   c10::cuda::CUDAGuard dev_guard;
@@ -591,7 +590,8 @@ cudaError_t pukey_launch_build_tokens(
     const float* obs, const float* tok_g, const float* tok_s, const float* tok_o,
     float* out_tokens, uint8_t* out_valid, int64_t batch, int entity_dim, cudaStream_t stream);
 cudaError_t pukey_launch_attn7(
-    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int64_t batch,
+    const float* qkv, const float* q_ln_w, const float* q_ln_b, const float* k_ln_w,
+    const float* k_ln_b, const uint8_t* tok_valid, float* out_ctx, int64_t batch,
     int entity_dim, int attn_heads, cudaStream_t stream);
 cudaError_t pukey_launch_residual_mask(
     const float* a, const float* b_in, const uint8_t* tok_valid, float* out, int64_t batch,
@@ -599,9 +599,8 @@ cudaError_t pukey_launch_residual_mask(
 cudaError_t pukey_launch_entity_pool_cat(
     const float* obs, const float* tokens, const uint8_t* tok_valid, float* out_cat, int64_t batch,
     int entity_dim, cudaStream_t stream);
-cudaError_t pukey_launch_moe_gate_silu(
-    const float* router_logits, const float* fc1_out, float* out_comb, int64_t batch,
-    int hidden_dim, int moe_experts, int moe_expert_dim, cudaStream_t stream);
+cudaError_t pukey_launch_swiglu(
+    const float* gate_up, float* out, int64_t batch, int ffn_dim, cudaStream_t stream);
 cudaError_t pukey_launch_actor_heads_lsm(
     const float* raw_b, const float* raw_tf, const float* raw_slot, const float* raw_disc,
     const float* raw_fr, const float* raw_sd, const float* raw_off, const uint8_t* mask,
@@ -641,7 +640,8 @@ int pukey_cuda_build_tokens(
 }
 
 int pukey_cuda_attn7(
-    const float* qkv, const uint8_t* tok_valid, float* out_ctx, int64_t batch,
+    const float* qkv, const float* q_ln_w, const float* q_ln_b, const float* k_ln_w,
+    const float* k_ln_b, const uint8_t* tok_valid, float* out_ctx, int64_t batch,
     int entity_dim, int attn_heads, int dev_idx) {
   if (batch < 0 || entity_dim <= 0 || entity_dim > kMaxEntityDim || attn_heads <= 0 ||
       attn_heads > kMaxAttnHeads || entity_dim % attn_heads != 0 ||
@@ -658,7 +658,8 @@ int pukey_cuda_attn7(
     c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
     cudaError_t err = pukey_launch_attn7(
-        qkv, tok_valid, out_ctx, batch, entity_dim, attn_heads, st.stream());
+        qkv, q_ln_w, q_ln_b, k_ln_w, k_ln_b, tok_valid, out_ctx, batch, entity_dim, attn_heads,
+        st.stream());
     if (err != cudaSuccess) {
       std::fprintf(stderr, "pukey_launch_attn7 failed: %s\n", cudaGetErrorString(err));
       return 1;
@@ -733,35 +734,30 @@ int pukey_cuda_entity_pool_cat(
   }
 }
 
-int pukey_cuda_moe_gate_silu(
-    const float* router_logits, const float* fc1_out, float* out_comb, int64_t batch,
-    int hidden_dim, int moe_experts, int moe_expert_dim, int dev_idx) {
-  if (batch < 0 || hidden_dim <= 0 || hidden_dim > kMaxHiddenDim || moe_experts < 1 ||
-      moe_experts > kMaxMoeExperts || moe_expert_dim <= 0 || hidden_dim % moe_expert_dim != 0) {
+int pukey_cuda_swiglu(
+    const float* gate_up, float* out, int64_t batch, int ffn_dim, int dev_idx) {
+  if (batch < 0 || ffn_dim <= 0 || ffn_dim > kMaxFfnDim) {
     std::fprintf(
         stderr,
-        "pukey_cuda_moe_gate_silu invalid batch=%lld hidden_dim=%d moe_experts=%d moe_expert_dim=%d\n",
+        "pukey_cuda_swiglu invalid batch=%lld ffn_dim=%d\n",
         static_cast<long long>(batch),
-        hidden_dim,
-        moe_experts,
-        moe_expert_dim);
+        ffn_dim);
     return 1;
   }
   try {
     c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
     auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
-    cudaError_t err = pukey_launch_moe_gate_silu(
-        router_logits, fc1_out, out_comb, batch, hidden_dim, moe_experts, moe_expert_dim, st.stream());
+    cudaError_t err = pukey_launch_swiglu(gate_up, out, batch, ffn_dim, st.stream());
     if (err != cudaSuccess) {
-      std::fprintf(stderr, "pukey_launch_moe_gate_silu failed: %s\n", cudaGetErrorString(err));
+      std::fprintf(stderr, "pukey_launch_swiglu failed: %s\n", cudaGetErrorString(err));
       return 1;
     }
     return 0;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "pukey_cuda_moe_gate_silu failed: %s\n", e.what());
+    std::fprintf(stderr, "pukey_cuda_swiglu failed: %s\n", e.what());
     return 1;
   } catch (...) {
-    std::fprintf(stderr, "pukey_cuda_moe_gate_silu failed: unknown C++ exception\n");
+    std::fprintf(stderr, "pukey_cuda_swiglu failed: unknown C++ exception\n");
     return 1;
   }
 }

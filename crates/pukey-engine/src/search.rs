@@ -212,7 +212,7 @@ impl RootCtx {
             1.0
         } else {
             let dt = if st.round == self.round {
-                st.turn_in_round
+                st.effective_turn_in_round()
                     .saturating_sub(self.root_turn)
                     .max(self.turns_elapsed)
             } else {
@@ -225,7 +225,7 @@ impl RootCtx {
     #[inline]
     fn leaf_turn_disc(self, st: &ChallengeState) -> f32 {
         let dt = st
-            .turn_in_round
+            .effective_turn_in_round()
             .saturating_sub(self.root_turn)
             .max(self.turns_elapsed);
         ROUND_TURN_GAMMA.powi(dt as i32)
@@ -727,7 +727,7 @@ fn select_action_internal<B: SearchBackend>(
         Phase::Terminal { .. } => (legal[0], one_hot_action(legal[0])),
     };
 
-    let pol_act = select_greedy_action(lp, mask);
+    let pol_act = select_greedy_action(state, lp, mask);
     let equiv_chosen = symmetric_equiv_actions(state, mask, action);
     let disagreed = !equiv_chosen.contains(&pol_act);
     // Heuristic DAgger criticality gate: mark states whose symmetry-class policy mass < 0.85
@@ -875,27 +875,29 @@ pub fn slot_signature(st: &ChallengeState, slot: usize) -> SlotSig {
 }
 
 /// Returns all legal actions sharing the exact symmetry equivalence class with `act`.
-fn symmetric_equiv_actions(state: &ChallengeState, mask: &[bool], act: usize) -> Vec<usize> {
+pub fn symmetric_equiv_actions(state: &ChallengeState, mask: &[bool], act: usize) -> Vec<usize> {
+    if act >= NUM_ACTIONS || !mask.get(act).copied().unwrap_or(false) {
+        return Vec::new();
+    }
     if (9..=23).contains(&act) {
         let family = (act - 9) / 3;
         let base = 9 + family * 3;
         let sig = slot_signature(state, (act - 9) % 3);
-        let equiv: Vec<usize> = (base..base + 3)
-            .filter(|&a2| mask[a2] && slot_signature(state, (a2 - 9) % 3) == sig)
-            .collect();
-        if !equiv.is_empty() {
-            return equiv;
-        }
+        (base..base + 3)
+            .filter(|&a2| {
+                mask.get(a2).copied().unwrap_or(false) && slot_signature(state, (a2 - 9) % 3) == sig
+            })
+            .collect()
     } else if (24..=26).contains(&act) {
         let sig = slot_signature(state, act - 24);
-        let equiv: Vec<usize> = (24..=26)
-            .filter(|&a2| mask[a2] && slot_signature(state, a2 - 24) == sig)
-            .collect();
-        if !equiv.is_empty() {
-            return equiv;
-        }
+        (24..=26)
+            .filter(|&a2| {
+                mask.get(a2).copied().unwrap_or(false) && slot_signature(state, a2 - 24) == sig
+            })
+            .collect()
+    } else {
+        vec![act]
     }
-    vec![act]
 }
 
 fn filter_symmetric_trick_actions(st: &ChallengeState, actions: &[usize]) -> Vec<usize> {
@@ -2100,7 +2102,7 @@ fn search_soul_shop<B: SearchBackend>(
     let valid_subsets = valid_shop_subsets(data, state);
 
     if valid_subsets.is_empty() {
-        let act = select_greedy_action(lp, root_mask);
+        let act = select_greedy_action(state, lp, root_mask);
         return (act, one_hot_action(act));
     }
 
@@ -2174,7 +2176,7 @@ fn search_soul_shop<B: SearchBackend>(
         }
     }
     if scored.is_empty() {
-        let act = select_greedy_action(lp, root_mask);
+        let act = select_greedy_action(state, lp, root_mask);
         return (act, one_hot_action(act));
     }
     if let Some(tr) = trace {
@@ -3339,5 +3341,17 @@ mod tests {
         assert!(board_bust_risk(&obs).1 > 0.0);
         let cands_fatal = trick_root_candidates(&data, &cool_st, &obs, &lp, &mask);
         assert!(!cands_fatal.contains(&Action::UseCoolOff.to_index()));
+    }
+
+    #[test]
+    fn symmetric_equiv_actions_rejects_oob_and_truncated_masks() {
+        let data = GameData::load_default().unwrap();
+        let st = ChallengeState::new(&data, 7);
+        assert!(symmetric_equiv_actions(&st, &[true; NUM_ACTIONS], NUM_ACTIONS).is_empty());
+        assert!(symmetric_equiv_actions(&st, &[true; 10], 24).is_empty());
+        let short_mask = [true; 11];
+        let eq = symmetric_equiv_actions(&st, &short_mask, 9);
+        assert!(!eq.contains(&11));
+        assert!(eq.contains(&9));
     }
 }

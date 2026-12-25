@@ -1,10 +1,11 @@
 use anyhow::Result;
 use pukey_cuda::{AutocastBf16Guard, CudaGraph, GraphPool, PinnedF32Buf};
+use pukey_engine::cpu_infer::CpuNet;
 use pukey_sim::{
-    Action, ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA, Rng,
+    Action, ChallengeState, CrnClock, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA, Rng,
 };
 use rayon::prelude::*;
-use std::collections::VecDeque;
+use std::collections::{BinaryHeap, VecDeque};
 use std::f64::consts::SQRT_2;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,19 +16,20 @@ use crate::eval::{
     AgentMode, eval_cliff_snapshots, eval_cliff_snapshots_gpu, eval_greedy_policy,
     eval_greedy_policy_gpu, format_cliff_summary, is_better_eval, write_metrics_json,
 };
-use crate::gpu_eval::{CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
+use crate::gpu_eval::{CRITIC_OUT_STRIDE, CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
 use crate::model::{
-    PolicyValueNet, cpu_net_from_model, hl_gauss_targets, make_value_bin_edges,
+    PolicyValueNet, bce_with_logits_mean, bce_with_logits_unreduced, cond_nd_bce_mean,
+    cond_nd_bce_unreduced, cpu_net_from_model, hl_gauss_targets, make_value_bin_edges,
     select_greedy_action,
 };
 use crate::optim::FlatAdamW;
 use crate::snapshot_bank::{
-    MIN_MILESTONE_REWIND_ROUND, RECENT_CRISIS_TTL, SnapshotBank, SnapshotMode, SnapshotSource,
+    MIN_MILESTONE_REWIND_ROUND, RECENT_CRISIS_TTL, SnapshotBank, SnapshotSource,
     generate_explore_random,
 };
 use pukey_engine::search::{
     LeafCache, board_bust_risk, select_action_for_distill_cached,
-    select_action_for_distill_precomputed, symmetric_class_prob,
+    select_action_for_distill_precomputed, symmetric_class_prob, symmetric_equiv_actions,
 };
 
 const MAX_DAGGER_POOL: usize = 120_000;
@@ -44,10 +46,92 @@ const MC_UPLOAD_CHUNK: usize = 65_536;
 /// not selected for the 20% random anchor sample, skip full search when symmetry-class policy
 /// mass is >= 0.99.
 const ANCHOR_CONF_GATE: f32 = 0.99;
+const EARLY_ROUND_MAX: usize = 26;
+const MAX_REFIT_BASE_CAP: usize = 12_000;
 const ROUND_HEAD_STRIDE1_STEPS: usize = 16;
 const CLIFF_ROUND_BUDGET: usize = 320;
 const MAX_CLIFF_ANCHOR_EPISODES: usize = 32;
 const MAX_ROUND_REPEAT: usize = 12;
+const NUM_CRN_DEPTH_BUCKETS: usize = 8;
+const CRN_CANDS_PER_EP_BUCKET: usize = 4;
+const CRN_ROOT_BATCH: usize = 32;
+const CRN_INTERLEAVE_STRIDE: usize = 16;
+
+#[inline]
+const fn critic_round_weight(round: usize) -> f64 {
+    match round {
+        0..=10 => 4.0,
+        11..=26 => 2.5,
+        _ => 1.0,
+    }
+}
+
+#[inline]
+const fn actor_round_weight(round: usize) -> f64 {
+    match round {
+        0..=10 => 3.0,
+        11..=26 => 2.0,
+        _ => 1.0,
+    }
+}
+
+fn compute_critic_refit_round_targets(
+    active_rounds: &[(usize, Vec<usize>)],
+    fail_round_counts: &[usize; 100],
+    bust_round_counts: &[usize; 100],
+) -> Vec<usize> {
+    if active_rounds.is_empty() {
+        return Vec::new();
+    }
+    let n_active = active_rounds.len();
+    let mut late_sizes: Vec<usize> = active_rounds
+        .iter()
+        .filter(|(r, _)| *r > EARLY_ROUND_MAX)
+        .map(|(_, v)| v.len())
+        .collect();
+    let base_cap = if !late_sizes.is_empty() {
+        late_sizes.sort_unstable();
+        late_sizes[late_sizes.len() / 4].clamp(1, MAX_REFIT_BASE_CAP)
+    } else {
+        let mut all_sizes: Vec<usize> = active_rounds.iter().map(|(_, v)| v.len()).collect();
+        all_sizes.sort_unstable();
+        all_sizes[all_sizes.len() / 4].clamp(1, MAX_REFIT_BASE_CAP)
+    };
+    let total_fails: usize = active_rounds
+        .iter()
+        .map(|&(r, _)| fail_round_counts[r])
+        .sum();
+    let total_busts: usize = active_rounds
+        .iter()
+        .map(|&(r, _)| bust_round_counts[r])
+        .sum();
+    active_rounds
+        .iter()
+        .map(|(r, bucket)| {
+            let base_target = ((base_cap as f64) * critic_round_weight(*r)).round() as usize;
+            let fail_boost = if total_fails > 0 {
+                (base_cap as f64)
+                    * ((fail_round_counts[*r] as f64) / (total_fails as f64))
+                    * (n_active as f64)
+                    * 0.75
+            } else {
+                0.0
+            };
+            let bust_boost = if total_busts > 0 {
+                (base_cap as f64)
+                    * ((bust_round_counts[*r] as f64) / (total_busts as f64))
+                    * (n_active as f64)
+                    * 0.25
+            } else {
+                0.0
+            };
+            let boost = (fail_boost + bust_boost).round() as usize;
+            base_target
+                .saturating_add(boost)
+                .clamp(1, bucket.len() * MAX_ROUND_REPEAT)
+        })
+        .collect()
+}
 
 pub struct DistillConfig {
     pub iters: usize,
@@ -60,9 +144,63 @@ pub struct DistillConfig {
     pub eval_episodes: usize,
     pub seed: u64,
     pub out_dir: PathBuf,
-    pub snapshot_mode: SnapshotMode,
+    pub crn_roots: usize,
+    pub crn_seeds: usize,
     pub snapshot_bank_path: Option<PathBuf>,
     pub cliff_states: Vec<ChallengeState>,
+}
+
+pub(crate) fn validate_crn_config(crn_roots: usize, crn_seeds: usize) -> Result<()> {
+    if crn_roots == 0 {
+        return Ok(());
+    }
+    if crn_seeds == 0 {
+        anyhow::bail!("--crn-seeds must be >= 1 when --crn-roots > 0");
+    }
+    let per_root_twins = 2usize.checked_mul(crn_seeds).ok_or_else(|| {
+        anyhow::anyhow!("CRN twin stride overflows usize for crn_seeds={crn_seeds}")
+    })?;
+    let total_twins = crn_roots.checked_mul(per_root_twins).ok_or_else(|| {
+        anyhow::anyhow!(
+            "CRN twin count overflows usize for crn_roots={crn_roots}, crn_seeds={crn_seeds}"
+        )
+    })?;
+    let obs_floats = total_twins.checked_mul(OBS_DIM).ok_or_else(|| {
+        anyhow::anyhow!(
+            "CRN observation buffer size overflows usize for crn_roots={crn_roots}, crn_seeds={crn_seeds}"
+        )
+    })?;
+    let mask_bools = total_twins.checked_mul(NUM_ACTIONS).ok_or_else(|| {
+        anyhow::anyhow!(
+            "CRN action mask buffer size overflows usize for crn_roots={crn_roots}, crn_seeds={crn_seeds}"
+        )
+    })?;
+    if std::alloc::Layout::array::<f32>(obs_floats).is_err() {
+        anyhow::bail!(
+            "CRN observation buffer exceeds allocatable layout for crn_roots={crn_roots}, crn_seeds={crn_seeds}"
+        );
+    }
+    if std::alloc::Layout::array::<bool>(mask_bools).is_err() {
+        anyhow::bail!(
+            "CRN action mask buffer exceeds allocatable layout for crn_roots={crn_roots}, crn_seeds={crn_seeds}"
+        );
+    }
+    if std::alloc::Layout::array::<CrnTwinEpState>(total_twins).is_err() {
+        anyhow::bail!(
+            "CRN twin episode state buffer exceeds allocatable layout for crn_roots={crn_roots}, crn_seeds={crn_seeds}"
+        );
+    }
+    i64::try_from(crn_roots)
+        .map_err(|_| anyhow::anyhow!("crn_roots={crn_roots} exceeds i64 tensor dimension limit"))?;
+    i64::try_from(crn_seeds)
+        .map_err(|_| anyhow::anyhow!("crn_seeds={crn_seeds} exceeds i64 tensor dimension limit"))?;
+    i64::try_from(total_twins).map_err(|_| {
+        anyhow::anyhow!("CRN total_twins={total_twins} exceeds i64 tensor dimension limit")
+    })?;
+    i64::try_from(obs_floats).map_err(|_| {
+        anyhow::anyhow!("CRN obs_floats={obs_floats} exceeds i64 tensor dimension limit")
+    })?;
+    Ok(())
 }
 
 #[derive(Default, Clone)]
@@ -241,6 +379,227 @@ struct ExplorePlan {
     rng_seed: u64,
 }
 
+struct CrnCandidate {
+    hash_key: u64,
+    ep_idx: usize,
+    step_count: usize,
+    state: ChallengeState,
+    obs: [f32; OBS_DIM],
+    a_greedy: usize,
+    a_alt: usize,
+    h_norm: f32,
+}
+
+impl CrnCandidate {
+    #[inline]
+    fn order_key(&self) -> (u64, usize, usize) {
+        (self.hash_key, self.ep_idx, self.step_count)
+    }
+}
+
+struct CandHeapEntry(CrnCandidate);
+
+impl PartialEq for CandHeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.order_key() == other.0.order_key()
+    }
+}
+
+impl Eq for CandHeapEntry {}
+
+impl PartialOrd for CandHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CandHeapEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.order_key().cmp(&other.0.order_key())
+    }
+}
+
+#[inline]
+fn crn_depth_bucket(step_count: usize) -> usize {
+    ((step_count / 16).saturating_add(1))
+        .ilog2()
+        .min((NUM_CRN_DEPTH_BUCKETS - 1) as u32) as usize
+}
+
+struct BoundedCandHeap {
+    cap: usize,
+    buckets: [BinaryHeap<CandHeapEntry>; NUM_CRN_DEPTH_BUCKETS],
+}
+
+impl BoundedCandHeap {
+    #[inline]
+    fn bucket_cap(cap: usize, bucket: usize) -> usize {
+        if cap == 0 {
+            0
+        } else {
+            (cap / NUM_CRN_DEPTH_BUCKETS) + usize::from(bucket < (cap % NUM_CRN_DEPTH_BUCKETS))
+        }
+    }
+
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            buckets: std::array::from_fn(|b| BinaryHeap::with_capacity(Self::bucket_cap(cap, b))),
+        }
+    }
+
+    fn push(&mut self, cand: CrnCandidate) {
+        let b = crn_depth_bucket(cand.step_count);
+        let b_cap = Self::bucket_cap(self.cap, b);
+        if b_cap == 0 {
+            return;
+        }
+        let heap = &mut self.buckets[b];
+        if heap.len() < b_cap {
+            heap.push(CandHeapEntry(cand));
+        } else if let Some(top) = heap.peek()
+            && cand.order_key() < top.0.order_key()
+        {
+            heap.pop();
+            heap.push(CandHeapEntry(cand));
+        }
+    }
+
+    fn drain_ep(&mut self, cands: &mut Vec<CrnCandidate>) {
+        for c in std::mem::take(cands) {
+            self.push(c);
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for heap in other.buckets {
+            for entry in heap {
+                self.push(entry.0);
+            }
+        }
+    }
+
+    fn into_sorted_vec(self) -> Vec<CrnCandidate> {
+        let mut out: Vec<CrnCandidate> = self
+            .buckets
+            .into_iter()
+            .flat_map(|heap| heap.into_iter().map(|e| e.0))
+            .collect();
+        out.sort_unstable_by_key(CrnCandidate::order_key);
+        out
+    }
+}
+
+#[inline]
+fn splitmix64_cand(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn build_crn_candidate(
+    st: &ChallengeState,
+    obs: &[f32; OBS_DIM],
+    mask: &[bool; NUM_ACTIONS],
+    lp: &[f32],
+    hash_key: u64,
+    ep_idx: usize,
+    step_count: usize,
+) -> Option<CrnCandidate> {
+    let legal_cnt = mask.iter().filter(|&&ok| ok).count();
+    if legal_cnt <= 1 {
+        return None;
+    }
+    let a_greedy = select_greedy_action(st, lp, mask);
+    let equiv = symmetric_equiv_actions(st, mask, a_greedy);
+    let alts: Vec<usize> = (0..NUM_ACTIONS)
+        .filter(|&a| mask[a] && !equiv.contains(&a))
+        .collect();
+    if alts.is_empty() {
+        return None;
+    }
+    let mut h = 0.0f32;
+    for (a, &ok) in mask.iter().enumerate() {
+        if ok {
+            let p_a = lp[a].exp().clamp(0.0, 1.0);
+            if p_a > 1.0e-12 {
+                h -= p_a * p_a.ln();
+            }
+        }
+    }
+    let raw_h_norm = h / (legal_cnt as f32).ln();
+    let h_norm = if raw_h_norm.is_finite() {
+        raw_h_norm.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pick_bits = splitmix64_cand(hash_key ^ 0xa5a5_5a5a_1234_5678);
+    let a_alt = if pick_bits & 3 != 0 {
+        alts.iter()
+            .copied()
+            .max_by(|&a, &b| lp[a].total_cmp(&lp[b]))
+            .unwrap()
+    } else {
+        let r_idx = (splitmix64_cand(hash_key ^ 0x55aa_aa55_8765_4321) as usize) % alts.len();
+        alts[r_idx]
+    };
+    Some(CrnCandidate {
+        hash_key,
+        ep_idx,
+        step_count,
+        state: st.clone(),
+        obs: *obs,
+        a_greedy,
+        a_alt,
+        h_norm,
+    })
+}
+
+fn maybe_record_crn_candidate(ep: &mut PolEpState, ep_idx: usize, lp: &[f32]) {
+    if ep.explore.is_some() || ep.legal_count <= 1 {
+        return;
+    }
+    let hash_key = splitmix64_cand(ep.base_ep_hash_seed ^ (ep.step_count as u64).wrapping_add(1));
+    let cand_key = (hash_key, ep_idx, ep.step_count);
+    let bucket = crn_depth_bucket(ep.step_count);
+    let mut bucket_count = 0usize;
+    let mut max_in_bucket: Option<(usize, (u64, usize, usize))> = None;
+    for (idx, c) in ep.crn_cands.iter().enumerate() {
+        if crn_depth_bucket(c.step_count) == bucket {
+            bucket_count += 1;
+            let key = c.order_key();
+            if max_in_bucket.is_none_or(|(_, max_key)| key > max_key) {
+                max_in_bucket = Some((idx, key));
+            }
+        }
+    }
+    let replace_idx = if bucket_count >= CRN_CANDS_PER_EP_BUCKET {
+        let (max_idx, max_key) = max_in_bucket.expect("non-empty bucket");
+        if cand_key >= max_key {
+            return;
+        }
+        Some(max_idx)
+    } else {
+        None
+    };
+    if let Some(cand) = build_crn_candidate(
+        &ep.st,
+        &ep.step_obs,
+        &ep.step_mask,
+        lp,
+        hash_key,
+        ep_idx,
+        ep.step_count,
+    ) {
+        if let Some(idx) = replace_idx {
+            ep.crn_cands[idx] = cand;
+        } else {
+            ep.crn_cands.push(cand);
+        }
+    }
+}
+
 struct PolEpState {
     st: ChallengeState,
     round_start_snap: ChallengeState,
@@ -255,8 +614,9 @@ struct PolEpState {
     bank_survivals: Vec<ChallengeState>,
     mc_obs: Vec<f32>,
     mc_trace: Vec<McTraceStep>,
+    crn_cands: Vec<CrnCandidate>,
+    base_ep_hash_seed: u64,
     explore: Option<ExplorePlan>,
-    is_bank: bool,
     step_count: usize,
     round_step_count: usize,
     cleared: bool,
@@ -286,34 +646,9 @@ impl PolEpState {
             bank_survivals: Vec::new(),
             mc_obs: Vec::new(),
             mc_trace: Vec::with_capacity(256),
+            crn_cands: Vec::new(),
+            base_ep_hash_seed: splitmix64_cand(seed ^ 0x243f_6a88_85a3_08d3),
             explore,
-            is_bank: false,
-            step_count: 0,
-            round_step_count: 0,
-            cleared: false,
-            step_obs: [0.0; OBS_DIM],
-            step_mask: [false; NUM_ACTIONS],
-            legal_count: 0,
-        }
-    }
-
-    fn new_bank(st: ChallengeState) -> Self {
-        Self {
-            round_start_snap: st.clone(),
-            st,
-            round_history: VecDeque::new(),
-            round_actions: Vec::with_capacity(64),
-            prev_win_shops: Vec::new(),
-            cur_win_shops: Vec::new(),
-            bust_rounds: Vec::with_capacity(4),
-            harvested: Vec::new(),
-            bank_crisis: Vec::new(),
-            bank_rewinds: Vec::new(),
-            bank_survivals: Vec::new(),
-            mc_obs: Vec::new(),
-            mc_trace: Vec::with_capacity(256),
-            explore: None,
-            is_bank: true,
             step_count: 0,
             round_step_count: 0,
             cleared: false,
@@ -350,7 +685,7 @@ fn make_explore_plan(idx: usize, n_clean: usize, base_seed: u64) -> Option<Explo
 
 #[inline]
 fn choose_pol_action(ep: &mut PolEpState, lp: &[f32]) -> (usize, bool) {
-    let greedy = select_greedy_action(lp, &ep.step_mask);
+    let greedy = select_greedy_action(&ep.st, lp, &ep.step_mask);
     if let Some(plan) = ep.explore.as_mut()
         && !plan.perturbed
         && ep.legal_count > 1
@@ -440,30 +775,6 @@ impl McDataset {
         self.ret.len()
     }
 
-    fn extend(&mut self, other: McDataset) {
-        let chunk_offset = self.obs_chunks.len() as u32;
-        self.obs_chunks.extend(other.obs_chunks);
-        self.obs_loc.extend(
-            other
-                .obs_loc
-                .into_iter()
-                .map(|(ci, si)| (ci + chunk_offset, si)),
-        );
-        self.ret.extend(other.ret);
-        self.round_win.extend(other.round_win);
-        self.run_clear.extend(other.run_clear);
-        self.run_nd.extend(other.run_nd);
-        self.round.extend(other.round);
-        for (dst, src) in self
-            .bust_round_counts
-            .iter_mut()
-            .zip(other.bust_round_counts)
-        {
-            *dst += src;
-        }
-        self.fail_rounds.extend(other.fail_rounds);
-    }
-
     /// Empirical 75th-percentile Game-Over failure round (`None` if zero failures occurred),
     /// keeping cliff anchors laser-focused on actual death rounds rather than late non-fatal busts.
     fn p75_fail_round(&self) -> Option<usize> {
@@ -511,21 +822,15 @@ fn should_capture_mc(ep: &PolEpState, mc_stride: usize, is_perturb_step: bool) -
     if is_perturb_step {
         return false;
     }
+    let late_stride = if mc_stride <= 1 { 1 } else { mc_stride * 2 };
+    let common = ep.st.round <= EARLY_ROUND_MAX
+        || ep.round_step_count < ROUND_HEAD_STRIDE1_STEPS
+        || ep.st.lp == 0
+        || ep.st.phase == Phase::SoulShop
+        || ep.step_count.is_multiple_of(late_stride);
     match ep.explore {
-        None => {
-            ep.round_step_count < ROUND_HEAD_STRIDE1_STEPS
-                || ep.st.lp == 0
-                || ep.st.phase == Phase::SoulShop
-                || ep.step_count.is_multiple_of(mc_stride)
-        }
-        Some(plan) => {
-            plan.perturbed
-                && (plan.post_steps < ROUND_HEAD_STRIDE1_STEPS
-                    || ep.round_step_count < ROUND_HEAD_STRIDE1_STEPS
-                    || ep.st.lp == 0
-                    || ep.st.phase == Phase::SoulShop
-                    || ep.step_count.is_multiple_of(mc_stride))
-        }
+        None => common,
+        Some(plan) => plan.perturbed && (plan.post_steps < ROUND_HEAD_STRIDE1_STEPS || common),
     }
 }
 
@@ -540,11 +845,10 @@ fn step_pol_ep(
 ) {
     let cur_round = ep.st.round;
     let eff_turn = ep.st.effective_turn_in_round();
-    let win_turn = ep.st.turn_in_round;
+    let win_turn = eff_turn;
     let rounds_cleared = ep.st.rounds_cleared() as u8;
     let busts_so_far = ep.st.total_busts;
     let is_unperturbed = ep.explore.is_none();
-    let is_clean_fresh = !ep.is_bank && ep.explore.is_none();
 
     let capture_mc = should_capture_mc(ep, mc_stride, is_perturb_step);
     let obs_slot = if capture_mc {
@@ -600,17 +904,15 @@ fn step_pol_ep(
     if res.player_busted {
         if is_unperturbed {
             ep.bust_rounds.push(cur_round.min(99));
-            if is_clean_fresh {
-                if !ep.round_start_snap.is_terminal() {
-                    ep.bank_crisis.push(ep.round_start_snap.clone());
-                }
-                if let Some(shop_st) = ep.prev_win_shops.last()
-                    && !shop_st.is_terminal()
-                {
-                    ep.bank_crisis.push(shop_st.clone());
-                }
-                collect_rewind_snapshots(&ep.round_history, cur_round, &mut ep.bank_rewinds);
+            if !ep.round_start_snap.is_terminal() {
+                ep.bank_crisis.push(ep.round_start_snap.clone());
             }
+            if let Some(shop_st) = ep.prev_win_shops.last()
+                && !shop_st.is_terminal()
+            {
+                ep.bank_crisis.push(shop_st.clone());
+            }
+            collect_rewind_snapshots(&ep.round_history, cur_round, &mut ep.bank_rewinds);
             ep.harvested.append(&mut ep.prev_win_shops);
             replay_round_tail_on_bust(
                 data,
@@ -629,7 +931,7 @@ fn step_pol_ep(
             ep.cur_win_shops.clear();
             ep.round_start_snap = ep.st.clone();
             ep.round_actions.clear();
-            if is_clean_fresh && !ep.st.is_terminal() {
+            if !ep.st.is_terminal() {
                 if ep.round_history.len() >= 16 {
                     ep.round_history.pop_front();
                 }
@@ -683,27 +985,28 @@ struct CollectedPolData {
     bank_crisis: Vec<ChallengeState>,
     bank_rewinds: Vec<ChallengeState>,
     bank_survivals: Vec<ChallengeState>,
+    crn_cands: Vec<CrnCandidate>,
 }
 
-fn finalize_pol_episodes(mut indexed_eps: Vec<(usize, PolEpState)>) -> CollectedPolData {
+fn finalize_pol_episodes(
+    mut indexed_eps: Vec<(usize, PolEpState)>,
+    crn_cands: Vec<CrnCandidate>,
+) -> CollectedPolData {
     indexed_eps.sort_unstable_by_key(|(idx, _)| *idx);
     let eps: Vec<PolEpState> = indexed_eps.into_iter().map(|(_, ep)| ep).collect();
 
-    let clean_cnt = eps
-        .iter()
-        .filter(|ep| !ep.is_bank && ep.explore.is_none())
-        .count();
+    let clean_cnt = eps.iter().filter(|ep| ep.explore.is_none()).count();
     let explore_eps = eps
         .iter()
-        .filter(|ep| !ep.is_bank && ep.explore.is_some_and(|p| p.perturbed))
+        .filter(|ep| ep.explore.is_some_and(|p| p.perturbed))
         .count();
     let cleared_cnt = eps
         .iter()
-        .filter(|ep| !ep.is_bank && ep.explore.is_none() && ep.cleared)
+        .filter(|ep| ep.explore.is_none() && ep.cleared)
         .count();
     let zero_deaths = eps
         .iter()
-        .filter(|ep| !ep.is_bank && ep.explore.is_none() && ep.cleared && ep.st.total_busts == 0)
+        .filter(|ep| ep.explore.is_none() && ep.cleared && ep.st.total_busts == 0)
         .count();
     let pol_col_clr = (cleared_cnt as f64) * 100.0 / (clean_cnt.max(1) as f64);
     let pol_col_nd = (zero_deaths as f64) * 100.0 / (clean_cnt.max(1) as f64);
@@ -728,7 +1031,7 @@ fn finalize_pol_episodes(mut indexed_eps: Vec<(usize, PolEpState)>) -> Collected
     let parts: Vec<EpMcPart> = eps
         .into_par_iter()
         .map(|ep| {
-            let is_clean_fresh = !ep.is_bank && ep.explore.is_none();
+            let is_clean_fresh = ep.explore.is_none();
             let n = ep.mc_obs.len() / OBS_DIM;
             let mut obs_slots = Vec::with_capacity(n);
             let mut ret = Vec::with_capacity(n);
@@ -836,36 +1139,16 @@ fn finalize_pol_episodes(mut indexed_eps: Vec<(usize, PolEpState)>) -> Collected
         bank_crisis,
         bank_rewinds,
         bank_survivals,
+        crn_cands,
     }
 }
 
-enum RolloutBatchSpec<'a> {
-    Fresh { episodes: usize, base_seed: u64 },
-    Bank(&'a [(ChallengeState, u64)]),
-}
-
-impl RolloutBatchSpec<'_> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Fresh { episodes, .. } => *episodes,
-            Self::Bank(states) => states.len(),
-        }
-    }
-
-    fn make_ep(&self, data: &GameData, idx: usize) -> PolEpState {
-        match self {
-            Self::Fresh {
-                episodes,
-                base_seed,
-            } => {
-                let n_explore = if *episodes >= 10 { *episodes / 5 } else { 0 };
-                let n_clean = *episodes - n_explore;
-                let plan = make_explore_plan(idx, n_clean, *base_seed);
-                PolEpState::new(data, *base_seed + idx as u64, plan)
-            }
-            Self::Bank(states) => PolEpState::new_bank(states[idx].0.clone()),
-        }
-    }
+#[inline]
+fn make_fresh_pol_ep(data: &GameData, episodes: usize, base_seed: u64, idx: usize) -> PolEpState {
+    let n_explore = if episodes >= 10 { episodes / 5 } else { 0 };
+    let n_clean = episodes - n_explore;
+    let plan = make_explore_plan(idx, n_clean, base_seed);
+    PolEpState::new(data, base_seed + idx as u64, plan)
 }
 
 /// Synchronous main-thread lockstep GPU policy rollout collector writing observations directly
@@ -873,9 +1156,10 @@ impl RolloutBatchSpec<'_> {
 fn collect_policy_episodes_gpu(
     data: &GameData,
     server: &mut GpuEvalServer,
-    spec: RolloutBatchSpec<'_>,
+    episodes: usize,
+    base_seed: u64,
+    max_cand_pool: usize,
 ) -> CollectedPolData {
-    let episodes = spec.len();
     if episodes == 0 {
         return CollectedPolData {
             harvested: Vec::new(),
@@ -886,57 +1170,66 @@ fn collect_policy_episodes_gpu(
             bank_crisis: Vec::new(),
             bank_rewinds: Vec::new(),
             bank_survivals: Vec::new(),
+            crn_cands: Vec::new(),
         };
     }
+    let collect_crn_cands = max_cand_pool > 0;
     let cool_act = Action::UseCoolOff.to_index();
     let mc_stride = if episodes <= 64 { 1 } else { 8 };
 
     let slot_cap = episodes.min(MAX_GPU_BATCH);
     let mut active: Vec<(usize, PolEpState)> = Vec::with_capacity(slot_cap);
     let mut finished: Vec<(usize, PolEpState)> = Vec::with_capacity(episodes);
+    let mut cand_heap = BoundedCandHeap::new(max_cand_pool);
     let mut next_ep = 0usize;
 
     let refill_and_prep = |act: &mut Vec<(usize, PolEpState)>,
                            fin: &mut Vec<(usize, PolEpState)>,
+                           heap: &mut BoundedCandHeap,
                            next: &mut usize| {
         while act.len() < slot_cap && *next < episodes {
             let idx = *next;
             *next += 1;
-            let mut ep = spec.make_ep(data, idx);
+            let mut ep = make_fresh_pol_ep(data, episodes, base_seed, idx);
             fast_forward_pol_ep(data, &mut ep, cool_act, mc_stride);
             if ep.st.is_terminal() {
+                heap.drain_ep(&mut ep.crn_cands);
                 fin.push((idx, ep));
             } else {
                 act.push((idx, ep));
             }
         }
     };
-    let sweep_done =
-        |act: &mut Vec<(usize, PolEpState)>, fin: &mut Vec<(usize, PolEpState)>| -> bool {
-            let mut any = false;
-            let mut i = 0usize;
-            while i < act.len() {
-                if act[i].1.st.is_terminal() {
-                    any = true;
-                    fin.push(act.swap_remove(i));
-                } else {
-                    i += 1;
-                }
+    let sweep_done = |act: &mut Vec<(usize, PolEpState)>,
+                      fin: &mut Vec<(usize, PolEpState)>,
+                      heap: &mut BoundedCandHeap|
+     -> bool {
+        let mut any = false;
+        let mut i = 0usize;
+        while i < act.len() {
+            if act[i].1.st.is_terminal() {
+                any = true;
+                let mut done_ep = act.swap_remove(i);
+                heap.drain_ep(&mut done_ep.1.crn_cands);
+                fin.push(done_ep);
+            } else {
+                i += 1;
             }
-            any
-        };
+        }
+        any
+    };
 
     // Initial refill + parallel fast-forward.
     while active.len() < slot_cap && next_ep < episodes {
         let idx = next_ep;
         next_ep += 1;
-        active.push((idx, spec.make_ep(data, idx)));
+        active.push((idx, make_fresh_pol_ep(data, episodes, base_seed, idx)));
     }
     active.par_iter_mut().with_min_len(128).for_each(|(_, ep)| {
         fast_forward_pol_ep(data, ep, cool_act, mc_stride);
     });
-    if sweep_done(&mut active, &mut finished) {
-        refill_and_prep(&mut active, &mut finished, &mut next_ep);
+    if sweep_done(&mut active, &mut finished, &mut cand_heap) {
+        refill_and_prep(&mut active, &mut finished, &mut cand_heap, &mut next_ep);
     }
 
     // Main lockstep loop: 1 single-CCD Rayon pass per round (step + fast-forward + write_obs).
@@ -968,33 +1261,40 @@ fn collect_policy_episodes_gpu(
                 .par_iter_mut()
                 .zip(lp_src.par_chunks(NUM_ACTIONS))
                 .with_min_len(64)
-                .for_each(|((_, ep), lp)| {
+                .for_each(|((idx, ep), lp)| {
+                    if collect_crn_cands {
+                        maybe_record_crn_candidate(ep, *idx, lp);
+                    }
                     let (act, is_p) = choose_pol_action(ep, lp);
                     step_pol_ep(data, ep, act, is_p, cool_act, mc_stride);
                     fast_forward_pol_ep(data, ep, cool_act, mc_stride);
                 });
         } else {
-            for (row, (_, ep)) in active.iter_mut().enumerate() {
+            for (row, (idx, ep)) in active.iter_mut().enumerate() {
                 let lp = &lp_src[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                if collect_crn_cands {
+                    maybe_record_crn_candidate(ep, *idx, lp);
+                }
                 let (act, is_p) = choose_pol_action(ep, lp);
                 step_pol_ep(data, ep, act, is_p, cool_act, mc_stride);
                 fast_forward_pol_ep(data, ep, cool_act, mc_stride);
             }
         }
-        if sweep_done(&mut active, &mut finished) {
-            refill_and_prep(&mut active, &mut finished, &mut next_ep);
+        if sweep_done(&mut active, &mut finished, &mut cand_heap) {
+            refill_and_prep(&mut active, &mut finished, &mut cand_heap, &mut next_ep);
         }
     }
 
-    finalize_pol_episodes(finished)
+    finalize_pol_episodes(finished, cand_heap.into_sorted_vec())
 }
 
 fn collect_policy_episodes_batched(
     data: &GameData,
     backend: EvalBackend<'_>,
-    spec: RolloutBatchSpec<'_>,
+    episodes: usize,
+    base_seed: u64,
+    max_cand_pool: usize,
 ) -> CollectedPolData {
-    let episodes = spec.len();
     if episodes == 0 {
         return CollectedPolData {
             harvested: Vec::new(),
@@ -1005,8 +1305,10 @@ fn collect_policy_episodes_batched(
             bank_crisis: Vec::new(),
             bank_rewinds: Vec::new(),
             bank_survivals: Vec::new(),
+            crn_cands: Vec::new(),
         };
     }
+    let collect_crn_cands = max_cand_pool > 0;
     let cool_act = Action::UseCoolOff.to_index();
     let mc_stride = if episodes <= 64 { 1 } else { 8 };
 
@@ -1017,9 +1319,10 @@ fn collect_policy_episodes_batched(
     let slot_cap = episodes.div_ceil(n_workers).clamp(8, 32);
     let next_ep = AtomicUsize::new(0);
 
-    let run_worker = || -> Vec<(usize, PolEpState)> {
+    let run_worker = || -> (Vec<(usize, PolEpState)>, BoundedCandHeap) {
         let mut active: Vec<(usize, PolEpState)> = Vec::with_capacity(slot_cap);
         let mut finished: Vec<(usize, PolEpState)> = Vec::new();
+        let mut cand_heap = BoundedCandHeap::new(max_cand_pool);
         let mut batch_obs: Vec<f32> = Vec::with_capacity(slot_cap * OBS_DIM);
         let mut batch_mask: Vec<bool> = Vec::with_capacity(slot_cap * NUM_ACTIONS);
         let mut batch_lp: Vec<f32> = vec![0.0; slot_cap * NUM_ACTIONS];
@@ -1030,7 +1333,7 @@ fn collect_policy_episodes_batched(
                 if idx >= episodes {
                     break;
                 }
-                act.push((idx, spec.make_ep(data, idx)));
+                act.push((idx, make_fresh_pol_ep(data, episodes, base_seed, idx)));
             }
         };
 
@@ -1048,7 +1351,9 @@ fn collect_policy_episodes_batched(
                     let mut i = 0usize;
                     while i < active.len() {
                         if active[i].1.st.is_terminal() {
-                            finished.push(active.swap_remove(i));
+                            let mut done_ep = active.swap_remove(i);
+                            cand_heap.drain_ep(&mut done_ep.1.crn_cands);
+                            finished.push(done_ep);
                         } else {
                             i += 1;
                         }
@@ -1074,29 +1379,713 @@ fn collect_policy_episodes_batched(
             }
             backend.infer_batch_actor_seq(&batch_obs, &batch_mask, nn_n, &mut batch_lp);
 
-            for (row, (_, ep)) in active.iter_mut().enumerate() {
+            for (row, (idx, ep)) in active.iter_mut().enumerate() {
                 let lp_row = &batch_lp[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                if collect_crn_cands {
+                    maybe_record_crn_candidate(ep, *idx, lp_row);
+                }
                 let (act, is_p) = choose_pol_action(ep, lp_row);
                 step_pol_ep(data, ep, act, is_p, cool_act, mc_stride);
             }
             let mut slot = 0usize;
             while slot < active.len() {
                 if active[slot].1.st.is_terminal() {
-                    finished.push(active.swap_remove(slot));
+                    let mut done_ep = active.swap_remove(slot);
+                    cand_heap.drain_ep(&mut done_ep.1.crn_cands);
+                    finished.push(done_ep);
                 } else {
                     slot += 1;
                 }
             }
             refill(&mut active);
         }
+        (finished, cand_heap)
+    };
+
+    let worker_outs: Vec<(Vec<(usize, PolEpState)>, BoundedCandHeap)> = (0..n_workers)
+        .into_par_iter()
+        .map(|_| run_worker())
+        .collect();
+    let mut indexed_eps = Vec::with_capacity(episodes);
+    let mut global_heap = BoundedCandHeap::new(max_cand_pool);
+    for (eps, heap) in worker_outs {
+        indexed_eps.extend(eps);
+        global_heap.merge(heap);
+    }
+    finalize_pol_episodes(indexed_eps, global_heap.into_sorted_vec())
+}
+
+#[inline]
+fn crn_uncertainty_weight(pc: f32, pnd: f32, h_norm: f32) -> f32 {
+    let pc = pc.clamp(0.0, 1.0);
+    let pnd = pnd.clamp(0.0, 1.0);
+    let h = if h_norm.is_finite() {
+        h_norm.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (pc * (1.0 - pc) + 0.05 * pnd * (1.0 - pnd)).max(1.0e-5) * (0.10 + h)
+}
+
+#[inline]
+fn crn_gumbel_key(u_weight: f32, rng: &mut Rng) -> f64 {
+    let u01 = (((rng.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)))
+        .clamp(1.0e-7, 1.0 - 1.0e-7);
+    let g = -(-u01.ln()).ln();
+    let w = if u_weight.is_finite() {
+        u_weight.max(f32::MIN_POSITIVE)
+    } else {
+        f32::MIN_POSITIVE
+    };
+    2.0 * (w as f64).ln() + g
+}
+
+fn select_crn_roots(
+    cands: Vec<CrnCandidate>,
+    crn_roots: usize,
+    gpu_eval: &mut Option<GpuEvalServer>,
+    pol_cpu_net: Option<&CpuNet>,
+    rng: &mut Rng,
+) -> Vec<CrnCandidate> {
+    let m = cands.len();
+    if crn_roots == 0 || m == 0 {
+        return Vec::new();
+    }
+    let mut cand_obs = vec![0.0f32; m * OBS_DIM];
+    for (i, c) in cands.iter().enumerate() {
+        cand_obs[i * OBS_DIM..(i + 1) * OBS_DIM].copy_from_slice(&c.obs);
+    }
+
+    let mut pc_out = vec![0.0f32; m];
+    let mut pnd_out = vec![0.0f32; m];
+    if let Some(srv) = gpu_eval.as_mut() {
+        let mut off = 0usize;
+        while off < m {
+            let chunk_n = MAX_GPU_BATCH.min(m - off);
+            srv.stage_obs_mut(chunk_n)
+                .copy_from_slice(&cand_obs[off * OBS_DIM..(off + chunk_n) * OBS_DIM]);
+            let crit_out = srv.run_critic_staged(chunk_n);
+            for row in 0..chunk_n {
+                pc_out[off + row] = crit_out[row * CRITIC_OUT_STRIDE + 2];
+                pnd_out[off + row] = crit_out[row * CRITIC_OUT_STRIDE + 3];
+            }
+            off += chunk_n;
+        }
+    } else {
+        let mut v_out = vec![0.0f32; m];
+        let mut pr_out = vec![0.0f32; m];
+        pol_cpu_net
+            .expect("CPU net required when GpuEvalServer is absent")
+            .infer_batch_critic_seq(
+                &cand_obs,
+                m,
+                &mut v_out,
+                &mut pr_out,
+                &mut pc_out,
+                &mut pnd_out,
+            );
+    }
+
+    let n_roots = crn_roots.min(m);
+    let mut scored: Vec<(f64, CrnCandidate)> = cands
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let w = crn_uncertainty_weight(pc_out[i], pnd_out[i], c.h_norm);
+            (crn_gumbel_key(w, rng), c)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.truncate(n_roots);
+    scored.into_iter().map(|(_, c)| c).collect()
+}
+
+struct CrnTwinEpState {
+    twin_idx: usize,
+    st: ChallengeState,
+    clock: CrnClock,
+    root_rc: usize,
+    root_busts: u16,
+    rc_gain: f32,
+    busted_in_step: bool,
+    non_terminal: bool,
+    post_obs: [f32; OBS_DIM],
+    post_rc: usize,
+    post_busts: u16,
+    step_obs: [f32; OBS_DIM],
+    step_mask: [bool; NUM_ACTIONS],
+}
+
+#[cfg(test)]
+pub(crate) const CRN_TWIN_EP_STATE_SIZE: usize = std::mem::size_of::<CrnTwinEpState>();
+
+#[inline]
+fn fast_forward_crn_ep(
+    data: &GameData,
+    st: &mut ChallengeState,
+    clock: &mut CrnClock,
+    step_obs: &mut [f32; OBS_DIM],
+    step_mask: &mut [bool; NUM_ACTIONS],
+) {
+    while !st.is_terminal() {
+        st.legal_action_mask(data, step_mask);
+        let mut cnt = 0usize;
+        let mut first = 0usize;
+        for (i, &ok) in step_mask.iter().enumerate() {
+            if ok {
+                if cnt == 0 {
+                    first = i;
+                }
+                cnt += 1;
+                if cnt > 1 {
+                    break;
+                }
+            }
+        }
+        if cnt > 1 {
+            st.write_obs(data, step_obs);
+            return;
+        }
+        st.step_crn(data, first, clock);
+    }
+}
+
+fn make_crn_twin_ep(
+    data: &GameData,
+    roots: &[CrnCandidate],
+    crn_seeds: usize,
+    base_seed: u64,
+    iter: usize,
+    twin_idx: usize,
+) -> CrnTwinEpState {
+    let stride = 2usize
+        .checked_mul(crn_seeds)
+        .expect("CRN twin stride overflows usize");
+    let root_idx = twin_idx / stride;
+    let rem = twin_idx % stride;
+    let branch = rem / crn_seeds;
+    let k = rem % crn_seeds;
+    let root = &roots[root_idx];
+    let seed_ik = splitmix64_cand(
+        base_seed
+            ^ ((iter as u64)
+                .wrapping_add(1)
+                .wrapping_mul(0x517c_c1b7_2722_0a95))
+            ^ ((root_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ (k as u64),
+    );
+    let root_rc = root.state.rounds_cleared();
+    let root_busts = root.state.total_busts;
+    let first_act = if branch == 0 {
+        root.a_greedy
+    } else {
+        root.a_alt
+    };
+
+    let mut st = root.state.clone();
+    let mut clock = CrnClock::new(seed_ik);
+    st.step_crn(data, first_act, &mut clock);
+
+    let mut step_obs = [0.0f32; OBS_DIM];
+    let mut step_mask = [false; NUM_ACTIONS];
+    fast_forward_crn_ep(data, &mut st, &mut clock, &mut step_obs, &mut step_mask);
+
+    let non_terminal = !st.is_terminal();
+    let rc_gain = st.rounds_cleared().saturating_sub(root_rc) as f32;
+    let busted_in_step = st.total_busts > root_busts;
+    let post_obs = if non_terminal {
+        step_obs
+    } else {
+        [0.0f32; OBS_DIM]
+    };
+    let post_rc = st.rounds_cleared();
+    let post_busts = st.total_busts;
+
+    CrnTwinEpState {
+        twin_idx,
+        st,
+        clock,
+        root_rc,
+        root_busts,
+        rc_gain,
+        busted_in_step,
+        non_terminal,
+        post_obs,
+        post_rc,
+        post_busts,
+        step_obs,
+        step_mask,
+    }
+}
+
+struct CrnBatch {
+    n_roots: usize,
+    crn_seeds: usize,
+    post_obs: Vec<f32>,
+    post_ret: Vec<f32>,
+    post_clr: Vec<f32>,
+    post_nd: Vec<f32>,
+    rc_gain: Vec<f32>,
+    alive: Vec<f32>,
+    nd_alive: Vec<f32>,
+    term_clr: Vec<f32>,
+    term_nd: Vec<f32>,
+    bar_ret_a: Vec<f32>,
+    bar_ret_b: Vec<f32>,
+    bar_clr_a: Vec<f32>,
+    bar_clr_b: Vec<f32>,
+    bar_nd_a: Vec<f32>,
+    bar_nd_b: Vec<f32>,
+    mean_abs_dg: f64,
+}
+
+impl CrnBatch {
+    fn to_device(&self, device: Device) -> CrnDeviceTensors {
+        let nr = i64::try_from(self.n_roots).expect("CRN n_roots overflows i64");
+        let k = i64::try_from(self.crn_seeds).expect("CRN crn_seeds overflows i64");
+        let stride = 2i64.checked_mul(k).expect("CRN twin stride overflows i64");
+        CrnDeviceTensors {
+            n_roots: self.n_roots,
+            k,
+            post_obs: Tensor::from_slice(&self.post_obs)
+                .view([nr, stride, OBS_DIM as i64])
+                .to_device(device),
+            post_ret: Tensor::from_slice(&self.post_ret)
+                .view([nr, stride])
+                .to_device(device),
+            post_clr: Tensor::from_slice(&self.post_clr)
+                .view([nr, stride])
+                .to_device(device),
+            post_nd: Tensor::from_slice(&self.post_nd)
+                .view([nr, stride])
+                .to_device(device),
+            rc_gain: Tensor::from_slice(&self.rc_gain)
+                .view([nr, stride])
+                .to_device(device),
+            alive: Tensor::from_slice(&self.alive)
+                .view([nr, stride])
+                .to_device(device),
+            nd_alive: Tensor::from_slice(&self.nd_alive)
+                .view([nr, stride])
+                .to_device(device),
+            term_clr: Tensor::from_slice(&self.term_clr)
+                .view([nr, stride])
+                .to_device(device),
+            term_nd: Tensor::from_slice(&self.term_nd)
+                .view([nr, stride])
+                .to_device(device),
+            bar_ret_a: Tensor::from_slice(&self.bar_ret_a).to_device(device),
+            bar_ret_b: Tensor::from_slice(&self.bar_ret_b).to_device(device),
+            bar_clr_a: Tensor::from_slice(&self.bar_clr_a).to_device(device),
+            bar_clr_b: Tensor::from_slice(&self.bar_clr_b).to_device(device),
+            bar_nd_a: Tensor::from_slice(&self.bar_nd_a).to_device(device),
+            bar_nd_b: Tensor::from_slice(&self.bar_nd_b).to_device(device),
+        }
+    }
+}
+
+struct CrnDeviceTensors {
+    n_roots: usize,
+    k: i64,
+    post_obs: Tensor,
+    post_ret: Tensor,
+    post_clr: Tensor,
+    post_nd: Tensor,
+    rc_gain: Tensor,
+    alive: Tensor,
+    nd_alive: Tensor,
+    term_clr: Tensor,
+    term_nd: Tensor,
+    bar_ret_a: Tensor,
+    bar_ret_b: Tensor,
+    bar_clr_a: Tensor,
+    bar_clr_b: Tensor,
+    bar_nd_a: Tensor,
+    bar_nd_b: Tensor,
+}
+
+impl CrnDeviceTensors {
+    fn slice_roots(&self, root_idx_t: &Tensor) -> CrnChunkTensors {
+        let m_r = root_idx_t.size()[0];
+        let m = m_r
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(self.k))
+            .expect("CRN chunk twin count overflows i64");
+        CrnChunkTensors {
+            m_r,
+            k: self.k,
+            post_obs: self
+                .post_obs
+                .index_select(0, root_idx_t)
+                .view([m, OBS_DIM as i64]),
+            post_ret: self.post_ret.index_select(0, root_idx_t).view([m]),
+            post_clr: self.post_clr.index_select(0, root_idx_t).view([m]),
+            post_nd: self.post_nd.index_select(0, root_idx_t).view([m]),
+            rc_gain: self.rc_gain.index_select(0, root_idx_t).view([m]),
+            alive: self.alive.index_select(0, root_idx_t).view([m]),
+            nd_alive: self.nd_alive.index_select(0, root_idx_t).view([m]),
+            term_clr: self.term_clr.index_select(0, root_idx_t).view([m]),
+            term_nd: self.term_nd.index_select(0, root_idx_t).view([m]),
+            bar_ret_a: self.bar_ret_a.index_select(0, root_idx_t),
+            bar_ret_b: self.bar_ret_b.index_select(0, root_idx_t),
+            bar_clr_a: self.bar_clr_a.index_select(0, root_idx_t),
+            bar_clr_b: self.bar_clr_b.index_select(0, root_idx_t),
+            bar_nd_a: self.bar_nd_a.index_select(0, root_idx_t),
+            bar_nd_b: self.bar_nd_b.index_select(0, root_idx_t),
+        }
+    }
+}
+
+struct CrnChunkTensors {
+    m_r: i64,
+    k: i64,
+    post_obs: Tensor,
+    post_ret: Tensor,
+    post_clr: Tensor,
+    post_nd: Tensor,
+    rc_gain: Tensor,
+    alive: Tensor,
+    nd_alive: Tensor,
+    term_clr: Tensor,
+    term_nd: Tensor,
+    bar_ret_a: Tensor,
+    bar_ret_b: Tensor,
+    bar_clr_a: Tensor,
+    bar_clr_b: Tensor,
+    bar_nd_a: Tensor,
+    bar_nd_b: Tensor,
+}
+
+fn finalize_crn_twins(
+    mut finished: Vec<CrnTwinEpState>,
+    n_roots: usize,
+    crn_seeds: usize,
+) -> CrnBatch {
+    finished.sort_unstable_by_key(|ep| ep.twin_idx);
+    let stride = 2usize
+        .checked_mul(crn_seeds)
+        .expect("CRN twin stride overflows usize");
+    let total = n_roots
+        .checked_mul(stride)
+        .expect("CRN total twins overflows usize");
+    assert_eq!(finished.len(), total);
+
+    let obs_len = total
+        .checked_mul(OBS_DIM)
+        .expect("CRN post_obs length overflows usize");
+    let mut post_obs = Vec::with_capacity(obs_len);
+    let mut post_ret = Vec::with_capacity(total);
+    let mut post_clr = Vec::with_capacity(total);
+    let mut post_nd = Vec::with_capacity(total);
+    let mut rc_gain = Vec::with_capacity(total);
+    let mut alive = Vec::with_capacity(total);
+    let mut nd_alive = Vec::with_capacity(total);
+    let mut term_clr = Vec::with_capacity(total);
+    let mut term_nd = Vec::with_capacity(total);
+
+    let mut bar_ret_a = Vec::with_capacity(n_roots);
+    let mut bar_ret_b = Vec::with_capacity(n_roots);
+    let mut bar_clr_a = Vec::with_capacity(n_roots);
+    let mut bar_clr_b = Vec::with_capacity(n_roots);
+    let mut bar_nd_a = Vec::with_capacity(n_roots);
+    let mut bar_nd_b = Vec::with_capacity(n_roots);
+
+    let k_f = crn_seeds.max(1) as f32;
+    let mut abs_dg_sum = 0.0f64;
+
+    for root_idx in 0..n_roots {
+        let base = root_idx * stride;
+        let mut branch_sums = [(0.0f32, 0.0f32, 0.0f32); 2];
+        for (branch, b_sum) in branch_sums.iter_mut().enumerate() {
+            let b_off = base + branch * crn_seeds;
+            for ep in &finished[b_off..b_off + crn_seeds] {
+                let final_cleared = matches!(ep.st.phase, Phase::Terminal { cleared: true });
+                let final_rc = ep.st.rounds_cleared();
+                let p_ret = if ep.non_terminal {
+                    (final_rc.saturating_sub(ep.post_rc) as f32).clamp(0.0, 99.0)
+                } else {
+                    0.0
+                };
+                let total_ret = (final_rc.saturating_sub(ep.root_rc) as f32).clamp(0.0, 99.0);
+                let clear_y = if final_cleared { 1.0f32 } else { 0.0f32 };
+                let post_nd_y =
+                    if ep.non_terminal && final_cleared && ep.st.total_busts == ep.post_busts {
+                        1.0f32
+                    } else {
+                        0.0f32
+                    };
+                let root_nd_y = if final_cleared && ep.st.total_busts == ep.root_busts {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                let t_clr = if !ep.non_terminal && final_cleared {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                let t_nd = if !ep.non_terminal && final_cleared && !ep.busted_in_step {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                let alive_f = if ep.non_terminal { 1.0f32 } else { 0.0f32 };
+                let nd_alive_f = if ep.non_terminal && !ep.busted_in_step {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+
+                post_obs.extend_from_slice(&ep.post_obs);
+                post_ret.push(p_ret);
+                post_clr.push(clear_y);
+                post_nd.push(post_nd_y);
+                rc_gain.push(ep.rc_gain);
+                alive.push(alive_f);
+                nd_alive.push(nd_alive_f);
+                term_clr.push(t_clr);
+                term_nd.push(t_nd);
+
+                b_sum.0 += total_ret;
+                b_sum.1 += clear_y;
+                b_sum.2 += root_nd_y;
+            }
+        }
+        let ra = branch_sums[0].0 / k_f;
+        let rb = branch_sums[1].0 / k_f;
+        abs_dg_sum += (ra - rb).abs() as f64;
+        bar_ret_a.push(ra);
+        bar_ret_b.push(rb);
+        bar_clr_a.push(branch_sums[0].1 / k_f);
+        bar_clr_b.push(branch_sums[1].1 / k_f);
+        bar_nd_a.push(branch_sums[0].2 / k_f);
+        bar_nd_b.push(branch_sums[1].2 / k_f);
+    }
+
+    CrnBatch {
+        n_roots,
+        crn_seeds,
+        post_obs,
+        post_ret,
+        post_clr,
+        post_nd,
+        rc_gain,
+        alive,
+        nd_alive,
+        term_clr,
+        term_nd,
+        bar_ret_a,
+        bar_ret_b,
+        bar_clr_a,
+        bar_clr_b,
+        bar_nd_a,
+        bar_nd_b,
+        mean_abs_dg: if n_roots > 0 {
+            abs_dg_sum / (n_roots as f64)
+        } else {
+            0.0
+        },
+    }
+}
+
+fn collect_crn_twins_gpu(
+    data: &GameData,
+    server: &mut GpuEvalServer,
+    roots: &[CrnCandidate],
+    crn_seeds: usize,
+    base_seed: u64,
+    iter: usize,
+) -> CrnBatch {
+    let n_roots = roots.len();
+    let stride = 2usize
+        .checked_mul(crn_seeds)
+        .expect("CRN twin stride overflows usize");
+    let total = n_roots
+        .checked_mul(stride)
+        .expect("CRN total twins overflows usize");
+    if total == 0 {
+        return finalize_crn_twins(Vec::new(), 0, crn_seeds);
+    }
+    let init_eps: Vec<CrnTwinEpState> = (0..total)
+        .into_par_iter()
+        .map(|twin_idx| make_crn_twin_ep(data, roots, crn_seeds, base_seed, iter, twin_idx))
+        .collect();
+
+    let mut finished = Vec::with_capacity(total);
+    let mut pending = Vec::with_capacity(total);
+    for ep in init_eps {
+        if ep.st.is_terminal() {
+            finished.push(ep);
+        } else {
+            pending.push(ep);
+        }
+    }
+
+    let slot_cap = total.min(MAX_GPU_BATCH);
+    let mut active: Vec<CrnTwinEpState> = Vec::with_capacity(slot_cap);
+    let refill = |act: &mut Vec<CrnTwinEpState>, pend: &mut Vec<CrnTwinEpState>| {
+        while act.len() < slot_cap {
+            let Some(ep) = pend.pop() else {
+                break;
+            };
+            act.push(ep);
+        }
+    };
+    refill(&mut active, &mut pending);
+
+    while !active.is_empty() {
+        let n = active.len();
+        {
+            let (obs_dst, mask_dst) = server.stage_inputs_mut(n);
+            if n >= 64 {
+                active
+                    .par_iter()
+                    .zip(obs_dst.par_chunks_mut(OBS_DIM))
+                    .zip(mask_dst.par_chunks_mut(NUM_ACTIONS))
+                    .with_min_len(64)
+                    .for_each(|((ep, o), m)| {
+                        o.copy_from_slice(&ep.step_obs);
+                        m.copy_from_slice(&ep.step_mask);
+                    });
+            } else {
+                for (row, ep) in active.iter().enumerate() {
+                    obs_dst[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&ep.step_obs);
+                    mask_dst[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                        .copy_from_slice(&ep.step_mask);
+                }
+            }
+        }
+        let lp_src = server.run_actor_staged(n);
+        if n >= 64 {
+            active
+                .par_iter_mut()
+                .zip(lp_src.par_chunks(NUM_ACTIONS))
+                .with_min_len(64)
+                .for_each(|(ep, lp)| {
+                    let act = select_greedy_action(&ep.st, lp, &ep.step_mask);
+                    ep.st.step_crn(data, act, &mut ep.clock);
+                    fast_forward_crn_ep(
+                        data,
+                        &mut ep.st,
+                        &mut ep.clock,
+                        &mut ep.step_obs,
+                        &mut ep.step_mask,
+                    );
+                });
+        } else {
+            for (row, ep) in active.iter_mut().enumerate() {
+                let lp = &lp_src[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                let act = select_greedy_action(&ep.st, lp, &ep.step_mask);
+                ep.st.step_crn(data, act, &mut ep.clock);
+                fast_forward_crn_ep(
+                    data,
+                    &mut ep.st,
+                    &mut ep.clock,
+                    &mut ep.step_obs,
+                    &mut ep.step_mask,
+                );
+            }
+        }
+        let mut i = 0usize;
+        while i < active.len() {
+            if active[i].st.is_terminal() {
+                finished.push(active.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        refill(&mut active, &mut pending);
+    }
+
+    finalize_crn_twins(finished, n_roots, crn_seeds)
+}
+
+fn collect_crn_twins_batched(
+    data: &GameData,
+    backend: EvalBackend<'_>,
+    roots: &[CrnCandidate],
+    crn_seeds: usize,
+    base_seed: u64,
+    iter: usize,
+) -> CrnBatch {
+    let n_roots = roots.len();
+    let stride = 2usize
+        .checked_mul(crn_seeds)
+        .expect("CRN twin stride overflows usize");
+    let total = n_roots
+        .checked_mul(stride)
+        .expect("CRN total twins overflows usize");
+    if total == 0 {
+        return finalize_crn_twins(Vec::new(), 0, crn_seeds);
+    }
+
+    let n_workers = rayon::current_num_threads().min(total.div_ceil(8)).max(1);
+    let slot_cap = total.div_ceil(n_workers).clamp(8, 32);
+    let next_twin = AtomicUsize::new(0);
+
+    let run_worker = || -> Vec<CrnTwinEpState> {
+        let mut active: Vec<CrnTwinEpState> = Vec::with_capacity(slot_cap);
+        let mut finished: Vec<CrnTwinEpState> = Vec::new();
+        let mut batch_obs: Vec<f32> = Vec::with_capacity(slot_cap * OBS_DIM);
+        let mut batch_mask: Vec<bool> = Vec::with_capacity(slot_cap * NUM_ACTIONS);
+        let mut batch_lp: Vec<f32> = vec![0.0; slot_cap * NUM_ACTIONS];
+
+        let refill = |act: &mut Vec<CrnTwinEpState>, fin: &mut Vec<CrnTwinEpState>| {
+            while act.len() < slot_cap {
+                let idx = next_twin.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                let ep = make_crn_twin_ep(data, roots, crn_seeds, base_seed, iter, idx);
+                if ep.st.is_terminal() {
+                    fin.push(ep);
+                } else {
+                    act.push(ep);
+                }
+            }
+        };
+
+        refill(&mut active, &mut finished);
+        while !active.is_empty() {
+            let nn_n = active.len();
+            batch_obs.clear();
+            batch_mask.clear();
+            for ep in &active {
+                batch_obs.extend_from_slice(&ep.step_obs);
+                batch_mask.extend_from_slice(&ep.step_mask);
+            }
+            backend.infer_batch_actor_seq(&batch_obs, &batch_mask, nn_n, &mut batch_lp);
+
+            for (row, ep) in active.iter_mut().enumerate() {
+                let lp_row = &batch_lp[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                let act = select_greedy_action(&ep.st, lp_row, &ep.step_mask);
+                ep.st.step_crn(data, act, &mut ep.clock);
+                fast_forward_crn_ep(
+                    data,
+                    &mut ep.st,
+                    &mut ep.clock,
+                    &mut ep.step_obs,
+                    &mut ep.step_mask,
+                );
+            }
+            let mut slot = 0usize;
+            while slot < active.len() {
+                if active[slot].st.is_terminal() {
+                    finished.push(active.swap_remove(slot));
+                } else {
+                    slot += 1;
+                }
+            }
+            refill(&mut active, &mut finished);
+        }
         finished
     };
 
-    let indexed_eps: Vec<(usize, PolEpState)> = (0..n_workers)
+    let finished: Vec<CrnTwinEpState> = (0..n_workers)
         .into_par_iter()
         .flat_map(|_| run_worker())
         .collect();
-    finalize_pol_episodes(indexed_eps)
+    finalize_crn_twins(finished, n_roots, crn_seeds)
 }
 
 struct AnchorEpisodeOut {
@@ -1156,7 +2145,7 @@ fn collect_anchor_search_episode(
             let has_bust_risk = st.is_board_phase() && board_bust_risk(&obs_tmp).1 > 0.0;
             if !has_bust_risk {
                 backend.infer_actor_one_tls(&obs_tmp, &mask_tmp, &mut lp_tmp);
-                let pol_act = select_greedy_action(&lp_tmp, &mask_tmp);
+                let pol_act = select_greedy_action(&st, &lp_tmp, &mask_tmp);
                 if symmetric_class_prob(&st, &mask_tmp, &lp_tmp, pol_act) >= ANCHOR_CONF_GATE {
                     skipped_searches += 1;
                     let res = st.step(data, pol_act);
@@ -1175,7 +2164,7 @@ fn collect_anchor_search_episode(
             select_action_for_distill_cached(data, backend, &st, leaf_cache)
         };
         if !is_strategic && !is_cliff_or_zero_lp && random_keep && !dec.has_bust_risk {
-            let pol_act = select_greedy_action(&dec.root_lp, &mask_tmp);
+            let pol_act = select_greedy_action(&st, &dec.root_lp, &mask_tmp);
             if symmetric_class_prob(&st, &mask_tmp, &dec.root_lp, pol_act) >= ANCHOR_CONF_GATE {
                 gate_rk_checked += 1;
                 if dec.disagreed {
@@ -1254,8 +2243,8 @@ fn fill_cyclic_indices(out: &mut Vec<i64>, perm: &[i64], cursor: &mut usize, cou
     }
 }
 
-/// Builds a round-uniform stratified index permutation across all active rounds (`1..=99`),
-/// preventing long late-game rounds from drowning out short early rounds in Actor distillation.
+/// Builds an early-round prioritized stratified index permutation across all active rounds
+/// (`1..=99`), giving scarce `R1..=26` crisis rounds higher actor training weight than late rounds.
 fn build_round_stratified_indices(pairs: &[(i64, u8)], rng: &mut Rng) -> Vec<i64> {
     if pairs.is_empty() {
         return Vec::new();
@@ -1264,14 +2253,31 @@ fn build_round_stratified_indices(pairs: &[(i64, u8)], rng: &mut Rng) -> Vec<i64
     for &(global_idx, r) in pairs {
         buckets[(r as usize).min(99)].push(global_idx);
     }
-    let mut active: Vec<Vec<i64>> = buckets.into_iter().filter(|b| !b.is_empty()).collect();
-    let mut sizes: Vec<usize> = active.iter().map(Vec::len).collect();
-    sizes.sort_unstable();
-    let base_cap = sizes[(sizes.len() * 3) / 4].max(1);
+    let mut active: Vec<(usize, Vec<i64>)> = buckets
+        .into_iter()
+        .enumerate()
+        .filter(|(_, b)| !b.is_empty())
+        .collect();
+    let mut late_sizes: Vec<usize> = active
+        .iter()
+        .filter(|(r, _)| *r > EARLY_ROUND_MAX)
+        .map(|(_, b)| b.len())
+        .collect();
+    let base_cap = if !late_sizes.is_empty() {
+        late_sizes.sort_unstable();
+        late_sizes[(late_sizes.len() * 3) / 4].max(1)
+    } else {
+        let mut all_sizes: Vec<usize> = active.iter().map(|(_, b)| b.len()).collect();
+        all_sizes.sort_unstable();
+        all_sizes[(all_sizes.len() * 3) / 4].max(1)
+    };
     let mut out = Vec::new();
-    for bucket in &mut active {
+    for (r, bucket) in &mut active {
         rng.shuffle(bucket);
-        let target = base_cap.min(bucket.len() * MAX_ROUND_REPEAT);
+        let target = ((base_cap as f64) * actor_round_weight(*r))
+            .round()
+            .max(1.0) as usize;
+        let target = target.min(bucket.len() * MAX_ROUND_REPEAT);
         let full = target / bucket.len();
         let rem = target % bucket.len();
         for _ in 0..full {
@@ -1338,15 +2344,9 @@ impl DistillCudaGraphs {
                 let value_loss = -(target_probs * value_logits.log_softmax(-1, Kind::Float))
                     .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
                     .mean(Kind::Float);
-                let rl = round_logits.to_kind(Kind::Float);
-                let rnd_loss =
-                    (rl.clamp_min(0.0) - &rl * &c_yr + (-rl.abs()).exp().log1p()).mean(Kind::Float);
-                let cl = clear_logits.to_kind(Kind::Float);
-                let clr_loss =
-                    (cl.clamp_min(0.0) - &cl * &c_yc + (-cl.abs()).exp().log1p()).mean(Kind::Float);
-                let nl = nd_logits.to_kind(Kind::Float);
-                let nd_loss = (nl.clamp_min(0.0) - &nl * &c_ynd + (-nl.abs()).exp().log1p())
-                    .mean(Kind::Float);
+                let rnd_loss = bce_with_logits_mean(&round_logits, &c_yr);
+                let clr_loss = bce_with_logits_mean(&clear_logits, &c_yc);
+                let nd_loss = cond_nd_bce_mean(&nd_logits, &c_yc, &c_ynd);
                 let critic_loss = &value_loss + &rnd_loss + &clr_loss + &nd_loss;
                 (critic_loss, value_loss, rnd_loss, clr_loss, nd_loss)
             };
@@ -1469,10 +2469,162 @@ fn eval_and_record_cliff(
     Ok(())
 }
 
+#[inline]
+fn weighted_crn_report_means(dv_loss_sum: f64, dv_abs_sum: f64, total_roots: usize) -> (f64, f64) {
+    let denom = total_roots.max(1) as f64;
+    (dv_loss_sum / denom, dv_abs_sum / denom)
+}
+
+fn compute_mc_critic_loss(
+    net: &PolicyValueNet,
+    b_obs: &Tensor,
+    b_ret: &Tensor,
+    b_yr: &Tensor,
+    b_yc: &Tensor,
+    b_ynd: &Tensor,
+    bin_edges_t: &Tensor,
+) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
+    let (value_logits, round_logits, clear_logits, nd_logits) = net.forward_critic_logits(b_obs);
+    let target_probs = hl_gauss_targets(b_ret, bin_edges_t);
+    let value_loss = -(target_probs * value_logits.log_softmax(-1, Kind::Float))
+        .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
+        .mean(Kind::Float);
+    let rnd_loss = bce_with_logits_mean(&round_logits, b_yr);
+    let clr_loss = bce_with_logits_mean(&clear_logits, b_yc);
+    let nd_loss = cond_nd_bce_mean(&nd_logits, b_yc, b_ynd);
+    let critic_loss = &value_loss + &rnd_loss + &clr_loss + &nd_loss;
+    (critic_loss, value_loss, rnd_loss, clr_loss, nd_loss)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn crn_joint_step(
+    net: &PolicyValueNet,
+    critic_opt: &mut FlatAdamW,
+    bin_edges_t: &Tensor,
+    c_lr: f64,
+    mc_obs: &Tensor,
+    mc_ret: &Tensor,
+    mc_yr: &Tensor,
+    mc_yc: &Tensor,
+    mc_ynd: &Tensor,
+    crn: &CrnChunkTensors,
+) -> (Tensor, Tensor) {
+    let (mc_anchor_loss, _, _, _, _) =
+        compute_mc_critic_loss(net, mc_obs, mc_ret, mc_yr, mc_yc, mc_ynd, bin_edges_t);
+
+    let (value_logits, v_rounds, _, clear_logits, nd_logits) = net.forward_critic(&crn.post_obs);
+    let alive_denom = crn.alive.sum(Kind::Float).clamp_min(1.0);
+    let target_probs = hl_gauss_targets(&crn.post_ret, bin_edges_t);
+    let crn_vf_loss = (-(target_probs * value_logits.log_softmax(-1, Kind::Float))
+        .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
+        * &crn.alive)
+        .sum(Kind::Float)
+        / &alive_denom;
+    let crn_clr_loss = (bce_with_logits_unreduced(&clear_logits, &crn.post_clr) * &crn.alive)
+        .sum(Kind::Float)
+        / &alive_denom;
+    let crn_nd_loss = (cond_nd_bce_unreduced(&nd_logits, &crn.post_clr, &crn.post_nd) * &crn.alive)
+        .sum(Kind::Float)
+        / &alive_denom;
+
+    let pred_v = (&crn.rc_gain + &crn.alive * &v_rounds)
+        .view([crn.m_r, 2, crn.k])
+        .mean_dim([-1].as_slice(), false, Kind::Float);
+    let dv_pred = pred_v.select(1, 0) - pred_v.select(1, 1);
+    let dv_err = &dv_pred - (&crn.bar_ret_a - &crn.bar_ret_b);
+    let abs_err = dv_err.abs();
+    let quad: Tensor = abs_err.le(2.0).to_kind(Kind::Float) * (0.25 * dv_err.square());
+    let lin: Tensor = abs_err.gt(2.0).to_kind(Kind::Float) * (&abs_err - 1.0);
+    let loss_per_root = quad + lin;
+    let loss_dv = loss_per_root.mean(Kind::Float);
+
+    let pc_alive: Tensor = &crn.alive * clear_logits.sigmoid();
+    let pc_term: Tensor = (1.0 - &crn.alive) * &crn.term_clr;
+    let pred_pc = (pc_alive + pc_term).view([crn.m_r, 2, crn.k]).mean_dim(
+        [-1].as_slice(),
+        false,
+        Kind::Float,
+    );
+    let dpc_pred = pred_pc.select(1, 0) - pred_pc.select(1, 1);
+    let loss_dpc = (&dpc_pred - (&crn.bar_clr_a - &crn.bar_clr_b))
+        .square()
+        .mean(Kind::Float);
+
+    let pred_pnd = (&crn.nd_alive * (clear_logits.sigmoid() * nd_logits.sigmoid()) + &crn.term_nd)
+        .view([crn.m_r, 2, crn.k])
+        .mean_dim([-1].as_slice(), false, Kind::Float);
+    let dpnd_pred = pred_pnd.select(1, 0) - pred_pnd.select(1, 1);
+    let loss_dpnd = (&dpnd_pred - (&crn.bar_nd_a - &crn.bar_nd_b))
+        .square()
+        .mean(Kind::Float);
+
+    let crn_post_loss = &crn_vf_loss + &crn_clr_loss + &crn_nd_loss;
+    let crn_delta_loss = &loss_dv * 0.25 + &loss_dpc * 15.0 + &loss_dpnd * 8.0;
+    let joint_loss = &mc_anchor_loss + (&crn_post_loss + &crn_delta_loss) * 0.5;
+    critic_opt.backward_step(&joint_loss, c_lr, 0.5);
+
+    (
+        loss_per_root.sum(Kind::Float).detach(),
+        abs_err.sum(Kind::Float).detach(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_crn_root_chunk(
+    net: &PolicyValueNet,
+    critic_opt: &mut FlatAdamW,
+    bin_edges_t: &Tensor,
+    c_lr: f64,
+    device: Device,
+    mc_obs_t: &Tensor,
+    mc_ret_t: &Tensor,
+    mc_yr_t: &Tensor,
+    mc_yc_t: &Tensor,
+    mc_ynd_t: &Tensor,
+    n_used: usize,
+    crn_seeds: usize,
+    crn: &CrnDeviceTensors,
+    root_ids: &[i64],
+    mc_perm: &[i64],
+    mc_idx_buf: &mut Vec<i64>,
+    mc_cursor: &mut usize,
+) -> (Tensor, Tensor) {
+    let mc_anchor_n = root_ids
+        .len()
+        .saturating_mul(2)
+        .saturating_mul(crn_seeds)
+        .clamp(256, 2048)
+        .min(n_used);
+    fill_cyclic_indices(mc_idx_buf, mc_perm, mc_cursor, mc_anchor_n);
+    let mc_idx_t = Tensor::from_slice(mc_idx_buf).to_device(device);
+    let mc_obs = mc_obs_t.index_select(0, &mc_idx_t);
+    let mc_ret = mc_ret_t.index_select(0, &mc_idx_t);
+    let mc_yr = mc_yr_t.index_select(0, &mc_idx_t);
+    let mc_yc = mc_yc_t.index_select(0, &mc_idx_t);
+    let mc_ynd = mc_ynd_t.index_select(0, &mc_idx_t);
+
+    let root_idx_t = Tensor::from_slice(root_ids).to_device(device);
+    let crn_chunk = crn.slice_roots(&root_idx_t);
+
+    crn_joint_step(
+        net,
+        critic_opt,
+        bin_edges_t,
+        c_lr,
+        &mc_obs,
+        &mc_ret,
+        &mc_yr,
+        &mc_yc,
+        &mc_ynd,
+        &crn_chunk,
+    )
+}
+
 /// Runs AlphaZero Policy+Value Iteration (PVI):
-/// batched GPU/CPU episode collection + bust action-replay DAgger + Greedy/ES MC Critic refit,
+/// batched GPU/CPU episode collection + bust action-replay DAgger + Greedy/ES MC & CRN Critic refit,
 /// stratified 3-pool actor updates with decayed DAgger weights and grouped `AdamW`.
 pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path) -> Result<()> {
+    validate_crn_config(cfg.crn_roots, cfg.crn_seeds)?;
     std::fs::create_dir_all(&cfg.out_dir)?;
     tch::manual_seed(cfg.seed as i64);
     let net = PolicyValueNet::load_from_path(resume_path, cfg.device, None)?;
@@ -1488,7 +2640,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
     } else {
         SnapshotBank::new()
     };
-    if cfg.snapshot_mode == SnapshotMode::V9 && bank.explore_random_len() < 128 {
+    if bank.explore_random_len() < 128 {
         let seeded = generate_explore_random(
             data,
             128 - bank.explore_random_len(),
@@ -1599,20 +2751,23 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             };
 
         let pol_cpu_net = gpu_eval.is_none().then(|| cpu_net_from_model(&net));
-        let fresh_spec = RolloutBatchSpec::Fresh {
-            episodes: cfg.policy_episodes,
-            base_seed: pol_seed,
+        let max_cand_pool = if cfg.crn_roots > 0 {
+            cfg.crn_roots.saturating_mul(24).clamp(1024, 4096)
+        } else {
+            0
         };
         let collected = if let Some(ref mut srv) = gpu_eval {
-            collect_policy_episodes_gpu(data, srv, fresh_spec)
+            collect_policy_episodes_gpu(data, srv, cfg.policy_episodes, pol_seed, max_cand_pool)
         } else {
             collect_policy_episodes_batched(
                 data,
                 EvalBackend::Cpu(pol_cpu_net.as_ref().unwrap()),
-                fresh_spec,
+                cfg.policy_episodes,
+                pol_seed,
+                max_cand_pool,
             )
         };
-        let mut mc_data = collected.mc;
+        let mc_data = collected.mc;
         let pol_col_clr = collected.pol_col_clr;
         let pol_col_nd = collected.pol_col_nd;
         let explore_eps = collected.explore_eps;
@@ -1630,50 +2785,60 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         let mut harvested = sample_ordered_cap(combat_harvested, combat_cap, &mut rng);
         harvested.extend(shop_harvested);
 
-        if cfg.snapshot_mode == SnapshotMode::V9 {
-            for st in collected.bank_crisis {
-                bank.push_crisis(st);
-            }
-            for st in collected.bank_rewinds {
-                bank.push_milestone(st, SnapshotSource::MilestoneRewind);
-            }
-            for st in collected.bank_survivals {
-                bank.push_milestone(st, SnapshotSource::MilestoneSurvival);
-            }
-            if !bank.is_empty() {
-                let bank_eps = (cfg.policy_episodes / 4).max(16);
-                let bank_states =
-                    bank.sample_bank_states(data, bank_eps, 0.35, &mut rng, pol_seed ^ 0x4444_8888);
-                let bank_spec = RolloutBatchSpec::Bank(&bank_states);
-                let bank_collected = if let Some(ref mut srv) = gpu_eval {
-                    collect_policy_episodes_gpu(data, srv, bank_spec)
-                } else {
-                    collect_policy_episodes_batched(
-                        data,
-                        EvalBackend::Cpu(pol_cpu_net.as_ref().unwrap()),
-                        bank_spec,
-                    )
-                };
-                mc_data.extend(bank_collected.mc);
-                let bank_harv = sample_ordered_cap(
-                    bank_collected.harvested,
-                    MAX_HARVESTED_PER_ITER / 2,
-                    &mut rng,
-                );
-                harvested.extend(bank_harv);
-            }
+        for st in collected.bank_crisis {
+            bank.push_crisis(st);
+        }
+        for st in collected.bank_rewinds {
+            bank.push_milestone(st, SnapshotSource::MilestoneRewind);
+        }
+        for st in collected.bank_survivals {
+            bank.push_milestone(st, SnapshotSource::MilestoneSurvival);
         }
         let dt_pol = t_pol.elapsed().as_secs_f64();
+
+        let mut dt_crn = 0.0f64;
+        let (crn_dev, crn_mean_abs_dg) = if cfg.crn_roots > 0 && !collected.crn_cands.is_empty() {
+            let t_crn_roll = Instant::now();
+            let roots = select_crn_roots(
+                collected.crn_cands,
+                cfg.crn_roots,
+                &mut gpu_eval,
+                pol_cpu_net.as_ref(),
+                &mut rng,
+            );
+            let crn_batch = if let Some(ref mut srv) = gpu_eval {
+                collect_crn_twins_gpu(data, srv, &roots, cfg.crn_seeds, cfg.seed, iter)
+            } else {
+                collect_crn_twins_batched(
+                    data,
+                    EvalBackend::Cpu(pol_cpu_net.as_ref().unwrap()),
+                    &roots,
+                    cfg.crn_seeds,
+                    cfg.seed,
+                    iter,
+                )
+            };
+            let dg = crn_batch.mean_abs_dg;
+            let dev_t = (crn_batch.n_roots > 0).then(|| crn_batch.to_device(cfg.device));
+            dt_crn += t_crn_roll.elapsed().as_secs_f64();
+            (dev_t, dg)
+        } else {
+            (None, 0.0)
+        };
 
         let cliff_round = mc_data.p75_fail_round();
 
         // Policy Evaluation BEFORE Policy Improvement: refit the separate critic VarStore on
-        // fresh Greedy + Exploring-Start MC targets (`v_rounds`, `v_round`, `p_clear`, `p_nd`).
+        // fresh Greedy + Exploring-Start MC targets (`v_rounds`, `v_round`, `p_clear`, `p_nd`),
+        // followed by anchored CRN sibling contrast (`ΔV`) updates per epoch.
         let t_ref = Instant::now();
         let mut last_vf = 0.0f64;
         let mut last_rbce = 0.0f64;
         let mut last_cbce = 0.0f64;
         let mut last_ndbce = 0.0f64;
+        let mut last_dv_err = 0.0f64;
+        let mut last_dv_loss = 0.0f64;
+        let n_crn_roots = crn_dev.as_ref().map_or(0, |d| d.n_roots);
         let n_mc = mc_data.len();
         if n_mc > 0 {
             let c_prog = (iter as f64) / (cfg.iters.max(1) as f64);
@@ -1695,8 +2860,15 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
                 run_nd: mc_ynd,
                 round: mc_round,
                 bust_round_counts,
-                fail_rounds: _,
+                fail_rounds,
             } = mc_data;
+
+            let mut fail_round_counts = [0usize; 100];
+            for fr in fail_rounds {
+                if fr < fail_round_counts.len() {
+                    fail_round_counts[fr] += 1;
+                }
+            }
 
             let mut round_slots: Vec<Vec<usize>> = vec![Vec::new(); 100];
             for (idx, &r) in mc_round.iter().enumerate() {
@@ -1707,31 +2879,21 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
                 .enumerate()
                 .filter(|(_, v)| !v.is_empty())
                 .collect();
-            let n_active = active_rounds.len();
-            let mut round_sizes: Vec<usize> = active_rounds.iter().map(|(_, v)| v.len()).collect();
-            round_sizes.sort_unstable();
-            let base_cap = round_sizes[round_sizes.len() / 4].max(1);
-            let total_busts: usize = active_rounds
-                .iter()
-                .map(|&(r, _)| bust_round_counts[r])
-                .sum();
+            let round_targets = compute_critic_refit_round_targets(
+                &active_rounds,
+                &fail_round_counts,
+                &bust_round_counts,
+            );
 
-            // Build all round-balanced epoch index schedules on CPU first, then upload ONLY the
-            // unique referenced rows to GPU (cuts ~2 GB PCIe H2D transfer by ~50-60%).
+            // Build all early-prioritized epoch index schedules on CPU first, then upload ONLY
+            // the unique referenced rows to GPU (cuts PCIe H2D transfer and avoids OOM spikes).
             let mut all_epoch_raw: Vec<Vec<usize>> = Vec::with_capacity(CRITIC_REFIT_EPOCHS);
             let mut remap = vec![u32::MAX; n_mc];
             let mut unique_rows: Vec<usize> = Vec::new();
             for _ in 0..CRITIC_REFIT_EPOCHS {
                 let mut ep_idx = Vec::new();
-                for (r, bucket) in &mut active_rounds {
+                for ((_, bucket), &target) in active_rounds.iter_mut().zip(&round_targets) {
                     rng.shuffle(bucket);
-                    let bust_boost = if total_busts > 0 {
-                        let frac = (bust_round_counts[*r] as f64) / (total_busts as f64);
-                        ((base_cap as f64) * frac * (n_active as f64) * 0.25).round() as usize
-                    } else {
-                        0
-                    };
-                    let target = (base_cap + bust_boost).min(bucket.len() * MAX_ROUND_REPEAT);
                     let full_passes = target / bucket.len();
                     let rem = target % bucket.len();
                     for _ in 0..full_passes {
@@ -1833,75 +2995,175 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
                 });
             }
             let mut c_batches = 0usize;
+            let total_refit_epochs = all_epoch_raw.len();
+            let mut mc_perm: Vec<i64> = (0..n_used as i64).collect();
+            let mut mc_idx_buf = Vec::new();
+            let mut root_perm: Vec<usize> = (0..n_crn_roots).collect();
+            let mut root_chunk_buf: Vec<i64> = Vec::with_capacity(CRN_ROOT_BATCH);
+            let mut dv_loss_acc = Tensor::zeros([], (Kind::Float, cfg.device));
+            let mut dv_err_acc = Tensor::zeros([], (Kind::Float, cfg.device));
+            let mut crn_roots_reported = 0usize;
 
-            for ep_raw in all_epoch_raw {
+            for (ep_idx, ep_raw) in all_epoch_raw.into_iter().enumerate() {
                 let epoch_indices: Vec<i64> =
                     ep_raw.par_iter().map(|&orig| remap[orig] as i64).collect();
                 let perm_t = Tensor::from_slice(&epoch_indices).to_device(cfg.device);
                 let n_ep = epoch_indices.len() as i64;
-                let full_steps = if let Some(ref g) = distill_graphs
-                    && (mb as i64) == g.ref_mb
-                {
-                    (n_ep / g.ref_mb) as usize
+                let graph_ref_mb = distill_graphs
+                    .as_ref()
+                    .filter(|g| (mb as i64) == g.ref_mb)
+                    .map(|g| g.ref_mb);
+
+                if crn_dev.is_some() {
+                    rng.shuffle(&mut root_perm);
+                    rng.shuffle(&mut mc_perm);
+                }
+                let mut crn_cursor = 0usize;
+                let mut mc_cursor = 0usize;
+                let block_rows = if crn_dev.is_some() {
+                    (CRN_INTERLEAVE_STRIDE as i64)
+                        .saturating_mul(mb as i64)
+                        .max(mb as i64)
                 } else {
-                    0
+                    n_ep.max(1)
                 };
-                let critic_sched = (full_steps > 0)
-                    .then(|| critic_opt.build_step_schedule(&vec![c_lr; full_steps]));
 
-                let mut start_idx = 0i64;
-                let mut step_idx = 0usize;
-                while start_idx < n_ep {
-                    let len = (mb as i64).min(n_ep - start_idx);
-                    let idx = perm_t.narrow(0, start_idx, len);
-                    let b_obs = mc_obs_t.index_select(0, &idx);
-                    let b_ret = mc_ret_t.index_select(0, &idx);
-                    let b_yr = mc_yr_t.index_select(0, &idx);
-                    let b_yc = mc_yc_t.index_select(0, &idx);
-                    let b_ynd = mc_ynd_t.index_select(0, &idx);
+                let mut block_start = 0i64;
+                while block_start < n_ep {
+                    let block_end = (block_start + block_rows).min(n_ep);
+                    let block_full_steps = match graph_ref_mb {
+                        Some(g_mb) => ((block_end - block_start) / g_mb) as usize,
+                        None => 0,
+                    };
+                    let critic_sched = (block_full_steps > 0)
+                        .then(|| critic_opt.build_step_schedule(&vec![c_lr; block_full_steps]));
 
-                    if let Some(ref mut g) = distill_graphs
-                        && len == g.ref_mb
-                    {
-                        let sched = critic_sched.as_ref().unwrap();
-                        tch::no_grad(|| {
-                            g.c_obs.copy_(&b_obs);
-                            g.c_ret.copy_(&b_ret);
-                            g.c_yr.copy_(&b_yr);
-                            g.c_yc.copy_(&b_yc);
-                            g.c_ynd.copy_(&b_ynd);
-                        });
-                        critic_opt.load_scheduled_step(sched, step_idx);
-                        g.critic_graph.replay();
-                        step_idx += 1;
-                    } else {
-                        let (value_logits, round_logits, clear_logits, nd_logits) =
-                            net.forward_critic_logits(&b_obs);
-                        let target_probs = hl_gauss_targets(&b_ret, &bin_edges_t);
-                        let value_loss = -(target_probs
-                            * value_logits.log_softmax(-1, Kind::Float))
-                        .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
-                        .mean(Kind::Float);
-                        let rnd_loss = (round_logits.clamp_min(0.0) - &round_logits * &b_yr
-                            + (-round_logits.abs()).exp().log1p())
-                        .mean(Kind::Float);
-                        let clr_loss = (clear_logits.clamp_min(0.0) - &clear_logits * &b_yc
-                            + (-clear_logits.abs()).exp().log1p())
-                        .mean(Kind::Float);
-                        let nd_loss = (nd_logits.clamp_min(0.0) - &nd_logits * &b_ynd
-                            + (-nd_logits.abs()).exp().log1p())
-                        .mean(Kind::Float);
-                        let critic_loss = &value_loss + &rnd_loss + &clr_loss + &nd_loss;
+                    let mut start_idx = block_start;
+                    let mut step_idx = 0usize;
+                    while start_idx < block_end {
+                        let len = (mb as i64).min(block_end - start_idx);
+                        let idx = perm_t.narrow(0, start_idx, len);
+                        let b_obs = mc_obs_t.index_select(0, &idx);
+                        let b_ret = mc_ret_t.index_select(0, &idx);
+                        let b_yr = mc_yr_t.index_select(0, &idx);
+                        let b_yc = mc_yc_t.index_select(0, &idx);
+                        let b_ynd = mc_ynd_t.index_select(0, &idx);
 
-                        critic_opt.backward_step(&critic_loss, c_lr, 0.5);
+                        if let Some(ref mut g) = distill_graphs
+                            && len == g.ref_mb
+                        {
+                            let sched = critic_sched.as_ref().unwrap();
+                            tch::no_grad(|| {
+                                g.c_obs.copy_(&b_obs);
+                                g.c_ret.copy_(&b_ret);
+                                g.c_yr.copy_(&b_yr);
+                                g.c_yc.copy_(&b_yc);
+                                g.c_ynd.copy_(&b_ynd);
+                            });
+                            critic_opt.load_scheduled_step(sched, step_idx);
+                            g.critic_graph.replay();
+                            step_idx += 1;
+                        } else {
+                            let (critic_loss, value_loss, rnd_loss, clr_loss, nd_loss) =
+                                compute_mc_critic_loss(
+                                    &net,
+                                    &b_obs,
+                                    &b_ret,
+                                    &b_yr,
+                                    &b_yc,
+                                    &b_ynd,
+                                    &bin_edges_t,
+                                );
 
-                        vf_acc += value_loss.detach();
-                        rbce_acc += rnd_loss.detach();
-                        cbce_acc += clr_loss.detach();
-                        ndbce_acc += nd_loss.detach();
+                            critic_opt.backward_step(&critic_loss, c_lr, 0.5);
+
+                            vf_acc += value_loss.detach();
+                            rbce_acc += rnd_loss.detach();
+                            cbce_acc += clr_loss.detach();
+                            ndbce_acc += nd_loss.detach();
+                        }
+                        c_batches += 1;
+                        start_idx += len;
                     }
-                    c_batches += 1;
-                    start_idx += len;
+
+                    if let Some(ref crn) = crn_dev {
+                        let t_crn_step = Instant::now();
+                        let take_r = CRN_ROOT_BATCH.min(n_crn_roots);
+                        if take_r > 0 {
+                            root_chunk_buf.clear();
+                            for _ in 0..take_r {
+                                if crn_cursor >= root_perm.len() {
+                                    rng.shuffle(&mut root_perm);
+                                    crn_cursor = 0;
+                                }
+                                root_chunk_buf.push(root_perm[crn_cursor] as i64);
+                                crn_cursor += 1;
+                            }
+                            if mc_cursor + take_r * 2 * cfg.crn_seeds > mc_perm.len() {
+                                rng.shuffle(&mut mc_perm);
+                                mc_cursor = 0;
+                            }
+                            let _ = run_crn_root_chunk(
+                                &net,
+                                &mut critic_opt,
+                                &bin_edges_t,
+                                c_lr,
+                                cfg.device,
+                                &mc_obs_t,
+                                &mc_ret_t,
+                                &mc_yr_t,
+                                &mc_yc_t,
+                                &mc_ynd_t,
+                                n_used,
+                                cfg.crn_seeds,
+                                crn,
+                                &root_chunk_buf,
+                                &mc_perm,
+                                &mut mc_idx_buf,
+                                &mut mc_cursor,
+                            );
+                        }
+                        dt_crn += t_crn_step.elapsed().as_secs_f64();
+                    }
+
+                    block_start = block_end;
+                }
+
+                if let Some(ref crn) = crn_dev
+                    && ep_idx + 1 == total_refit_epochs
+                {
+                    let t_crn_ep = Instant::now();
+                    rng.shuffle(&mut root_perm);
+                    rng.shuffle(&mut mc_perm);
+                    mc_cursor = 0;
+
+                    for chunk_roots in root_perm.chunks(CRN_ROOT_BATCH) {
+                        root_chunk_buf.clear();
+                        root_chunk_buf.extend(chunk_roots.iter().map(|&r| r as i64));
+                        let (dv_loss_sum_t, dv_err_sum_t) = run_crn_root_chunk(
+                            &net,
+                            &mut critic_opt,
+                            &bin_edges_t,
+                            c_lr,
+                            cfg.device,
+                            &mc_obs_t,
+                            &mc_ret_t,
+                            &mc_yr_t,
+                            &mc_yc_t,
+                            &mc_ynd_t,
+                            n_used,
+                            cfg.crn_seeds,
+                            crn,
+                            &root_chunk_buf,
+                            &mc_perm,
+                            &mut mc_idx_buf,
+                            &mut mc_cursor,
+                        );
+                        dv_loss_acc += dv_loss_sum_t;
+                        dv_err_acc += dv_err_sum_t;
+                        crn_roots_reported += chunk_roots.len();
+                    }
+                    dt_crn += t_crn_ep.elapsed().as_secs_f64();
                 }
             }
 
@@ -1916,6 +3178,12 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             last_rbce = f64::try_from(&rbce_acc).unwrap_or(0.0) / cbf;
             last_cbce = f64::try_from(&cbce_acc).unwrap_or(0.0) / cbf;
             last_ndbce = f64::try_from(&ndbce_acc).unwrap_or(0.0) / cbf;
+            if crn_roots_reported > 0 {
+                let dv_loss_sum = f64::try_from(&dv_loss_acc).unwrap_or(0.0);
+                let dv_err_sum = f64::try_from(&dv_err_acc).unwrap_or(0.0);
+                (last_dv_loss, last_dv_err) =
+                    weighted_crn_report_means(dv_loss_sum, dv_err_sum, crn_roots_reported);
+            }
         }
         let dt_ref = t_ref.elapsed().as_secs_f64();
 
@@ -2367,8 +3635,15 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             )
         };
         let dt_ev = t_ev.elapsed().as_secs_f64();
+        let crn_str = if n_crn_roots > 0 {
+            format!(
+                "crn={n_crn_roots}(dG={crn_mean_abs_dg:.2} dV_err={last_dv_err:.2} dV_l={last_dv_loss:.3} t={dt_crn:.1}s)"
+            )
+        } else {
+            "crn=0".to_string()
+        };
         println!(
-            "iter={}/{} col={:5.1}%/{:5.1}% es={} dag_new={:5} dag_pool={:6} dag_dis={:4.1}% srch={:5.1}%/{:5.1}% cliff=R{:2}({:5.1}%/{}) mc={:6} | pol_clr={:5.1}% pol_nd={:5.1}% pol_lp={:.3} t/R={:.2} pol_lvl={:4.1} | ce={:.4} ent={:.3} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} elapsed={:.1}s [pol={:.1}s ref={:.1}s srch={:.1}s act={:.1}s ev={:.1}s cache={:.1}% skip={} gate_dis={}/{}]",
+            "iter={}/{} col={:5.1}%/{:5.1}% es={} dag_new={:5} dag_pool={:6} dag_dis={:4.1}% srch={:5.1}%/{:5.1}% cliff=R{:2}({:5.1}%/{}) mc={:6} {} | pol_clr={:5.1}% pol_nd={:5.1}% pol_lp={:.3} t/R={:.2} pol_lvl={:4.1} | ce={:.4} ent={:.3} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} elapsed={:.1}s [pol={:.1}s ref={:.1}s srch={:.1}s act={:.1}s ev={:.1}s cache={:.1}% skip={} gate_dis={}/{}]",
             iter + 1,
             cfg.iters,
             pol_col_clr,
@@ -2383,6 +3658,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             cliff_clr,
             cliff_eps,
             n_mc,
+            crn_str,
             summary.clear_rate * 100.0,
             summary.zero_death_rate * 100.0,
             summary.mean_lp_remaining,
@@ -2421,4 +3697,585 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ModelArch;
+    use pukey_sim::belief::BoardBelief;
+
+    #[test]
+    fn crn_candidate_filter_skips_purely_symmetric_actions() {
+        let data = GameData::load_default().unwrap();
+
+        // (a) SelectGlass with 3 identical unopened glasses: all legal actions are symmetric.
+        let mut sym_st = ChallengeState::new(&data, 101);
+        sym_st.phase = Phase::SelectGlass;
+        sym_st.glass_intact = [true; 3];
+        sym_st.glass_opened = [false; 3];
+        sym_st.glass_mult = [1; 3];
+        sym_st.first_player_pick = None;
+        let water = data.water_idx as u8;
+        sym_st.glass_drinks = [water, water, water];
+        sym_st.belief = BoardBelief::from_dealt([water, water, water]);
+
+        let mut sym_obs = [0.0f32; OBS_DIM];
+        let mut sym_mask = [false; NUM_ACTIONS];
+        sym_st.write_obs(&data, &mut sym_obs);
+        sym_st.legal_action_mask(&data, &mut sym_mask);
+        let mut sym_lp = [-1.0e9f32; NUM_ACTIONS];
+        let uniform_p = (1.0f32 / 3.0).ln();
+        for slot in 24..=26 {
+            assert!(sym_mask[slot]);
+            sym_lp[slot] = uniform_p;
+        }
+        assert!(build_crn_candidate(&sym_st, &sym_obs, &sym_mask, &sym_lp, 12345, 0, 0).is_none());
+
+        // (b) BoardReroll (Accept vs Reroll) has two non-symmetric legal actions.
+        let asym_st = ChallengeState::new(&data, 202);
+        assert_eq!(asym_st.phase, Phase::BoardReroll);
+        let mut asym_obs = [0.0f32; OBS_DIM];
+        let mut asym_mask = [false; NUM_ACTIONS];
+        asym_st.write_obs(&data, &mut asym_obs);
+        asym_st.legal_action_mask(&data, &mut asym_mask);
+        let mut asym_lp = [-1.0e9f32; NUM_ACTIONS];
+        let accept = Action::AcceptBoard.to_index();
+        let reroll = Action::RerollBoard.to_index();
+        assert!(asym_mask[accept] && asym_mask[reroll]);
+        asym_lp[accept] = 0.7f32.ln();
+        asym_lp[reroll] = 0.3f32.ln();
+
+        let cand = build_crn_candidate(&asym_st, &asym_obs, &asym_mask, &asym_lp, 99_991, 0, 0)
+            .expect("BoardReroll has non-symmetric alternatives");
+        assert_eq!(cand.a_greedy, accept);
+        assert_ne!(cand.a_alt, cand.a_greedy);
+        let equiv = symmetric_equiv_actions(&asym_st, &asym_mask, cand.a_greedy);
+        assert!(!equiv.contains(&cand.a_alt));
+
+        let w = crn_uncertainty_weight(0.4, 0.2, cand.h_norm);
+        let mut rng = Rng::new(777);
+        let g = crn_gumbel_key(w, &mut rng);
+        assert!(w.is_finite() && w > 0.0);
+        assert!(g.is_finite());
+    }
+
+    #[test]
+    fn crn_contrast_step_produces_finite_grads_and_reduces_dv_error() {
+        let data = GameData::load_default().unwrap();
+        tch::manual_seed(123);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut critic_opt = FlatAdamW::new(&net.critic_vs, 1.0e-4);
+        let bin_edges_t = make_value_bin_edges(Device::Cpu);
+
+        let m_r = 4usize;
+        let k = 4usize;
+        let total = m_r * 2 * k;
+        let mc_anchor_n = 16usize;
+
+        let mut post_obs = vec![0.0f32; total * OBS_DIM];
+        let mut post_ret = vec![0.0f32; total];
+        let mut post_clr = vec![0.0f32; total];
+        let mut post_nd = vec![0.0f32; total];
+        let rc_gain = vec![0.0f32; total];
+        let alive = vec![1.0f32; total];
+        let nd_alive = vec![1.0f32; total];
+        let term_clr = vec![0.0f32; total];
+        let term_nd = vec![0.0f32; total];
+        let bar_ret_a = vec![12.0f32, 3.0, 15.0, 1.0];
+        let bar_ret_b = vec![2.0f32, 9.0, 4.0, 7.0];
+        let bar_clr_a = vec![0.8f32, 0.2, 0.9, 0.1];
+        let bar_clr_b = vec![0.2f32, 0.7, 0.3, 0.6];
+        let bar_nd_a = vec![0.6f32, 0.1, 0.7, 0.05];
+        let bar_nd_b = vec![0.1f32, 0.5, 0.2, 0.4];
+
+        for r in 0..m_r {
+            let mut st_a = ChallengeState::new(&data, 1000 + r as u64);
+            st_a.step(&data, Action::AcceptBoard.to_index());
+            let mut st_b = ChallengeState::new(&data, 2000 + r as u64);
+            st_b.step(&data, Action::RerollBoard.to_index());
+            for branch in 0..2 {
+                let st = if branch == 0 { &st_a } else { &st_b };
+                let ret_val = if branch == 0 {
+                    bar_ret_a[r]
+                } else {
+                    bar_ret_b[r]
+                };
+                let clr_val = if branch == 0 {
+                    bar_clr_a[r]
+                } else {
+                    bar_clr_b[r]
+                };
+                let nd_val = if branch == 0 {
+                    bar_nd_a[r]
+                } else {
+                    bar_nd_b[r]
+                };
+                for j in 0..k {
+                    let row = (r * 2 + branch) * k + j;
+                    st.write_obs(&data, &mut post_obs[row * OBS_DIM..(row + 1) * OBS_DIM]);
+                    post_ret[row] = ret_val;
+                    post_clr[row] = clr_val;
+                    post_nd[row] = nd_val;
+                }
+            }
+        }
+
+        let crn_batch = CrnBatch {
+            n_roots: m_r,
+            crn_seeds: k,
+            post_obs,
+            post_ret,
+            post_clr,
+            post_nd,
+            rc_gain,
+            alive,
+            nd_alive,
+            term_clr,
+            term_nd,
+            bar_ret_a,
+            bar_ret_b,
+            bar_clr_a,
+            bar_clr_b,
+            bar_nd_a,
+            bar_nd_b,
+            mean_abs_dg: 0.0,
+        };
+        let crn_dev = crn_batch.to_device(Device::Cpu);
+        let root_idx_t = Tensor::from_slice(&[0i64, 1, 2, 3]);
+        let crn_chunk = crn_dev.slice_roots(&root_idx_t);
+
+        let mut mc_obs_raw = vec![0.0f32; mc_anchor_n * OBS_DIM];
+        for i in 0..mc_anchor_n {
+            let st = ChallengeState::new(&data, 5000 + i as u64);
+            st.write_obs(&data, &mut mc_obs_raw[i * OBS_DIM..(i + 1) * OBS_DIM]);
+        }
+        let mc_obs = Tensor::from_slice(&mc_obs_raw).view([mc_anchor_n as i64, OBS_DIM as i64]);
+        let mc_ret = Tensor::full([mc_anchor_n as i64], 5.0, (Kind::Float, Device::Cpu));
+        let mc_yr = Tensor::full([mc_anchor_n as i64], 0.5, (Kind::Float, Device::Cpu));
+        let mc_yc = Tensor::full([mc_anchor_n as i64], 0.3, (Kind::Float, Device::Cpu));
+        let mc_ynd = Tensor::full([mc_anchor_n as i64], 0.2, (Kind::Float, Device::Cpu));
+
+        let mut losses = Vec::with_capacity(5);
+        let mut errs = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let (loss_dv, dv_err) = crn_joint_step(
+                &net,
+                &mut critic_opt,
+                &bin_edges_t,
+                5.0e-4,
+                &mc_obs,
+                &mc_ret,
+                &mc_yr,
+                &mc_yc,
+                &mc_ynd,
+                &crn_chunk,
+            );
+            losses.push(f64::try_from(&loss_dv).unwrap());
+            errs.push(f64::try_from(&dv_err).unwrap());
+        }
+
+        let vars = net.critic_vs.variables_.lock().unwrap();
+        for (name, tensor) in &vars.named_variables {
+            assert!(
+                bool::try_from(&tensor.isfinite().all()).unwrap(),
+                "critic parameter {name} became non-finite"
+            );
+        }
+        drop(vars);
+
+        assert!(
+            losses[4] < losses[0],
+            "expected CRN loss_dv to decrease over 5 steps: {losses:?}"
+        );
+        assert!(
+            errs[4] < errs[0],
+            "expected CRN |dV - dG| error to decrease over 5 steps: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn bce_with_logits_gradient_at_zero_matches_half_minus_target() {
+        for &(target, expected_grad) in &[(1.0f32, -0.5f32), (0.0f32, 0.5f32)] {
+            let logits_mean = Tensor::from_slice(&[0.0f32]).set_requires_grad(true);
+            let tgt = Tensor::from_slice(&[target]);
+            let loss_mean = bce_with_logits_mean(&logits_mean, &tgt);
+            loss_mean.backward();
+            let grad_mean = f32::try_from(&logits_mean.grad()).unwrap();
+            assert!(
+                (grad_mean - expected_grad).abs() < 1e-6,
+                "mean target={target}: expected grad {expected_grad}, got {grad_mean}"
+            );
+
+            let logits_unred = Tensor::from_slice(&[0.0f32]).set_requires_grad(true);
+            let loss_unred = bce_with_logits_unreduced(&logits_unred, &tgt).sum(Kind::Float);
+            loss_unred.backward();
+            let grad_unred = f32::try_from(&logits_unred.grad()).unwrap();
+            assert!(
+                (grad_unred - expected_grad).abs() < 1e-6,
+                "unreduced target={target}: expected grad {expected_grad}, got {grad_unred}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_cand_heap_keeps_smallest_keys_deterministically_across_merge_orders() {
+        const STEP_SAMPLES: [usize; NUM_CRN_DEPTH_BUCKETS] = [0, 16, 48, 112, 240, 496, 1008, 2032];
+        let data = GameData::load_default().unwrap();
+        let st = ChallengeState::new(&data, 314);
+        let obs = [0.0f32; OBS_DIM];
+        let synthetic: Vec<CrnCandidate> = (0usize..512)
+            .map(|i| {
+                // Include duplicate hash_keys to exercise tie-breaking on (ep_idx, step_count)
+                // while spanning all 8 log-step depth buckets evenly.
+                let hash_key = splitmix64_cand((i / 3) as u64 ^ 0x1234_5678_9abc_def0);
+                CrnCandidate {
+                    hash_key,
+                    ep_idx: (i * 7) % 53,
+                    step_count: STEP_SAMPLES[i % NUM_CRN_DEPTH_BUCKETS],
+                    state: st.clone(),
+                    obs,
+                    a_greedy: 0,
+                    a_alt: 1,
+                    h_norm: 0.5,
+                }
+            })
+            .collect();
+
+        let mut forward_heap = BoundedCandHeap::new(32);
+        for c in &synthetic {
+            forward_heap.push(CrnCandidate {
+                hash_key: c.hash_key,
+                ep_idx: c.ep_idx,
+                step_count: c.step_count,
+                state: c.state.clone(),
+                obs: c.obs,
+                a_greedy: c.a_greedy,
+                a_alt: c.a_alt,
+                h_norm: c.h_norm,
+            });
+        }
+        let forward = forward_heap.into_sorted_vec();
+        assert_eq!(forward.len(), 32);
+        for b in 0..NUM_CRN_DEPTH_BUCKETS {
+            let count = forward
+                .iter()
+                .filter(|c| crn_depth_bucket(c.step_count) == b)
+                .count();
+            assert_eq!(count, 4, "bucket {b} expected exact capacity 4");
+        }
+
+        let mut rev_heap = BoundedCandHeap::new(32);
+        for c in synthetic.iter().rev() {
+            rev_heap.push(CrnCandidate {
+                hash_key: c.hash_key,
+                ep_idx: c.ep_idx,
+                step_count: c.step_count,
+                state: c.state.clone(),
+                obs: c.obs,
+                a_greedy: c.a_greedy,
+                a_alt: c.a_alt,
+                h_norm: c.h_norm,
+            });
+        }
+        let reversed = rev_heap.into_sorted_vec();
+
+        let build_worker_heaps = || {
+            let mut heaps = [
+                BoundedCandHeap::new(32),
+                BoundedCandHeap::new(32),
+                BoundedCandHeap::new(32),
+                BoundedCandHeap::new(32),
+            ];
+            for (i, c) in synthetic.iter().enumerate() {
+                let mut ep_vec = vec![CrnCandidate {
+                    hash_key: c.hash_key,
+                    ep_idx: c.ep_idx,
+                    step_count: c.step_count,
+                    state: c.state.clone(),
+                    obs: c.obs,
+                    a_greedy: c.a_greedy,
+                    a_alt: c.a_alt,
+                    h_norm: c.h_norm,
+                }];
+                heaps[(i / NUM_CRN_DEPTH_BUCKETS) % 4].drain_ep(&mut ep_vec);
+                assert!(ep_vec.is_empty());
+            }
+            heaps
+        };
+
+        let mut merged_fwd_heap = BoundedCandHeap::new(32);
+        for wh in build_worker_heaps().into_iter() {
+            merged_fwd_heap.merge(wh);
+        }
+        let merged_fwd = merged_fwd_heap.into_sorted_vec();
+
+        let mut merged_rev_heap = BoundedCandHeap::new(32);
+        for wh in build_worker_heaps().into_iter().rev() {
+            merged_rev_heap.merge(wh);
+        }
+        let merged_rev = merged_rev_heap.into_sorted_vec();
+
+        let mut expected_keys: Vec<(u64, usize, usize)> = Vec::with_capacity(32);
+        for b in 0..NUM_CRN_DEPTH_BUCKETS {
+            let mut b_keys: Vec<(u64, usize, usize)> = synthetic
+                .iter()
+                .filter(|c| crn_depth_bucket(c.step_count) == b)
+                .map(CrnCandidate::order_key)
+                .collect();
+            b_keys.sort_unstable();
+            b_keys.truncate(BoundedCandHeap::bucket_cap(32, b));
+            expected_keys.extend(b_keys);
+        }
+        expected_keys.sort_unstable();
+
+        let forward_keys: Vec<(u64, usize, usize)> =
+            forward.iter().map(CrnCandidate::order_key).collect();
+        let reversed_keys: Vec<(u64, usize, usize)> =
+            reversed.iter().map(CrnCandidate::order_key).collect();
+        let merged_fwd_keys: Vec<(u64, usize, usize)> =
+            merged_fwd.iter().map(CrnCandidate::order_key).collect();
+        let merged_rev_keys: Vec<(u64, usize, usize)> =
+            merged_rev.iter().map(CrnCandidate::order_key).collect();
+
+        assert_eq!(forward_keys, expected_keys);
+        assert_eq!(reversed_keys, expected_keys);
+        assert_eq!(merged_fwd_keys, forward_keys);
+        assert_eq!(merged_rev_keys, forward_keys);
+    }
+
+    #[test]
+    fn crn_depth_stratification_preserves_early_buckets_under_late_flood() {
+        const EARLY_STEPS: [usize; 8] = [0, 16, 24, 48, 64, 80, 96, 112];
+        let data = GameData::load_default().unwrap();
+        let mut ep = PolEpState::new(&data, 202, None);
+        ep.st.write_obs(&data, &mut ep.step_obs);
+        ep.st.legal_action_mask(&data, &mut ep.step_mask);
+        ep.legal_count = ep.step_mask.iter().filter(|&&ok| ok).count();
+        let mut lp = [-1.0e9f32; NUM_ACTIONS];
+        lp[Action::AcceptBoard.to_index()] = 0.7f32.ln();
+        lp[Action::RerollBoard.to_index()] = 0.3f32.ln();
+
+        // Record early steps across buckets 0..=3 on PolEpState, then flood bucket 7.
+        for &step in &EARLY_STEPS {
+            ep.step_count = step;
+            maybe_record_crn_candidate(&mut ep, 0, &lp);
+        }
+        assert_eq!(ep.crn_cands.len(), EARLY_STEPS.len());
+        for i in 0usize..2_000 {
+            ep.step_count = 2032 + i;
+            maybe_record_crn_candidate(&mut ep, 0, &lp);
+        }
+        let ep_early_steps: Vec<usize> = ep
+            .crn_cands
+            .iter()
+            .filter(|c| crn_depth_bucket(c.step_count) < 4)
+            .map(|c| c.step_count)
+            .collect();
+        assert_eq!(ep_early_steps, EARLY_STEPS.to_vec());
+        let ep_late_count = ep
+            .crn_cands
+            .iter()
+            .filter(|c| crn_depth_bucket(c.step_count) == NUM_CRN_DEPTH_BUCKETS - 1)
+            .count();
+        assert_eq!(ep_late_count, CRN_CANDS_PER_EP_BUCKET);
+        assert_eq!(
+            ep.crn_cands.len(),
+            EARLY_STEPS.len() + CRN_CANDS_PER_EP_BUCKET
+        );
+
+        // Flood BoundedCandHeap::new(64) with 32 early candidates (buckets 0..=3) and 2,000 late
+        // candidates (step_count >= 2032 in bucket 7).
+        let obs = ep.step_obs;
+        let mut heap = BoundedCandHeap::new(64);
+        for i in 0usize..32 {
+            let step_count = EARLY_STEPS[i % EARLY_STEPS.len()];
+            assert!(crn_depth_bucket(step_count) <= 3);
+            heap.push(CrnCandidate {
+                hash_key: splitmix64_cand(i as u64 ^ 0xfeed_face_cafe_babe),
+                ep_idx: i / EARLY_STEPS.len(),
+                step_count,
+                state: ep.st.clone(),
+                obs,
+                a_greedy: Action::AcceptBoard.to_index(),
+                a_alt: Action::RerollBoard.to_index(),
+                h_norm: 0.5,
+            });
+        }
+        for i in 0usize..2_000 {
+            let step_count = 2032 + i;
+            assert_eq!(crn_depth_bucket(step_count), 7);
+            heap.push(CrnCandidate {
+                hash_key: splitmix64_cand((10_000 + i) as u64),
+                ep_idx: i % 16,
+                step_count,
+                state: ep.st.clone(),
+                obs,
+                a_greedy: Action::AcceptBoard.to_index(),
+                a_alt: Action::RerollBoard.to_index(),
+                h_norm: 0.5,
+            });
+        }
+        let survivors = heap.into_sorted_vec();
+        let count_in_bucket = |b: usize| -> usize {
+            survivors
+                .iter()
+                .filter(|c| crn_depth_bucket(c.step_count) == b)
+                .count()
+        };
+        assert_eq!(count_in_bucket(0), 4);
+        assert_eq!(count_in_bucket(1), 8);
+        assert_eq!(count_in_bucket(2), 8);
+        assert_eq!(count_in_bucket(3), 4);
+        assert_eq!(count_in_bucket(7), 8);
+        assert_eq!(survivors.len(), 32);
+    }
+
+    #[test]
+    fn crn_uncertainty_weight_and_gumbel_prioritize_uncertain_clear_states() {
+        let w_mid = crn_uncertainty_weight(0.5, 0.5, 0.5);
+        let w_uncertain = crn_uncertainty_weight(0.85, 0.5, 0.4);
+        let w_safe_late = crn_uncertainty_weight(0.998, 0.85, 0.4);
+        assert!(
+            w_mid > 20.0 * w_safe_late,
+            "expected w_mid={w_mid} >> w_safe_late={w_safe_late}"
+        );
+        assert!(
+            w_uncertain > 10.0 * w_safe_late,
+            "expected w_uncertain={w_uncertain} >> w_safe_late={w_safe_late}"
+        );
+
+        let expected_diff = 2.0 * (w_uncertain as f64 / w_safe_late as f64).ln();
+        let mut rng_hi = Rng::new(42);
+        let mut rng_lo = Rng::new(42);
+        let exact_paired_diff =
+            crn_gumbel_key(w_uncertain, &mut rng_hi) - crn_gumbel_key(w_safe_late, &mut rng_lo);
+        assert!((exact_paired_diff - expected_diff).abs() < 1e-12);
+
+        let n_samples = 20_000usize;
+        let mut rng = Rng::new(1337);
+        let mut sum_diff = 0.0f64;
+        for _ in 0..n_samples {
+            sum_diff +=
+                crn_gumbel_key(w_uncertain, &mut rng) - crn_gumbel_key(w_safe_late, &mut rng);
+        }
+        let mean_diff = sum_diff / n_samples as f64;
+        assert!(
+            (mean_diff - expected_diff).abs() < 0.05,
+            "expected E[d_gumbel] ~= {expected_diff}, got {mean_diff}"
+        );
+
+        let w0 = crn_uncertainty_weight(0.0, 0.0, 0.0);
+        let w1 = crn_uncertainty_weight(0.0, 0.0, 0.4);
+        assert!((w0 - 1.0e-6).abs() < 1e-12);
+        assert!((w1 - 5.0e-6).abs() < 1e-12);
+        let mut rng_a = Rng::new(77);
+        let mut rng_b = Rng::new(77);
+        let subfloor_diff = crn_gumbel_key(w1, &mut rng_b) - crn_gumbel_key(w0, &mut rng_a);
+        assert!(
+            (subfloor_diff - 2.0 * 5.0f64.ln()).abs() < 1e-5,
+            "expected sub-1e-5 log gap 2*ln(5)={}, got {subfloor_diff}",
+            2.0 * 5.0f64.ln()
+        );
+
+        let mut extreme_rng = Rng::new(999);
+        for &(pc, pnd, h_norm) in &[
+            (0.0f32, 0.0f32, 0.0f32),
+            (1.0, 1.0, 1.0),
+            (f32::NAN, 0.5, 0.5),
+            (f32::INFINITY, 0.5, 0.5),
+            (f32::NEG_INFINITY, 0.5, 0.5),
+            (0.5, f32::NAN, 0.5),
+            (0.5, f32::INFINITY, 0.5),
+            (0.5, f32::NEG_INFINITY, 0.5),
+            (0.5, 0.5, f32::NAN),
+            (0.5, 0.5, f32::INFINITY),
+            (0.5, 0.5, f32::NEG_INFINITY),
+        ] {
+            let w = crn_uncertainty_weight(pc, pnd, h_norm);
+            assert!(
+                w.is_finite() && w >= 1.0e-5f32 * 0.10f32,
+                "invalid weight for ({pc}, {pnd}, {h_norm}): {w}"
+            );
+            let g = crn_gumbel_key(w, &mut extreme_rng);
+            assert!(g.is_finite(), "non-finite gumbel key for w={w}: {g}");
+        }
+        for w in [0.0f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                crn_gumbel_key(w, &mut extreme_rng).is_finite(),
+                "non-finite gumbel key for direct w={w}"
+            );
+        }
+    }
+
+    #[test]
+    fn weighted_crn_report_means_weights_tail_chunks_by_root_count() {
+        // 65 roots split [64, 1]: 64 zero-error roots and 1 root with error 10.0.
+        let root_errs: Vec<f64> = (0..65).map(|i| if i == 64 { 10.0 } else { 0.0 }).collect();
+        let mut sum_64_1 = 0.0f64;
+        let mut roots_64_1 = 0usize;
+        for chunk in root_errs.chunks(CRN_ROOT_BATCH) {
+            sum_64_1 += chunk.iter().sum::<f64>();
+            roots_64_1 += chunk.len();
+        }
+        assert_eq!(roots_64_1, 65);
+        let (mean_loss_64_1, mean_err_64_1) =
+            weighted_crn_report_means(sum_64_1, sum_64_1, roots_64_1);
+        let expected = 10.0 / 65.0;
+        assert!((mean_loss_64_1 - expected).abs() < 1e-12);
+        assert!((mean_err_64_1 - expected).abs() < 1e-12);
+
+        let mut sum_32_33 = 0.0f64;
+        let mut roots_32_33 = 0usize;
+        for chunk in [&root_errs[..32], &root_errs[32..]] {
+            sum_32_33 += chunk.iter().sum::<f64>();
+            roots_32_33 += chunk.len();
+        }
+        let (mean_loss_32_33, mean_err_32_33) =
+            weighted_crn_report_means(sum_32_33, sum_32_33, roots_32_33);
+        assert!((mean_loss_32_33 - expected).abs() < 1e-12);
+        assert!((mean_err_32_33 - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn critic_refit_round_targets_prioritize_early_and_failure_rounds() {
+        let active: Vec<(usize, Vec<usize>)> = vec![
+            (5, (0..100).collect()),
+            (18, (100..200).collect()),
+            (60, (200..300).collect()),
+            (85, (300..500).collect()),
+        ];
+        let mut fail_counts = [0usize; 100];
+        let mut bust_counts = [0usize; 100];
+        fail_counts[5] = 8;
+        fail_counts[18] = 2;
+        bust_counts[5] = 4;
+        bust_counts[18] = 4;
+        let targets = compute_critic_refit_round_targets(&active, &fail_counts, &bust_counts);
+        assert_eq!(targets.len(), 4);
+        // Late p25 across R60 (100) and R85 (200) is 100 (idx 2/4 -> idx 0? len=2 -> 2/4=0 -> 100).
+        // R5: base 4*100=400 + boost(100*4*(0.75*0.8 + 0.25*0.5)=290) = 690
+        // R18: base 2.5*100=250 + boost(100*4*(0.75*0.2 + 0.25*0.5)=110) = 360
+        // R60: base 100, R85: base 100
+        assert_eq!(targets, vec![690, 360, 100, 100]);
+    }
+
+    #[test]
+    fn actor_round_stratified_indices_prioritize_early_rounds() {
+        let mut pairs = Vec::new();
+        for i in 0..50i64 {
+            pairs.push((i, 5u8));
+            pairs.push((100 + i, 18u8));
+            pairs.push((200 + i, 60u8));
+            pairs.push((300 + i, 85u8));
+        }
+        let mut rng = Rng::new(777);
+        let idxs = build_round_stratified_indices(&pairs, &mut rng);
+        let mut counts = [0usize; 4];
+        for gidx in idxs {
+            counts[(gidx / 100) as usize] += 1;
+        }
+        // base_cap from late rounds (50) -> R5=150 (3x), R18=100 (2x), R60=50, R85=50.
+        assert_eq!(counts, [150, 100, 50, 50]);
+    }
 }

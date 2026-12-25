@@ -17,8 +17,8 @@ use crate::gpu_eval::{
     CRITIC_OUT_STRIDE, CaptureMode, EvalBackend, FULL_OUT_STRIDE, GpuEvalServer, MAX_GPU_BATCH,
 };
 use crate::model::{
-    ModelArch, NUM_VALUE_BINS, PolicyValueNet, cpu_net_from_model, hl_gauss_targets,
-    make_value_bin_edges,
+    ModelArch, NUM_VALUE_BINS, PolicyValueNet, bce_with_logits_mean, cond_nd_bce_mean,
+    cpu_net_from_model, hl_gauss_targets, make_value_bin_edges,
 };
 use crate::optim::FlatAdamW;
 use crate::snapshot_bank::{
@@ -36,8 +36,79 @@ const PPO_VAL_SEED: u64 = 9_100_000;
 const RESUME_CRITIC_WARMUP_UPDATES: usize = 3;
 const MIN_PHASE_NORM_SAMPLES: usize = 32;
 const MC_SAMPLE_STRIDE: usize = 16;
+const EARLY_MC_MAX_ROUND: usize = 26;
+const EARLY_MC_SAMPLE_STRIDE: usize = 4;
 const ROUND_HEAD_STRIDE1_STEPS: usize = 16;
 const ROUND_TAIL_STRIDE: usize = 4;
+
+#[inline]
+const fn early_round_weight(round: usize) -> usize {
+    match round {
+        0..=10 => 8,
+        11..=26 => 5,
+        _ => 2,
+    }
+}
+
+fn weighted_round_sample_indices(rounds: &[u8], take_n: usize, rng: &mut Rng) -> Vec<usize> {
+    if rounds.is_empty() || take_n == 0 {
+        return Vec::new();
+    }
+    let mut round_buckets: [Vec<usize>; 100] = std::array::from_fn(|_| Vec::new());
+    for (i, &r) in rounds.iter().enumerate() {
+        round_buckets[(r as usize).min(99)].push(i);
+    }
+    let mut cum_buckets: Vec<(usize, &Vec<usize>)> = Vec::with_capacity(100);
+    let mut total_weight = 0usize;
+    for (r, bucket) in round_buckets.iter().enumerate() {
+        if !bucket.is_empty() {
+            total_weight += early_round_weight(r);
+            cum_buckets.push((total_weight, bucket));
+        }
+    }
+    let mut idxs = Vec::with_capacity(take_n);
+    for _ in 0..take_n {
+        let u = rng.gen_range(total_weight);
+        let b_idx = cum_buckets.partition_point(|&(cum, _)| cum <= u);
+        let bucket = cum_buckets[b_idx].1;
+        idxs.push(bucket[rng.gen_range(bucket.len())]);
+    }
+    idxs
+}
+
+fn copy_indexed_obs(ring_obs: &[f32], idxs: &[usize], dst_obs: &mut [f32]) {
+    let take_n = idxs.len();
+    dst_obs[..take_n * OBS_DIM]
+        .par_chunks_mut(OBS_DIM)
+        .zip(idxs.par_iter())
+        .for_each(|(dst, &idx)| {
+            dst.copy_from_slice(&ring_obs[idx * OBS_DIM..(idx + 1) * OBS_DIM]);
+        });
+}
+
+fn gather_and_upload_obs(
+    ring_obs: &[f32],
+    idxs: &[usize],
+    pin_opt: Option<&mut PinnedF32Buf>,
+    gpu_opt: Option<&Tensor>,
+    heap_opt: Option<&mut Vec<f32>>,
+    dev: Device,
+) -> (Tensor, bool) {
+    let take_n = idxs.len();
+    if let (Some(pin), Some(gpu)) = (pin_opt, gpu_opt) {
+        copy_indexed_obs(ring_obs, idxs, pin.as_mut_slice());
+        let dst_view = gpu.narrow(0, 0, take_n as i64);
+        pin.copy_to_tensor_async(&dst_view, take_n * OBS_DIM);
+        (dst_view, true)
+    } else {
+        let heap = heap_opt.expect("heap obs buffer required when CUDA DMA is disabled");
+        copy_indexed_obs(ring_obs, idxs, heap.as_mut_slice());
+        let t = Tensor::from_slice(&heap[..take_n * OBS_DIM])
+            .view([take_n as i64, OBS_DIM as i64])
+            .to_device(dev);
+        (t, false)
+    }
+}
 /// Unified Inner + Outer advantage blend weights applied uniformly across all 6 phases:
 /// - `v_rounds` (`1.0`, undiscounted `gamma = 1.0`): expected remaining rounds cleared (`0..=99`)
 /// - `v_round` (`INNER_ADV_COEF = 0.35`, resets at round boundary): low-variance 1-round combat & speed
@@ -88,6 +159,7 @@ struct RolloutEnv {
     ep_mc_step: usize,
     ep_rnd_obs: Vec<f32>,
     ep_rnd_turns: Vec<u16>,
+    ep_rnd_round: Vec<u8>,
     ep_rnd_step: usize,
 }
 
@@ -110,6 +182,7 @@ impl RolloutEnv {
             ep_mc_step: 0,
             ep_rnd_obs: Vec::new(),
             ep_rnd_turns: Vec::new(),
+            ep_rnd_round: Vec::new(),
             ep_rnd_step: 0,
         }
     }
@@ -132,6 +205,7 @@ impl RolloutEnv {
         self.ep_mc_step = 0;
         self.ep_rnd_obs.clear();
         self.ep_rnd_turns.clear();
+        self.ep_rnd_round.clear();
         self.ep_rnd_step = 0;
         self.round_history.clear();
         self.round_history_last_round = 0;
@@ -276,6 +350,12 @@ impl RolloutWorker {
     }
 }
 
+struct RndMcSegment {
+    obs: Vec<f32>,
+    ys: Vec<f32>,
+    round: Vec<u8>,
+}
+
 struct EpMcSegment {
     obs: Vec<f32>,
     vr: Vec<f32>,
@@ -286,7 +366,7 @@ struct EpMcSegment {
 
 #[derive(Default)]
 struct WorkerEvents {
-    rnd_segs: Vec<(Vec<f32>, Vec<f32>)>,
+    rnd_segs: Vec<RndMcSegment>,
     ep_segs: Vec<EpMcSegment>,
     completed_mc_eps: usize,
     bust_rounds: Vec<usize>,
@@ -322,21 +402,25 @@ fn mean_std_from_moments(sum: f64, sum2: f64, cnt: usize) -> (f64, f64) {
 fn push_rnd_segment(
     mc_obs_ring: &mut Vec<f32>,
     mc_y_ring: &mut Vec<f32>,
+    mc_round_ring: &mut Vec<u8>,
     mc_cursor: &mut usize,
     mc_cap: usize,
-    seg_obs: &[f32],
-    ys: &[f32],
+    seg: &RndMcSegment,
 ) {
-    debug_assert_eq!(seg_obs.len(), ys.len() * OBS_DIM);
-    for (k, &y) in ys.iter().enumerate() {
-        let src = &seg_obs[k * OBS_DIM..(k + 1) * OBS_DIM];
+    debug_assert_eq!(seg.obs.len(), seg.ys.len() * OBS_DIM);
+    debug_assert_eq!(seg.round.len(), seg.ys.len());
+    for (k, &y) in seg.ys.iter().enumerate() {
+        let src = &seg.obs[k * OBS_DIM..(k + 1) * OBS_DIM];
+        let r = seg.round[k];
         if mc_y_ring.len() < mc_cap {
             mc_obs_ring.extend_from_slice(src);
             mc_y_ring.push(y);
+            mc_round_ring.push(r);
         } else {
             let idx = *mc_cursor;
             mc_obs_ring[idx * OBS_DIM..(idx + 1) * OBS_DIM].copy_from_slice(src);
             mc_y_ring[idx] = y;
+            mc_round_ring[idx] = r;
             *mc_cursor = (idx + 1) % mc_cap;
         }
     }
@@ -512,23 +596,17 @@ impl PpoCudaGraphs {
                     .mean(Kind::Float);
 
                 let mc_rnd_logits = all_rnd_logits.narrow(0, mb, mc_mb).to_kind(Kind::Float);
-                let rnd_loss = (mc_rnd_logits.clamp_min(0.0) - &mc_rnd_logits * &c_rnd_y
-                    + (-mc_rnd_logits.abs()).exp().log1p())
-                .mean(Kind::Float);
+                let rnd_loss = bce_with_logits_mean(&mc_rnd_logits, &c_rnd_y);
 
                 let mc_clr_logits = all_clr_logits
                     .narrow(0, mb + mc_mb, mc_mb)
                     .to_kind(Kind::Float);
-                let clr_loss = (mc_clr_logits.clamp_min(0.0) - &mc_clr_logits * &c_clr_y
-                    + (-mc_clr_logits.abs()).exp().log1p())
-                .mean(Kind::Float);
+                let clr_loss = bce_with_logits_mean(&mc_clr_logits, &c_clr_y);
 
                 let mc_nd_logits = all_nd_logits
                     .narrow(0, mb + mc_mb, mc_mb)
                     .to_kind(Kind::Float);
-                let nd_loss = (mc_nd_logits.clamp_min(0.0) - &mc_nd_logits * &c_nd_y
-                    + (-mc_nd_logits.abs()).exp().log1p())
-                .mean(Kind::Float);
+                let nd_loss = cond_nd_bce_mean(&mc_nd_logits, &c_clr_y, &c_nd_y);
 
                 let w_td = c_weights_gpu.narrow(0, 0, 1).squeeze_dim(0);
                 let w_mc = c_weights_gpu.narrow(0, 1, 1).squeeze_dim(0);
@@ -736,20 +814,26 @@ fn step_rollout_env(
     ev: &mut WorkerEvents,
 ) -> (pukey_sim::StepResult, bool, bool) {
     let pre_step_round = env.st.round;
-    let prev_turn = env.st.turn_in_round;
-    let eff_turn = env.st.effective_turn_in_round();
+    let prev_turn = env.st.effective_turn_in_round();
+    let eff_turn = prev_turn;
     if env.ep_rnd_step < ROUND_HEAD_STRIDE1_STEPS
         || env.ep_rnd_step.is_multiple_of(ROUND_TAIL_STRIDE)
     {
         env.ep_rnd_obs.extend_from_slice(obs_row);
         env.ep_rnd_turns.push(eff_turn);
+        env.ep_rnd_round.push(env.st.round.min(99) as u8);
     }
     env.ep_rnd_step += 1;
 
     if env.prefix_target_round.is_none() {
+        let mc_stride = if env.st.round <= EARLY_MC_MAX_ROUND || env.st.lp == 0 {
+            EARLY_MC_SAMPLE_STRIDE
+        } else {
+            MC_SAMPLE_STRIDE
+        };
         if env.ep_rnd_step == 1
             || env.st.phase == Phase::SoulShop
-            || env.ep_mc_step.is_multiple_of(MC_SAMPLE_STRIDE)
+            || env.ep_mc_step.is_multiple_of(mc_stride)
         {
             env.ep_mc_obs.extend_from_slice(obs_row);
             env.ep_mc_rc.push(env.st.rounds_cleared() as u8);
@@ -760,26 +844,34 @@ fn step_rollout_env(
     }
 
     let res = env.st.step(data, act);
-    let turn_adv =
-        !res.done && !res.round_cleared && !res.player_busted && env.st.turn_in_round > prev_turn;
+    let turn_adv = !res.done
+        && !res.round_cleared
+        && !res.player_busted
+        && env.st.effective_turn_in_round() > prev_turn;
 
     if res.cleared || res.round_cleared {
         if !env.ep_rnd_obs.is_empty() {
             let obs = std::mem::take(&mut env.ep_rnd_obs);
             let turns = std::mem::take(&mut env.ep_rnd_turns);
+            let round = std::mem::take(&mut env.ep_rnd_round);
             let ys: Vec<f32> = turns
                 .into_iter()
                 .map(|ti| ROUND_TURN_GAMMA.powi(prev_turn.saturating_sub(ti) as i32))
                 .collect();
-            ev.rnd_segs.push((obs, ys));
+            ev.rnd_segs.push(RndMcSegment { obs, ys, round });
         }
         env.ep_rnd_step = 0;
     } else if res.player_busted || res.done {
         if !env.ep_rnd_obs.is_empty() {
             let obs = std::mem::take(&mut env.ep_rnd_obs);
+            let round = std::mem::take(&mut env.ep_rnd_round);
             let n = env.ep_rnd_turns.len();
             env.ep_rnd_turns.clear();
-            ev.rnd_segs.push((obs, vec![0.0; n]));
+            ev.rnd_segs.push(RndMcSegment {
+                obs,
+                ys: vec![0.0; n],
+                round,
+            });
         }
         env.ep_rnd_step = 0;
     }
@@ -1316,6 +1408,7 @@ fn run_rollout_workers_cpu(
 struct TrainTestSeed {
     rnd_obs: Vec<f32>,
     rnd_y: Vec<f32>,
+    rnd_round: Vec<u8>,
     ep_obs: Vec<f32>,
     ep_vr: Vec<f32>,
     ep_clr: Vec<f32>,
@@ -1514,17 +1607,20 @@ fn run_training_inner(
     let mut mc_ep_cursor: usize = 0;
     let mut mc_rnd_obs_ring: Vec<f32> = Vec::new();
     let mut mc_rnd_y_ring: Vec<f32> = Vec::new();
+    let mut mc_rnd_round_ring: Vec<u8> = Vec::new();
     let mut mc_rnd_cursor: usize = 0;
     let mut completed_mc_eps: usize = 0;
     #[cfg(test)]
     if let Some(seed) = test_seed {
         assert_eq!(seed.rnd_obs.len(), seed.rnd_y.len() * OBS_DIM);
+        assert_eq!(seed.rnd_round.len(), seed.rnd_y.len());
         assert_eq!(seed.ep_obs.len(), seed.ep_clr.len() * OBS_DIM);
         assert_eq!(seed.ep_vr.len(), seed.ep_clr.len());
         assert_eq!(seed.ep_nd.len(), seed.ep_clr.len());
         assert_eq!(seed.ep_round.len(), seed.ep_clr.len());
         mc_rnd_obs_ring = seed.rnd_obs;
         mc_rnd_y_ring = seed.rnd_y;
+        mc_rnd_round_ring = seed.rnd_round;
         mc_rnd_cursor = mc_rnd_y_ring.len() % mc_rnd_cap;
         mc_ep_obs_ring = seed.ep_obs;
         mc_ep_vr_ring = seed.ep_vr;
@@ -1773,14 +1869,14 @@ fn run_training_inner(
             };
 
             for ev in events {
-                for (seg, ys) in ev.rnd_segs {
+                for seg in ev.rnd_segs {
                     push_rnd_segment(
                         &mut mc_rnd_obs_ring,
                         &mut mc_rnd_y_ring,
+                        &mut mc_rnd_round_ring,
                         &mut mc_rnd_cursor,
                         mc_rnd_cap,
                         &seg,
-                        &ys,
                     );
                 }
                 for seg in ev.ep_segs {
@@ -1921,66 +2017,27 @@ fn run_training_inner(
                 )
             };
 
-            let mut sample_rnd_ring = |ring_obs: &[f32], ring_y: &[f32], rng: &mut Rng| {
-                let n_ring = ring_y.len();
-                let take_n = if use_graph {
-                    mc_batch_n
-                } else {
-                    n_ring.min(mc_batch_n)
-                };
-                let s_y_opt = if take_n == n_ring {
-                    let dst_obs = if use_cuda_dma {
-                        mc_rnd_obs_pin.as_mut().unwrap().as_mut_slice()
+            let mut sample_rnd_ring =
+                |ring_obs: &[f32], ring_y: &[f32], ring_round: &[u8], rng: &mut Rng| {
+                    let n_ring = ring_y.len();
+                    let take_n = if use_graph {
+                        mc_batch_n
                     } else {
-                        mc_rnd_obs_heap.as_mut().unwrap().as_mut_slice()
+                        n_ring.min(mc_batch_n)
                     };
-                    dst_obs[..take_n * OBS_DIM]
-                        .par_chunks_mut(OBS_DIM)
-                        .zip(ring_obs[..n_ring * OBS_DIM].par_chunks_exact(OBS_DIM))
-                        .for_each(|(dst, src)| dst.copy_from_slice(src));
-                    None
-                } else {
-                    let mut idxs = Vec::with_capacity(take_n);
-                    let mut s_y = Vec::with_capacity(take_n);
-                    for _ in 0..take_n {
-                        let idx = rng.gen_range(n_ring);
-                        idxs.push(idx);
-                        s_y.push(ring_y[idx]);
-                    }
-                    let dst_obs = if use_cuda_dma {
-                        mc_rnd_obs_pin.as_mut().unwrap().as_mut_slice()
-                    } else {
-                        mc_rnd_obs_heap.as_mut().unwrap().as_mut_slice()
-                    };
-                    dst_obs[..take_n * OBS_DIM]
-                        .par_chunks_mut(OBS_DIM)
-                        .zip(idxs.par_iter())
-                        .for_each(|(dst, &idx)| {
-                            dst.copy_from_slice(&ring_obs[idx * OBS_DIM..(idx + 1) * OBS_DIM]);
-                        });
-                    Some(s_y)
+                    let idxs = weighted_round_sample_indices(ring_round, take_n, rng);
+                    let s_y: Vec<f32> = idxs.par_iter().map(|&idx| ring_y[idx]).collect();
+                    let (obs_out, did_dma) = gather_and_upload_obs(
+                        ring_obs,
+                        &idxs,
+                        mc_rnd_obs_pin.as_mut(),
+                        mc_rnd_obs_gpu.as_ref(),
+                        mc_rnd_obs_heap.as_mut(),
+                        dev,
+                    );
+                    let y_out = Tensor::from_slice(&s_y).to_device(dev);
+                    (obs_out, y_out, take_n, did_dma)
                 };
-                let (obs_out, did_dma) = if use_cuda_dma {
-                    let dst_view = mc_rnd_obs_gpu.as_ref().unwrap().narrow(0, 0, take_n as i64);
-                    mc_rnd_obs_pin
-                        .as_ref()
-                        .unwrap()
-                        .copy_to_tensor_async(&dst_view, take_n * OBS_DIM);
-                    (dst_view, true)
-                } else {
-                    (
-                        Tensor::from_slice(&mc_rnd_obs_heap.as_ref().unwrap()[..take_n * OBS_DIM])
-                            .view([take_n as i64, OBS_DIM as i64])
-                            .to_device(dev),
-                        false,
-                    )
-                };
-                let y_out = match s_y_opt {
-                    None => Tensor::from_slice(ring_y).to_device(dev),
-                    Some(ref s_y) => Tensor::from_slice(s_y).to_device(dev),
-                };
-                (obs_out, y_out, take_n, did_dma)
-            };
             let mut sample_ep_ring = |rng: &mut Rng| {
                 let n_ring = mc_ep_clr_ring.len();
                 let take_n = if use_graph {
@@ -1988,54 +2045,20 @@ fn run_training_inner(
                 } else {
                     n_ring.min(mc_batch_n)
                 };
-                // Round-uniform stratified sampling over active rounds so short early rounds
-                // receive equal critic gradient weight to long late-game rounds.
-                let mut round_buckets: [Vec<usize>; 100] = std::array::from_fn(|_| Vec::new());
-                for (i, &r) in mc_ep_round_ring.iter().enumerate() {
-                    round_buckets[(r as usize).min(99)].push(i);
-                }
-                let active_rounds: Vec<&Vec<usize>> =
-                    round_buckets.iter().filter(|b| !b.is_empty()).collect();
-                let n_active = active_rounds.len();
-
-                let mut idxs = Vec::with_capacity(take_n);
-                let mut s_vr = Vec::with_capacity(take_n);
-                let mut s_clr = Vec::with_capacity(take_n);
-                let mut s_nd = Vec::with_capacity(take_n);
-                for _ in 0..take_n {
-                    let bucket = active_rounds[rng.gen_range(n_active)];
-                    let idx = bucket[rng.gen_range(bucket.len())];
-                    idxs.push(idx);
-                    s_vr.push(mc_ep_vr_ring[idx]);
-                    s_clr.push(mc_ep_clr_ring[idx]);
-                    s_nd.push(mc_ep_nd_ring[idx]);
-                }
-                let dst_obs = if use_cuda_dma {
-                    mc_ep_obs_pin.as_mut().unwrap().as_mut_slice()
-                } else {
-                    mc_ep_obs_heap.as_mut().unwrap().as_mut_slice()
-                };
-                dst_obs[..take_n * OBS_DIM]
-                    .par_chunks_mut(OBS_DIM)
-                    .zip(idxs.par_iter())
-                    .for_each(|(dst, &idx)| {
-                        dst.copy_from_slice(&mc_ep_obs_ring[idx * OBS_DIM..(idx + 1) * OBS_DIM]);
-                    });
-                let (obs_out, did_dma) = if use_cuda_dma {
-                    let dst_view = mc_ep_obs_gpu.as_ref().unwrap().narrow(0, 0, take_n as i64);
-                    mc_ep_obs_pin
-                        .as_ref()
-                        .unwrap()
-                        .copy_to_tensor_async(&dst_view, take_n * OBS_DIM);
-                    (dst_view, true)
-                } else {
-                    (
-                        Tensor::from_slice(&mc_ep_obs_heap.as_ref().unwrap()[..take_n * OBS_DIM])
-                            .view([take_n as i64, OBS_DIM as i64])
-                            .to_device(dev),
-                        false,
-                    )
-                };
+                // Early-round weighted stratified sampling so scarce R1..R26 crisis steps
+                // receive higher critic gradient priority than trivial late-game rounds.
+                let idxs = weighted_round_sample_indices(&mc_ep_round_ring, take_n, rng);
+                let s_vr: Vec<f32> = idxs.par_iter().map(|&idx| mc_ep_vr_ring[idx]).collect();
+                let s_clr: Vec<f32> = idxs.par_iter().map(|&idx| mc_ep_clr_ring[idx]).collect();
+                let s_nd: Vec<f32> = idxs.par_iter().map(|&idx| mc_ep_nd_ring[idx]).collect();
+                let (obs_out, did_dma) = gather_and_upload_obs(
+                    &mc_ep_obs_ring,
+                    &idxs,
+                    mc_ep_obs_pin.as_mut(),
+                    mc_ep_obs_gpu.as_ref(),
+                    mc_ep_obs_heap.as_mut(),
+                    dev,
+                );
                 let vr_t = Tensor::from_slice(&s_vr).to_device(dev);
                 let vr_probs_t = hl_gauss_targets(&vr_t, &bin_edges_t);
                 (
@@ -2048,8 +2071,12 @@ fn run_training_inner(
                 )
             };
             let (mc_rnd_tensors, _mc_rnd_dma) = if !mc_rnd_y_ring.is_empty() {
-                let (o, y, n, dma) =
-                    sample_rnd_ring(&mc_rnd_obs_ring, &mc_rnd_y_ring, &mut action_rng);
+                let (o, y, n, dma) = sample_rnd_ring(
+                    &mc_rnd_obs_ring,
+                    &mc_rnd_y_ring,
+                    &mc_rnd_round_ring,
+                    &mut action_rng,
+                );
                 (Some((o, y, n)), dma)
             } else {
                 (None, false)
@@ -2335,9 +2362,7 @@ fn run_training_inner(
 
                         if let Some((_, b_mc_y, sl)) = &rnd_slice {
                             let mc_rnd_logits = all_rnd_logits.narrow(0, offset, *sl);
-                            let bce_elem = mc_rnd_logits.clamp_min(0.0) - &mc_rnd_logits * b_mc_y
-                                + (-mc_rnd_logits.abs()).exp().log1p();
-                            let rnd_loss = bce_elem.mean(Kind::Float);
+                            let rnd_loss = bce_with_logits_mean(&mc_rnd_logits, b_mc_y);
                             critic_loss = &critic_loss + cfg.clear_coef * &rnd_loss;
                             rnd_acc += rnd_loss.detach();
                             rnd_batches += 1;
@@ -2351,15 +2376,10 @@ fn run_training_inner(
                                 .mean(Kind::Float);
 
                             let mc_clr_logits = all_clr_logits.narrow(0, offset, *sl);
-                            let clear_loss = (mc_clr_logits.clamp_min(0.0)
-                                - &mc_clr_logits * b_mc_clr
-                                + (-mc_clr_logits.abs()).exp().log1p())
-                            .mean(Kind::Float);
+                            let clear_loss = bce_with_logits_mean(&mc_clr_logits, b_mc_clr);
 
                             let mc_nd_logits = all_nd_logits.narrow(0, offset, *sl);
-                            let nd_loss = (mc_nd_logits.clamp_min(0.0) - &mc_nd_logits * b_mc_nd
-                                + (-mc_nd_logits.abs()).exp().log1p())
-                            .mean(Kind::Float);
+                            let nd_loss = cond_nd_bce_mean(&mc_nd_logits, b_mc_clr, b_mc_nd);
 
                             critic_loss = &critic_loss
                                 + (0.5 * cfg.value_coef) * &mc_val_loss
@@ -3012,6 +3032,7 @@ mod tests {
             rnd_y: (0..n_seed)
                 .map(|i| if i % 2 == 0 { 1.0 } else { 0.0 })
                 .collect(),
+            rnd_round: (10u8..26u8).collect(),
             ep_obs: vec![0.0f32; n_seed * OBS_DIM],
             ep_vr: (0..n_seed).map(|i| (i % 10) as f32).collect(),
             ep_clr: (0..n_seed)
@@ -3037,5 +3058,40 @@ mod tests {
         assert!(tmp.path.join("latest_cliff_metrics.json").exists());
         assert!(tmp.path.join("snapshot_bank.jsonl").exists());
         assert!(!tmp.path.join("eval_pending.ot").exists());
+    }
+
+    #[test]
+    fn weighted_round_sample_indices_prioritizes_early_rounds() {
+        let mut rounds = Vec::new();
+        for _ in 0..20 {
+            rounds.push(5u8);
+            rounds.push(18u8);
+            rounds.push(60u8);
+        }
+        let mut rng = Rng::new(12345);
+        let idxs = weighted_round_sample_indices(&rounds, 30_000, &mut rng);
+        assert_eq!(idxs.len(), 30_000);
+        let mut c5 = 0usize;
+        let mut c18 = 0usize;
+        let mut c60 = 0usize;
+        for &idx in &idxs {
+            match rounds[idx] {
+                5 => c5 += 1,
+                18 => c18 += 1,
+                60 => c60 += 1,
+                other => panic!("unexpected round {other}"),
+            }
+        }
+        // Expected weights: R5=8 (~16000), R18=5 (~10000), R60=2 (~4000) -> ~4.0x and ~2.5x vs R60.
+        let ratio_5_vs_60 = (c5 as f64) / (c60 as f64);
+        let ratio_18_vs_60 = (c18 as f64) / (c60 as f64);
+        assert!(
+            (ratio_5_vs_60 - 4.0).abs() < 0.25,
+            "expected ~4.0x R5/R60 ratio, got {ratio_5_vs_60:.3} ({c5} vs {c60})"
+        );
+        assert!(
+            (ratio_18_vs_60 - 2.5).abs() < 0.20,
+            "expected ~2.5x R18/R60 ratio, got {ratio_18_vs_60:.3} ({c18} vs {c60})"
+        );
     }
 }

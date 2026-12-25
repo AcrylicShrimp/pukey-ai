@@ -5,8 +5,8 @@ use crate::state::{
     TRICK_DEMONS_BLESSING, TRICK_HEAVEN_OR_HELL, TRICK_RESETTING_SHOT,
 };
 
-pub const GLOBAL_DIM: usize = 182;
-pub const SLOT_DIM: usize = 24;
+pub const GLOBAL_DIM: usize = 198;
+pub const SLOT_DIM: usize = 26;
 pub const OFFER_DIM: usize = 48;
 pub const OBS_DIM: usize = GLOBAL_DIM + 3 * SLOT_DIM + 3 * OFFER_DIM;
 
@@ -16,13 +16,53 @@ pub const SLOT_CERTAIN_OFFSET: usize = 15;
 pub const SLOT_EXP_ALC_OFFSET: usize = 17;
 pub const SLOT_P_BUST_OFFSET: usize = 20;
 pub const SLOT_P_FAM_KILL_OFFSET: usize = 21;
+pub const SLOT_P_BOTH_BUST_OFFSET: usize = 24;
+pub const SLOT_P_PLAYER_OVERKILL_OFFSET: usize = 25;
 pub const OFFER_PRESENT_OFFSET: usize = 0;
 
 const LN_125: f32 = 4.828_314;
 
+#[derive(Clone, Copy, Default)]
+struct SlotOutcome {
+    exp_player_delta: f32,
+    exp_fam_net: f32,
+    p_player_bust: f32,
+    p_player_overkill: f32,
+    p_both_bust: f32,
+    p_fam_kill: f32,
+    p_fam_overkill: f32,
+    p_femme_penalty: f32,
+}
+
+impl SlotOutcome {
+    /// Survival-first lexicographic comparison with `1e-6` tolerance for choosing the
+    /// optimal 2nd glass partner during a Double-Fist 1st-pick preview.
+    #[inline]
+    fn is_better_partner_than(&self, other: &Self) -> bool {
+        const EPS: f32 = 1.0e-6;
+        if (self.p_player_bust - other.p_player_bust).abs() > EPS {
+            return self.p_player_bust < other.p_player_bust;
+        }
+        if (self.p_player_overkill - other.p_player_overkill).abs() > EPS {
+            return self.p_player_overkill < other.p_player_overkill;
+        }
+        if (self.p_fam_kill - other.p_fam_kill).abs() > EPS {
+            return self.p_fam_kill > other.p_fam_kill;
+        }
+        if (self.p_fam_overkill - other.p_fam_overkill).abs() > EPS {
+            return self.p_fam_overkill > other.p_fam_overkill;
+        }
+        if (self.p_femme_penalty - other.p_femme_penalty).abs() > EPS {
+            return self.p_femme_penalty < other.p_femme_penalty;
+        }
+        (self.exp_fam_net - self.exp_player_delta)
+            > (other.exp_fam_net - other.exp_player_delta) + EPS
+    }
+}
+
 impl ChallengeState {
-    /// Writes lossless structured observable features of length [`OBS_DIM`] (`398`) into `out`.
-    /// Layout: `global[0..182]`, `slots[182..254] (3 x 24)`, `offers[254..398] (3 x 48)`.
+    /// Writes lossless structured observable features of length [`OBS_DIM`] (`420`) into `out`.
+    /// Layout: `global[0..198]`, `slots[198..276] (3 x 26)`, `offers[276..420] (3 x 48)`.
     /// Strictly uses only observable/belief state; hidden pre-shuffle glass identities are never exposed.
     pub fn write_obs(&self, data: &GameData, out: &mut [f32]) {
         assert_eq!(out.len(), OBS_DIM);
@@ -265,7 +305,11 @@ impl ChallengeState {
 
             out[i + idx] = active_counts[idx] / 7.0;
             out[i + 10 + idx] = if usable { 1.0 } else { 0.0 };
-            out[i + 20 + idx] = (self.effective_rank(data, idx) as f32) / 3.0;
+            out[i + 20 + idx] = if is_shop {
+                0.0
+            } else {
+                (self.effective_rank(data, idx) as f32) / 3.0
+            };
             out[i + 30 + idx] = (self.skill_ranks[idx] as f32) / 3.0;
             out[i + 40 + idx] = sealed_counts[idx] / 7.0;
         }
@@ -314,9 +358,71 @@ impl ChallengeState {
             out[i + d_idx] = ((boosts[d_idx] - 1.0) / 2.0).clamp(0.0, 2.0);
         }
         i += NUM_DRINKS;
+
+        // 9. Ver.1.0.2 economy, round modifier, safety, XP, shop-pool, and trick-state scalars (16)
+        out[i] = if self.phase == Phase::BoardReroll {
+            (self.calc_board_accept_bonus(data) as f32 / 200.0).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        out[i + 1] = if is_board {
+            (self.next_paid_board_reroll_cost(data) as f32 / 300.0).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        out[i + 2] = (self.passive_alcohol_max_bonus as f32 / 60.0).clamp(0.0, 2.0);
+        out[i + 3] = if !is_shop {
+            (self.round_alc_bonus as f32 / 12.0).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        out[i + 4] = if !is_shop {
+            (self.round_femme_penalty as f32 / 30.0).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        out[i + 5] = if !is_shop {
+            (self.round_free_change_bonus as f32 / 3.0).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        out[i + 6] = if is_board && self.cool_off_would_self_destruct(data) {
+            1.0
+        } else {
+            0.0
+        };
+        out[i + 7] =
+            ((eff_player_max + data.overkill_alcohol_margin.max(1) - eff_player_alc).max(0) as f32
+                / 99.0)
+                .clamp(0.0, 1.5);
+        out[i + 8] = if self.player_level >= data.player_levels.len() {
+            0.0
+        } else {
+            ((next_xp - self.total_battle_xp - self.run_alcohol_consumed) as f32 / 200.0)
+                .clamp(-1.0, 1.5)
+        };
+        out[i + 9] = ((data.virtue_soul_mask & !self.owned_unique_souls).count_ones() as f32
+            / data.total_virtue_souls.max(1) as f32)
+            .clamp(0.0, 1.0);
+        out[i + 10] = ((data.win_unique_soul_mask & !self.owned_unique_souls).count_ones() as f32
+            / data.total_win_unique_souls.max(1) as f32)
+            .clamp(0.0, 1.0);
+        out[i + 11] = if is_board && self.pukey_kiss_active {
+            (self.pukey_kiss_keep_checks as f32 / 3.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        for k in 0..4 {
+            out[i + 12 + k] = if !is_shop {
+                (self.pending_doping_casts[k] as f32 / 3.0).clamp(0.0, 2.0)
+            } else {
+                0.0
+            };
+        }
+        i += 16;
         debug_assert_eq!(i, GLOBAL_DIM);
 
-        // 9. Structured Slot representations: 3 x 24 = 72 (strictly board-phase gated)
+        // 10. Structured Slot representations: 3 x 26 = 78 (strictly board-phase gated)
         if is_board {
             let worlds = self.belief.consistent_worlds();
             let rule_mult = self.glass_alcohol_rule_mult();
@@ -380,167 +486,199 @@ impl ChallengeState {
                 };
                 let p_bell_one = 1.0 - p_bell_two;
 
-                let mut exp_player_delta = 0.0f32;
-                let mut exp_fam_net = 0.0f32;
-                let mut p_player_bust = 0.0f32;
-                let mut p_fam_kill = 0.0f32;
-                let mut p_fam_overkill = 0.0f32;
-                let mut p_femme_penalty = 0.0f32;
-
-                for &(drinks, w_prob) in worlds.as_slice() {
-                    let mut eval_outcome = |picks_slice: &[usize],
-                                            fam_picks: &[usize],
-                                            prob: f32| {
-                        // 1. Fam drinks first (`GA_MainGameState_Cheer` order).
-                        let mut fam_turn_raw = 0i32;
-                        for &fs in fam_picks {
-                            let d = data.drink(drinks[fs] as usize);
-                            fam_turn_raw +=
-                                self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[fs]);
-                        }
-                        let (next_fam, fam_turn_alc_delta, fam_busted_first) =
-                            if !fam_picks.is_empty() {
-                                let eff_delta = self.preview_fam_drink_effective_delta(
-                                    data,
-                                    self.fam_alcohol,
-                                    fam_turn_raw,
-                                );
-                                let nf = (self.fam_alcohol + eff_delta).max(0);
-                                (nf, eff_delta, nf >= self.fam_alcohol_max)
-                            } else {
-                                (self.fam_alcohol, 0, false)
-                            };
-
-                        // 2. Player always drinks second (even when Fam busted first), weighting Double-Fist halve.
-                        let mut player_turn_raw = 0i32;
-                        for &ps in picks_slice {
-                            let d = data.drink(drinks[ps] as usize);
-                            player_turn_raw += self.preview_fam_drink_delta_at(
-                                d,
-                                rule_mult,
-                                self.glass_mult[ps],
-                                next_fam,
-                            );
-                        }
-                        let raw_player_delta = player_turn_raw + hand_alc_offset;
-
-                        for (halve, ph) in [(true, p_halve), (false, 1.0 - p_halve)] {
-                            if ph <= 0.0 {
-                                continue;
-                            }
-                            let branch_p = prob * ph;
-                            let mut delta = raw_player_delta;
-                            if halve && delta > 0 {
-                                delta /= 2;
-                            }
-
-                            let mut fam_killed = fam_busted_first;
-                            let mut pl_busted = false;
-                            let final_fam;
-                            let next_pl;
-                            let player_turn_alc_delta;
-                            if self.pukey_kiss_active {
-                                player_turn_alc_delta = 0;
-                                let shifted = delta.max(0);
-                                final_fam =
-                                    self.preview_fam_after_drink_from(data, next_fam, shifted);
-                                next_pl = self.player_alcohol;
-                                if final_fam >= self.fam_alcohol_max {
-                                    fam_killed = true;
-                                }
-                            } else {
-                                player_turn_alc_delta = delta;
-                                final_fam = next_fam;
-                                next_pl = (self.player_alcohol + delta).max(0);
-                                if next_pl >= self.player_alcohol_max {
-                                    pl_busted = true;
-                                }
-                            }
-
-                            if femme
-                                && !fam_picks.is_empty()
-                                && !picks_slice.is_empty()
-                                && player_turn_alc_delta <= fam_turn_alc_delta
-                            {
-                                p_femme_penalty += branch_p;
-                                let eff_max = (self.player_alcohol_max
-                                    - FEMME_BLESSING_MAX_PENALTY)
-                                    .clamp(0, data.max_alcohol_max);
-                                if next_pl >= eff_max {
-                                    pl_busted = true;
-                                }
-                            }
-
-                            exp_player_delta += branch_p * ((next_pl - self.player_alcohol) as f32);
-                            exp_fam_net += branch_p * ((final_fam - self.fam_alcohol) as f32);
-                            if fam_killed && !pl_busted {
-                                p_fam_kill += branch_p;
-                                if final_fam >= self.fam_alcohol_max + overkill_margin {
-                                    p_fam_overkill += branch_p;
-                                }
-                            } else if pl_busted && !fam_killed {
-                                p_player_bust += branch_p;
-                            }
-                        }
+                let accumulate_outcome = |acc: &mut SlotOutcome,
+                                          drinks: &[u8; 3],
+                                          picks_slice: &[usize],
+                                          fam_picks: &[usize],
+                                          prob: f32| {
+                    // 1. Fam drinks first (`GA_MainGameState_Cheer` order).
+                    let mut fam_turn_raw = 0i32;
+                    for &fs in fam_picks {
+                        let d = data.drink(drinks[fs] as usize);
+                        fam_turn_raw +=
+                            self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[fs]);
+                    }
+                    let (next_fam, fam_turn_alc_delta, fam_busted_first) = if !fam_picks.is_empty()
+                    {
+                        let eff_delta = self.preview_fam_drink_effective_delta(
+                            data,
+                            self.fam_alcohol,
+                            fam_turn_raw,
+                        );
+                        let nf = (self.fam_alcohol + eff_delta).max(0);
+                        (nf, eff_delta, nf >= self.fam_alcohol_max)
+                    } else {
+                        (self.fam_alcohol, 0, false)
                     };
 
-                    if is_double_fist_first_pick {
-                        if rem_len >= 2 {
-                            let partner_p = w_prob / (rem_len as f32);
-                            for (p_idx, &s2) in rem[..rem_len].iter().enumerate() {
-                                let mut fam_rem = [0usize; 2];
-                                let mut fam_len = 0usize;
-                                for (r_idx, &fs) in rem[..rem_len].iter().enumerate() {
-                                    if r_idx != p_idx && fam_len < fam_rem.len() {
-                                        fam_rem[fam_len] = fs;
-                                        fam_len += 1;
-                                    }
-                                }
-                                eval_outcome(&[s, s2], &fam_rem[..fam_len], partner_p);
+                    // 2. Player always drinks second (even when Fam busted first), weighting Double-Fist halve.
+                    let mut player_turn_raw = 0i32;
+                    for &ps in picks_slice {
+                        let d = data.drink(drinks[ps] as usize);
+                        player_turn_raw += self.preview_fam_drink_delta_at(
+                            d,
+                            rule_mult,
+                            self.glass_mult[ps],
+                            next_fam,
+                        );
+                    }
+                    let raw_player_delta = player_turn_raw + hand_alc_offset;
+
+                    for (halve, ph) in [(true, p_halve), (false, 1.0 - p_halve)] {
+                        if ph <= 0.0 {
+                            continue;
+                        }
+                        let branch_p = prob * ph;
+                        let mut delta = raw_player_delta;
+                        if halve && delta > 0 {
+                            delta /= 2;
+                        }
+
+                        let mut fam_killed = fam_busted_first;
+                        let mut pl_busted = false;
+                        let mut eff_max = self.player_alcohol_max;
+                        let final_fam;
+                        let next_pl;
+                        let player_turn_alc_delta;
+                        if self.pukey_kiss_active {
+                            player_turn_alc_delta = 0;
+                            let shifted = delta.max(0);
+                            final_fam = self.preview_fam_after_drink_from(data, next_fam, shifted);
+                            next_pl = self.player_alcohol;
+                            if final_fam >= self.fam_alcohol_max {
+                                fam_killed = true;
                             }
-                        } else if rem_len == 1 {
-                            eval_outcome(&[s, rem[0]], &[], w_prob);
                         } else {
-                            eval_outcome(&[s], &[], w_prob);
+                            player_turn_alc_delta = delta;
+                            final_fam = next_fam;
+                            next_pl = (self.player_alcohol + delta).max(0);
+                            if next_pl >= self.player_alcohol_max {
+                                pl_busted = true;
+                            }
                         }
-                    } else {
-                        let mut picks = [0usize; 2];
-                        let picks_slice: &[usize] = if let Some(first) = first_pick {
-                            picks[0] = first;
-                            picks[1] = s;
-                            &picks[..2]
-                        } else {
-                            picks[0] = s;
-                            &picks[..1]
-                        };
-                        if p_bell_two > 0.0 {
-                            eval_outcome(picks_slice, &rem[..rem_len], w_prob * p_bell_two);
+
+                        if femme
+                            && !fam_picks.is_empty()
+                            && !picks_slice.is_empty()
+                            && player_turn_alc_delta <= fam_turn_alc_delta
+                        {
+                            acc.p_femme_penalty += branch_p;
+                            eff_max = (self.player_alcohol_max - FEMME_BLESSING_MAX_PENALTY)
+                                .clamp(0, data.max_alcohol_max);
+                            if next_pl >= eff_max {
+                                pl_busted = true;
+                            }
                         }
-                        if p_bell_one > 0.0 {
-                            let w_one = w_prob * p_bell_one;
-                            if rem_len == 0 {
-                                eval_outcome(picks_slice, &[], w_one);
+
+                        acc.exp_player_delta += branch_p * ((next_pl - self.player_alcohol) as f32);
+                        acc.exp_fam_net += branch_p * ((final_fam - self.fam_alcohol) as f32);
+                        if fam_killed && pl_busted {
+                            acc.p_both_bust += branch_p;
+                        } else if fam_killed {
+                            acc.p_fam_kill += branch_p;
+                            if final_fam >= self.fam_alcohol_max + overkill_margin {
+                                acc.p_fam_overkill += branch_p;
+                            }
+                        } else if pl_busted {
+                            acc.p_player_bust += branch_p;
+                            if next_pl >= eff_max + overkill_margin {
+                                acc.p_player_overkill += branch_p;
+                            }
+                        }
+                    }
+                };
+
+                let outcome = if is_double_fist_first_pick && rem_len >= 2 {
+                    // Fair-Play optimal-partner preview: candidate partner `s2` is fixed across all worlds.
+                    let mut best: Option<SlotOutcome> = None;
+                    for (p_idx, &s2) in rem[..rem_len].iter().enumerate() {
+                        let mut fam_rem = [0usize; 2];
+                        let mut fam_len = 0usize;
+                        for (r_idx, &fs) in rem[..rem_len].iter().enumerate() {
+                            if r_idx != p_idx && fam_len < fam_rem.len() {
+                                fam_rem[fam_len] = fs;
+                                fam_len += 1;
+                            }
+                        }
+                        let mut cand = SlotOutcome::default();
+                        for &(drinks, w_prob) in worlds.as_slice() {
+                            accumulate_outcome(
+                                &mut cand,
+                                &drinks,
+                                &[s, s2],
+                                &fam_rem[..fam_len],
+                                w_prob,
+                            );
+                        }
+                        if best.is_none_or(|b| cand.is_better_partner_than(&b)) {
+                            best = Some(cand);
+                        }
+                    }
+                    best.unwrap_or_default()
+                } else {
+                    let mut acc = SlotOutcome::default();
+                    for &(drinks, w_prob) in worlds.as_slice() {
+                        if is_double_fist_first_pick {
+                            if rem_len == 1 {
+                                accumulate_outcome(&mut acc, &drinks, &[s, rem[0]], &[], w_prob);
                             } else {
-                                let fam_p = w_one / (rem_len as f32);
-                                for &fs in &rem[..rem_len] {
-                                    eval_outcome(picks_slice, &[fs], fam_p);
+                                accumulate_outcome(&mut acc, &drinks, &[s], &[], w_prob);
+                            }
+                        } else {
+                            let mut picks = [0usize; 2];
+                            let picks_slice: &[usize] = if let Some(first) = first_pick {
+                                picks[0] = first;
+                                picks[1] = s;
+                                &picks[..2]
+                            } else {
+                                picks[0] = s;
+                                &picks[..1]
+                            };
+                            if p_bell_two > 0.0 {
+                                accumulate_outcome(
+                                    &mut acc,
+                                    &drinks,
+                                    picks_slice,
+                                    &rem[..rem_len],
+                                    w_prob * p_bell_two,
+                                );
+                            }
+                            if p_bell_one > 0.0 {
+                                let w_one = w_prob * p_bell_one;
+                                if rem_len == 0 {
+                                    accumulate_outcome(&mut acc, &drinks, picks_slice, &[], w_one);
+                                } else {
+                                    let fam_p = w_one / (rem_len as f32);
+                                    for &fs in &rem[..rem_len] {
+                                        accumulate_outcome(
+                                            &mut acc,
+                                            &drinks,
+                                            picks_slice,
+                                            &[fs],
+                                            fam_p,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
-                }
+                    acc
+                };
 
-                out[base + 18] = (exp_player_delta / 99.0).clamp(-1.0, 1.0);
-                out[base + 19] = (exp_fam_net / 99.0).clamp(-1.0, 1.0);
-                out[base + SLOT_P_BUST_OFFSET] = p_player_bust.clamp(0.0, 1.0);
-                out[base + SLOT_P_FAM_KILL_OFFSET] = p_fam_kill.clamp(0.0, 1.0);
-                out[base + 22] = p_fam_overkill.clamp(0.0, 1.0);
-                out[base + 23] = p_femme_penalty.clamp(0.0, 1.0);
+                out[base + 18] = (outcome.exp_player_delta / 99.0).clamp(-1.0, 1.0);
+                out[base + 19] = (outcome.exp_fam_net / 99.0).clamp(-1.0, 1.0);
+                out[base + SLOT_P_BUST_OFFSET] = outcome.p_player_bust.clamp(0.0, 1.0);
+                out[base + SLOT_P_FAM_KILL_OFFSET] = outcome.p_fam_kill.clamp(0.0, 1.0);
+                out[base + 22] = outcome.p_fam_overkill.clamp(0.0, 1.0);
+                out[base + 23] = outcome.p_femme_penalty.clamp(0.0, 1.0);
+                out[base + SLOT_P_BOTH_BUST_OFFSET] = outcome.p_both_bust.clamp(0.0, 1.0);
+                out[base + SLOT_P_PLAYER_OVERKILL_OFFSET] =
+                    outcome.p_player_overkill.clamp(0.0, 1.0);
             }
         }
         i += 3 * SLOT_DIM;
 
-        // 10. Structured Soul Shop offer representations: 3 x 48 = 144
+        // 11. Structured Soul Shop offer representations: 3 x 48 = 144
         if self.phase == Phase::SoulShop {
             for (k, offer_opt) in self.shop_offers.iter().enumerate() {
                 if let Some(s_idx) = offer_opt {

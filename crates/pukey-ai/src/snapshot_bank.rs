@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Cap for the short-horizon recent crisis replay ring.
 pub const RECENT_CRISIS_CAP: usize = 2048;
-/// Cap per round-stratified milestone bucket (`4 * 512 = 2048` total).
-pub const MILESTONE_BUCKET_CAP: usize = 512;
+/// Cap per round-stratified milestone sub-bucket (`2 * 256 = 512` per round bucket, `4 * 512 = 2048` total).
+pub const MILESTONE_SUB_BUCKET_CAP: usize = 256;
 /// Number of round-stratified milestone buckets (`1..=9`, `10..=25`, `26..=55`, `56..=99`).
 pub const NUM_MILESTONE_BUCKETS: usize = 4;
 /// Cap for legal random-play exploration snapshots.
@@ -80,8 +80,10 @@ pub struct SnapshotBank {
     clock: usize,
     recent_crisis: Vec<SnapshotEntry>,
     recent_crisis_cursor: usize,
-    milestone: [Vec<SnapshotEntry>; NUM_MILESTONE_BUCKETS],
-    milestone_cursors: [usize; NUM_MILESTONE_BUCKETS],
+    milestone_rewind: [Vec<SnapshotEntry>; NUM_MILESTONE_BUCKETS],
+    milestone_rewind_cursors: [usize; NUM_MILESTONE_BUCKETS],
+    milestone_survival: [Vec<SnapshotEntry>; NUM_MILESTONE_BUCKETS],
+    milestone_survival_cursors: [usize; NUM_MILESTONE_BUCKETS],
     explore_random: Vec<SnapshotEntry>,
     explore_cursor: usize,
 }
@@ -117,8 +119,10 @@ impl SnapshotBank {
             clock: 0,
             recent_crisis: Vec::new(),
             recent_crisis_cursor: 0,
-            milestone: std::array::from_fn(|_| Vec::new()),
-            milestone_cursors: [0; NUM_MILESTONE_BUCKETS],
+            milestone_rewind: std::array::from_fn(|_| Vec::new()),
+            milestone_rewind_cursors: [0; NUM_MILESTONE_BUCKETS],
+            milestone_survival: std::array::from_fn(|_| Vec::new()),
+            milestone_survival_cursors: [0; NUM_MILESTONE_BUCKETS],
             explore_random: Vec::new(),
             explore_cursor: 0,
         }
@@ -144,14 +148,9 @@ impl SnapshotBank {
         );
     }
 
-    /// Inserts a long-lived milestone snapshot into its round-stratified bucket ring.
+    /// Inserts a long-lived milestone snapshot into its stage-separated round-stratified ring.
     pub fn push_milestone(&mut self, state: ChallengeState, source: SnapshotSource) {
-        if !is_valid_non_terminal(&state)
-            || !matches!(
-                source,
-                SnapshotSource::MilestoneRewind | SnapshotSource::MilestoneSurvival
-            )
-        {
+        if !is_valid_non_terminal(&state) {
             return;
         }
         let round = state.round;
@@ -162,12 +161,21 @@ impl SnapshotBank {
             round,
             inserted_clock: self.clock,
         };
-        push_ring(
-            &mut self.milestone[bucket],
-            &mut self.milestone_cursors[bucket],
-            MILESTONE_BUCKET_CAP,
-            entry,
-        );
+        match source {
+            SnapshotSource::MilestoneRewind => push_ring(
+                &mut self.milestone_rewind[bucket],
+                &mut self.milestone_rewind_cursors[bucket],
+                MILESTONE_SUB_BUCKET_CAP,
+                entry,
+            ),
+            SnapshotSource::MilestoneSurvival => push_ring(
+                &mut self.milestone_survival[bucket],
+                &mut self.milestone_survival_cursors[bucket],
+                MILESTONE_SUB_BUCKET_CAP,
+                entry,
+            ),
+            _ => {}
+        }
     }
 
     /// Inserts a random-shop exploration snapshot into the exploration ring.
@@ -214,8 +222,16 @@ impl SnapshotBank {
         self.recent_crisis.len()
     }
 
+    pub fn milestone_rewind_len(&self) -> usize {
+        self.milestone_rewind.iter().map(Vec::len).sum()
+    }
+
+    pub fn milestone_survival_len(&self) -> usize {
+        self.milestone_survival.iter().map(Vec::len).sum()
+    }
+
     pub fn milestone_len(&self) -> usize {
-        self.milestone.iter().map(Vec::len).sum()
+        self.milestone_rewind_len() + self.milestone_survival_len()
     }
 
     pub fn explore_random_len(&self) -> usize {
@@ -365,9 +381,15 @@ impl SnapshotBank {
         write_atomic_bounded_jsonl(path, |writer, line_buf, total_bytes| {
             let entries = iter_ring_oldest_first(&self.recent_crisis, self.recent_crisis_cursor)
                 .chain(
-                    self.milestone
+                    self.milestone_rewind
                         .iter()
-                        .zip(self.milestone_cursors.iter())
+                        .zip(self.milestone_rewind_cursors.iter())
+                        .flat_map(|(b, &c)| iter_ring_oldest_first(b, c)),
+                )
+                .chain(
+                    self.milestone_survival
+                        .iter()
+                        .zip(self.milestone_survival_cursors.iter())
                         .flat_map(|(b, &c)| iter_ring_oldest_first(b, c)),
                 )
                 .chain(iter_ring_oldest_first(
@@ -470,12 +492,21 @@ impl SnapshotBank {
                     RECENT_CRISIS_CAP,
                     entry,
                 ),
-                SnapshotSource::MilestoneRewind | SnapshotSource::MilestoneSurvival => {
+                SnapshotSource::MilestoneRewind => {
                     let bucket = milestone_bucket(round);
                     push_ring(
-                        &mut bank.milestone[bucket],
-                        &mut bank.milestone_cursors[bucket],
-                        MILESTONE_BUCKET_CAP,
+                        &mut bank.milestone_rewind[bucket],
+                        &mut bank.milestone_rewind_cursors[bucket],
+                        MILESTONE_SUB_BUCKET_CAP,
+                        entry,
+                    );
+                }
+                SnapshotSource::MilestoneSurvival => {
+                    let bucket = milestone_bucket(round);
+                    push_ring(
+                        &mut bank.milestone_survival[bucket],
+                        &mut bank.milestone_survival_cursors[bucket],
+                        MILESTONE_SUB_BUCKET_CAP,
                         entry,
                     );
                 }
@@ -496,19 +527,23 @@ impl SnapshotBank {
     }
 
     fn sample_milestone(&self, rng: &mut Rng) -> Option<ChallengeState> {
-        let mut non_empty = [0usize; NUM_MILESTONE_BUCKETS];
+        let mut non_empty: [&[SnapshotEntry]; 2 * NUM_MILESTONE_BUCKETS] =
+            [&[]; 2 * NUM_MILESTONE_BUCKETS];
         let mut count = 0usize;
-        for (idx, bucket) in self.milestone.iter().enumerate() {
+        for bucket in self
+            .milestone_rewind
+            .iter()
+            .chain(self.milestone_survival.iter())
+        {
             if !bucket.is_empty() {
-                non_empty[count] = idx;
+                non_empty[count] = bucket.as_slice();
                 count += 1;
             }
         }
         if count == 0 {
             return None;
         }
-        let bucket_idx = non_empty[rng.gen_range(count)];
-        let bucket = &self.milestone[bucket_idx];
+        let bucket = non_empty[rng.gen_range(count)];
         Some(bucket[rng.gen_range(bucket.len())].state.clone())
     }
 
@@ -524,7 +559,7 @@ impl SnapshotBank {
             pools[count] = PoolKind::Crisis;
             count += 1;
         }
-        if self.milestone.iter().any(|b| !b.is_empty()) {
+        if self.milestone_len() > 0 {
             pools[count] = PoolKind::Milestone;
             count += 1;
         }
@@ -969,10 +1004,21 @@ mod tests {
                 SnapshotSource::MilestoneSurvival,
             );
         }
-        for bucket in &bank.milestone {
-            assert_eq!(bucket.len(), MILESTONE_BUCKET_CAP);
+        for bucket_idx in [0usize, 2] {
+            assert_eq!(
+                bank.milestone_rewind[bucket_idx].len(),
+                MILESTONE_SUB_BUCKET_CAP
+            );
+            assert!(bank.milestone_survival[bucket_idx].is_empty());
         }
-        assert_eq!(bank.milestone_len(), 4 * MILESTONE_BUCKET_CAP);
+        for bucket_idx in [1usize, 3] {
+            assert_eq!(
+                bank.milestone_survival[bucket_idx].len(),
+                MILESTONE_SUB_BUCKET_CAP
+            );
+            assert!(bank.milestone_rewind[bucket_idx].is_empty());
+        }
+        assert_eq!(bank.milestone_len(), 4 * MILESTONE_SUB_BUCKET_CAP);
 
         // Terminal states must be silently ignored across all push methods.
         let mut terminal = ChallengeState::new(&data, 999);
@@ -1388,10 +1434,14 @@ mod tests {
         for i in 0..(RECENT_CRISIS_CAP + 7) {
             mem_bank.push_crisis(state_at_round(&data, 10_000 + i as u64, 15));
         }
-        for i in 0..(MILESTONE_BUCKET_CAP + 5) {
+        for i in 0..(MILESTONE_SUB_BUCKET_CAP + 5) {
             mem_bank.push_milestone(
                 state_at_round(&data, 20_000 + i as u64, 12),
                 SnapshotSource::MilestoneRewind,
+            );
+            mem_bank.push_milestone(
+                state_at_round(&data, 40_000 + i as u64, 12),
+                SnapshotSource::MilestoneSurvival,
             );
         }
         for i in 0..(EXPLORE_RANDOM_CAP + 9) {
@@ -1403,13 +1453,16 @@ mod tests {
 
         // Next insert into each pool must evict the exact same oldest entry in both banks.
         let extra_crisis = state_at_round(&data, 99_001, 16);
-        let extra_milestone = state_at_round(&data, 99_002, 13);
+        let extra_rewind = state_at_round(&data, 99_002, 13);
+        let extra_survival = state_at_round(&data, 99_004, 14);
         let extra_explore = state_at_round(&data, 99_003, 31);
 
         mem_bank.push_crisis(extra_crisis.clone());
         disk_bank.push_crisis(extra_crisis);
-        mem_bank.push_milestone(extra_milestone.clone(), SnapshotSource::MilestoneRewind);
-        disk_bank.push_milestone(extra_milestone, SnapshotSource::MilestoneRewind);
+        mem_bank.push_milestone(extra_rewind.clone(), SnapshotSource::MilestoneRewind);
+        disk_bank.push_milestone(extra_rewind, SnapshotSource::MilestoneRewind);
+        mem_bank.push_milestone(extra_survival.clone(), SnapshotSource::MilestoneSurvival);
+        disk_bank.push_milestone(extra_survival, SnapshotSource::MilestoneSurvival);
         mem_bank.push_explore(extra_explore.clone());
         disk_bank.push_explore(extra_explore);
 
@@ -1424,15 +1477,33 @@ mod tests {
         assert_eq!(mem_crisis, disk_crisis);
 
         let b = milestone_bucket(12);
-        let mem_ms: Vec<_> =
-            iter_ring_oldest_first(&mem_bank.milestone[b], mem_bank.milestone_cursors[b])
-                .map(|e| &e.state)
-                .collect();
-        let disk_ms: Vec<_> =
-            iter_ring_oldest_first(&disk_bank.milestone[b], disk_bank.milestone_cursors[b])
-                .map(|e| &e.state)
-                .collect();
-        assert_eq!(mem_ms, disk_ms);
+        let mem_rw: Vec<_> = iter_ring_oldest_first(
+            &mem_bank.milestone_rewind[b],
+            mem_bank.milestone_rewind_cursors[b],
+        )
+        .map(|e| &e.state)
+        .collect();
+        let disk_rw: Vec<_> = iter_ring_oldest_first(
+            &disk_bank.milestone_rewind[b],
+            disk_bank.milestone_rewind_cursors[b],
+        )
+        .map(|e| &e.state)
+        .collect();
+        assert_eq!(mem_rw, disk_rw);
+
+        let mem_sv: Vec<_> = iter_ring_oldest_first(
+            &mem_bank.milestone_survival[b],
+            mem_bank.milestone_survival_cursors[b],
+        )
+        .map(|e| &e.state)
+        .collect();
+        let disk_sv: Vec<_> = iter_ring_oldest_first(
+            &disk_bank.milestone_survival[b],
+            disk_bank.milestone_survival_cursors[b],
+        )
+        .map(|e| &e.state)
+        .collect();
+        assert_eq!(mem_sv, disk_sv);
 
         let mem_exp: Vec<_> =
             iter_ring_oldest_first(&mem_bank.explore_random, mem_bank.explore_cursor)
@@ -1505,6 +1576,80 @@ mod tests {
         assert_eq!(reloaded.recent_crisis_len(), 1);
         reloaded.advance_clock_and_expire(RECENT_CRISIS_TTL);
         assert_eq!(reloaded.recent_crisis_len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn milestone_rewind_and_survival_are_physically_separated() {
+        let data = GameData::load_embedded().unwrap();
+        let dir = test_temp_dir("ms_sep");
+        let bank_path = dir.join("bank.jsonl");
+
+        let mut bank = SnapshotBank::new();
+        for i in 0..300u64 {
+            bank.push_milestone(
+                state_at_round(&data, 1000 + i, 15),
+                SnapshotSource::MilestoneRewind,
+            );
+        }
+        assert_eq!(bank.milestone_rewind_len(), MILESTONE_SUB_BUCKET_CAP);
+
+        for i in 0..5000u64 {
+            let r = 10 + (i as usize % 81);
+            bank.push_milestone(
+                state_at_round(&data, 50_000 + i, r),
+                SnapshotSource::MilestoneSurvival,
+            );
+        }
+
+        assert_eq!(bank.milestone_rewind_len(), MILESTONE_SUB_BUCKET_CAP);
+        for bucket in &bank.milestone_rewind {
+            for entry in bucket {
+                assert_eq!(entry.source, SnapshotSource::MilestoneRewind);
+            }
+        }
+        for bucket in &bank.milestone_survival {
+            for entry in bucket {
+                assert_eq!(entry.source, SnapshotSource::MilestoneSurvival);
+            }
+        }
+
+        bank.save_jsonl(&bank_path).unwrap();
+        let loaded = SnapshotBank::load_jsonl(&bank_path, &data).unwrap();
+        assert_eq!(loaded.milestone_rewind_len(), bank.milestone_rewind_len());
+        assert_eq!(
+            loaded.milestone_survival_len(),
+            bank.milestone_survival_len()
+        );
+        assert_eq!(loaded.milestone_len(), bank.milestone_len());
+        for b in 0..NUM_MILESTONE_BUCKETS {
+            let orig_rw: Vec<_> =
+                iter_ring_oldest_first(&bank.milestone_rewind[b], bank.milestone_rewind_cursors[b])
+                    .map(|e| (&e.state, e.source))
+                    .collect();
+            let load_rw: Vec<_> = iter_ring_oldest_first(
+                &loaded.milestone_rewind[b],
+                loaded.milestone_rewind_cursors[b],
+            )
+            .map(|e| (&e.state, e.source))
+            .collect();
+            assert_eq!(orig_rw, load_rw);
+
+            let orig_sv: Vec<_> = iter_ring_oldest_first(
+                &bank.milestone_survival[b],
+                bank.milestone_survival_cursors[b],
+            )
+            .map(|e| (&e.state, e.source))
+            .collect();
+            let load_sv: Vec<_> = iter_ring_oldest_first(
+                &loaded.milestone_survival[b],
+                loaded.milestone_survival_cursors[b],
+            )
+            .map(|e| (&e.state, e.source))
+            .collect();
+            assert_eq!(orig_sv, load_sv);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

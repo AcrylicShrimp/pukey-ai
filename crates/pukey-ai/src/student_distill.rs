@@ -14,12 +14,15 @@ use crate::eval::{
 };
 use crate::gpu_eval::{CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
 use crate::model::{
-    ModelArch, NUM_VALUE_BINS, PolicyValueNet, cpu_net_from_model, select_greedy_action,
+    ModelArch, NUM_VALUE_BINS, PolicyValueNet, bce_with_logits_mean, cond_nd_bce_mean,
+    cpu_net_from_model, select_greedy_action,
 };
 use crate::optim::FlatAdamW;
 use crate::snapshot_bank::{SnapshotBank, generate_explore_random};
 
-const MAX_STUDENT_DATASET: usize = 300_000;
+const MAX_STUDENT_DATASET: usize = 480_000;
+const PER_ROUND_STUDENT_BUDGET: usize = 80_000;
+const EARLY_ROUND_MAX: usize = 26;
 const STUDENT_DISTILL_VAL_SEED: u64 = 9_300_000;
 const ROUND_SEED_STRIDE: u64 = 100_000;
 const LABEL_CHUNK: usize = 4096;
@@ -228,7 +231,7 @@ fn should_capture(ep: &EpState, stride: usize) -> bool {
 
 #[inline]
 fn choose_action(ep: &mut EpState, lp: &[f32]) -> usize {
-    let greedy = select_greedy_action(lp, &ep.step_mask);
+    let greedy = select_greedy_action(&ep.st, lp, &ep.step_mask);
     if let Some(plan) = ep.explore.as_mut()
         && !plan.perturbed
         && ep.legal_count > 1
@@ -560,6 +563,110 @@ fn collect_episodes_batched(
     finalize_episodes(indexed_eps)
 }
 
+#[inline]
+const fn student_round_weight(round: usize) -> f64 {
+    match round {
+        0..=10 => 3.0,
+        11..=26 => 2.0,
+        _ => 1.0,
+    }
+}
+
+fn subsample_collected_states(
+    states: &CollectedStates,
+    cap: usize,
+    rng: &mut Rng,
+) -> CollectedStates {
+    let n = states.len();
+    if cap == 0 || n == 0 {
+        return CollectedStates::default();
+    }
+    let selected: Vec<usize> = if n <= cap {
+        let mut idx: Vec<usize> = (0..n).collect();
+        rng.shuffle(&mut idx);
+        idx
+    } else {
+        let mut buckets: [Vec<usize>; 100] = std::array::from_fn(|_| Vec::new());
+        for (i, &r) in states.round.iter().enumerate() {
+            buckets[(r as usize).min(99)].push(i);
+        }
+        let mut active: Vec<(usize, Vec<usize>)> = buckets
+            .into_iter()
+            .enumerate()
+            .filter(|(_, b)| !b.is_empty())
+            .collect();
+        for (_, b) in &mut active {
+            rng.shuffle(b);
+        }
+        let mut quotas = vec![0usize; active.len()];
+        let mut rem_cap = cap;
+        while rem_cap > 0 {
+            let before_rem = rem_cap;
+            let avail_w_sum: f64 = active
+                .iter()
+                .enumerate()
+                .filter(|(i, (_, b))| quotas[*i] < b.len())
+                .map(|(_, (r, _))| student_round_weight(*r))
+                .sum();
+            if avail_w_sum <= 0.0 {
+                break;
+            }
+            for (i, (r, b)) in active.iter().enumerate() {
+                let headroom = b.len().saturating_sub(quotas[i]);
+                if headroom == 0 {
+                    continue;
+                }
+                let exact = (before_rem as f64) * (student_round_weight(*r) / avail_w_sum);
+                let take = (exact.floor() as usize).min(headroom).min(rem_cap);
+                quotas[i] += take;
+                rem_cap -= take;
+            }
+            if rem_cap == before_rem {
+                // Remaining slots are fewer than weighted buckets (<1 each); assign 1 each to
+                // highest-weight unsaturated buckets.
+                let mut unsat: Vec<(f64, usize)> = active
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, (_, b))| quotas[*i] < b.len())
+                    .map(|(i, (r, _))| (student_round_weight(*r), i))
+                    .collect();
+                unsat.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, i) in unsat {
+                    if rem_cap == 0 {
+                        break;
+                    }
+                    quotas[i] += 1;
+                    rem_cap -= 1;
+                }
+                break;
+            }
+        }
+        let mut out_idx = Vec::with_capacity(cap);
+        for (i, (_, b)) in active.into_iter().enumerate() {
+            out_idx.extend_from_slice(&b[..quotas[i]]);
+        }
+        rng.shuffle(&mut out_idx);
+        out_idx
+    };
+
+    let mut out = CollectedStates::default();
+    out.obs.reserve(selected.len() * OBS_DIM);
+    out.mask.reserve(selected.len() * NUM_ACTIONS);
+    out.is_decision.reserve(selected.len());
+    out.round.reserve(selected.len());
+    out.is_shop.reserve(selected.len());
+    for i in selected {
+        out.push(
+            &states.obs[i * OBS_DIM..(i + 1) * OBS_DIM],
+            &states.mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+            states.is_decision[i],
+            states.round[i],
+            states.is_shop[i],
+        );
+    }
+    out
+}
+
 fn collect_round_states(
     data: &GameData,
     cfg: &StudentDistillConfig,
@@ -581,7 +688,7 @@ fn collect_round_states(
         episodes: cfg.episodes,
         base_seed: round_seed,
     };
-    let mut out = if let Some(ref mut srv) = gpu_eval {
+    let fresh_out = if let Some(srv) = gpu_eval.as_deref_mut() {
         collect_episodes_gpu(data, srv, fresh_spec, stride)
     } else {
         collect_episodes_batched(
@@ -591,12 +698,12 @@ fn collect_round_states(
             stride,
         )
     };
-    if !bank.is_empty() {
+    let bank_out = if !bank.is_empty() {
         let bank_eps = (cfg.episodes / 4).max(8).min(cfg.episodes);
         let bank_states =
             bank.sample_bank_states(data, bank_eps, 0.35, rng, round_seed ^ 0x4444_8888);
         let bank_spec = RolloutSpec::Bank(&bank_states);
-        let bank_out = if let Some(srv) = gpu_eval {
+        if let Some(srv) = gpu_eval {
             collect_episodes_gpu(data, srv, bank_spec, stride)
         } else {
             collect_episodes_batched(
@@ -605,10 +712,44 @@ fn collect_round_states(
                 bank_spec,
                 stride,
             )
-        };
-        out.extend(&bank_out);
+        }
+    } else {
+        CollectedStates::default()
+    };
+
+    let fresh_len = fresh_out.len();
+    let bank_len = bank_out.len();
+    if fresh_len + bank_len <= PER_ROUND_STUDENT_BUDGET {
+        let mut combined = fresh_out;
+        combined.extend(&bank_out);
+        return subsample_collected_states(&combined, combined.len(), rng);
     }
-    out
+
+    let (fresh_cap, bank_cap) = if bank_len == 0 {
+        (PER_ROUND_STUDENT_BUDGET, 0)
+    } else if fresh_len == 0 {
+        (0, PER_ROUND_STUDENT_BUDGET)
+    } else {
+        let f_base = (PER_ROUND_STUDENT_BUDGET * 60) / 100;
+        let b_base = PER_ROUND_STUDENT_BUDGET - f_base;
+        if fresh_len < f_base {
+            (
+                fresh_len,
+                (PER_ROUND_STUDENT_BUDGET - fresh_len).min(bank_len),
+            )
+        } else if bank_len < b_base {
+            (
+                (PER_ROUND_STUDENT_BUDGET - bank_len).min(fresh_len),
+                bank_len,
+            )
+        } else {
+            (f_base, b_base)
+        }
+    };
+    let mut combined = subsample_collected_states(&fresh_out, fresh_cap, rng);
+    let bank_sub = subsample_collected_states(&bank_out, bank_cap, rng);
+    combined.extend(&bank_sub);
+    subsample_collected_states(&combined, combined.len(), rng)
 }
 
 /// Labels newly collected states using the frozen Teacher strictly in FP32 inside `tch::no_grad`.
@@ -651,7 +792,7 @@ fn label_states_with_teacher(
             let t_vp = t_vl.softmax(-1, Kind::Float);
             let t_pr = t_rl.sigmoid();
             let t_pc = t_cl.sigmoid();
-            let t_pnd = t_nl.sigmoid();
+            let t_pnd = &t_pc * t_nl.sigmoid();
 
             let pi_vec = to_cpu_vec(&t_pi);
             let vp_vec = to_cpu_vec(&t_vp);
@@ -684,14 +825,31 @@ fn build_round_stratified_indices(pairs: &[(i64, u8)], rng: &mut Rng) -> Vec<i64
     for &(global_idx, r) in pairs {
         buckets[(r as usize).min(99)].push(global_idx);
     }
-    let mut active: Vec<Vec<i64>> = buckets.into_iter().filter(|b| !b.is_empty()).collect();
-    let mut sizes: Vec<usize> = active.iter().map(Vec::len).collect();
-    sizes.sort_unstable();
-    let base_cap = sizes[(sizes.len() * 3) / 4].max(1);
+    let mut active: Vec<(usize, Vec<i64>)> = buckets
+        .into_iter()
+        .enumerate()
+        .filter(|(_, b)| !b.is_empty())
+        .collect();
+    let mut late_sizes: Vec<usize> = active
+        .iter()
+        .filter(|(r, _)| *r > EARLY_ROUND_MAX)
+        .map(|(_, b)| b.len())
+        .collect();
+    let base_cap = if !late_sizes.is_empty() {
+        late_sizes.sort_unstable();
+        late_sizes[(late_sizes.len() * 3) / 4].max(1)
+    } else {
+        let mut all_sizes: Vec<usize> = active.iter().map(|(_, b)| b.len()).collect();
+        all_sizes.sort_unstable();
+        all_sizes[(all_sizes.len() * 3) / 4].max(1)
+    };
     let mut out = Vec::new();
-    for bucket in &mut active {
+    for (r, bucket) in &mut active {
         rng.shuffle(bucket);
-        let target = base_cap.min(bucket.len() * MAX_ROUND_REPEAT);
+        let target = ((base_cap as f64) * student_round_weight(*r))
+            .round()
+            .max(1.0) as usize;
+        let target = target.min(bucket.len() * MAX_ROUND_REPEAT);
         let full = target / bucket.len();
         let rem = target % bucket.len();
         for _ in 0..full {
@@ -767,12 +925,6 @@ fn compute_actor_ce_kl_top1(
     (ce_loss, kl, top1_agree)
 }
 
-fn soft_bce_logits_mean(logits: &Tensor, target: &Tensor) -> Tensor {
-    logits
-        .to_kind(Kind::Float)
-        .binary_cross_entropy_with_logits::<Tensor>(target, None, None, tch::Reduction::Mean)
-}
-
 #[inline]
 fn compute_critic_loss(
     student: &PolicyValueNet,
@@ -789,9 +941,9 @@ fn compute_critic_loss(
         .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
         .mean(Kind::Float);
     &value_loss
-        + soft_bce_logits_mean(&rl, t_pr)
-        + soft_bce_logits_mean(&cl, t_pc)
-        + soft_bce_logits_mean(&nl, t_pnd)
+        + bce_with_logits_mean(&rl, t_pr)
+        + bce_with_logits_mean(&cl, t_pc)
+        + cond_nd_bce_mean(&nl, t_pc, t_pnd)
 }
 
 #[inline]
@@ -1756,7 +1908,7 @@ mod tests {
         for &(target, expected_grad) in &[(0.5f32, 0.0f32), (0.25f32, 0.25f32)] {
             let logits = Tensor::from_slice(&[0.0f32]).set_requires_grad(true);
             let tgt = Tensor::from_slice(&[target]);
-            let loss = soft_bce_logits_mean(&logits, &tgt);
+            let loss = bce_with_logits_mean(&logits, &tgt);
             loss.backward();
             let grad = f32::try_from(&logits.grad()).unwrap();
             assert!(
@@ -2350,5 +2502,81 @@ mod tests {
             diff_crit < 5e-3,
             "critic eager vs graph weight diff too large: {diff_crit}"
         );
+    }
+
+    #[test]
+    fn subsample_collected_states_bounds_size_and_prioritizes_early_rounds() {
+        let mut src = CollectedStates::default();
+        let mut obs = [0.0f32; OBS_DIM];
+        let mask = [true; NUM_ACTIONS];
+        // R5: 40 rows, R18: 80 rows, R60: 200 rows -> 320 rows total
+        let spec = [(5u8, 40usize), (18u8, 80usize), (60u8, 200usize)];
+        let mut seq = 0usize;
+        for &(r, cnt) in &spec {
+            for _ in 0..cnt {
+                obs[0] = seq as f32;
+                src.push(&obs, &mask, seq.is_multiple_of(2), r, false);
+                seq += 1;
+            }
+        }
+        assert_eq!(src.len(), 320);
+
+        // Lossless passthrough when len <= cap (no dropped rows, exact set preservation).
+        let mut rng_full = Rng::new(101);
+        let passthrough = subsample_collected_states(&src, 500, &mut rng_full);
+        assert_eq!(passthrough.len(), 320);
+        let mut seen_full = std::collections::HashSet::new();
+        for i in 0..passthrough.len() {
+            let id = passthrough.obs[i * OBS_DIM].round() as usize;
+            assert!(seen_full.insert(id), "duplicate row {id} in passthrough");
+        }
+        assert_eq!(seen_full.len(), 320);
+
+        // Subsample to cap=120: weights are 3 : 2 : 1 (R5 wants 60 -> clamped to 40,
+        // remaining 80 distributed 2:1 between R18 (~53) and R60 (~27)).
+        let mut rng_sub = Rng::new(202);
+        let sub = subsample_collected_states(&src, 120, &mut rng_sub);
+        assert_eq!(sub.len(), 120);
+        let mut seen_sub = std::collections::HashSet::new();
+        let mut c5 = 0usize;
+        let mut c18 = 0usize;
+        let mut c60 = 0usize;
+        for i in 0..sub.len() {
+            let id = sub.obs[i * OBS_DIM].round() as usize;
+            assert!(seen_sub.insert(id), "duplicate row {id} in subsample");
+            match sub.round[i] {
+                5 => c5 += 1,
+                18 => c18 += 1,
+                60 => c60 += 1,
+                other => panic!("unexpected round {other}"),
+            }
+        }
+        assert_eq!(c5, 40, "saturated early R5 bucket should keep all 40");
+        assert!(
+            (c18 as isize - 53).abs() <= 1,
+            "expected R18 ~53 after water-filling, got {c18}"
+        );
+        assert!(
+            (c60 as isize - 27).abs() <= 1,
+            "expected R60 ~27 after water-filling, got {c60}"
+        );
+    }
+
+    #[test]
+    fn build_round_stratified_indices_prioritizes_early_rounds() {
+        let mut pairs = Vec::new();
+        for i in 0..50i64 {
+            pairs.push((i, 5u8));
+            pairs.push((100 + i, 18u8));
+            pairs.push((200 + i, 60u8));
+            pairs.push((300 + i, 85u8));
+        }
+        let mut rng = Rng::new(888);
+        let idxs = build_round_stratified_indices(&pairs, &mut rng);
+        let mut counts = [0usize; 4];
+        for gidx in idxs {
+            counts[(gidx / 100) as usize] += 1;
+        }
+        assert_eq!(counts, [150, 100, 50, 50]);
     }
 }

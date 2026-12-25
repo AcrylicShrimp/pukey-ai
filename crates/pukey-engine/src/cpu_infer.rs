@@ -12,8 +12,8 @@ use std::path::Path;
 use crate::{BIN_WIDTH, MAX_PUKEY_BYTES, ModelArch, NUM_VALUE_BINS, VALUE_MIN};
 
 const PUK_MAGIC: &[u8; 8] = b"PUKEYWT1";
-const PUK_VERSION: u32 = 1;
-const PUKEY_HEADER_BYTES: usize = 8 + 4 + 14 * 4;
+const PUK_VERSION: u32 = 2;
+const PUKEY_HEADER_BYTES: usize = 8 + 4 + 13 * 4;
 
 const NEG_MASK_F32: f32 = -1.0e9;
 const MIN_PAR_CHUNK: usize = 16;
@@ -88,126 +88,72 @@ impl LayerNormW {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct CpuMoeBlock {
+pub struct CpuSwiGluBlock {
     arch: ModelArch,
     ln: LayerNormW,
-    router: LinearW,
-    fc1: LinearW, // hidden_dim -> moe_total_dim
-    fc2: LinearW, // moe_total_dim -> hidden_dim
+    gate_up: LinearW, // hidden_dim -> 2 * ffn_dim
+    down: LinearW,    // ffn_dim -> hidden_dim
 }
 
-impl CpuMoeBlock {
+impl CpuSwiGluBlock {
     #[inline]
     pub const fn arch(&self) -> ModelArch {
         self.arch
     }
 
-    pub fn new(
-        ln: LayerNormW,
-        router: LinearW,
-        fc1: LinearW,
-        fc2: LinearW,
-        arch: ModelArch,
-    ) -> Result<Self> {
+    pub fn new(ln: LayerNormW, gate_up: LinearW, down: LinearW, arch: ModelArch) -> Result<Self> {
         arch.validate()?;
         let hd = arch.hidden_dim as usize;
-        let n_exp = arch.moe_experts as usize;
-        let moe_d = arch.moe_total_dim() as usize;
+        let fd = arch.ffn_dim as usize;
         if ln.dim != hd {
-            bail!("CpuMoeBlock ln dim mismatch: got {}, expected {hd}", ln.dim);
-        }
-        if router.in_dim != hd || router.out_dim != n_exp {
             bail!(
-                "CpuMoeBlock router shape mismatch: got {}x{}, expected {n_exp}x{hd}",
-                router.out_dim,
-                router.in_dim
+                "CpuSwiGluBlock ln dim mismatch: got {}, expected {hd}",
+                ln.dim
             );
         }
-        if fc1.in_dim != hd || fc1.out_dim != moe_d {
+        if gate_up.in_dim != hd || gate_up.out_dim != 2 * fd {
             bail!(
-                "CpuMoeBlock fc1 shape mismatch: got {}x{}, expected {moe_d}x{hd}",
-                fc1.out_dim,
-                fc1.in_dim
+                "CpuSwiGluBlock gate_up shape mismatch: got {}x{}, expected {}x{hd}",
+                gate_up.out_dim,
+                gate_up.in_dim,
+                2 * fd
             );
         }
-        if fc2.in_dim != moe_d || fc2.out_dim != hd {
+        if down.in_dim != fd || down.out_dim != hd {
             bail!(
-                "CpuMoeBlock fc2 shape mismatch: got {}x{}, expected {hd}x{moe_d}",
-                fc2.out_dim,
-                fc2.in_dim
+                "CpuSwiGluBlock down shape mismatch: got {}x{}, expected {hd}x{fd}",
+                down.out_dim,
+                down.in_dim
             );
         }
         Ok(Self {
             arch,
             ln,
-            router,
-            fc1,
-            fc2,
+            gate_up,
+            down,
         })
     }
 
     fn identity_test(arch: ModelArch) -> Self {
         let hd = arch.hidden_dim as usize;
-        let n_exp = arch.moe_experts as usize;
-        let moe_d = arch.moe_total_dim() as usize;
+        let fd = arch.ffn_dim as usize;
         Self {
             arch,
             ln: LayerNormW::ones(hd),
-            router: LinearW::zeros(hd, n_exp),
-            fc1: LinearW::zeros(hd, moe_d),
-            fc2: LinearW::zeros(moe_d, hd),
-        }
-    }
-
-    /// Writes `probs = softmax(logits)` and `gates = probs / ||probs||_2`.
-    #[inline]
-    fn soft_gates(logits: &[f32], probs: &mut [f32], gates: &mut [f32]) {
-        debug_assert_eq!(logits.len(), probs.len());
-        debug_assert_eq!(logits.len(), gates.len());
-        let mut max_l = f32::NEG_INFINITY;
-        for &v in logits {
-            if v > max_l {
-                max_l = v;
-            }
-        }
-        let mut sum_e = 0.0f32;
-        for (dst, &v) in probs.iter_mut().zip(logits.iter()) {
-            let e = fast_exp_f32(v - max_l);
-            *dst = e;
-            sum_e += e;
-        }
-        let inv_sum = 1.0f32 / sum_e.max(1.0e-12);
-        let mut sum_sq = 0.0f32;
-        for p in probs.iter_mut() {
-            *p *= inv_sum;
-            sum_sq += (*p) * (*p);
-        }
-        let inv_norm = 1.0f32 / sum_sq.max(1.0e-12).sqrt();
-        for (g, &p) in gates.iter_mut().zip(probs.iter()) {
-            *g = p * inv_norm;
+            gate_up: LinearW::zeros(hd, 2 * fd),
+            down: LinearW::zeros(fd, hd),
         }
     }
 
     fn forward_one(&self, scratch: &mut CpuScratch) {
-        let hd = self.arch.hidden_dim as usize;
-        let exp_d = self.arch.moe_expert_dim as usize;
+        let fd = self.arch.ffn_dim as usize;
         layer_norm_into(&scratch.h_out, &self.ln, &mut scratch.h_a);
-        matvec_bias(&self.router, &scratch.h_a, &mut scratch.router_logits);
-        Self::soft_gates(
-            &scratch.router_logits,
-            &mut scratch.moe_probs_tmp,
-            &mut scratch.moe_gates,
-        );
-
-        matvec_bias(&self.fc1, &scratch.h_a, &mut scratch.moe_h);
-        silu_inplace(&mut scratch.moe_h);
-        for (e, &g) in scratch.moe_gates.iter().enumerate() {
-            let chunk = &mut scratch.moe_h[hd + e * exp_d..hd + (e + 1) * exp_d];
-            for v in chunk {
-                *v *= g;
-            }
+        matvec_bias(&self.gate_up, &scratch.h_a, &mut scratch.ffn_gu);
+        let (gate, up) = scratch.ffn_gu.split_at(fd);
+        for ((dst, &g), &u) in scratch.ffn_act.iter_mut().zip(gate.iter()).zip(up.iter()) {
+            *dst = (g / (1.0f32 + fast_exp_f32(-g))) * u;
         }
-        matvec_bias(&self.fc2, &scratch.moe_h, &mut scratch.h_b);
+        matvec_bias(&self.down, &scratch.ffn_act, &mut scratch.h_b);
         add_inplace(&mut scratch.h_out, &scratch.h_b);
     }
 }
@@ -220,13 +166,15 @@ pub struct CpuTrunk {
     offer_enc: LinearW,
     attn_ln: LayerNormW,
     attn_qkv: LinearW,
+    attn_q_ln: LayerNormW,
+    attn_k_ln: LayerNormW,
     attn_out: LinearW,
     tok_ffn_ln: LayerNormW,
     tok_ffn1: LinearW,
     tok_ffn2: LinearW,
     in_proj: LinearW,
-    moe1: CpuMoeBlock,
-    moe2: CpuMoeBlock,
+    ffn1: CpuSwiGluBlock,
+    ffn2: CpuSwiGluBlock,
     final_ln: LayerNormW,
 }
 
@@ -243,18 +191,21 @@ impl CpuTrunk {
         offer_enc: LinearW,
         attn_ln: LayerNormW,
         attn_qkv: LinearW,
+        attn_q_ln: LayerNormW,
+        attn_k_ln: LayerNormW,
         attn_out: LinearW,
         tok_ffn_ln: LayerNormW,
         tok_ffn1: LinearW,
         tok_ffn2: LinearW,
         in_proj: LinearW,
-        moe1: CpuMoeBlock,
-        moe2: CpuMoeBlock,
+        ffn1: CpuSwiGluBlock,
+        ffn2: CpuSwiGluBlock,
         final_ln: LayerNormW,
         arch: ModelArch,
     ) -> Result<Self> {
         arch.validate()?;
         let ed = arch.entity_dim as usize;
+        let head_d = arch.head_dim() as usize;
         let ffn_d = arch.token_ffn_dim as usize;
         let hd = arch.hidden_dim as usize;
         let cat_d = arch.trunk_in_dim() as usize;
@@ -267,7 +218,12 @@ impl CpuTrunk {
         if offer_enc.in_dim != OFFER_DIM || offer_enc.out_dim != ed {
             bail!("CpuTrunk offer_enc shape mismatch");
         }
-        if attn_ln.dim != ed || tok_ffn_ln.dim != ed || final_ln.dim != hd {
+        if attn_ln.dim != ed
+            || attn_q_ln.dim != head_d
+            || attn_k_ln.dim != head_d
+            || tok_ffn_ln.dim != ed
+            || final_ln.dim != hd
+        {
             bail!("CpuTrunk layernorm dim mismatch");
         }
         if attn_qkv.in_dim != ed || attn_qkv.out_dim != 3 * ed {
@@ -285,8 +241,8 @@ impl CpuTrunk {
         if in_proj.in_dim != cat_d || in_proj.out_dim != hd {
             bail!("CpuTrunk in_proj shape mismatch");
         }
-        if moe1.arch() != arch || moe2.arch() != arch {
-            bail!("CpuTrunk MoE block arch mismatch");
+        if ffn1.arch() != arch || ffn2.arch() != arch {
+            bail!("CpuTrunk SwiGLU block arch mismatch");
         }
         Ok(Self {
             arch,
@@ -295,19 +251,22 @@ impl CpuTrunk {
             offer_enc,
             attn_ln,
             attn_qkv,
+            attn_q_ln,
+            attn_k_ln,
             attn_out,
             tok_ffn_ln,
             tok_ffn1,
             tok_ffn2,
             in_proj,
-            moe1,
-            moe2,
+            ffn1,
+            ffn2,
             final_ln,
         })
     }
 
     fn zeros_test(arch: ModelArch) -> Self {
         let ed = arch.entity_dim as usize;
+        let head_d = arch.head_dim() as usize;
         let ffn_d = arch.token_ffn_dim as usize;
         let hd = arch.hidden_dim as usize;
         let cat_d = arch.trunk_in_dim() as usize;
@@ -318,13 +277,15 @@ impl CpuTrunk {
             offer_enc: LinearW::zeros(OFFER_DIM, ed),
             attn_ln: LayerNormW::ones(ed),
             attn_qkv: LinearW::zeros(ed, 3 * ed),
+            attn_q_ln: LayerNormW::ones(head_d),
+            attn_k_ln: LayerNormW::ones(head_d),
             attn_out: LinearW::zeros(ed, ed),
             tok_ffn_ln: LayerNormW::ones(ed),
             tok_ffn1: LinearW::zeros(ed, ffn_d),
             tok_ffn2: LinearW::zeros(ffn_d, ed),
             in_proj: LinearW::zeros(cat_d, hd),
-            moe1: CpuMoeBlock::identity_test(arch),
-            moe2: CpuMoeBlock::identity_test(arch),
+            ffn1: CpuSwiGluBlock::identity_test(arch),
+            ffn2: CpuSwiGluBlock::identity_test(arch),
             final_ln: LayerNormW::ones(hd),
         }
     }
@@ -378,11 +339,24 @@ impl CpuTrunk {
                 &self.attn_ln,
                 &mut scratch.tok_ed,
             );
-            matvec_bias(
-                &self.attn_qkv,
-                &scratch.tok_ed,
-                &mut scratch.qkv[a * 3 * ed..(a + 1) * 3 * ed],
-            );
+            let qkv_row = &mut scratch.qkv[a * 3 * ed..(a + 1) * 3 * ed];
+            matvec_bias(&self.attn_qkv, &scratch.tok_ed, qkv_row);
+            for head in 0..n_heads {
+                let q_off = head * head_dim;
+                layer_norm_into(
+                    &qkv_row[q_off..q_off + head_dim],
+                    &self.attn_q_ln,
+                    &mut scratch.head_tmp,
+                );
+                qkv_row[q_off..q_off + head_dim].copy_from_slice(&scratch.head_tmp);
+                let k_off = ed + q_off;
+                layer_norm_into(
+                    &qkv_row[k_off..k_off + head_dim],
+                    &self.attn_k_ln,
+                    &mut scratch.head_tmp,
+                );
+                qkv_row[k_off..k_off + head_dim].copy_from_slice(&scratch.head_tmp);
+            }
         }
 
         attention_active_tokens(
@@ -440,10 +414,8 @@ impl CpuTrunk {
         );
 
         matvec_bias(&self.in_proj, &scratch.cat, &mut scratch.h_out);
-        self.moe1.forward_one(scratch);
-        scratch.moe_probs1.copy_from_slice(&scratch.moe_probs_tmp);
-        self.moe2.forward_one(scratch);
-        scratch.moe_probs2.copy_from_slice(&scratch.moe_probs_tmp);
+        self.ffn1.forward_one(scratch);
+        self.ffn2.forward_one(scratch);
 
         layer_norm_into(&scratch.h_out, &self.final_ln, &mut scratch.h_a);
         scratch.h_out.copy_from_slice(&scratch.h_a);
@@ -465,9 +437,7 @@ impl CpuTrunk {
         let n_heads = self.arch.attn_heads as usize;
         let head_dim = self.arch.head_dim() as usize;
         let cat_d = self.arch.trunk_in_dim() as usize;
-        let n_exp = self.arch.moe_experts as usize;
-        let exp_d = self.arch.moe_expert_dim as usize;
-        let moe_d = self.arch.moe_total_dim() as usize;
+        let trunk_fd = self.arch.ffn_dim as usize;
 
         bs.ensure_capacity(batch, self.arch);
 
@@ -579,6 +549,25 @@ impl CpuTrunk {
             n_toks,
             &mut bs.all_qkv[..n_toks * 3 * ed],
         );
+        for t in 0..n_toks {
+            let row = &mut bs.all_qkv[t * 3 * ed..(t + 1) * 3 * ed];
+            for head in 0..n_heads {
+                let q_off = head * head_dim;
+                layer_norm_into(
+                    &row[q_off..q_off + head_dim],
+                    &self.attn_q_ln,
+                    &mut bs.head_tmp,
+                );
+                row[q_off..q_off + head_dim].copy_from_slice(&bs.head_tmp);
+                let k_off = ed + q_off;
+                layer_norm_into(
+                    &row[k_off..k_off + head_dim],
+                    &self.attn_k_ln,
+                    &mut bs.head_tmp,
+                );
+                row[k_off..k_off + head_dim].copy_from_slice(&bs.head_tmp);
+            }
+        }
         for i in 0..batch {
             let len = bs.tok_lens[i];
             for (a, &tid) in bs.tok_ids[i].iter().take(len).enumerate() {
@@ -662,49 +651,37 @@ impl CpuTrunk {
             }
         }
 
-        // 6. `in_proj` + 2-Block Shared+Soft Residual MoE + Final LN via large BLAS GEMMs.
+        // 6. `in_proj` + 2-Block Dense SwiGLU + Final LN via large BLAS GEMMs.
         linear_blas(
             &self.in_proj,
             &bs.cat[..batch * cat_d],
             batch,
             &mut bs.h_buf[..batch * hd],
         );
-        for moe in [&self.moe1, &self.moe2] {
+        for ffn in [&self.ffn1, &self.ffn2] {
             layer_norm_rows(
                 &bs.h_buf[..batch * hd],
                 batch,
-                &moe.ln,
+                &ffn.ln,
                 &mut bs.h_norm[..batch * hd],
             );
             linear_blas(
-                &moe.router,
+                &ffn.gate_up,
                 &bs.h_norm[..batch * hd],
                 batch,
-                &mut bs.router_out[..batch * n_exp],
+                &mut bs.ffn_gu[..batch * 2 * trunk_fd],
             );
-            linear_blas(
-                &moe.fc1,
-                &bs.h_norm[..batch * hd],
-                batch,
-                &mut bs.moe_h[..batch * moe_d],
-            );
-            silu_inplace(&mut bs.moe_h[..batch * moe_d]);
             for i in 0..batch {
-                CpuMoeBlock::soft_gates(
-                    &bs.router_out[i * n_exp..(i + 1) * n_exp],
-                    &mut bs.moe_probs,
-                    &mut bs.moe_gates,
-                );
-                let row = &mut bs.moe_h[i * moe_d + hd..(i + 1) * moe_d];
-                for (e, &g) in bs.moe_gates.iter().enumerate() {
-                    for v in &mut row[e * exp_d..(e + 1) * exp_d] {
-                        *v *= g;
-                    }
+                let gu_row = &bs.ffn_gu[i * 2 * trunk_fd..(i + 1) * 2 * trunk_fd];
+                let (gate, up) = gu_row.split_at(trunk_fd);
+                let act_row = &mut bs.ffn_act[i * trunk_fd..(i + 1) * trunk_fd];
+                for ((dst, &g), &u) in act_row.iter_mut().zip(gate.iter()).zip(up.iter()) {
+                    *dst = (g / (1.0f32 + fast_exp_f32(-g))) * u;
                 }
             }
             linear_blas_add(
-                &moe.fc2,
-                &bs.moe_h[..batch * moe_d],
+                &ffn.down,
+                &bs.ffn_act[..batch * trunk_fd],
                 batch,
                 &mut bs.h_buf[..batch * hd],
             );
@@ -746,6 +723,7 @@ pub struct CpuScratch {
     arch: Option<ModelArch>,
     tokens: Vec<f32>,
     qkv: Vec<f32>,
+    head_tmp: Vec<f32>,
     attn_ctx: Vec<f32>,
     tok_ed: Vec<f32>,
     tok_ffn: Vec<f32>,
@@ -753,12 +731,8 @@ pub struct CpuScratch {
     h_out: Vec<f32>,
     h_a: Vec<f32>,
     h_b: Vec<f32>,
-    router_logits: Vec<f32>,
-    moe_gates: Vec<f32>,
-    moe_probs_tmp: Vec<f32>,
-    moe_probs1: Vec<f32>,
-    moe_probs2: Vec<f32>,
-    moe_h: Vec<f32>,
+    ffn_gu: Vec<f32>,
+    ffn_act: Vec<f32>,
     ent_in: Vec<f32>,
     ent_hidden: Vec<f32>,
     critic_hidden: Vec<f32>,
@@ -777,6 +751,7 @@ impl CpuScratch {
             arch: None,
             tokens: Vec::new(),
             qkv: Vec::new(),
+            head_tmp: Vec::new(),
             attn_ctx: Vec::new(),
             tok_ed: Vec::new(),
             tok_ffn: Vec::new(),
@@ -784,12 +759,8 @@ impl CpuScratch {
             h_out: Vec::new(),
             h_a: Vec::new(),
             h_b: Vec::new(),
-            router_logits: Vec::new(),
-            moe_gates: Vec::new(),
-            moe_probs_tmp: Vec::new(),
-            moe_probs1: Vec::new(),
-            moe_probs2: Vec::new(),
-            moe_h: Vec::new(),
+            ffn_gu: Vec::new(),
+            ffn_act: Vec::new(),
             ent_in: Vec::new(),
             ent_hidden: Vec::new(),
             critic_hidden: Vec::new(),
@@ -802,10 +773,10 @@ impl CpuScratch {
             return;
         }
         let ed = arch.entity_dim as usize;
-        let ffn_d = arch.token_ffn_dim as usize;
+        let head_d = arch.head_dim() as usize;
+        let tok_ffn_d = arch.token_ffn_dim as usize;
         let hd = arch.hidden_dim as usize;
-        let n_exp = arch.moe_experts as usize;
-        let moe_d = arch.moe_total_dim() as usize;
+        let trunk_fd = arch.ffn_dim as usize;
         let eh = arch.entity_head_hidden as usize;
         let ch = arch.critic_head_hidden as usize;
         let cat_d = arch.trunk_in_dim() as usize;
@@ -813,19 +784,16 @@ impl CpuScratch {
         self.arch = Some(arch);
         self.tokens.resize(7 * ed, 0.0);
         self.qkv.resize(7 * 3 * ed, 0.0);
+        self.head_tmp.resize(head_d, 0.0);
         self.attn_ctx.resize(7 * ed, 0.0);
         self.tok_ed.resize(ed, 0.0);
-        self.tok_ffn.resize(ffn_d, 0.0);
+        self.tok_ffn.resize(tok_ffn_d, 0.0);
         self.cat.resize(cat_d, 0.0);
         self.h_out.resize(hd, 0.0);
         self.h_a.resize(hd, 0.0);
         self.h_b.resize(hd, 0.0);
-        self.router_logits.resize(n_exp, 0.0);
-        self.moe_gates.resize(n_exp, 0.0);
-        self.moe_probs_tmp.resize(n_exp, 0.0);
-        self.moe_probs1.resize(n_exp, 0.0);
-        self.moe_probs2.resize(n_exp, 0.0);
-        self.moe_h.resize(moe_d, 0.0);
+        self.ffn_gu.resize(2 * trunk_fd, 0.0);
+        self.ffn_act.resize(trunk_fd, 0.0);
         self.ent_in.resize(hd + ed, 0.0);
         self.ent_hidden.resize(eh, 0.0);
         self.critic_hidden.resize(ch, 0.0);
@@ -863,6 +831,7 @@ struct BlasBatchScratch {
     all_qkv: Vec<f32>,
     all_ctx: Vec<f32>,
     all_ffn: Vec<f32>,
+    head_tmp: Vec<f32>,
     local_qkv: Vec<f32>,
     local_ctx: Vec<f32>,
     slot_tmp: Vec<f32>,
@@ -879,10 +848,8 @@ struct BlasBatchScratch {
     h_buf: Vec<f32>,
     h_norm: Vec<f32>,
     h_out: Vec<f32>,
-    router_out: Vec<f32>,
-    moe_probs: Vec<f32>,
-    moe_gates: Vec<f32>,
-    moe_h: Vec<f32>,
+    ffn_gu: Vec<f32>,
+    ffn_act: Vec<f32>,
     critic_h: Vec<f32>,
     val_logits: Vec<f32>,
     surv_logits: Vec<f32>,
@@ -912,6 +879,7 @@ impl BlasBatchScratch {
             all_qkv: Vec::new(),
             all_ctx: Vec::new(),
             all_ffn: Vec::new(),
+            head_tmp: Vec::new(),
             local_qkv: Vec::new(),
             local_ctx: Vec::new(),
             slot_tmp: Vec::new(),
@@ -928,10 +896,8 @@ impl BlasBatchScratch {
             h_buf: Vec::new(),
             h_norm: Vec::new(),
             h_out: Vec::new(),
-            router_out: Vec::new(),
-            moe_probs: Vec::new(),
-            moe_gates: Vec::new(),
-            moe_h: Vec::new(),
+            ffn_gu: Vec::new(),
+            ffn_act: Vec::new(),
             critic_h: Vec::new(),
             val_logits: Vec::new(),
             surv_logits: Vec::new(),
@@ -952,14 +918,14 @@ impl BlasBatchScratch {
         }
         let alloc_cap = self.cap.max(batch);
         let ed = arch.entity_dim as usize;
+        let head_d = arch.head_dim() as usize;
         let hd = arch.hidden_dim as usize;
         let ffn_d = arch.token_ffn_dim as usize;
         let ent_in_d = hd + ed;
         let ent_h_d = arch.entity_head_hidden as usize;
         let ch = arch.critic_head_hidden as usize;
         let cat_d = arch.trunk_in_dim() as usize;
-        let n_exp = arch.moe_experts as usize;
-        let moe_d = arch.moe_total_dim() as usize;
+        let trunk_fd = arch.ffn_dim as usize;
         let max_toks = alloc_cap * 7;
         let max_ent = alloc_cap * 3;
 
@@ -976,6 +942,7 @@ impl BlasBatchScratch {
         self.all_qkv.resize(max_toks * 3 * ed, 0.0);
         self.all_ctx.resize(max_toks * ed, 0.0);
         self.all_ffn.resize(max_toks * ffn_d, 0.0);
+        self.head_tmp.resize(head_d, 0.0);
         self.local_qkv.resize(7 * 3 * ed, 0.0);
         self.local_ctx.resize(7 * ed, 0.0);
         self.slot_tmp.resize(3 * ed, 0.0);
@@ -992,10 +959,8 @@ impl BlasBatchScratch {
         self.h_buf.resize(alloc_cap * hd, 0.0);
         self.h_norm.resize(alloc_cap * hd, 0.0);
         self.h_out.resize(alloc_cap * hd, 0.0);
-        self.router_out.resize(alloc_cap * n_exp, 0.0);
-        self.moe_probs.resize(n_exp, 0.0);
-        self.moe_gates.resize(n_exp, 0.0);
-        self.moe_h.resize(alloc_cap * moe_d, 0.0);
+        self.ffn_gu.resize(alloc_cap * 2 * trunk_fd, 0.0);
+        self.ffn_act.resize(alloc_cap * trunk_fd, 0.0);
         self.critic_h.resize(alloc_cap * ch, 0.0);
         self.val_logits
             .resize(alloc_cap * NUM_VALUE_BINS as usize, 0.0);
@@ -1224,7 +1189,7 @@ impl CpuNet {
                 path.display()
             );
         }
-        let mut hdr = [0u32; 14];
+        let mut hdr = [0u32; 13];
         for slot in &mut hdr {
             *slot = take_u32(&mut hdr_cur)?;
         }
@@ -1234,7 +1199,7 @@ impl CpuNet {
             (2usize, SLOT_DIM as u32),
             (3usize, OFFER_DIM as u32),
             (4usize, NUM_ACTIONS as u32),
-            (13usize, NUM_VALUE_BINS as u32),
+            (12usize, NUM_VALUE_BINS as u32),
         ];
         for (idx, exp) in game_checks {
             if hdr[idx] != exp {
@@ -1252,8 +1217,7 @@ impl CpuNet {
             token_ffn_dim: i64::from(hdr[8]),
             entity_head_hidden: i64::from(hdr[9]),
             critic_head_hidden: i64::from(hdr[10]),
-            moe_experts: i64::from(hdr[11]),
-            moe_expert_dim: i64::from(hdr[12]),
+            ffn_dim: i64::from(hdr[11]),
         };
         arch.validate()?;
         let expected_bytes = arch.expected_pukey_bytes()?;
@@ -1470,18 +1434,6 @@ impl CpuNet {
         }
     }
 
-    /// Returns `[actor_moe1_probs, actor_moe2_probs, critic_moe1_probs, critic_moe2_probs]` for MoE diagnostics.
-    pub fn routing_probs_one(&self, obs: &[f32], scratch: &mut CpuScratch) -> [Vec<f32>; 4] {
-        scratch.ensure_arch(self.arch);
-        self.actor_trunk.forward_one(obs, scratch);
-        let a1 = scratch.moe_probs1.clone();
-        let a2 = scratch.moe_probs2.clone();
-        self.critic_trunk.forward_one(obs, scratch);
-        let c1 = scratch.moe_probs1.clone();
-        let c2 = scratch.moe_probs2.clone();
-        [a1, a2, c1, c2]
-    }
-
     pub fn infer_actor_one(
         &self,
         obs: &[f32],
@@ -1532,7 +1484,7 @@ impl CpuNet {
         matvec_bias(&self.survival_fc2, &scratch.critic_hidden, &mut surv_logits);
         let v_round = 1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[0]));
         let p_clear = 1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[1]));
-        let p_nd = 1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[2]));
+        let p_nd = p_clear * (1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[2])));
         (val, v_round, p_clear, p_nd)
     }
 
@@ -1884,8 +1836,10 @@ impl CpuNet {
                 let v_slice = &bs.val_logits[lane * nb..(lane + 1) * nb];
                 v_c[lane] = hl_expectation(v_slice, &self.bin_centers);
                 pr_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3]));
-                pc_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3 + 1]));
-                pnd_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3 + 2]));
+                let pc = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3 + 1]));
+                pc_c[lane] = pc;
+                pnd_c[lane] =
+                    pc * (1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3 + 2])));
             }
         });
     }
@@ -2334,7 +2288,7 @@ fn masked_log_softmax_slice(logits: &[f32], mask: &[bool], out: &mut [f32]) {
     }
 }
 
-fn pukey_arch_header(arch: ModelArch) -> Result<[u32; 14]> {
+fn pukey_arch_header(arch: ModelArch) -> Result<[u32; 13]> {
     Ok([
         u32::try_from(OBS_DIM)?,
         u32::try_from(GLOBAL_DIM)?,
@@ -2347,8 +2301,7 @@ fn pukey_arch_header(arch: ModelArch) -> Result<[u32; 14]> {
         u32::try_from(arch.token_ffn_dim)?,
         u32::try_from(arch.entity_head_hidden)?,
         u32::try_from(arch.critic_head_hidden)?,
-        u32::try_from(arch.moe_experts)?,
-        u32::try_from(arch.moe_expert_dim)?,
+        u32::try_from(arch.ffn_dim)?,
         u32::try_from(NUM_VALUE_BINS)?,
     ])
 }
@@ -2380,11 +2333,10 @@ fn write_ln(buf: &mut Vec<u8>, ln: &LayerNormW) -> Result<()> {
     Ok(())
 }
 
-fn write_moe(buf: &mut Vec<u8>, m: &CpuMoeBlock) -> Result<()> {
+fn write_swiglu(buf: &mut Vec<u8>, m: &CpuSwiGluBlock) -> Result<()> {
     write_ln(buf, &m.ln)?;
-    write_linear(buf, &m.router)?;
-    write_linear(buf, &m.fc1)?;
-    write_linear(buf, &m.fc2)?;
+    write_linear(buf, &m.gate_up)?;
+    write_linear(buf, &m.down)?;
     Ok(())
 }
 
@@ -2394,13 +2346,15 @@ fn write_trunk(buf: &mut Vec<u8>, t: &CpuTrunk) -> Result<()> {
     write_linear(buf, &t.offer_enc)?;
     write_ln(buf, &t.attn_ln)?;
     write_linear(buf, &t.attn_qkv)?;
+    write_ln(buf, &t.attn_q_ln)?;
+    write_ln(buf, &t.attn_k_ln)?;
     write_linear(buf, &t.attn_out)?;
     write_ln(buf, &t.tok_ffn_ln)?;
     write_linear(buf, &t.tok_ffn1)?;
     write_linear(buf, &t.tok_ffn2)?;
     write_linear(buf, &t.in_proj)?;
-    write_moe(buf, &t.moe1)?;
-    write_moe(buf, &t.moe2)?;
+    write_swiglu(buf, &t.ffn1)?;
+    write_swiglu(buf, &t.ffn2)?;
     write_ln(buf, &t.final_ln)?;
     Ok(())
 }
@@ -2452,12 +2406,11 @@ fn read_ln(cur: &mut &[u8]) -> Result<LayerNormW> {
     LayerNormW::new(dim, w, b)
 }
 
-fn read_moe(cur: &mut &[u8], arch: ModelArch) -> Result<CpuMoeBlock> {
+fn read_swiglu(cur: &mut &[u8], arch: ModelArch) -> Result<CpuSwiGluBlock> {
     let ln = read_ln(cur)?;
-    let router = read_linear(cur)?;
-    let fc1 = read_linear(cur)?;
-    let fc2 = read_linear(cur)?;
-    CpuMoeBlock::new(ln, router, fc1, fc2, arch)
+    let gate_up = read_linear(cur)?;
+    let down = read_linear(cur)?;
+    CpuSwiGluBlock::new(ln, gate_up, down, arch)
 }
 
 fn read_trunk(cur: &mut &[u8], arch: ModelArch) -> Result<CpuTrunk> {
@@ -2466,17 +2419,19 @@ fn read_trunk(cur: &mut &[u8], arch: ModelArch) -> Result<CpuTrunk> {
     let offer_enc = read_linear(cur)?;
     let attn_ln = read_ln(cur)?;
     let attn_qkv = read_linear(cur)?;
+    let attn_q_ln = read_ln(cur)?;
+    let attn_k_ln = read_ln(cur)?;
     let attn_out = read_linear(cur)?;
     let tok_ffn_ln = read_ln(cur)?;
     let tok_ffn1 = read_linear(cur)?;
     let tok_ffn2 = read_linear(cur)?;
     let in_proj = read_linear(cur)?;
-    let moe1 = read_moe(cur, arch)?;
-    let moe2 = read_moe(cur, arch)?;
+    let ffn1 = read_swiglu(cur, arch)?;
+    let ffn2 = read_swiglu(cur, arch)?;
     let final_ln = read_ln(cur)?;
     CpuTrunk::new(
-        global_enc, slot_enc, offer_enc, attn_ln, attn_qkv, attn_out, tok_ffn_ln, tok_ffn1,
-        tok_ffn2, in_proj, moe1, moe2, final_ln, arch,
+        global_enc, slot_enc, offer_enc, attn_ln, attn_qkv, attn_q_ln, attn_k_ln, attn_out,
+        tok_ffn_ln, tok_ffn1, tok_ffn2, in_proj, ffn1, ffn2, final_ln, arch,
     )
 }
 
@@ -2527,11 +2482,10 @@ mod tests {
         }
     }
 
-    fn fill_moe(moe: &mut CpuMoeBlock, state: &mut u64) {
-        fill_ln(&mut moe.ln, state);
-        fill_linear(&mut moe.router, state);
-        fill_linear(&mut moe.fc1, state);
-        fill_linear(&mut moe.fc2, state);
+    fn fill_swiglu(ffn: &mut CpuSwiGluBlock, state: &mut u64) {
+        fill_ln(&mut ffn.ln, state);
+        fill_linear(&mut ffn.gate_up, state);
+        fill_linear(&mut ffn.down, state);
     }
 
     fn fill_trunk(trunk: &mut CpuTrunk, state: &mut u64) {
@@ -2540,13 +2494,15 @@ mod tests {
         fill_linear(&mut trunk.offer_enc, state);
         fill_ln(&mut trunk.attn_ln, state);
         fill_linear(&mut trunk.attn_qkv, state);
+        fill_ln(&mut trunk.attn_q_ln, state);
+        fill_ln(&mut trunk.attn_k_ln, state);
         fill_linear(&mut trunk.attn_out, state);
         fill_ln(&mut trunk.tok_ffn_ln, state);
         fill_linear(&mut trunk.tok_ffn1, state);
         fill_linear(&mut trunk.tok_ffn2, state);
         fill_linear(&mut trunk.in_proj, state);
-        fill_moe(&mut trunk.moe1, state);
-        fill_moe(&mut trunk.moe2, state);
+        fill_swiglu(&mut trunk.ffn1, state);
+        fill_swiglu(&mut trunk.ffn2, state);
         fill_ln(&mut trunk.final_ln, state);
     }
 
@@ -2634,7 +2590,7 @@ mod tests {
             let loaded = CpuNet::load_pukey(&path).expect("load_pukey");
             assert_eq!(loaded.arch(), arch);
             assert_eq!(loaded.actor_trunk.arch(), arch);
-            assert_eq!(loaded.actor_trunk.moe1.arch(), arch);
+            assert_eq!(loaded.actor_trunk.ffn1.arch(), arch);
             assert_eq!(net, loaded);
 
             let mut corrupted = fs::read(&path).expect("read written file");
@@ -2651,9 +2607,9 @@ mod tests {
         bad_div.attn_heads = 3;
         assert!(bad_div.validate().is_err());
 
-        let mut bad_exp = ModelArch::STUDENT_256;
-        bad_exp.moe_experts = 17;
-        assert!(bad_exp.validate().is_err());
+        let mut bad_fd = ModelArch::STUDENT_256;
+        bad_fd.ffn_dim = 4097;
+        assert!(bad_fd.validate().is_err());
 
         let dir = std::env::temp_dir().join(format!("pukey_hdr_test_{}", std::process::id()));
         let path = dir.join("base.pukey");
@@ -2661,7 +2617,7 @@ mod tests {
         net.save_pukey(&path).expect("save base");
         let orig = fs::read(&path).expect("read base");
 
-        for (hdr_idx, bad_val) in [(7usize, 3u32), (11usize, 17u32)] {
+        for (hdr_idx, bad_val) in [(7usize, 3u32), (11usize, 4097u32)] {
             let mut tampered = orig.clone();
             let field_off = 8 + 4 + hdr_idx * 4;
             tampered[field_off..field_off + 4].copy_from_slice(&bad_val.to_le_bytes());
@@ -2778,9 +2734,6 @@ mod tests {
             &mut t_ref_lp1,
             &mut t_ref_sc,
         );
-        let s_ref_rp = student.routing_probs_one(&obs[..OBS_DIM], &mut s_ref_sc);
-        let t_ref_rp = teacher.routing_probs_one(&obs[..OBS_DIM], &mut t_ref_sc);
-
         let mut s_ref_lp_b = vec![0.0f32; 8 * NUM_ACTIONS];
         let mut s_ref_v_b = [0.0f32; 8];
         let mut s_ref_pr_b = [0.0f32; 8];
@@ -2824,20 +2777,8 @@ mod tests {
         student.infer_actor_one_tls(&obs[..OBS_DIM], &mask[..NUM_ACTIONS], &mut lp);
         assert_eq!(lp, s_ref_lp1);
 
-        // Interleave on a single shared CpuScratch (including routing_probs_one).
+        // Interleave on a single shared CpuScratch.
         let mut shared_sc = CpuScratch::new();
-        assert_eq!(
-            student.routing_probs_one(&obs[..OBS_DIM], &mut shared_sc),
-            s_ref_rp
-        );
-        assert_eq!(
-            teacher.routing_probs_one(&obs[..OBS_DIM], &mut shared_sc),
-            t_ref_rp
-        );
-        assert_eq!(
-            student.routing_probs_one(&obs[..OBS_DIM], &mut shared_sc),
-            s_ref_rp
-        );
         assert_eq!(
             teacher.infer_critic_one(&obs[..OBS_DIM], &mut shared_sc),
             t_ref_c1
@@ -2931,8 +2872,7 @@ mod tests {
             token_ffn_dim: 4096,
             entity_head_hidden: 1024,
             critic_head_hidden: 2048,
-            moe_experts: 16,
-            moe_expert_dim: 2048,
+            ffn_dim: 4096,
         };
         assert!(huge_valid_fields.validate().is_ok());
         assert!(huge_valid_fields.expected_pukey_bytes().is_err());
@@ -3045,8 +2985,7 @@ mod tests {
             token_ffn_dim: 384,
             entity_head_hidden: 96,
             critic_head_hidden: 192,
-            moe_experts: 8,
-            moe_expert_dim: 32,
+            ffn_dim: 512,
         };
         let hd = a1.hidden_dim as usize;
         let ed = a1.entity_dim as usize;
@@ -3099,21 +3038,15 @@ mod tests {
             LinearW::new(in_d, out_d, vec![0.0; out_d * in_d], vec![0.0; out_d]).unwrap()
         };
         let pub_ln = |dim: usize| LayerNormW::new(dim, vec![1.0; dim], vec![0.0; dim]).unwrap();
-        let pub_moe = |arch: ModelArch| {
+        let pub_swiglu = |arch: ModelArch| {
             let hd = arch.hidden_dim as usize;
-            let n_exp = arch.moe_experts as usize;
-            let moe_d = arch.moe_total_dim() as usize;
-            CpuMoeBlock::new(
-                pub_ln(hd),
-                pub_linear(hd, n_exp),
-                pub_linear(hd, moe_d),
-                pub_linear(moe_d, hd),
-                arch,
-            )
-            .unwrap()
+            let fd = arch.ffn_dim as usize;
+            CpuSwiGluBlock::new(pub_ln(hd), pub_linear(hd, 2 * fd), pub_linear(fd, hd), arch)
+                .unwrap()
         };
         let pub_trunk = |arch: ModelArch| {
             let ed = arch.entity_dim as usize;
+            let head_d = arch.head_dim() as usize;
             let ffn_d = arch.token_ffn_dim as usize;
             let hd = arch.hidden_dim as usize;
             let cat_d = arch.trunk_in_dim() as usize;
@@ -3123,13 +3056,15 @@ mod tests {
                 pub_linear(OFFER_DIM, ed),
                 pub_ln(ed),
                 pub_linear(ed, 3 * ed),
+                pub_ln(head_d),
+                pub_ln(head_d),
                 pub_linear(ed, ed),
                 pub_ln(ed),
                 pub_linear(ed, ffn_d),
                 pub_linear(ffn_d, ed),
                 pub_linear(cat_d, hd),
-                pub_moe(arch),
-                pub_moe(arch),
+                pub_swiglu(arch),
+                pub_swiglu(arch),
                 pub_ln(hd),
                 arch,
             )
@@ -3144,24 +3079,23 @@ mod tests {
             token_ffn_dim: 384,
             entity_head_hidden: 96,
             critic_head_hidden: 192,
-            moe_experts: 8,
-            moe_expert_dim: 32,
+            ffn_dim: 512,
         };
 
-        // 1. CpuMoeBlock::new rejects incompatible layer shape.
+        // 1. CpuSwiGluBlock::new rejects incompatible layer shape.
         assert!(
-            CpuMoeBlock::new(
+            CpuSwiGluBlock::new(
                 pub_ln(a1.hidden_dim as usize),
-                pub_linear(a1.hidden_dim as usize, a2.moe_experts as usize),
-                pub_linear(a1.hidden_dim as usize, a1.moe_total_dim() as usize),
-                pub_linear(a1.moe_total_dim() as usize, a1.hidden_dim as usize),
+                pub_linear(a1.hidden_dim as usize, 2 * a2.ffn_dim as usize),
+                pub_linear(a1.ffn_dim as usize, a1.hidden_dim as usize),
                 a1,
             )
             .is_err()
         );
 
-        // 2. CpuTrunk::new rejects a MoE block with same hidden_dim but different arch.
+        // 2. CpuTrunk::new rejects a SwiGLU block with same hidden_dim but different arch.
         let ed = a1.entity_dim as usize;
+        let head_d = a1.head_dim() as usize;
         let ffn_d = a1.token_ffn_dim as usize;
         let hd = a1.hidden_dim as usize;
         let cat_d = a1.trunk_in_dim() as usize;
@@ -3172,13 +3106,15 @@ mod tests {
                 pub_linear(OFFER_DIM, ed),
                 pub_ln(ed),
                 pub_linear(ed, 3 * ed),
+                pub_ln(head_d),
+                pub_ln(head_d),
                 pub_linear(ed, ed),
                 pub_ln(ed),
                 pub_linear(ed, ffn_d),
                 pub_linear(ffn_d, ed),
                 pub_linear(cat_d, hd),
-                pub_moe(a1),
-                pub_moe(a2),
+                pub_swiglu(a1),
+                pub_swiglu(a2),
                 pub_ln(hd),
                 a1,
             )
@@ -3266,8 +3202,7 @@ mod tests {
             token_ffn_dim: 384,
             entity_head_hidden: 96,
             critic_head_hidden: 192,
-            moe_experts: 8,
-            moe_expert_dim: 32,
+            ffn_dim: 512,
         };
         assert_eq!(arch_a.hidden_dim, arch_b.hidden_dim);
 
@@ -3311,19 +3246,6 @@ mod tests {
             ref_b_pc[i] = pc;
             ref_b_pnd[i] = pnd;
         }
-        let ref_a_rp = net_a.routing_probs_one(&obs[..OBS_DIM], &mut sc_a);
-        let ref_b_rp = net_b.routing_probs_one(&obs[..OBS_DIM], &mut sc_b);
-        assert!(
-            ref_a_rp
-                .iter()
-                .all(|v| v.len() == arch_a.moe_experts as usize)
-        );
-        assert!(
-            ref_b_rp
-                .iter()
-                .all(|v| v.len() == arch_b.moe_experts as usize)
-        );
-
         // Interleave on ONE_SCRATCH (TLS scalar path) and shared CpuScratch.
         let mut lp1 = vec![0.0f32; NUM_ACTIONS];
         net_a.infer_actor_one_tls(&obs[..OBS_DIM], &mask[..NUM_ACTIONS], &mut lp1);
@@ -3335,14 +3257,6 @@ mod tests {
 
         let mut shared_sc = CpuScratch::new();
         assert_eq!(
-            net_b.routing_probs_one(&obs[..OBS_DIM], &mut shared_sc),
-            ref_b_rp
-        );
-        assert_eq!(
-            net_a.routing_probs_one(&obs[..OBS_DIM], &mut shared_sc),
-            ref_a_rp
-        );
-        assert_eq!(
             net_b.infer_critic_one(&obs[..OBS_DIM], &mut shared_sc),
             (ref_b_v[0], ref_b_pr[0], ref_b_pc[0], ref_b_pnd[0])
         );
@@ -3350,6 +3264,8 @@ mod tests {
             net_a.infer_critic_one(&obs[..OBS_DIM], &mut shared_sc),
             (ref_a_v[0], ref_a_pr[0], ref_a_pc[0], ref_a_pnd[0])
         );
+        assert!(ref_a_pnd[0] <= ref_a_pc[0]);
+        assert!(ref_b_pnd[0] <= ref_b_pc[0]);
 
         // Interleave on BLAS_SCRATCH with shrinking batch sizes: A(8) -> B(5) -> A(3) -> B(7) -> A(2).
         struct BatchRef<'a> {

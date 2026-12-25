@@ -1314,10 +1314,9 @@ mod tests {
                 .to_device(dev);
             let (lp_t, _, vals_t, rnd_t, clr_t, nd_t) =
                 tch::no_grad(|| net.forward_all(&obs_t, &mask_t));
-            let crit_t = Tensor::stack(
-                &[&vals_t, &rnd_t.sigmoid(), &clr_t.sigmoid(), &nd_t.sigmoid()],
-                -1,
-            );
+            let pc_t = clr_t.sigmoid();
+            let pnd_t = &pc_t * nd_t.sigmoid();
+            let crit_t = Tensor::stack(&[&vals_t, &rnd_t.sigmoid(), &pc_t, &pnd_t], -1);
             ref_lp.push(Vec::<f32>::try_from(&lp_t.to_device(Device::Cpu).flatten(0, -1)).unwrap());
             ref_crit
                 .push(Vec::<f32>::try_from(&crit_t.to_device(Device::Cpu).flatten(0, -1)).unwrap());

@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 use tch::{Device, Tensor};
 
-use crate::distill::{DistillConfig, run_distillation};
+use crate::distill::{DistillConfig, run_distillation, validate_crn_config};
 use crate::eval::{
     AgentMode, diagnose_model, eval_agent, eval_cliff_snapshots, format_cliff_summary,
 };
@@ -137,8 +137,10 @@ enum Command {
         resume: PathBuf,
         #[arg(long, default_value = "checkpoints/challenge_dagger")]
         out_dir: PathBuf,
-        #[arg(long, value_enum, default_value_t = SnapshotMode::V9)]
-        snapshot_mode: SnapshotMode,
+        #[arg(long, default_value_t = 192)]
+        crn_roots: usize,
+        #[arg(long, default_value_t = 8)]
+        crn_seeds: usize,
         #[arg(long)]
         snapshot_bank: Option<PathBuf>,
         #[arg(long)]
@@ -498,6 +500,10 @@ fn configure_rayon_pool_from_cgroup() {
     }
 }
 
+fn validate_distill_cli_args(crn_roots: usize, crn_seeds: usize) -> Result<()> {
+    validate_crn_config(crn_roots, crn_seeds)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     configure_rayon_pool_from_cgroup();
@@ -808,10 +814,12 @@ fn main() -> Result<()> {
             seed,
             resume,
             out_dir,
-            snapshot_mode,
+            crn_roots,
+            crn_seeds,
             snapshot_bank,
             cliff_bench,
         } => {
+            validate_distill_cli_args(crn_roots, crn_seeds)?;
             let dev = select_device(&device)?;
             let cliff_states = if let Some(ref p) = cliff_bench {
                 let states = load_cliff_bench_jsonl(p, &data)?;
@@ -825,7 +833,7 @@ fn main() -> Result<()> {
                 Vec::new()
             };
             println!(
-                "Starting AlphaZero PVI distillation on {dev:?}: Challenge Lv.1->20, iters={iters}, pol_eps={policy_episodes}, anchor_eps={anchor_episodes}, epochs={epochs}, snapshot_mode={snapshot_mode:?}, resume={}",
+                "Starting AlphaZero PVI distillation on {dev:?}: Challenge Lv.1->20, iters={iters}, pol_eps={policy_episodes}, anchor_eps={anchor_episodes}, epochs={epochs}, crn_roots={crn_roots}, crn_seeds={crn_seeds}, resume={}",
                 resume.display()
             );
             let cfg = DistillConfig {
@@ -839,7 +847,8 @@ fn main() -> Result<()> {
                 eval_episodes,
                 seed,
                 out_dir,
-                snapshot_mode,
+                crn_roots,
+                crn_seeds,
                 snapshot_bank_path: snapshot_bank,
                 cliff_states,
             };
@@ -1215,7 +1224,7 @@ where
                         } else {
                             st.write_obs(data, &mut obs);
                             cpu_net.infer_actor_one_tls(&obs, &mask, &mut lp);
-                            select_greedy_action(&lp, &mask)
+                            select_greedy_action(&st, &lp, &mask)
                         };
                         let cur_round = st.round;
                         let res = st.step(data, act);
@@ -1805,7 +1814,8 @@ mod tests {
             eval_episodes: 2,
             seed: 42,
             out_dir: tmp.path().to_path_buf(),
-            snapshot_mode: SnapshotMode::V9,
+            crn_roots: 4,
+            crn_seeds: 2,
             snapshot_bank_path: None,
             cliff_states: Vec::new(),
         };
@@ -1849,7 +1859,8 @@ mod tests {
             eval_episodes: 2,
             seed: 99,
             out_dir: tmp.path().to_path_buf(),
-            snapshot_mode: SnapshotMode::V9,
+            crn_roots: 0,
+            crn_seeds: 8,
             snapshot_bank_path: None,
             cliff_states,
         };
@@ -2446,9 +2457,11 @@ mod tests {
             for trunk in [&net.actor_trunk, &net.critic_trunk] {
                 for ln in [
                     &trunk.attn_ln,
+                    &trunk.attn_q_ln,
+                    &trunk.attn_k_ln,
                     &trunk.tok_ffn_ln,
-                    &trunk.moe1.ln,
-                    &trunk.moe2.ln,
+                    &trunk.ffn1.ln,
+                    &trunk.ffn2.ln,
                     &trunk.final_ln,
                 ] {
                     if let Some(bs) = &ln.bs {
@@ -2630,15 +2643,23 @@ mod tests {
             "3-slot family must not have 3x multiplicity bias at init (p_check={p_check_fam}, p_end={p_end})"
         );
 
-        // Synthetic 2-stage greedy test: TrickPhase End=0.40 vs 3 slots x 0.20 = 0.60 total.
+        // Synthetic 2-stage greedy test: TrickPhase End=0.40 vs 3 distinct slots summing to 0.60.
+        let data = GameData::load_default().unwrap();
+        let mut st_tr = ChallengeState::new(&data, 303);
+        st_tr.phase = Phase::TrickPhase;
+        st_tr.glass_drinks = [0, 1, 2];
+        st_tr.glass_opened = [true, true, true];
+        st_tr.glass_mult = [1, 2, 3];
         let mut syn_lp = [-1.0e9f32; NUM_ACTIONS];
         syn_lp[2] = 0.40f32.ln();
         syn_lp[9] = 0.19f32.ln();
         syn_lp[10] = 0.21f32.ln();
         syn_lp[11] = 0.20f32.ln();
-        assert_eq!(select_greedy_action(&syn_lp, &mask_tr), 10);
+        assert_eq!(select_greedy_action(&st_tr, &syn_lp, &mask_tr), 10);
 
         // SoulShop: Leave=0.40 vs 3 offers summing to 0.60.
+        let mut st_ss = ChallengeState::new(&data, 303);
+        st_ss.phase = Phase::SoulShop;
         let mut mask_ss = [false; NUM_ACTIONS];
         mask_ss[44] = true;
         mask_ss[45] = true;
@@ -2649,7 +2670,7 @@ mod tests {
         ss_lp[45] = 0.22f32.ln();
         ss_lp[46] = 0.20f32.ln();
         ss_lp[47] = 0.40f32.ln();
-        assert_eq!(select_greedy_action(&ss_lp, &mask_ss), 45);
+        assert_eq!(select_greedy_action(&st_ss, &ss_lp, &mask_ss), 45);
     }
 
     #[test]
@@ -2946,8 +2967,11 @@ mod tests {
                 }
             }
         }
+        let mut st_fr = ChallengeState::new(&data, 404);
+        st_fr.phase = Phase::FamRuleSuggest;
         assert!(
             crate::model::select_greedy_action(
+                &st_fr,
                 &scpu_lp[2 * NUM_ACTIONS..3 * NUM_ACTIONS],
                 &special_masks[2 * NUM_ACTIONS..3 * NUM_ACTIONS],
             ) < NUM_ACTIONS
@@ -3623,6 +3647,164 @@ mod tests {
         match override_cli.cmd {
             Command::Train { minibatch_size, .. } => assert_eq!(minibatch_size, 4096),
             _ => panic!("expected Command::Train"),
+        }
+    }
+
+    #[test]
+    fn distill_rejects_crn_roots_with_zero_crn_seeds() {
+        let default_cli =
+            Cli::try_parse_from(["pukey-ai", "distill", "--resume", "init.ot"]).unwrap();
+        match default_cli.cmd {
+            Command::Distill {
+                crn_roots,
+                crn_seeds,
+                ..
+            } => {
+                assert_eq!(crn_roots, 192);
+                assert_eq!(crn_seeds, 8);
+            }
+            _ => panic!("expected Command::Distill"),
+        }
+
+        let data = GameData::load_default().unwrap();
+        let tmp = UniqueTempDir::new("pukey_distill_crn_zero_seeds");
+        let cfg = DistillConfig {
+            iters: 1,
+            policy_episodes: 4,
+            anchor_episodes: 1,
+            epochs: 1,
+            batch_size: 64,
+            device: Device::Cpu,
+            lr: 1.5e-4,
+            eval_episodes: 2,
+            seed: 42,
+            out_dir: tmp.path().to_path_buf(),
+            crn_roots: 4,
+            crn_seeds: 0,
+            snapshot_bank_path: None,
+            cliff_states: Vec::new(),
+        };
+        let err = run_distillation(&data, &cfg, &tmp.path().join("missing.ot")).unwrap_err();
+        assert!(
+            err.to_string().contains("--crn-seeds"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn distill_cli_and_crn_config_validate_checked_crn_bounds() {
+        let half_plus_one = (usize::MAX / 2) + 1;
+        for (roots, seeds) in [(1usize, 0usize), (1, half_plus_one), (usize::MAX, 1)] {
+            assert!(
+                validate_crn_config(roots, seeds).is_err(),
+                "validate_crn_config should reject ({roots}, {seeds})"
+            );
+            assert!(
+                validate_distill_cli_args(roots, seeds).is_err(),
+                "validate_distill_cli_args should reject ({roots}, {seeds})"
+            );
+
+            let roots_s = roots.to_string();
+            let seeds_s = seeds.to_string();
+            let cli = Cli::try_parse_from([
+                "pukey-ai",
+                "distill",
+                "--resume",
+                "init.ot",
+                "--crn-roots",
+                &roots_s,
+                "--crn-seeds",
+                &seeds_s,
+            ])
+            .unwrap();
+            match cli.cmd {
+                Command::Distill {
+                    crn_roots,
+                    crn_seeds,
+                    ..
+                } => {
+                    assert!(
+                        validate_distill_cli_args(crn_roots, crn_seeds).is_err(),
+                        "CLI Distill validation should reject ({crn_roots}, {crn_seeds})"
+                    );
+                }
+                _ => panic!("expected Command::Distill"),
+            }
+        }
+
+        let k = (isize::MAX as usize / crate::distill::CRN_TWIN_EP_STATE_SIZE) / 2 + 1;
+        assert!(std::alloc::Layout::array::<f32>(2 * k * OBS_DIM).is_ok());
+        assert!(std::alloc::Layout::array::<bool>(2 * k * NUM_ACTIONS).is_ok());
+        assert!(
+            validate_crn_config(1, k).is_err(),
+            "validate_crn_config should reject (1, {k}) when CrnTwinEpState layout overflows"
+        );
+        assert!(
+            validate_distill_cli_args(1, k).is_err(),
+            "validate_distill_cli_args should reject (1, {k}) when CrnTwinEpState layout overflows"
+        );
+        let k_s = k.to_string();
+        let cli = Cli::try_parse_from([
+            "pukey-ai",
+            "distill",
+            "--resume",
+            "init.ot",
+            "--crn-roots",
+            "1",
+            "--crn-seeds",
+            &k_s,
+        ])
+        .unwrap();
+        match cli.cmd {
+            Command::Distill {
+                crn_roots,
+                crn_seeds,
+                ..
+            } => {
+                assert!(
+                    validate_distill_cli_args(crn_roots, crn_seeds).is_err(),
+                    "CLI Distill validation should reject ({crn_roots}, {crn_seeds})"
+                );
+            }
+            _ => panic!("expected Command::Distill"),
+        }
+
+        for (roots, seeds) in [(0usize, 0usize), (192usize, 8usize)] {
+            assert!(
+                validate_crn_config(roots, seeds).is_ok(),
+                "validate_crn_config should accept ({roots}, {seeds})"
+            );
+            assert!(
+                validate_distill_cli_args(roots, seeds).is_ok(),
+                "validate_distill_cli_args should accept ({roots}, {seeds})"
+            );
+
+            let roots_s = roots.to_string();
+            let seeds_s = seeds.to_string();
+            let cli = Cli::try_parse_from([
+                "pukey-ai",
+                "distill",
+                "--resume",
+                "init.ot",
+                "--crn-roots",
+                &roots_s,
+                "--crn-seeds",
+                &seeds_s,
+            ])
+            .unwrap();
+            match cli.cmd {
+                Command::Distill {
+                    crn_roots,
+                    crn_seeds,
+                    ..
+                } => {
+                    assert!(
+                        validate_distill_cli_args(crn_roots, crn_seeds).is_ok(),
+                        "CLI Distill validation should accept ({crn_roots}, {crn_seeds})"
+                    );
+                }
+                _ => panic!("expected Command::Distill"),
+            }
         }
     }
 }

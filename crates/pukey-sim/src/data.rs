@@ -279,6 +279,10 @@ pub struct GameData {
     pub deck_patterns: Vec<DrinkDeckPattern>,
     pub transform_rules: Vec<DrinkTransformRule>,
     pub special_drink_mask: u16,
+    pub win_unique_soul_mask: u64,
+    pub virtue_soul_mask: u64,
+    pub total_win_unique_souls: usize,
+    pub total_virtue_souls: usize,
     pub xp_bounds_by_level: Vec<(i32, i32)>,
     pub hoh_hit_prob: [f32; 4],
 }
@@ -777,6 +781,24 @@ impl GameData {
             }
         }
 
+        let mut win_unique_soul_mask = 0u64;
+        let mut virtue_soul_mask = 0u64;
+        for (idx, s) in souls.iter().enumerate() {
+            if idx < 64
+                && s.is_enabled
+                && !s.has_grant_key_items
+                && s.category == SoulCategory::Unique
+                && s.appear_on == SoulAppearOn::Win
+            {
+                win_unique_soul_mask |= 1u64 << idx;
+                if s.passive_alcohol_max_bonus > 0 {
+                    virtue_soul_mask |= 1u64 << idx;
+                }
+            }
+        }
+        let total_win_unique_souls = win_unique_soul_mask.count_ones() as usize;
+        let total_virtue_souls = virtue_soul_mask.count_ones() as usize;
+
         let mut cum_by_lv = Vec::with_capacity(player_levels.len());
         let mut cum_xp = 0i32;
         for row in &player_levels {
@@ -831,6 +853,10 @@ impl GameData {
             deck_patterns,
             transform_rules,
             special_drink_mask,
+            win_unique_soul_mask,
+            virtue_soul_mask,
+            total_win_unique_souls,
+            total_virtue_souls,
             xp_bounds_by_level,
             hoh_hit_prob: HEAVEN_OR_HELL_HIT_PROB,
         })
