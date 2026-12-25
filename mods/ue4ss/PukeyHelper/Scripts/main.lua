@@ -524,11 +524,29 @@ local function reset_round_state(is_fresh_run, preserve_board_reroll)
     end
 end
 
+-- Returns `true` (confirmed Lose-Shop), `false` (confirmed Win-Shop), or `nil` (lookup failed).
+local function resolve_shop_is_lose(search_sub)
+    if not is_valid_uobj(search_sub) then
+        return nil
+    end
+    local won_lose, ok_lose = safe_call(search_sub, "IsLoseSearch")
+    if ok_lose and type(won_lose) == "boolean" then
+        return won_lose
+    end
+    local won = safe_get(search_sub, "bIsWon")
+    if type(won) == "boolean" then
+        return not won
+    end
+    return nil
+end
+
 local function on_new_shop_room(is_lose, assignments_ready)
     tracker.phase = "SoulShop"
-    tracker.shop_is_lose = is_lose == true
-    if not tracker.shop_is_lose then
-        tracker.trip_death_pending = false
+    if type(is_lose) == "boolean" then
+        tracker.shop_is_lose = is_lose
+        if is_lose == false then
+            tracker.trip_death_pending = false
+        end
     end
     tracker.shop_saw_assignments = false
     tracker.shop_assignments_ready = assignments_ready == true
@@ -1297,13 +1315,14 @@ local function read_shop_state(soul_sub, search_sub)
     local assignments = read_search_assignments(soul_sub, safe_get(current_obj, "InteractPointID"))
 
     if is_valid_uobj(search_sub) then
-        local won_lose, ok_lose = safe_call(search_sub, "IsLoseSearch")
-        if ok_lose and type(won_lose) == "boolean" then
-            is_lose = won_lose
-        else
-            local won = safe_get(search_sub, "bIsWon")
-            if won ~= nil then
-                is_lose = not won
+        local resolved_lose = resolve_shop_is_lose(search_sub)
+        if type(resolved_lose) == "boolean" then
+            is_lose = resolved_lose
+            if tracker.phase == "SoulShop" then
+                tracker.shop_is_lose = resolved_lose
+                if resolved_lose == false then
+                    tracker.trip_death_pending = false
+                end
             end
         end
         local rem = safe_get(search_sub, "CurrentCanSearchCount")
@@ -1518,7 +1537,7 @@ local function build_live_snapshot()
     local effective_phase = tracker.phase
     if search_active then
         if tracker.phase ~= "SoulShop" then
-            on_new_shop_room(safe_call(search_sub, "IsLoseSearch") == true, false)
+            on_new_shop_room(resolve_shop_is_lose(search_sub), false)
         end
         effective_phase = "SoulShop"
     elseif main_active then
