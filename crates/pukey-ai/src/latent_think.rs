@@ -1339,7 +1339,6 @@ struct StepEvents {
     new_crisis: Vec<ChallengeState>,
     new_milestones: Vec<(ChallengeState, SnapshotSource)>,
     recent_rounds_sum: f64,
-    recent_rounds_cnt: usize,
     recent_clears: usize,
     recent_eps: usize,
 }
@@ -1490,7 +1489,6 @@ fn step_rollout_env(
     if res.done {
         if env.is_fresh_ep {
             ev.recent_rounds_sum += res.round_reached as f64;
-            ev.recent_rounds_cnt += 1;
             if res.cleared {
                 ev.recent_clears += 1;
             }
@@ -1737,6 +1735,10 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
         None
     };
 
+    // Re-seed libtorch after optional `best.ot` load/baseline so CPU/MPS `randperm` streams are
+    // identical whether or not `best.ot` already existed in `out_dir`.
+    tch::manual_seed((cfg.seed ^ 0x4b91_2e3f_7a55_1089) as i64);
+
     std::fs::create_dir_all(&cfg.out_dir)?;
     let (actor_params, critic_params) = net.param_counts();
     println!(
@@ -1840,7 +1842,6 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
     let mut step_pnd = vec![0.0f32; cfg.num_envs];
 
     let mut recent_rounds_sum = 0.0f64;
-    let mut recent_rounds_cnt = 0usize;
     let mut recent_clears = 0usize;
     let mut recent_eps = 0usize;
 
@@ -2140,7 +2141,6 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
                 snapshot_bank.push_milestone(st, src);
             }
             recent_rounds_sum += step_ev.recent_rounds_sum;
-            recent_rounds_cnt += step_ev.recent_rounds_cnt;
             recent_clears += step_ev.recent_clears;
             recent_eps += step_ev.recent_eps;
 
@@ -2566,6 +2566,9 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
                 }
             }
 
+            if let Device::Cuda(dev_idx) = dev {
+                tch::Cuda::synchronize(dev_idx as i64);
+            }
             t_upd_acc += t_upd.elapsed().as_secs_f64();
             let steps_done: u128 = ((update as u128) + 1) * (batch_n as u128);
             let is_last = update + 1 == total_updates;
@@ -2597,10 +2600,10 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
                 }
                 let ev_dur = t_eval.elapsed().as_secs_f64();
                 let elapsed = start.elapsed().as_secs_f64().max(1e-6);
-                let mean_train_r = if recent_rounds_cnt == 0 {
+                let mean_train_r = if recent_eps == 0 {
                     0.0
                 } else {
-                    recent_rounds_sum / (recent_rounds_cnt as f64)
+                    recent_rounds_sum / (recent_eps as f64)
                 };
                 let clear_train = if recent_eps > 0 {
                     (recent_clears as f64) * 100.0 / (recent_eps as f64)
@@ -2636,7 +2639,6 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
                 t_roll_acc = 0.0;
                 t_upd_acc = 0.0;
                 recent_rounds_sum = 0.0;
-                recent_rounds_cnt = 0;
                 recent_clears = 0;
                 recent_eps = 0;
 
@@ -3991,7 +3993,6 @@ mod tests {
         assert!(kl.is_finite() && kl > 0.0);
         assert!(flipped, "expected Buy->Leave evaluator flip");
 
-        // Symmetric unknown slots 1 & 2: swapping their probs keeps canonical greedy action equal.
         let mouth = 0u8;
         let hell = data.hellspirytus_idx as u8;
         let mut sym_st = ChallengeState::new(&data, 1);
@@ -4203,5 +4204,83 @@ mod tests {
         cfg_arch.out_dir = out_arch.clone();
         assert!(run_think_training(&data, &cfg_arch).is_err());
         assert!(!out_arch.exists());
+    }
+
+    #[test]
+    fn existing_best_checkpoint_does_not_perturb_training_rng() {
+        let data = GameData::load_default().unwrap();
+        let arch = ThinkArch {
+            d_model: 32,
+            attn_heads: 4,
+            ffn_dim: 64,
+        };
+        let root = tmp_path("rng_isolation");
+        let dir_clean = root.join("clean");
+        let dir_with_best = root.join("with_best");
+        std::fs::create_dir_all(&dir_with_best).unwrap();
+        let resume_path = root.join("resume.ot");
+        let best_seed_path = dir_with_best.join("best.ot");
+
+        tch::manual_seed(11);
+        LatentThinkNet::new(Device::Cpu, arch)
+            .unwrap()
+            .save(&resume_path)
+            .unwrap();
+        tch::manual_seed(29);
+        LatentThinkNet::new(Device::Cpu, arch)
+            .unwrap()
+            .save(&best_seed_path)
+            .unwrap();
+
+        let make_cfg = |out_dir: PathBuf| ThinkTrainConfig {
+            total_steps: 32,
+            num_envs: 8,
+            rollout_steps: 4,
+            minibatch_size: 8,
+            max_train_k: 2,
+            bptt_steps: 2,
+            eval_ks: vec![2],
+            device: Device::Cpu,
+            lr: 3e-4,
+            gae_lambda: 0.95,
+            epochs: 2,
+            clip_eps: 0.2,
+            value_coef: 1.0,
+            clear_coef: 1.0,
+            ent_start: 0.015,
+            ent_end: 0.002,
+            eval_every_updates: 1,
+            eval_episodes: 2,
+            seed: 77,
+            arch: None,
+            out_dir,
+            snapshot_mode: SnapshotMode::V9,
+            snapshot_bank_path: None,
+            resume_path: Some(resume_path.clone()),
+        };
+
+        run_think_training(&data, &make_cfg(dir_clean.clone())).unwrap();
+        run_think_training(&data, &make_cfg(dir_with_best.clone())).unwrap();
+
+        let clean_vars: HashMap<String, Tensor> =
+            Tensor::load_multi_with_device(dir_clean.join("latest.ot"), Device::Cpu)
+                .unwrap()
+                .into_iter()
+                .collect();
+        let best_vars: HashMap<String, Tensor> =
+            Tensor::load_multi_with_device(dir_with_best.join("latest.ot"), Device::Cpu)
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(clean_vars.len(), best_vars.len());
+        for (name, t_clean) in &clean_vars {
+            let t_best = best_vars.get(name).expect("matching tensor key");
+            assert_eq!(t_clean.kind(), t_best.kind(), "kind mismatch for {name}");
+            assert_eq!(t_clean.size(), t_best.size(), "shape mismatch for {name}");
+            let diff = f64::try_from((t_clean - t_best).abs().max()).unwrap();
+            assert_eq!(diff, 0.0, "tensor {name} diverged when best.ot existed");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
