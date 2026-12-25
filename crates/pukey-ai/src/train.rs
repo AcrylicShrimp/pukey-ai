@@ -38,14 +38,17 @@ const MIN_PHASE_NORM_SAMPLES: usize = 32;
 const MC_SAMPLE_STRIDE: usize = 16;
 const EARLY_MC_MAX_ROUND: usize = 26;
 const EARLY_MC_SAMPLE_STRIDE: usize = 4;
+const ACTOR_WEIGHT_DECAY: f64 = 1.0e-4;
+const CRITIC_WEIGHT_DECAY: f64 = 1.0e-2;
+const MC_EP_RING_BATCH_MULT: usize = 8;
 const ROUND_HEAD_STRIDE1_STEPS: usize = 16;
 const ROUND_TAIL_STRIDE: usize = 4;
 
 #[inline]
 const fn early_round_weight(round: usize) -> usize {
     match round {
-        0..=10 => 8,
-        11..=26 => 5,
+        0..=10 => 4,
+        11..=26 => 3,
         _ => 2,
     }
 }
@@ -1493,8 +1496,8 @@ fn run_training_inner(
         }
     };
 
-    let mut actor_opt = FlatAdamW::new(&net.actor_vs, 1.0e-4);
-    let mut critic_opt = FlatAdamW::new(&net.critic_vs, 1.0e-4);
+    let mut actor_opt = FlatAdamW::new(&net.actor_vs, ACTOR_WEIGHT_DECAY);
+    let mut critic_opt = FlatAdamW::new(&net.critic_vs, CRITIC_WEIGHT_DECAY);
 
     let mb = cfg.minibatch_size.min(batch_n).max(1);
     let mut ppo_graphs = match cfg.device {
@@ -1598,7 +1601,7 @@ fn run_training_inner(
     let bin_edges_t = make_value_bin_edges(cfg.device);
 
     let mc_rnd_cap = 2 * batch_n;
-    let mc_ep_cap = (2 * batch_n).max(8192);
+    let mc_ep_cap = batch_n.saturating_mul(MC_EP_RING_BATCH_MULT).max(8192);
     let mut mc_ep_obs_ring: Vec<f32> = Vec::new();
     let mut mc_ep_vr_ring: Vec<f32> = Vec::new();
     let mut mc_ep_clr_ring: Vec<f32> = Vec::new();
@@ -3082,16 +3085,16 @@ mod tests {
                 other => panic!("unexpected round {other}"),
             }
         }
-        // Expected weights: R5=8 (~16000), R18=5 (~10000), R60=2 (~4000) -> ~4.0x and ~2.5x vs R60.
+        // Expected weights: R5=4 (~13333), R18=3 (~10000), R60=2 (~6667) -> ~2.0x and ~1.5x vs R60.
         let ratio_5_vs_60 = (c5 as f64) / (c60 as f64);
         let ratio_18_vs_60 = (c18 as f64) / (c60 as f64);
         assert!(
-            (ratio_5_vs_60 - 4.0).abs() < 0.25,
-            "expected ~4.0x R5/R60 ratio, got {ratio_5_vs_60:.3} ({c5} vs {c60})"
+            (ratio_5_vs_60 - 2.0).abs() < 0.15,
+            "expected ~2.0x R5/R60 ratio, got {ratio_5_vs_60:.3} ({c5} vs {c60})"
         );
         assert!(
-            (ratio_18_vs_60 - 2.5).abs() < 0.20,
-            "expected ~2.5x R18/R60 ratio, got {ratio_18_vs_60:.3} ({c18} vs {c60})"
+            (ratio_18_vs_60 - 1.5).abs() < 0.15,
+            "expected ~1.5x R18/R60 ratio, got {ratio_18_vs_60:.3} ({c18} vs {c60})"
         );
     }
 }

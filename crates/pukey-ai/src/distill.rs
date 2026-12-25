@@ -37,7 +37,7 @@ const MAX_HARVESTED_PER_ITER: usize = 12_000;
 const ROUND_CRISIS_TAIL: usize = 128;
 const DAGGER_POOL_DECAY: f32 = 0.70;
 const DISTILL_VAL_SEED: u64 = 9_200_000;
-const CRITIC_REFIT_EPOCHS: usize = 2;
+const CRITIC_REFIT_EPOCHS: usize = 1;
 const CRITIC_REFIT_BATCH: usize = 2048;
 const CRITIC_REFIT_BATCH_CUDA: usize = 4096;
 const DAGGER_TASK_CHUNK: usize = 64;
@@ -51,7 +51,9 @@ const MAX_REFIT_BASE_CAP: usize = 12_000;
 const ROUND_HEAD_STRIDE1_STEPS: usize = 16;
 const CLIFF_ROUND_BUDGET: usize = 320;
 const MAX_CLIFF_ANCHOR_EPISODES: usize = 32;
-const MAX_ROUND_REPEAT: usize = 12;
+const ACTOR_MAX_ROUND_REPEAT: usize = 12;
+const ACTOR_WEIGHT_DECAY: f64 = 1.0e-4;
+const CRITIC_WEIGHT_DECAY: f64 = 1.0e-2;
 const NUM_CRN_DEPTH_BUCKETS: usize = 8;
 const CRN_CANDS_PER_EP_BUCKET: usize = 4;
 const CRN_ROOT_BATCH: usize = 32;
@@ -60,8 +62,8 @@ const CRN_INTERLEAVE_STRIDE: usize = 16;
 #[inline]
 const fn critic_round_weight(round: usize) -> f64 {
     match round {
-        0..=10 => 4.0,
-        11..=26 => 2.5,
+        0..=10 => 3.0,
+        11..=26 => 2.0,
         _ => 1.0,
     }
 }
@@ -83,7 +85,6 @@ fn compute_critic_refit_round_targets(
     if active_rounds.is_empty() {
         return Vec::new();
     }
-    let n_active = active_rounds.len();
     let mut late_sizes: Vec<usize> = active_rounds
         .iter()
         .filter(|(r, _)| *r > EARLY_ROUND_MAX)
@@ -110,25 +111,17 @@ fn compute_critic_refit_round_targets(
         .map(|(r, bucket)| {
             let base_target = ((base_cap as f64) * critic_round_weight(*r)).round() as usize;
             let fail_boost = if total_fails > 0 {
-                (base_cap as f64)
-                    * ((fail_round_counts[*r] as f64) / (total_fails as f64))
-                    * (n_active as f64)
-                    * 0.75
+                (base_cap as f64) * ((fail_round_counts[*r] as f64) / (total_fails as f64)) * 3.0
             } else {
                 0.0
             };
             let bust_boost = if total_busts > 0 {
-                (base_cap as f64)
-                    * ((bust_round_counts[*r] as f64) / (total_busts as f64))
-                    * (n_active as f64)
-                    * 0.25
+                (base_cap as f64) * ((bust_round_counts[*r] as f64) / (total_busts as f64)) * 1.0
             } else {
                 0.0
             };
             let boost = (fail_boost + bust_boost).round() as usize;
-            base_target
-                .saturating_add(boost)
-                .clamp(1, bucket.len() * MAX_ROUND_REPEAT)
+            base_target.saturating_add(boost).max(1).min(bucket.len())
         })
         .collect()
 }
@@ -2278,7 +2271,7 @@ fn build_round_stratified_indices(pairs: &[(i64, u8)], rng: &mut Rng) -> Vec<i64
         let target = ((base_cap as f64) * actor_round_weight(*r))
             .round()
             .max(1.0) as usize;
-        let target = target.min(bucket.len() * MAX_ROUND_REPEAT);
+        let target = target.min(bucket.len() * ACTOR_MAX_ROUND_REPEAT);
         let full = target / bucket.len();
         let rem = target % bucket.len();
         for _ in 0..full {
@@ -2652,8 +2645,8 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         }
     }
 
-    let mut actor_opt = FlatAdamW::new(&net.actor_vs, 1.0e-4);
-    let mut critic_opt = FlatAdamW::new(&net.critic_vs, 1.0e-4);
+    let mut actor_opt = FlatAdamW::new(&net.actor_vs, ACTOR_WEIGHT_DECAY);
+    let mut critic_opt = FlatAdamW::new(&net.critic_vs, CRITIC_WEIGHT_DECAY);
 
     let mut rng = Rng::new(cfg.seed ^ 0x9e37_79b9_7f4a_7c15);
     let start = Instant::now();
@@ -2895,12 +2888,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
                 let mut ep_idx = Vec::new();
                 for ((_, bucket), &target) in active_rounds.iter_mut().zip(&round_targets) {
                     rng.shuffle(bucket);
-                    let full_passes = target / bucket.len();
-                    let rem = target % bucket.len();
-                    for _ in 0..full_passes {
-                        ep_idx.extend_from_slice(bucket);
-                    }
-                    ep_idx.extend_from_slice(&bucket[..rem]);
+                    ep_idx.extend_from_slice(&bucket[..target]);
                 }
                 rng.shuffle(&mut ep_idx);
                 for &orig in &ep_idx {
@@ -4241,10 +4229,10 @@ mod tests {
     #[test]
     fn critic_refit_round_targets_prioritize_early_and_failure_rounds() {
         let active: Vec<(usize, Vec<usize>)> = vec![
-            (5, (0..100).collect()),
-            (18, (100..200).collect()),
-            (60, (200..300).collect()),
-            (85, (300..500).collect()),
+            (5, (0..600).collect()),
+            (18, (600..1000).collect()),
+            (60, (1000..1100).collect()),
+            (85, (1100..1300).collect()),
         ];
         let mut fail_counts = [0usize; 100];
         let mut bust_counts = [0usize; 100];
@@ -4254,11 +4242,45 @@ mod tests {
         bust_counts[18] = 4;
         let targets = compute_critic_refit_round_targets(&active, &fail_counts, &bust_counts);
         assert_eq!(targets.len(), 4);
-        // Late p25 across R60 (100) and R85 (200) is 100 (idx 2/4 -> idx 0? len=2 -> 2/4=0 -> 100).
-        // R5: base 4*100=400 + boost(100*4*(0.75*0.8 + 0.25*0.5)=290) = 690
-        // R18: base 2.5*100=250 + boost(100*4*(0.75*0.2 + 0.25*0.5)=110) = 360
+        // Late p25 across R60 (100) and R85 (200) is 100.
+        // R5: base 3*100=300 + boost(100*(3.0*0.8 + 1.0*0.5)=290) = 590 (<= len 600)
+        // R18: base 2*100=200 + boost(100*(3.0*0.2 + 1.0*0.5)=110) = 310 (<= len 400)
         // R60: base 100, R85: base 100
-        assert_eq!(targets, vec![690, 360, 100, 100]);
+        assert_eq!(targets, vec![590, 310, 100, 100]);
+
+        // Zero in-epoch duplication for scarce buckets and safe 0 for empty buckets.
+        let scarce_and_empty: Vec<(usize, Vec<usize>)> = vec![
+            (1, (0..50).collect()),
+            (2, Vec::new()),
+            (60, (100..200).collect()),
+            (85, (200..400).collect()),
+        ];
+        let mut scarce_fails = [0usize; 100];
+        let scarce_busts = [0usize; 100];
+        scarce_fails[1] = 10;
+        let scarce_targets =
+            compute_critic_refit_round_targets(&scarce_and_empty, &scarce_fails, &scarce_busts);
+        assert_eq!(scarce_targets, vec![50, 0, 100, 100]);
+
+        // Bounded share boost with 99 active rounds (no `n_active` blowup).
+        let many_capped: Vec<(usize, Vec<usize>)> =
+            (1..=99).map(|r| (r, (0..1000).collect())).collect();
+        let mut many_fails = [0usize; 100];
+        let mut many_busts = [0usize; 100];
+        many_fails[9] = 35;
+        many_fails[50] = 65;
+        many_busts[9] = 20;
+        many_busts[50] = 80;
+        let t_capped = compute_critic_refit_round_targets(&many_capped, &many_fails, &many_busts);
+        assert_eq!(t_capped[8], 1000);
+
+        let many_large_r9: Vec<(usize, Vec<usize>)> = (1..=99)
+            .map(|r| (r, (0..if r == 9 { 10_000 } else { 1000 }).collect()))
+            .collect();
+        let t_large = compute_critic_refit_round_targets(&many_large_r9, &many_fails, &many_busts);
+        // base_cap=1000 -> R9: 3*1000 + round(1000*(3.0*0.35 + 1.0*0.20)) = 4250 (<= 7 * base_cap).
+        assert_eq!(t_large[8], 4250);
+        assert!(t_large[8] <= 7 * 1000);
     }
 
     #[test]
