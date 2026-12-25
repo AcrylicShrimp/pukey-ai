@@ -21,9 +21,9 @@ const MAX_HEAD_DIM: i64 = 64;
 const OBS_DIM_CUDA: i64 = 420;
 #[cfg(any(has_cuda_kernels, test))]
 const GLOBAL_DIM_CUDA: i64 = 198;
-#[cfg(any(has_cuda_kernels, test))]
+#[cfg(test)]
 const SLOT_DIM_CUDA: i64 = 26;
-#[cfg(any(has_cuda_kernels, test))]
+#[cfg(test)]
 const OFFER_DIM_CUDA: i64 = 48;
 
 #[cfg(any(has_cuda_kernels, test))]
