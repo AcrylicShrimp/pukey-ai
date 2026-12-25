@@ -1482,6 +1482,16 @@ fn run_training_inner(
     if std::alloc::Layout::array::<i64>(batch_n).is_err() {
         bail!("batch_n allocation layout overflow");
     }
+    let mc_ep_cap = batch_n
+        .checked_mul(MC_EP_RING_BATCH_MULT)
+        .ok_or_else(|| anyhow::anyhow!("mc_ep_cap overflow"))?
+        .max(8192);
+    let mc_ep_obs_elems = mc_ep_cap
+        .checked_mul(OBS_DIM)
+        .ok_or_else(|| anyhow::anyhow!("mc_ep_obs_elems overflow"))?;
+    if std::alloc::Layout::array::<f32>(mc_ep_obs_elems).is_err() {
+        bail!("mc_ep_obs_elems allocation layout overflow");
+    }
 
     std::fs::create_dir_all(&cfg.out_dir)?;
     tch::manual_seed(cfg.seed as i64);
@@ -1601,7 +1611,6 @@ fn run_training_inner(
     let bin_edges_t = make_value_bin_edges(cfg.device);
 
     let mc_rnd_cap = 2 * batch_n;
-    let mc_ep_cap = batch_n.saturating_mul(MC_EP_RING_BATCH_MULT).max(8192);
     let mut mc_ep_obs_ring: Vec<f32> = Vec::new();
     let mut mc_ep_vr_ring: Vec<f32> = Vec::new();
     let mut mc_ep_clr_ring: Vec<f32> = Vec::new();
@@ -3014,6 +3023,19 @@ mod tests {
             "unexpected err: {err}"
         );
 
+        let mut cfg_mc_ep_layout_ovf = base_test_train_config(bad_out.clone());
+        cfg_mc_ep_layout_ovf.num_envs = 1;
+        cfg_mc_ep_layout_ovf.rollout_steps = (isize::MAX as usize)
+            / (MC_EP_RING_BATCH_MULT * OBS_DIM * std::mem::size_of::<f32>())
+            + 1;
+        let err = run_training(&data, &cfg_mc_ep_layout_ovf, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("mc_ep_obs_elems allocation layout overflow"),
+            "unexpected err: {err}"
+        );
+
         assert!(!bad_out.exists());
         assert!(!bad_out.join("best.ot").exists());
     }
@@ -3065,12 +3087,11 @@ mod tests {
 
     #[test]
     fn weighted_round_sample_indices_prioritizes_early_rounds() {
-        let mut rounds = Vec::new();
-        for _ in 0..20 {
-            rounds.push(5u8);
-            rounds.push(18u8);
-            rounds.push(60u8);
-        }
+        // Deliberately unequal bucket sizes (5 vs 20 vs 100) verify round-level 4:3:2 weights.
+        let mut rounds = Vec::with_capacity(125);
+        rounds.extend(std::iter::repeat_n(5u8, 5));
+        rounds.extend(std::iter::repeat_n(18u8, 20));
+        rounds.extend(std::iter::repeat_n(60u8, 100));
         let mut rng = Rng::new(12345);
         let idxs = weighted_round_sample_indices(&rounds, 30_000, &mut rng);
         assert_eq!(idxs.len(), 30_000);
@@ -3096,5 +3117,78 @@ mod tests {
             (ratio_18_vs_60 - 1.5).abs() < 0.15,
             "expected ~1.5x R18/R60 ratio, got {ratio_18_vs_60:.3} ({c18} vs {c60})"
         );
+    }
+
+    #[test]
+    fn push_ep_segment_wraparound_preserves_obs_and_label_alignment() {
+        let make_seg = |ids: &[usize], clr: f32| -> EpMcSegment {
+            let mut obs = Vec::with_capacity(ids.len() * OBS_DIM);
+            let mut vr = Vec::with_capacity(ids.len());
+            let mut nd = Vec::with_capacity(ids.len());
+            let mut round = Vec::with_capacity(ids.len());
+            for &id in ids {
+                let mut row = vec![0.0f32; OBS_DIM];
+                row[0] = id as f32;
+                row[OBS_DIM - 1] = -(id as f32);
+                obs.extend_from_slice(&row);
+                vr.push(10.0 + id as f32);
+                nd.push(if id % 2 == 0 { 1.0 } else { 0.0 });
+                round.push((id + 1) as u8);
+            }
+            EpMcSegment {
+                obs,
+                vr,
+                clr,
+                nd,
+                round,
+            }
+        };
+
+        let mut obs_ring = Vec::new();
+        let mut vr_ring = Vec::new();
+        let mut clr_ring = Vec::new();
+        let mut nd_ring = Vec::new();
+        let mut round_ring = Vec::new();
+        let mut cursor = 0usize;
+        let cap = 4usize;
+
+        push_ep_segment(
+            &mut obs_ring,
+            &mut vr_ring,
+            &mut clr_ring,
+            &mut nd_ring,
+            &mut round_ring,
+            &mut cursor,
+            cap,
+            &make_seg(&[0, 1, 2], 1.0),
+        );
+        assert_eq!(cursor, 0);
+        assert_eq!(clr_ring.len(), 3);
+
+        push_ep_segment(
+            &mut obs_ring,
+            &mut vr_ring,
+            &mut clr_ring,
+            &mut nd_ring,
+            &mut round_ring,
+            &mut cursor,
+            cap,
+            &make_seg(&[3, 4, 5, 6], 0.0),
+        );
+        assert_eq!(cursor, 3);
+        assert_eq!(obs_ring.len(), cap * OBS_DIM);
+        assert_eq!(vr_ring.len(), cap);
+        assert_eq!(clr_ring.len(), cap);
+        assert_eq!(nd_ring.len(), cap);
+        assert_eq!(round_ring.len(), cap);
+
+        for (slot, &id) in [4usize, 5, 6, 3].iter().enumerate() {
+            assert_eq!(obs_ring[slot * OBS_DIM], id as f32);
+            assert_eq!(obs_ring[(slot + 1) * OBS_DIM - 1], -(id as f32));
+            assert_eq!(vr_ring[slot], 10.0 + id as f32);
+            assert_eq!(clr_ring[slot], 0.0);
+            assert_eq!(nd_ring[slot], if id % 2 == 0 { 1.0 } else { 0.0 });
+            assert_eq!(round_ring[slot], (id + 1) as u8);
+        }
     }
 }

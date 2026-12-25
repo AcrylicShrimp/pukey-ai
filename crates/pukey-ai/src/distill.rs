@@ -126,6 +126,20 @@ fn compute_critic_refit_round_targets(
         .collect()
 }
 
+fn build_critic_refit_epoch_indices(
+    active_rounds: &mut [(usize, Vec<usize>)],
+    round_targets: &[usize],
+    rng: &mut Rng,
+) -> Vec<usize> {
+    let mut ep_idx = Vec::with_capacity(round_targets.iter().sum());
+    for ((_, bucket), &target) in active_rounds.iter_mut().zip(round_targets) {
+        rng.shuffle(bucket);
+        ep_idx.extend_from_slice(&bucket[..target]);
+    }
+    rng.shuffle(&mut ep_idx);
+    ep_idx
+}
+
 pub struct DistillConfig {
     pub iters: usize,
     pub policy_episodes: usize,
@@ -2885,12 +2899,8 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             let mut remap = vec![u32::MAX; n_mc];
             let mut unique_rows: Vec<usize> = Vec::new();
             for _ in 0..CRITIC_REFIT_EPOCHS {
-                let mut ep_idx = Vec::new();
-                for ((_, bucket), &target) in active_rounds.iter_mut().zip(&round_targets) {
-                    rng.shuffle(bucket);
-                    ep_idx.extend_from_slice(&bucket[..target]);
-                }
-                rng.shuffle(&mut ep_idx);
+                let ep_idx =
+                    build_critic_refit_epoch_indices(&mut active_rounds, &round_targets, &mut rng);
                 for &orig in &ep_idx {
                     if remap[orig] == u32::MAX {
                         remap[orig] = unique_rows.len() as u32;
@@ -3754,7 +3764,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         tch::manual_seed(123);
         let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
-        let mut critic_opt = FlatAdamW::new(&net.critic_vs, 1.0e-4);
+        let mut critic_opt = FlatAdamW::new(&net.critic_vs, CRITIC_WEIGHT_DECAY);
         let bin_edges_t = make_value_bin_edges(Device::Cpu);
 
         let m_r = 4usize;
@@ -4228,6 +4238,8 @@ mod tests {
 
     #[test]
     fn critic_refit_round_targets_prioritize_early_and_failure_rounds() {
+        use std::collections::HashSet;
+
         let active: Vec<(usize, Vec<usize>)> = vec![
             (5, (0..600).collect()),
             (18, (600..1000).collect()),
@@ -4248,6 +4260,32 @@ mod tests {
         // R60: base 100, R85: base 100
         assert_eq!(targets, vec![590, 310, 100, 100]);
 
+        let mut active_mut = active.clone();
+        let mut rng = Rng::new(4242);
+        let ep_idx = build_critic_refit_epoch_indices(&mut active_mut, &targets, &mut rng);
+        let unique: HashSet<usize> = ep_idx.iter().copied().collect();
+        assert_eq!(ep_idx.len(), targets.iter().sum::<usize>());
+        assert_eq!(unique.len(), ep_idx.len());
+        assert_eq!(ep_idx.iter().filter(|&&i| i < 600).count(), 590);
+        assert_eq!(
+            ep_idx.iter().filter(|&&i| (600..1000).contains(&i)).count(),
+            310
+        );
+        assert_eq!(
+            ep_idx
+                .iter()
+                .filter(|&&i| (1000..1100).contains(&i))
+                .count(),
+            100
+        );
+        assert_eq!(
+            ep_idx
+                .iter()
+                .filter(|&&i| (1100..1300).contains(&i))
+                .count(),
+            100
+        );
+
         // Zero in-epoch duplication for scarce buckets and safe 0 for empty buckets.
         let scarce_and_empty: Vec<(usize, Vec<usize>)> = vec![
             (1, (0..50).collect()),
@@ -4261,6 +4299,28 @@ mod tests {
         let scarce_targets =
             compute_critic_refit_round_targets(&scarce_and_empty, &scarce_fails, &scarce_busts);
         assert_eq!(scarce_targets, vec![50, 0, 100, 100]);
+
+        let mut scarce_mut = scarce_and_empty.clone();
+        let scarce_ep_idx =
+            build_critic_refit_epoch_indices(&mut scarce_mut, &scarce_targets, &mut rng);
+        let scarce_unique: HashSet<usize> = scarce_ep_idx.iter().copied().collect();
+        assert_eq!(scarce_ep_idx.len(), scarce_targets.iter().sum::<usize>());
+        assert_eq!(scarce_unique.len(), scarce_ep_idx.len());
+        assert_eq!(scarce_ep_idx.iter().filter(|&&i| i < 50).count(), 50);
+        assert_eq!(
+            scarce_ep_idx
+                .iter()
+                .filter(|&&i| (100..200).contains(&i))
+                .count(),
+            100
+        );
+        assert_eq!(
+            scarce_ep_idx
+                .iter()
+                .filter(|&&i| (200..400).contains(&i))
+                .count(),
+            100
+        );
 
         // Bounded share boost with 99 active rounds (no `n_active` blowup).
         let many_capped: Vec<(usize, Vec<usize>)> =
