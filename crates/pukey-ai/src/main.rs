@@ -265,10 +265,13 @@ enum Command {
         eval_episodes: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Latent model width. Omit all three arch flags with `--resume` to auto-detect from checkpoint; specifying any one fills omitted fields from `256/8/512`.
         #[arg(long)]
         d_model: Option<i64>,
+        /// Attention head count. Omit all three arch flags with `--resume` to auto-detect from checkpoint; specifying any one fills omitted fields from `256/8/512`.
         #[arg(long)]
         attn_heads: Option<i64>,
+        /// SwiGLU FFN width. Omit all three arch flags with `--resume` to auto-detect from checkpoint; specifying any one fills omitted fields from `256/8/512`.
         #[arg(long)]
         ffn_dim: Option<i64>,
         #[arg(long)]
@@ -297,6 +300,25 @@ enum Command {
         #[arg(long, default_value_t = 20_000)]
         seed: u64,
     },
+}
+
+fn resolve_think_arch(
+    resume: Option<&Path>,
+    d_model: Option<i64>,
+    attn_heads: Option<i64>,
+    ffn_dim: Option<i64>,
+) -> Result<Option<ThinkArch>> {
+    if resume.is_some() && d_model.is_none() && attn_heads.is_none() && ffn_dim.is_none() {
+        Ok(None)
+    } else {
+        let a = ThinkArch {
+            d_model: d_model.unwrap_or(ThinkArch::DEFAULT_256.d_model),
+            attn_heads: attn_heads.unwrap_or(ThinkArch::DEFAULT_256.attn_heads),
+            ffn_dim: ffn_dim.unwrap_or(ThinkArch::DEFAULT_256.ffn_dim),
+        };
+        a.validate()?;
+        Ok(Some(a))
+    }
 }
 
 fn parse_ks_csv(raw: &str) -> Result<Vec<usize>> {
@@ -1125,21 +1147,7 @@ fn main() -> Result<()> {
             let mut parsed_eval_ks = parse_ks_csv(&eval_ks)?;
             parsed_eval_ks.sort_unstable();
             parsed_eval_ks.dedup();
-            let arch = if resume.is_some()
-                && d_model.is_none()
-                && attn_heads.is_none()
-                && ffn_dim.is_none()
-            {
-                None
-            } else {
-                let a = ThinkArch {
-                    d_model: d_model.unwrap_or(ThinkArch::DEFAULT_256.d_model),
-                    attn_heads: attn_heads.unwrap_or(ThinkArch::DEFAULT_256.attn_heads),
-                    ffn_dim: ffn_dim.unwrap_or(ThinkArch::DEFAULT_256.ffn_dim),
-                };
-                a.validate()?;
-                Some(a)
-            };
+            let arch = resolve_think_arch(resume.as_deref(), d_model, attn_heads, ffn_dim)?;
             let cfg = ThinkTrainConfig {
                 total_steps: steps,
                 num_envs: envs,
@@ -3993,5 +4001,58 @@ mod tests {
         for bad in ["", "   ", "0", "1,0,2", "1,,2", "abc", "1,foo"] {
             assert!(parse_ks_csv(bad).is_err(), "expected error for '{bad}'");
         }
+    }
+
+    #[test]
+    fn think_train_cli_arch_resolution() {
+        let cli_auto =
+            Cli::try_parse_from(["pukey-ai", "think-train", "--resume", "latest.ot"]).unwrap();
+        match cli_auto.cmd {
+            Command::ThinkTrain {
+                resume,
+                d_model,
+                attn_heads,
+                ffn_dim,
+                ..
+            } => {
+                assert!(
+                    resolve_think_arch(resume.as_deref(), d_model, attn_heads, ffn_dim)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            _ => panic!("expected Command::ThinkTrain"),
+        }
+
+        let cli_partial = Cli::try_parse_from([
+            "pukey-ai",
+            "think-train",
+            "--resume",
+            "latest.ot",
+            "--d-model",
+            "32",
+        ])
+        .unwrap();
+        match cli_partial.cmd {
+            Command::ThinkTrain {
+                resume,
+                d_model,
+                attn_heads,
+                ffn_dim,
+                ..
+            } => {
+                assert_eq!(
+                    resolve_think_arch(resume.as_deref(), d_model, attn_heads, ffn_dim).unwrap(),
+                    Some(ThinkArch {
+                        d_model: 32,
+                        attn_heads: ThinkArch::DEFAULT_256.attn_heads,
+                        ffn_dim: ThinkArch::DEFAULT_256.ffn_dim,
+                    })
+                );
+            }
+            _ => panic!("expected Command::ThinkTrain"),
+        }
+
+        assert!(resolve_think_arch(None, Some(8), Some(8), Some(32)).is_err());
     }
 }

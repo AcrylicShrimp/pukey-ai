@@ -80,6 +80,12 @@ impl ThinkArch {
                 self.attn_heads
             );
         }
+        if self.head_dim() < 2 {
+            bail!(
+                "head_dim (d_model / attn_heads = {}) must be >= 2 for LayerNorm and QK-Norm",
+                self.head_dim()
+            );
+        }
         if self.ffn_dim <= 0 || self.ffn_dim > 16384 {
             bail!("ffn_dim must be in 1..=16384 (got {})", self.ffn_dim);
         }
@@ -852,6 +858,60 @@ impl LatentThinkNet {
         });
     }
 
+    /// Single-pass streaming actor inference evaluating `sorted_ks` (strictly increasing, `>= 1`)
+    /// from one static encode and one recurrent rollout up to the largest requested `K`.
+    pub fn infer_actor_multi_k_batch(
+        &self,
+        obs_flat: &[f32],
+        mask_flat: &[bool],
+        batch: usize,
+        sorted_ks: &[usize],
+        out_lps: &mut [Vec<f32>],
+    ) {
+        assert!(!sorted_ks.is_empty(), "sorted_ks must be non-empty");
+        assert!(sorted_ks[0] >= 1, "sorted_ks must be >= 1");
+        assert!(
+            sorted_ks.windows(2).all(|w| w[0] < w[1]),
+            "sorted_ks must be strictly increasing: {sorted_ks:?}"
+        );
+        assert_eq!(out_lps.len(), sorted_ks.len());
+        if batch == 0 {
+            return;
+        }
+        let need = batch * NUM_ACTIONS;
+        for buf in out_lps.iter() {
+            assert!(buf.len() >= need, "out_lps buffer too small");
+        }
+        let dev = self.device();
+        let d = self.arch.d_model;
+        let max_k = *sorted_ks.last().unwrap();
+        tch::no_grad(|| {
+            let obs_t = Tensor::from_slice(obs_flat)
+                .view([batch as i64, OBS_DIM as i64])
+                .to_device(dev);
+            let mask_t = Tensor::from_slice(mask_flat)
+                .view([batch as i64, NUM_ACTIONS as i64])
+                .to_device(dev);
+            let (x_0, tv, tvf) = self.actor_trunk.encode_static(&obs_t);
+            let mut s = Tensor::zeros([batch as i64, 7, d], (x_0.kind(), dev));
+            let mut ki = 0usize;
+            for k in 1..=max_k {
+                s = self.actor_trunk.think_step(&s, &x_0, &tv, &tvf);
+                if k == sorted_ks[ki] {
+                    let lp = self.actor_heads_from_state(&s, &mask_t);
+                    lp.to_device(Device::Cpu)
+                        .flatten(0, -1)
+                        .contiguous()
+                        .copy_data(&mut out_lps[ki][..need], need);
+                    ki += 1;
+                    if ki == sorted_ks.len() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     /// Runs adaptive halting actor inference up to `max_k`, stopping each row once
     /// `KL(pi_k || pi_{k-1}) < kl_threshold` (with `k >= 2`).
     #[allow(clippy::too_many_arguments)]
@@ -887,7 +947,7 @@ impl LatentThinkNet {
             for k in 1..=max_k {
                 s = self.actor_trunk.think_step(&s, &x_0, &tv, &tvf);
                 let lp = self.actor_heads_from_state(&s, &active_mask);
-                if k == max_k || (k == 1 && max_k == 1) {
+                if k == max_k {
                     let n_act = active_idx.len();
                     let mut lp_host = vec![0.0f32; n_act * NUM_ACTIONS];
                     lp.to_device(Device::Cpu)
@@ -904,11 +964,11 @@ impl LatentThinkNet {
                 }
 
                 if let Some(ref plp) = prev_lp {
-                    let probs = lp.exp();
-                    let kl_per_row = (&probs * (&lp - plp))
+                    let raw_kl = (lp.exp() * (&lp - plp))
                         .where_scalarother(&active_mask, 0.0)
-                        .sum_dim_intlist([-1].as_slice(), false, Kind::Float)
-                        .clamp_min(0.0);
+                        .sum_dim_intlist([-1].as_slice(), false, Kind::Float);
+                    // Clamp tiny negative FP roundoff to 0.0 without masking NaN.
+                    let kl_per_row = clamp_non_neg_preserving_nan(&raw_kl);
                     let mut kl_host = vec![0.0f32; active_idx.len()];
                     kl_per_row
                         .to_device(Device::Cpu)
@@ -964,6 +1024,11 @@ impl LatentThinkNet {
 }
 
 #[inline]
+fn clamp_non_neg_preserving_nan(raw_kl: &Tensor) -> Tensor {
+    Tensor::zeros_like(raw_kl).where_self(&raw_kl.lt(0.0), raw_kl)
+}
+
+#[inline]
 fn copy_1d_f32(t: &Tensor, dst: &mut [f32]) {
     let cpu = t.to_device(Device::Cpu).flatten(0, -1).contiguous();
     cpu.copy_data(dst, dst.len());
@@ -976,9 +1041,12 @@ pub fn sample_bucket_ks(max_k: usize, rng: &mut Rng) -> [usize; NUM_BUCKETS] {
     assert!(max_k >= 1, "max_k must be >= 1");
     let mut ks = [1usize; NUM_BUCKETS];
     if max_k >= NUM_BUCKETS {
+        let mk = max_k as u128;
+        let nb = NUM_BUCKETS as u128;
         for (b, slot) in ks.iter_mut().enumerate() {
-            let lo = (b * max_k) / NUM_BUCKETS + 1;
-            let hi = ((b + 1) * max_k) / NUM_BUCKETS;
+            let bu = b as u128;
+            let lo = ((bu * mk) / nb + 1) as usize;
+            let hi = (((bu + 1) * mk) / nb) as usize;
             *slot = lo + rng.gen_range(hi - lo + 1);
         }
     } else {
@@ -1270,7 +1338,8 @@ struct StepEvents {
     bust_rounds: Vec<usize>,
     new_crisis: Vec<ChallengeState>,
     new_milestones: Vec<(ChallengeState, SnapshotSource)>,
-    recent_rounds: Vec<f64>,
+    recent_rounds_sum: f64,
+    recent_rounds_cnt: usize,
     recent_clears: usize,
     recent_eps: usize,
 }
@@ -1420,7 +1489,8 @@ fn step_rollout_env(
 
     if res.done {
         if env.is_fresh_ep {
-            ev.recent_rounds.push(res.round_reached as f64);
+            ev.recent_rounds_sum += res.round_reached as f64;
+            ev.recent_rounds_cnt += 1;
             if res.cleared {
                 ev.recent_clears += 1;
             }
@@ -1499,6 +1569,19 @@ pub struct ThinkTrainConfig {
     pub resume_path: Option<PathBuf>,
 }
 
+fn validate_eval_episodes(episodes: usize) -> Result<()> {
+    if episodes == 0 {
+        bail!("episodes must be >= 1");
+    }
+    if std::alloc::Layout::array::<EvalEp>(episodes).is_err()
+        || std::alloc::Layout::array::<EvalEpResult>(episodes).is_err()
+        || std::alloc::Layout::array::<usize>(episodes).is_err()
+    {
+        bail!("episodes allocation layout overflow (got {episodes})");
+    }
+    Ok(())
+}
+
 fn validate_think_train_cfg(cfg: &ThinkTrainConfig) -> Result<(usize, usize, usize)> {
     if cfg.total_steps == 0 {
         bail!("total_steps must be >= 1");
@@ -1530,9 +1613,8 @@ fn validate_think_train_cfg(cfg: &ThinkTrainConfig) -> Result<(usize, usize, usi
     if cfg.eval_every_updates == 0 {
         bail!("eval_every_updates must be >= 1");
     }
-    if cfg.eval_episodes == 0 {
-        bail!("eval_episodes must be >= 1");
-    }
+    validate_eval_episodes(cfg.eval_episodes)
+        .with_context(|| "Invalid eval_episodes configuration")?;
     if cfg.epochs == 0 {
         bail!("epochs must be >= 1");
     }
@@ -1605,13 +1687,17 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
     let (batch_n, mc_rnd_cap, mc_ep_cap) = validate_think_train_cfg(cfg)?;
     let bucket_envs = cfg.num_envs / NUM_BUCKETS;
     let bucket_n = batch_n / NUM_BUCKETS;
-    let raw_mb = cfg.minibatch_size.min(batch_n);
-    let mb = (raw_mb / NUM_BUCKETS).max(1) * NUM_BUCKETS;
+    let mb = cfg.minibatch_size.min(batch_n);
     let mb_per_bucket = mb / NUM_BUCKETS;
 
-    std::fs::create_dir_all(&cfg.out_dir)?;
-    tch::manual_seed(cfg.seed as i64);
+    let best_ot = cfg.out_dir.join("best.ot");
+    let best_tmp = cfg.out_dir.join("best.ot.tmp");
+    let latest_ot = cfg.out_dir.join("latest.ot");
+    let best_metrics_path = cfg.out_dir.join("best_metrics.json");
+    let snapshot_bank_path = cfg.out_dir.join("snapshot_bank.jsonl");
+    let anchor_k = select_anchor_k(&cfg.eval_ks, cfg.max_train_k);
 
+    tch::manual_seed(cfg.seed as i64);
     let net = match cfg.resume_path.as_deref() {
         Some(p) => {
             let n = LatentThinkNet::load_from_path(p, cfg.device, cfg.arch)?;
@@ -1624,6 +1710,34 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
         }
         None => LatentThinkNet::new(cfg.device, cfg.arch.unwrap_or(ThinkArch::DEFAULT_256))?,
     };
+    let mut best_summary: Option<EvalSummary> = if best_ot.exists() {
+        let existing_best = LatentThinkNet::load_from_path(&best_ot, cfg.device, Some(net.arch()))
+            .with_context(|| {
+                format!(
+                    "Existing best checkpoint {} is incompatible with ThinkArch {:?}; move it or choose a different --out-dir",
+                    best_ot.display(),
+                    net.arch()
+                )
+            })?;
+        let baseline = eval_greedy_think_fixed_k(
+            data,
+            &existing_best,
+            cfg.eval_episodes,
+            PPO_VAL_SEED,
+            anchor_k,
+        );
+        println!(
+            "Existing best.ot baseline at K{anchor_k}: clr={:.1}% nd={:.1}% mean_r={:.2}",
+            baseline.clear_rate * 100.0,
+            baseline.zero_death_rate * 100.0,
+            baseline.mean_round
+        );
+        Some(baseline)
+    } else {
+        None
+    };
+
+    std::fs::create_dir_all(&cfg.out_dir)?;
     let (actor_params, critic_params) = net.param_counts();
     println!(
         "LatentThinkNet arch={:?} params=(actor={actor_params}, critic={critic_params}) max_train_k={} bptt_steps={} eval_ks={:?}",
@@ -1676,7 +1790,6 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
     let lr_min = cfg.lr * 0.05;
     let bin_edges_t = make_value_bin_edges(cfg.device);
     let mc_batch_n = (batch_n / 2).max(1);
-    let anchor_k = select_anchor_k(&cfg.eval_ks, cfg.max_train_k);
 
     let mut mc_ep_obs_ring: Vec<f32> = Vec::new();
     let mut mc_ep_vr_ring: Vec<f32> = Vec::new();
@@ -1697,7 +1810,6 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
     let mut old_lp_buf = vec![0.0f32; batch_n];
     let mut phase_buf = vec![0u8; batch_n];
     let mut choice_buf = vec![false; batch_n];
-    let mut choice_f_buf = vec![0.0f32; batch_n];
     let mut rew_buf = vec![0.0f32; batch_n];
     let mut val_buf = vec![0.0f32; batch_n];
     let mut pr_buf = vec![0.0f32; batch_n];
@@ -1727,16 +1839,10 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
     let mut step_pc = vec![0.0f32; cfg.num_envs];
     let mut step_pnd = vec![0.0f32; cfg.num_envs];
 
-    let mut recent_rounds = Vec::new();
+    let mut recent_rounds_sum = 0.0f64;
+    let mut recent_rounds_cnt = 0usize;
     let mut recent_clears = 0usize;
     let mut recent_eps = 0usize;
-    let mut best_summary: Option<EvalSummary> = None;
-
-    let best_ot = cfg.out_dir.join("best.ot");
-    let best_tmp = cfg.out_dir.join("best.ot.tmp");
-    let latest_ot = cfg.out_dir.join("latest.ot");
-    let best_metrics_path = cfg.out_dir.join("best_metrics.json");
-    let snapshot_bank_path = cfg.out_dir.join("snapshot_bank.jsonl");
 
     let dev = cfg.device;
     let start = Instant::now();
@@ -2033,7 +2139,8 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
             for (st, src) in step_ev.new_milestones {
                 snapshot_bank.push_milestone(st, src);
             }
-            recent_rounds.extend(step_ev.recent_rounds);
+            recent_rounds_sum += step_ev.recent_rounds_sum;
+            recent_rounds_cnt += step_ev.recent_rounds_cnt;
             recent_clears += step_ev.recent_clears;
             recent_eps += step_ev.recent_eps;
 
@@ -2107,10 +2214,8 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
                         a_norm += ND_ADV_COEF * a_nd;
                     }
                     adv_buf[i] = a_norm;
-                    choice_f_buf[i] = 1.0;
                 } else {
                     adv_buf[i] = 0.0;
-                    choice_f_buf[i] = 0.0;
                 }
             }
 
@@ -2137,9 +2242,30 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
             let ret_all = Tensor::from_slice(&ret_buf)
                 .view([NUM_BUCKETS as i64, bucket_n as i64])
                 .to_device(dev);
-            let choice_all = Tensor::from_slice(&choice_f_buf)
-                .view([NUM_BUCKETS as i64, bucket_n as i64])
-                .to_device(dev);
+
+            // Build per-bucket choice-only index pools on CPU so actor minibatches never run on
+            // zero-choice batches (which would otherwise apply stale AdamW momentum and decay).
+            let mut actor_choice_local: [Vec<i64>; NUM_BUCKETS] =
+                std::array::from_fn(|_| Vec::new());
+            for (b_idx, list) in actor_choice_local.iter_mut().enumerate() {
+                let base = b_idx * bucket_n;
+                for local_i in 0..bucket_n {
+                    if choice_buf[base + local_i] {
+                        list.push(local_i as i64);
+                    }
+                }
+            }
+            let actor_bucket_n: [usize; NUM_BUCKETS] =
+                std::array::from_fn(|b| actor_choice_local[b].len());
+            let actor_choice_idx_t: [Option<Tensor>; NUM_BUCKETS] = std::array::from_fn(|b| {
+                (!actor_choice_local[b].is_empty())
+                    .then(|| Tensor::from_slice(&actor_choice_local[b]).to_device(dev))
+            });
+            let actor_n_mbs = actor_bucket_n
+                .iter()
+                .map(|&n| n.div_ceil(mb_per_bucket))
+                .max()
+                .unwrap_or(0);
 
             let mc_rnd_tensors = if !mc_rnd_y_ring.is_empty() {
                 let take_n = mc_rnd_y_ring.len().min(mc_batch_n);
@@ -2197,62 +2323,67 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
                 && update < RESUME_CRITIC_WARMUP_UPDATES;
 
             let n_mbs = bucket_n.div_ceil(mb_per_bucket).max(1);
-            let mut pg_acc = Tensor::zeros([], (Kind::Float, dev));
+            let mut pg_sum_acc = Tensor::zeros([], (Kind::Float, dev));
+            let mut ent_sum_acc = Tensor::zeros([], (Kind::Float, dev));
+            let mut kl_sum_acc = Tensor::zeros([], (Kind::Float, dev));
             let mut vf_acc = Tensor::zeros([], (Kind::Float, dev));
             let mut rnd_acc = Tensor::zeros([], (Kind::Float, dev));
             let mut clr_acc = Tensor::zeros([], (Kind::Float, dev));
             let mut nd_acc = Tensor::zeros([], (Kind::Float, dev));
-            let mut ent_acc = Tensor::zeros([], (Kind::Float, dev));
-            let mut kl_acc = Tensor::zeros([], (Kind::Float, dev));
-            let mut actor_batches = 0usize;
+            let mut actor_choice_cnt = 0usize;
+            let mut kl_choice_cnt = 0usize;
             let mut vf_batches = 0usize;
             let mut rnd_batches = 0usize;
             let mut clr_batches = 0usize;
             let mut nd_batches = 0usize;
-            let mut kl_batches = 0usize;
 
-            for _epoch in 0..cfg.epochs {
-                let perms: [Tensor; NUM_BUCKETS] = std::array::from_fn(|_| {
-                    if dev.is_cuda() {
-                        Tensor::randperm(bucket_n as i64, (Kind::Int64, dev))
-                    } else {
-                        Tensor::randperm(bucket_n as i64, (Kind::Int64, Device::Cpu)).to_device(dev)
-                    }
-                });
-                let rnd_perm = mc_rnd_tensors.as_ref().map(|(_, _, n)| {
-                    if dev.is_cuda() {
-                        Tensor::randperm(*n as i64, (Kind::Int64, dev))
-                    } else {
-                        Tensor::randperm(*n as i64, (Kind::Int64, Device::Cpu)).to_device(dev)
-                    }
-                });
-                let ep_perm = mc_ep_tensors.as_ref().map(|(_, _, _, _, n)| {
-                    if dev.is_cuda() {
-                        Tensor::randperm(*n as i64, (Kind::Int64, dev))
-                    } else {
-                        Tensor::randperm(*n as i64, (Kind::Int64, Device::Cpu)).to_device(dev)
-                    }
-                });
+            let randperm = |n: i64| {
+                if dev.is_cuda() {
+                    Tensor::randperm(n, (Kind::Int64, dev))
+                } else {
+                    Tensor::randperm(n, (Kind::Int64, Device::Cpu)).to_device(dev)
+                }
+            };
 
-                let mut epoch_kl_acc = Tensor::zeros([], (Kind::Float, dev));
-                let mut epoch_kl_batches = 0usize;
-
-                for mb_idx in 0..n_mbs {
-                    let s_idx = (mb_idx * mb_per_bucket) as i64;
-                    let len = (mb_per_bucket as i64).min(bucket_n as i64 - s_idx);
-                    if len <= 0 {
-                        continue;
+            // 1. Actor epochs strictly in FP32 over choice steps only, exact choice-weighted KL.
+            if actor_n_mbs > 0 {
+                for _epoch in 0..cfg.epochs {
+                    if actor_stopped {
+                        break;
                     }
+                    let actor_perms: [Option<Tensor>; NUM_BUCKETS] = std::array::from_fn(|b| {
+                        (actor_bucket_n[b] > 0).then(|| randperm(actor_bucket_n[b] as i64))
+                    });
+                    let mut epoch_kl_sum_acc = Tensor::zeros([], (Kind::Float, dev));
+                    let mut epoch_choice_cnt = 0usize;
 
-                    // 1. Actor update strictly in FP32 across all 4 K buckets simultaneously.
-                    if !actor_stopped {
-                        let mut total_choice_t = Tensor::zeros([], (Kind::Float, dev));
+                    for mb_idx in 0..actor_n_mbs {
                         let mut pg_sum = Tensor::zeros([], (Kind::Float, dev));
                         let mut ent_sum = Tensor::zeros([], (Kind::Float, dev));
                         let mut kl_sum = Tensor::zeros([], (Kind::Float, dev));
+                        let mut mb_choice_cnt = 0usize;
 
                         for (b_idx, &k_val) in ks.iter().enumerate() {
-                            let idx_t = perms[b_idx].narrow(0, s_idx, len);
+                            let n_b = actor_bucket_n[b_idx];
+                            if n_b == 0 {
+                                continue;
+                            }
+                            let s = (mb_idx * n_b) / actor_n_mbs;
+                            let e = (((mb_idx + 1) * n_b) / actor_n_mbs).min(n_b);
+                            if e <= s {
+                                continue;
+                            }
+                            let perm_slice = actor_perms[b_idx].as_ref().unwrap().narrow(
+                                0,
+                                s as i64,
+                                (e - s) as i64,
+                            );
+                            let idx_t = actor_choice_idx_t[b_idx]
+                                .as_ref()
+                                .unwrap()
+                                .index_select(0, &perm_slice);
+                            mb_choice_cnt += e - s;
+
                             let b_obs = obs_all.select(0, b_idx as i64).index_select(0, &idx_t);
                             let b_mask = mask_all.select(0, b_idx as i64).index_select(0, &idx_t);
                             let b_act = act_all
@@ -2262,8 +2393,6 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
                             let b_old_lp =
                                 old_lp_all.select(0, b_idx as i64).index_select(0, &idx_t);
                             let b_adv = adv_all.select(0, b_idx as i64).index_select(0, &idx_t);
-                            let b_cf = choice_all.select(0, b_idx as i64).index_select(0, &idx_t);
-                            total_choice_t += b_cf.sum(Kind::Float);
 
                             let log_probs =
                                 net.forward_actor_steps(&b_obs, &b_mask, k_val, cfg.bptt_steps);
@@ -2271,36 +2400,58 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
                             let log_ratio = &new_lp - &b_old_lp;
                             let ratio = log_ratio.exp();
 
-                            let kl_elem = ((&ratio - 1.0) - &log_ratio) * &b_cf;
-                            kl_sum += kl_elem.sum(Kind::Float);
-
+                            kl_sum += ((&ratio - 1.0) - &log_ratio).sum(Kind::Float);
                             let surr1 = &ratio * &b_adv;
                             let surr2 =
                                 ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * &b_adv;
-                            pg_sum += -(surr1.minimum(&surr2) * &b_cf).sum(Kind::Float);
+                            pg_sum += -surr1.minimum(&surr2).sum(Kind::Float);
 
                             let probs = log_probs.exp();
                             let safe_term = (&probs * &log_probs).where_scalarother(&b_mask, 0.0);
                             let ent_elem =
                                 -safe_term.sum_dim_intlist([-1].as_slice(), false, Kind::Float);
-                            ent_sum += (&ent_elem * &b_cf).sum(Kind::Float);
+                            ent_sum += ent_elem.sum(Kind::Float);
                         }
 
-                        let inv_t = total_choice_t.clamp_min(1.0).reciprocal();
-                        let policy_loss = &pg_sum * &inv_t;
-                        let entropy = &ent_sum * &inv_t;
-                        let approx_kl_t = (&kl_sum * &inv_t).detach();
+                        debug_assert!(mb_choice_cnt > 0);
+                        let inv = 1.0 / (mb_choice_cnt as f64);
+                        let policy_loss = &pg_sum * inv;
+                        let entropy = &ent_sum * inv;
                         let actor_loss = &policy_loss - cur_ent * &entropy;
                         actor_opt.backward_step(&actor_loss, cur_lr, 0.5);
 
-                        pg_acc += policy_loss.detach();
-                        ent_acc += entropy.detach();
-                        epoch_kl_acc += approx_kl_t;
-                        epoch_kl_batches += 1;
-                        actor_batches += 1;
+                        pg_sum_acc += pg_sum.detach();
+                        ent_sum_acc += ent_sum.detach();
+                        epoch_kl_sum_acc += kl_sum.detach();
+                        epoch_choice_cnt += mb_choice_cnt;
+                        actor_choice_cnt += mb_choice_cnt;
                     }
 
-                    // 2. Critic update (BF16 autocast on CUDA) across all 4 K buckets + MC at random K.
+                    if epoch_choice_cnt > 0 {
+                        kl_sum_acc += &epoch_kl_sum_acc;
+                        kl_choice_cnt += epoch_choice_cnt;
+                        let epoch_kl = f64::try_from(&epoch_kl_sum_acc).unwrap_or(f64::INFINITY)
+                            / (epoch_choice_cnt as f64);
+                        if !epoch_kl.is_finite() || epoch_kl > TARGET_KL {
+                            actor_stopped = true;
+                        }
+                    }
+                }
+            }
+
+            // 2. Critic epochs (BF16 autocast on CUDA) over all rollout rows + MC rings at random K.
+            for _epoch in 0..cfg.epochs {
+                let perms: [Tensor; NUM_BUCKETS] =
+                    std::array::from_fn(|_| randperm(bucket_n as i64));
+                let rnd_perm = mc_rnd_tensors.as_ref().map(|(_, _, n)| randperm(*n as i64));
+                let ep_perm = mc_ep_tensors
+                    .as_ref()
+                    .map(|(_, _, _, _, n)| randperm(*n as i64));
+
+                for mb_idx in 0..n_mbs {
+                    let s_idx = (mb_idx * mb_per_bucket) as i64;
+                    let len = (mb_per_bucket as i64).min(bucket_n as i64 - s_idx);
+
                     let (critic_loss, td_val_loss, rnd_loss_opt, clr_loss_opt, nd_loss_opt) = {
                         let _ac = dev.is_cuda().then(AutocastBf16Guard::enter);
                         let rnd_slice = mc_rnd_tensors.as_ref().and_then(|(mo, my, n)| {
@@ -2413,20 +2564,10 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
                         nd_batches += 1;
                     }
                 }
-
-                if epoch_kl_batches > 0 {
-                    kl_acc += &epoch_kl_acc;
-                    kl_batches += epoch_kl_batches;
-                    let epoch_kl = f64::try_from(&epoch_kl_acc).unwrap_or(f64::INFINITY)
-                        / (epoch_kl_batches as f64);
-                    if !epoch_kl.is_finite() || epoch_kl > 1.5 * TARGET_KL {
-                        actor_stopped = true;
-                    }
-                }
             }
 
             t_upd_acc += t_upd.elapsed().as_secs_f64();
-            let steps_done = ((update + 1) * batch_n).min(cfg.total_steps);
+            let steps_done: u128 = ((update as u128) + 1) * (batch_n as u128);
             let is_last = update + 1 == total_updates;
 
             if (update + 1).is_multiple_of(cfg.eval_every_updates) || is_last {
@@ -2456,10 +2597,10 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
                 }
                 let ev_dur = t_eval.elapsed().as_secs_f64();
                 let elapsed = start.elapsed().as_secs_f64().max(1e-6);
-                let mean_train_r = if recent_rounds.is_empty() {
+                let mean_train_r = if recent_rounds_cnt == 0 {
                     0.0
                 } else {
-                    recent_rounds.iter().sum::<f64>() / (recent_rounds.len() as f64)
+                    recent_rounds_sum / (recent_rounds_cnt as f64)
                 };
                 let clear_train = if recent_eps > 0 {
                     (recent_clears as f64) * 100.0 / (recent_eps as f64)
@@ -2481,20 +2622,21 @@ pub fn run_think_training(data: &GameData, cfg: &ThinkTrainConfig) -> Result<()>
                     (steps_done as f64) / elapsed,
                     mean_train_r,
                     clear_train,
-                    avg(&pg_acc, actor_batches),
+                    avg(&pg_sum_acc, actor_choice_cnt),
                     avg(&vf_acc, vf_batches),
                     avg(&rnd_acc, rnd_batches),
                     avg(&clr_acc, clr_batches),
                     avg(&nd_acc, nd_batches),
-                    avg(&kl_acc, kl_batches),
-                    avg(&ent_acc, actor_batches),
+                    avg(&kl_sum_acc, kl_choice_cnt),
+                    avg(&ent_sum_acc, actor_choice_cnt),
                     t_roll_acc,
                     t_upd_acc,
                     ev_dur
                 );
                 t_roll_acc = 0.0;
                 t_upd_acc = 0.0;
-                recent_rounds.clear();
+                recent_rounds_sum = 0.0;
+                recent_rounds_cnt = 0;
                 recent_clears = 0;
                 recent_eps = 0;
 
@@ -2631,7 +2773,7 @@ pub fn eval_greedy_think_fixed_k(
     let mut done_out = Vec::with_capacity(episodes);
     let mut active: Vec<EvalEp> = (0..episodes)
         .map(|i| EvalEp {
-            st: ChallengeState::new(data, base_seed + i as u64),
+            st: ChallengeState::new(data, base_seed.wrapping_add(i as u64)),
             obs: vec![0.0f32; OBS_DIM],
             mask: vec![false; NUM_ACTIONS],
             steps: 0,
@@ -2639,9 +2781,10 @@ pub fn eval_greedy_think_fixed_k(
             done_res: None,
         })
         .collect();
-    let mut obs_batch = vec![0.0f32; active.len() * OBS_DIM];
-    let mut mask_batch = vec![false; active.len() * NUM_ACTIONS];
-    let mut lp_batch = vec![0.0f32; active.len() * NUM_ACTIONS];
+    let scratch_n = active.len().min(EVAL_FORWARD_BATCH);
+    let mut obs_batch = vec![0.0f32; scratch_n * OBS_DIM];
+    let mut mask_batch = vec![false; scratch_n * NUM_ACTIONS];
+    let mut lp_batch = vec![0.0f32; scratch_n * NUM_ACTIONS];
 
     while !active.is_empty() {
         active
@@ -2718,11 +2861,15 @@ impl KAcc {
         self.sum += k;
         self.cnt += 1;
     }
-    fn mean(self) -> f64 {
-        if self.cnt > 0 {
-            (self.sum as f64) / (self.cnt as f64)
+    fn format_val(self) -> String {
+        if self.cnt == 0 {
+            "N/A(n=0)".to_string()
         } else {
-            0.0
+            format!(
+                "{:.2}(n={})",
+                (self.sum as f64) / (self.cnt as f64),
+                self.cnt
+            )
         }
     }
 }
@@ -2770,7 +2917,7 @@ fn eval_greedy_think_adaptive(
     let mut done_out = Vec::with_capacity(episodes);
     let mut active: Vec<EvalEp> = (0..episodes)
         .map(|i| EvalEp {
-            st: ChallengeState::new(data, base_seed + i as u64),
+            st: ChallengeState::new(data, base_seed.wrapping_add(i as u64)),
             obs: vec![0.0f32; OBS_DIM],
             mask: vec![false; NUM_ACTIONS],
             steps: 0,
@@ -2778,10 +2925,11 @@ fn eval_greedy_think_adaptive(
             done_res: None,
         })
         .collect();
-    let mut obs_batch = vec![0.0f32; active.len() * OBS_DIM];
-    let mut mask_batch = vec![false; active.len() * NUM_ACTIONS];
-    let mut lp_batch = vec![0.0f32; active.len() * NUM_ACTIONS];
-    let mut k_batch = vec![0usize; active.len()];
+    let scratch_n = active.len().min(EVAL_FORWARD_BATCH);
+    let mut obs_batch = vec![0.0f32; scratch_n * OBS_DIM];
+    let mut mask_batch = vec![false; scratch_n * NUM_ACTIONS];
+    let mut lp_batch = vec![0.0f32; scratch_n * NUM_ACTIONS];
+    let mut k_batch = vec![0usize; scratch_n];
 
     while !active.is_empty() {
         active
@@ -2858,29 +3006,63 @@ struct ShiftAcc {
     kl_sum: f64,
     flips: usize,
     cnt: usize,
+    non_finite: usize,
 }
 
 impl ShiftAcc {
     fn add(&mut self, kl: f64, flipped: bool) {
-        self.kl_sum += kl;
+        if kl.is_finite() {
+            self.kl_sum += kl;
+        } else {
+            self.non_finite += 1;
+        }
         if flipped {
             self.flips += 1;
         }
         self.cnt += 1;
     }
-    fn mean_kl(self) -> f64 {
-        if self.cnt > 0 {
-            self.kl_sum / (self.cnt as f64)
+    fn format_val(self) -> String {
+        if self.cnt == 0 {
+            "N/A(n=0)".to_string()
+        } else if self.non_finite > 0 {
+            format!(
+                "kl=NaN(bad={}) flip={:5.2}%(n={})",
+                self.non_finite,
+                (self.flips as f64) * 100.0 / (self.cnt as f64),
+                self.cnt
+            )
         } else {
-            0.0
+            format!(
+                "kl={:.5} flip={:5.2}%(n={})",
+                self.kl_sum / (self.cnt as f64),
+                (self.flips as f64) * 100.0 / (self.cnt as f64),
+                self.cnt
+            )
         }
     }
-    fn flip_pct(self) -> f64 {
-        if self.cnt > 0 {
-            (self.flips as f64) * 100.0 / (self.cnt as f64)
-        } else {
-            0.0
+}
+
+fn policy_shift_kl_and_flip(
+    st: &ChallengeState,
+    mask: &[bool],
+    prev_lp: &[f32],
+    cur_lp: &[f32],
+) -> (f64, bool) {
+    let flipped = select_greedy_action(st, prev_lp, mask) != select_greedy_action(st, cur_lp, mask);
+    let mut kl = 0.0f64;
+    for a in 0..NUM_ACTIONS {
+        if mask[a] {
+            if !prev_lp[a].is_finite() || !cur_lp[a].is_finite() {
+                return (f64::NAN, flipped);
+            }
+            let cp = (cur_lp[a] as f64).exp();
+            kl += cp * ((cur_lp[a] - prev_lp[a]) as f64);
         }
+    }
+    if !kl.is_finite() {
+        (f64::NAN, flipped)
+    } else {
+        (if kl < 0.0 { 0.0 } else { kl }, flipped)
     }
 }
 
@@ -2895,13 +3077,9 @@ fn measure_policy_shift(
         return;
     }
     let ref_k = *ks.last().unwrap();
-    let mut states_obs = Vec::new();
-    let mut states_mask = Vec::new();
-    let mut states_meta: Vec<(usize, i32, Phase)> = Vec::new();
-
     let mut active: Vec<EvalEp> = (0..episodes)
         .map(|i| EvalEp {
-            st: ChallengeState::new(data, base_seed + i as u64),
+            st: ChallengeState::new(data, base_seed.wrapping_add(i as u64)),
             obs: vec![0.0f32; OBS_DIM],
             mask: vec![false; NUM_ACTIONS],
             steps: 0,
@@ -2909,9 +3087,14 @@ fn measure_policy_shift(
             done_res: None,
         })
         .collect();
-    let mut obs_batch = vec![0.0f32; active.len().min(EVAL_FORWARD_BATCH) * OBS_DIM];
-    let mut mask_batch = vec![false; active.len().min(EVAL_FORWARD_BATCH) * NUM_ACTIONS];
-    let mut lp_batch = vec![0.0f32; active.len().min(EVAL_FORWARD_BATCH) * NUM_ACTIONS];
+    let scratch_n = active.len().min(EVAL_FORWARD_BATCH);
+    let mut obs_batch = vec![0.0f32; scratch_n * OBS_DIM];
+    let mut mask_batch = vec![false; scratch_n * NUM_ACTIONS];
+    let mut multi_lps: Vec<Vec<f32>> = (0..ks.len())
+        .map(|_| vec![0.0f32; scratch_n * NUM_ACTIONS])
+        .collect();
+    let mut shifts: Vec<[ShiftAcc; 5]> = vec![[ShiftAcc::default(); 5]; ks.len() - 1];
+    let mut n_states = 0usize;
 
     while !active.is_empty() {
         active
@@ -2936,21 +3119,43 @@ fn measure_policy_shift(
                 let ep = &active[offset + row];
                 obs_batch[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&ep.obs);
                 mask_batch[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&ep.mask);
-                states_obs.extend_from_slice(&ep.obs);
-                states_mask.extend_from_slice(&ep.mask);
-                states_meta.push((ep.st.round, ep.st.lp, ep.st.phase));
             }
-            net.infer_actor_fixed_k_batch(
+            net.infer_actor_multi_k_batch(
                 &obs_batch[..chunk * OBS_DIM],
                 &mask_batch[..chunk * NUM_ACTIONS],
                 chunk,
-                ref_k,
-                &mut lp_batch[..chunk * NUM_ACTIONS],
+                ks,
+                &mut multi_lps,
             );
+            let last_ki = ks.len() - 1;
             for row in 0..chunk {
                 let ep = &mut active[offset + row];
-                let lp = &lp_batch[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
-                let act = select_greedy_action(&ep.st, lp, &ep.mask);
+                let r_start = row * NUM_ACTIONS;
+                let r_end = r_start + NUM_ACTIONS;
+                n_states += 1;
+                for w in 1..ks.len() {
+                    let (kl, flipped) = policy_shift_kl_and_flip(
+                        &ep.st,
+                        &ep.mask,
+                        &multi_lps[w - 1][r_start..r_end],
+                        &multi_lps[w][r_start..r_end],
+                    );
+                    let row_shifts = &mut shifts[w - 1];
+                    row_shifts[0].add(kl, flipped);
+                    if ep.st.lp == 0 {
+                        row_shifts[1].add(kl, flipped);
+                    }
+                    if ep.st.phase == Phase::SoulShop {
+                        row_shifts[2].add(kl, flipped);
+                    }
+                    if ep.st.round <= 18 {
+                        row_shifts[3].add(kl, flipped);
+                    } else {
+                        row_shifts[4].add(kl, flipped);
+                    }
+                }
+                let act =
+                    select_greedy_action(&ep.st, &multi_lps[last_ki][r_start..r_end], &ep.mask);
                 let res = ep.st.step(data, act);
                 ep.steps += 1;
                 if res.done {
@@ -2961,87 +3166,20 @@ fn measure_policy_shift(
         }
     }
 
-    let n_states = states_meta.len();
     if n_states == 0 {
         return;
     }
-    let mut all_lps: Vec<Vec<f32>> = Vec::with_capacity(ks.len());
-    for &k in ks {
-        let mut lps = vec![0.0f32; n_states * NUM_ACTIONS];
-        let mut off = 0usize;
-        while off < n_states {
-            let chunk = (n_states - off).min(EVAL_FORWARD_BATCH);
-            net.infer_actor_fixed_k_batch(
-                &states_obs[off * OBS_DIM..(off + chunk) * OBS_DIM],
-                &states_mask[off * NUM_ACTIONS..(off + chunk) * NUM_ACTIONS],
-                chunk,
-                k,
-                &mut lps[off * NUM_ACTIONS..(off + chunk) * NUM_ACTIONS],
-            );
-            off += chunk;
-        }
-        all_lps.push(lps);
-    }
-
     println!("\nPolicy-shift trajectory ({episodes} eps, {n_states} choice states, ref=K{ref_k}):");
-    for w in 1..ks.len() {
-        let k_prev = ks[w - 1];
-        let k_cur = ks[w];
-        let prev_lps = &all_lps[w - 1];
-        let cur_lps = &all_lps[w];
-        let (mut s_all, mut s_lp0, mut s_shop, mut s_early, mut s_late) = (
-            ShiftAcc::default(),
-            ShiftAcc::default(),
-            ShiftAcc::default(),
-            ShiftAcc::default(),
-            ShiftAcc::default(),
-        );
-        for (i, &(round, lp_rem, phase)) in states_meta.iter().enumerate() {
-            let m = &states_mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
-            let p_row = &prev_lps[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
-            let c_row = &cur_lps[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
-            let mut kl = 0.0f64;
-            let mut best_p = (0usize, f32::NEG_INFINITY);
-            let mut best_c = (0usize, f32::NEG_INFINITY);
-            for a in 0..NUM_ACTIONS {
-                if m[a] {
-                    let cp = (c_row[a] as f64).exp();
-                    kl += cp * ((c_row[a] - p_row[a]) as f64);
-                    if p_row[a] > best_p.1 {
-                        best_p = (a, p_row[a]);
-                    }
-                    if c_row[a] > best_c.1 {
-                        best_c = (a, c_row[a]);
-                    }
-                }
-            }
-            let kl = kl.max(0.0);
-            let flipped = best_p.0 != best_c.0;
-            s_all.add(kl, flipped);
-            if lp_rem == 0 {
-                s_lp0.add(kl, flipped);
-            }
-            if phase == Phase::SoulShop {
-                s_shop.add(kl, flipped);
-            }
-            if round <= 18 {
-                s_early.add(kl, flipped);
-            } else {
-                s_late.add(kl, flipped);
-            }
-        }
+    for (idx, row_shifts) in shifts.iter().enumerate() {
+        let k_prev = ks[idx];
+        let k_cur = ks[idx + 1];
         println!(
-            "  K{k_prev:2}->K{k_cur:2} | ALL kl={:.5} flip={:5.2}% | LP=0 kl={:.5} flip={:5.2}% | Shop kl={:.5} flip={:5.2}% | R1-18 kl={:.5} flip={:5.2}% | R19-99 kl={:.5} flip={:5.2}%",
-            s_all.mean_kl(),
-            s_all.flip_pct(),
-            s_lp0.mean_kl(),
-            s_lp0.flip_pct(),
-            s_shop.mean_kl(),
-            s_shop.flip_pct(),
-            s_early.mean_kl(),
-            s_early.flip_pct(),
-            s_late.mean_kl(),
-            s_late.flip_pct(),
+            "  K{k_prev:2}->K{k_cur:2} | ALL {} | LP=0 {} | Shop {} | R1-18 {} | R19-99 {}",
+            row_shifts[0].format_val(),
+            row_shifts[1].format_val(),
+            row_shifts[2].format_val(),
+            row_shifts[3].format_val(),
+            row_shifts[4].format_val(),
         );
     }
 }
@@ -3059,9 +3197,7 @@ pub fn run_think_eval(
     adaptive_max_k: usize,
     seed: u64,
 ) -> Result<()> {
-    if episodes == 0 {
-        bail!("episodes must be >= 1");
-    }
+    validate_eval_episodes(episodes)?;
     if ks.is_empty() || ks.contains(&0) {
         bail!("ks must be non-empty and all >= 1");
     }
@@ -3120,15 +3256,14 @@ pub fn run_think_eval(
             s.wall_secs
         );
         println!(
-            "  avg_K | ALL={:.2} (n={}) | LP=0={:.2} LP>=1={:.2} | R1-8={:.2} R9*={:.2} R10-18={:.2} R19-99={:.2}",
-            ast.all.mean(),
-            ast.all.cnt,
-            ast.lp0.mean(),
-            ast.lp_pos.mean(),
-            ast.r1_8.mean(),
-            ast.r9.mean(),
-            ast.r10_18.mean(),
-            ast.r19_99.mean(),
+            "  avg_K | ALL={} | LP=0={} LP>=1={} | R1-8={} R9*={} R10-18={} R19-99={}",
+            ast.all.format_val(),
+            ast.lp0.format_val(),
+            ast.lp_pos.format_val(),
+            ast.r1_8.format_val(),
+            ast.r9.format_val(),
+            ast.r10_18.format_val(),
+            ast.r19_99.format_val(),
         );
         let pnames = [
             "BoardReroll",
@@ -3141,7 +3276,7 @@ pub fn run_think_eval(
         let phase_line: Vec<String> = pnames
             .iter()
             .enumerate()
-            .map(|(i, n)| format!("{n}={:.2}", ast.phases[i].mean()))
+            .map(|(i, n)| format!("{n}={}", ast.phases[i].format_val()))
             .collect();
         println!("  avg_K by phase | {}", phase_line.join(" "));
     }
@@ -3151,6 +3286,7 @@ pub fn run_think_eval(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pukey_sim::BoardBelief;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn tmp_path(name: &str) -> PathBuf {
@@ -3161,73 +3297,123 @@ mod tests {
         std::env::temp_dir().join(format!("pukey_think_{name}_{}_{nanos}", std::process::id()))
     }
 
-    fn make_masked_obs(batch: usize, seed: i64) -> (Tensor, Tensor) {
-        tch::manual_seed(seed);
-        let obs = Tensor::randn([batch as i64, OBS_DIM as i64], (Kind::Float, Device::Cpu));
-        // Force slot 0 intact, slots 1-2 broken, offer 0 present, offers 1-2 absent on row 0.
+    fn collect_real_phase_states(data: &GameData) -> Vec<ChallengeState> {
+        let mut seen = [false; 6];
+        let mut out = Vec::with_capacity(8);
+        let mut rng = Rng::new(20_261_226);
+        let mut mask = [false; NUM_ACTIONS];
+        for seed in 1..200u64 {
+            let mut st = ChallengeState::new(data, seed);
+            for _ in 0..400 {
+                if st.is_terminal() {
+                    break;
+                }
+                let p = phase_index(st.phase) as usize;
+                if !seen[p] {
+                    seen[p] = true;
+                    out.push(st.clone());
+                }
+                if seen.iter().all(|&x| x) {
+                    break;
+                }
+                st.legal_action_mask(data, &mut mask);
+                let legal: Vec<usize> = mask
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &ok)| ok.then_some(i))
+                    .collect();
+                if legal.is_empty() {
+                    break;
+                }
+                st.step(data, legal[rng.gen_range(legal.len())]);
+            }
+            if seen.iter().all(|&x| x) {
+                break;
+            }
+        }
+        assert!(
+            seen.iter().all(|&x| x),
+            "failed to collect all 6 real simulator phases: {seen:?}"
+        );
+
+        // Leave-only SoulShop state.
+        let mut leave_only = ChallengeState::new(data, 777);
+        leave_only.phase = Phase::SoulShop;
+        leave_only.shop_offers = [None; 3];
+        out.push(leave_only);
+
+        // State with all 3 glass slots broken and all 3 shop offers absent (only global token valid).
+        let mut all_empty = ChallengeState::new(data, 888);
+        all_empty.phase = Phase::SoulShop;
+        all_empty.glass_intact = [false; 3];
+        all_empty.shop_offers = [None; 3];
+        out.push(all_empty);
+        out
+    }
+
+    fn states_to_tensors(data: &GameData, states: &[ChallengeState]) -> (Tensor, Tensor) {
+        let batch = states.len();
         let mut obs_vec = vec![0.0f32; batch * OBS_DIM];
-        obs.flatten(0, -1)
-            .contiguous()
-            .copy_data(&mut obs_vec, batch * OBS_DIM);
-        for row in 0..batch {
-            let base = row * OBS_DIM;
-            for s in 0..3 {
-                let off = base + GLOBAL_DIM + s * SLOT_DIM + SLOT_INTACT_OFFSET;
-                obs_vec[off] = if s == 0 { 1.0 } else { 0.0 };
-            }
-            for o in 0..3 {
-                let off = base + GLOBAL_DIM + 3 * SLOT_DIM + o * OFFER_DIM + OFFER_PRESENT_OFFSET;
-                obs_vec[off] = if o == 0 { 1.0 } else { 0.0 };
-            }
-        }
-        let obs_t = Tensor::from_slice(&obs_vec).view([batch as i64, OBS_DIM as i64]);
         let mut mask_vec = vec![false; batch * NUM_ACTIONS];
-        for row in 0..batch {
-            let b = row * NUM_ACTIONS;
-            mask_vec[b] = true;
-            mask_vec[b + 1] = true;
-            mask_vec[b + 2] = true;
-            mask_vec[b + 9] = true;
-            mask_vec[b + 24] = true;
-            mask_vec[b + 27] = true;
-            mask_vec[b + 42] = true;
-            mask_vec[b + 44] = true;
-            mask_vec[b + 47] = true;
+        for (row, st) in states.iter().enumerate() {
+            st.write_obs(data, &mut obs_vec[row * OBS_DIM..(row + 1) * OBS_DIM]);
+            st.legal_action_mask(
+                data,
+                &mut mask_vec[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS],
+            );
         }
-        let mask_t = Tensor::from_slice(&mask_vec).view([batch as i64, NUM_ACTIONS as i64]);
-        (obs_t, mask_t)
+        (
+            Tensor::from_slice(&obs_vec).view([batch as i64, OBS_DIM as i64]),
+            Tensor::from_slice(&mask_vec).view([batch as i64, NUM_ACTIONS as i64]),
+        )
+    }
+
+    fn make_all_empty_entity_obs(batch: usize) -> (Tensor, Tensor) {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 900);
+        st.phase = Phase::SoulShop;
+        st.glass_intact = [false; 3];
+        st.shop_offers = [None; 3];
+        let states = vec![st; batch];
+        states_to_tensors(&data, &states)
     }
 
     #[test]
     fn think_arch_validation_and_checkpoint_roundtrip() {
         assert!(ThinkArch::DEFAULT_256.validate().is_ok());
-        assert!(
-            (ThinkArch {
+        for bad in [
+            ThinkArch {
                 d_model: 0,
                 attn_heads: 8,
-                ffn_dim: 512
-            })
-            .validate()
-            .is_err()
-        );
-        assert!(
-            (ThinkArch {
+                ffn_dim: 512,
+            },
+            ThinkArch {
                 d_model: 130,
                 attn_heads: 8,
-                ffn_dim: 512
-            })
-            .validate()
-            .is_err()
-        );
-        assert!(
-            (ThinkArch {
+                ffn_dim: 512,
+            },
+            ThinkArch {
                 d_model: 64,
                 attn_heads: 4,
-                ffn_dim: 0
-            })
-            .validate()
-            .is_err()
-        );
+                ffn_dim: 0,
+            },
+            ThinkArch {
+                d_model: 1,
+                attn_heads: 1,
+                ffn_dim: 64,
+            },
+            ThinkArch {
+                d_model: 8,
+                attn_heads: 8,
+                ffn_dim: 64,
+            },
+        ] {
+            assert!(bad.validate().is_err(), "expected error for {bad:?}");
+        }
+
+        let data = GameData::load_default().unwrap();
+        let states = collect_real_phase_states(&data);
+        let (obs, mask) = states_to_tensors(&data, &states);
 
         let arch = ThinkArch {
             d_model: 32,
@@ -3240,15 +3426,30 @@ mod tests {
             net.actor_vs.variables().len() + net.critic_vs.variables().len(),
             "expected_think_tensors must match all trainable variables"
         );
+
+        // Real single-phase distributions must normalize to 1.0 over legal actions.
+        let lp = tch::no_grad(|| net.forward_actor_steps(&obs, &mask, 4, 0));
+        let row_sums =
+            Vec::<f32>::try_from(lp.exp().where_scalarother(&mask, 0.0).sum_dim_intlist(
+                [-1].as_slice(),
+                false,
+                Kind::Float,
+            ))
+            .unwrap();
+        for (i, &sum) in row_sums.iter().enumerate() {
+            assert!(
+                (sum - 1.0).abs() < 1e-5,
+                "row {i} (phase={:?}) legal prob sum={sum}",
+                states[i].phase
+            );
+        }
+
         let path = tmp_path("roundtrip.ot");
         net.save(&path).unwrap();
-
         let loaded = LatentThinkNet::load_from_path(&path, Device::Cpu, Some(arch)).unwrap();
         assert_eq!(loaded.arch(), arch);
-        let (obs, mask) = make_masked_obs(2, 7);
-        let lp0 = tch::no_grad(|| net.forward_actor_steps(&obs, &mask, 4, 0));
-        let lp1 = tch::no_grad(|| loaded.forward_actor_steps(&obs, &mask, 4, 0));
-        let max_diff = f64::try_from((lp0 - lp1).abs().max()).unwrap();
+        let lp_loaded = tch::no_grad(|| loaded.forward_actor_steps(&obs, &mask, 4, 0));
+        let max_diff = f64::try_from((lp - lp_loaded).abs().max()).unwrap();
         assert!(max_diff < 1e-6, "roundtrip actor diff={max_diff}");
 
         // Reject arch mismatch.
@@ -3259,19 +3460,93 @@ mod tests {
         };
         assert!(LatentThinkNet::load_from_path(&path, Device::Cpu, Some(wrong_arch)).is_err());
 
-        // Reject missing metadata tensor.
-        let bad_path = tmp_path("missing_meta.ot");
-        let vars: Vec<(String, Tensor)> = Tensor::load_multi_with_device(&path, Device::Cpu)
+        let base_vars: Vec<(String, Tensor)> = Tensor::load_multi_with_device(&path, Device::Cpu)
             .unwrap()
             .into_iter()
-            .filter(|(k, _)| k != THINK_ARCH_TENSOR_NAME)
             .collect();
-        let refs: Vec<(&str, &Tensor)> = vars.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        Tensor::save_multi(&refs, &bad_path).unwrap();
-        assert!(LatentThinkNet::load_from_path(&bad_path, Device::Cpu, None).is_err());
+        let save_vars = |p: &Path, vars: &[(String, Tensor)]| {
+            let refs: Vec<(&str, &Tensor)> = vars.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            Tensor::save_multi(&refs, p).unwrap();
+        };
 
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&bad_path);
+        // Reject missing metadata tensor.
+        let p_missing_meta = tmp_path("missing_meta.ot");
+        let v_missing_meta: Vec<_> = base_vars
+            .iter()
+            .filter(|(k, _)| k != THINK_ARCH_TENSOR_NAME)
+            .map(|(k, v)| (k.clone(), v.shallow_clone()))
+            .collect();
+        save_vars(&p_missing_meta, &v_missing_meta);
+        assert!(LatentThinkNet::load_from_path(&p_missing_meta, Device::Cpu, None).is_err());
+
+        // Reject wrong metadata kind (Float instead of Int64).
+        let p_bad_kind = tmp_path("bad_meta_kind.ot");
+        let v_bad_kind: Vec<_> = base_vars
+            .iter()
+            .map(|(k, v)| {
+                if k == THINK_ARCH_TENSOR_NAME {
+                    (k.clone(), v.to_kind(Kind::Float))
+                } else {
+                    (k.clone(), v.shallow_clone())
+                }
+            })
+            .collect();
+        save_vars(&p_bad_kind, &v_bad_kind);
+        assert!(LatentThinkNet::load_from_path(&p_bad_kind, Device::Cpu, None).is_err());
+
+        // Reject wrong metadata shape ([2] instead of [3]).
+        let p_bad_meta_shape = tmp_path("bad_meta_shape.ot");
+        let v_bad_meta_shape: Vec<_> = base_vars
+            .iter()
+            .map(|(k, v)| {
+                if k == THINK_ARCH_TENSOR_NAME {
+                    (k.clone(), Tensor::from_slice(&[32i64, 4i64]))
+                } else {
+                    (k.clone(), v.shallow_clone())
+                }
+            })
+            .collect();
+        save_vars(&p_bad_meta_shape, &v_bad_meta_shape);
+        assert!(LatentThinkNet::load_from_path(&p_bad_meta_shape, Device::Cpu, None).is_err());
+
+        // Reject missing late critic tensor.
+        let p_missing_crit = tmp_path("missing_crit.ot");
+        let v_missing_crit: Vec<_> = base_vars
+            .iter()
+            .filter(|(k, _)| k != "critic.survival.weight")
+            .map(|(k, v)| (k.clone(), v.shallow_clone()))
+            .collect();
+        save_vars(&p_missing_crit, &v_missing_crit);
+        assert!(LatentThinkNet::load_from_path(&p_missing_crit, Device::Cpu, None).is_err());
+
+        // Reject wrong-shape late critic tensor.
+        let p_bad_crit_shape = tmp_path("bad_crit_shape.ot");
+        let v_bad_crit_shape: Vec<_> = base_vars
+            .iter()
+            .map(|(k, v)| {
+                if k == "critic.survival.weight" {
+                    (
+                        k.clone(),
+                        Tensor::zeros([2, arch.d_model], (Kind::Float, Device::Cpu)),
+                    )
+                } else {
+                    (k.clone(), v.shallow_clone())
+                }
+            })
+            .collect();
+        save_vars(&p_bad_crit_shape, &v_bad_crit_shape);
+        assert!(LatentThinkNet::load_from_path(&p_bad_crit_shape, Device::Cpu, None).is_err());
+
+        for p in [
+            path,
+            p_missing_meta,
+            p_bad_kind,
+            p_bad_meta_shape,
+            p_missing_crit,
+            p_bad_crit_shape,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]
@@ -3282,26 +3557,27 @@ mod tests {
             ffn_dim: 64,
         };
         let net = LatentThinkNet::new(Device::Cpu, arch).unwrap();
-        let (obs, _) = make_masked_obs(2, 13);
+        let (obs, _) = make_all_empty_entity_obs(2);
         let s = net.actor_trunk.forward_steps(&obs, 64, 0);
         assert!(bool::try_from(s.isfinite().all()).unwrap());
-        // Invalid slots (2, 3) and invalid offers (5, 6) must remain strictly zero after K=64.
-        for tok_idx in [2i64, 3, 5, 6] {
+        // All 3 slots (1..=3) and all 3 offers (4..=6) must remain strictly zero after K=64.
+        for tok_idx in 1i64..=6 {
             let max_abs = f64::try_from(s.select(1, tok_idx).abs().max()).unwrap();
             assert_eq!(
                 max_abs, 0.0,
                 "token {tok_idx} leaked nonzero value after K=64"
             );
         }
-        // Valid tokens (0, 1, 4) should remain bounded by LayerNorm scale.
-        for tok_idx in [0i64, 1, 4] {
-            let norm = f64::try_from(s.select(1, tok_idx).norm()).unwrap();
-            assert!(norm.is_finite() && norm > 0.0 && norm < 100.0);
-        }
+        // Global token (0) remains finite and LayerNorm-bounded.
+        let norm = f64::try_from(s.select(1, 0).norm()).unwrap();
+        assert!(norm.is_finite() && norm > 0.0 && norm < 100.0);
     }
 
     #[test]
     fn progressive_bucketed_forward_matches_separate_k_forwards() {
+        let data = GameData::load_default().unwrap();
+        let states = collect_real_phase_states(&data);
+        let (obs, mask) = states_to_tensors(&data, &states);
         let arch = ThinkArch {
             d_model: 32,
             attn_heads: 4,
@@ -3309,87 +3585,162 @@ mod tests {
         };
         let net = LatentThinkNet::new(Device::Cpu, arch).unwrap();
         let bucket_envs = 2usize;
-        let ks = [1usize, 3, 6, 12];
-        let (obs, mask) = make_masked_obs(bucket_envs * NUM_BUCKETS, 29);
+        assert_eq!(states.len(), bucket_envs * NUM_BUCKETS);
 
-        let (lp_b, v_b, pr_b, pc_b, pnd_b) = net.infer_bucketed_full(&obs, &mask, bucket_envs, ks);
-        let (vc_b, prc_b, pcc_b, pndc_b) = net.infer_bucketed_critic(&obs, bucket_envs, ks);
+        for ks in [[1usize, 3, 6, 12], [3usize, 3, 3, 3]] {
+            let (lp_b, v_b, pr_b, pc_b, pnd_b) =
+                net.infer_bucketed_full(&obs, &mask, bucket_envs, ks);
+            let (vc_b, prc_b, pcc_b, pndc_b) = net.infer_bucketed_critic(&obs, bucket_envs, ks);
 
-        for (b_idx, &k) in ks.iter().enumerate() {
-            let start = (b_idx * bucket_envs) as i64;
-            let o_slice = obs.narrow(0, start, bucket_envs as i64);
-            let m_slice = mask.narrow(0, start, bucket_envs as i64);
-            let (lp_ref, v_ref, pr_ref, pc_ref, pnd_ref) = tch::no_grad(|| {
-                let lp = net.forward_actor_steps(&o_slice, &m_slice, k, 0);
-                let (vl, rl, cl, nl) = net.forward_critic_logits_steps(&o_slice, k, 0);
-                let v = vl.softmax(-1, Kind::Float).matmul(&net.bin_centers);
-                let pr = rl.sigmoid();
-                let pc = cl.sigmoid();
-                let pnd = &pc * nl.sigmoid();
-                (lp, v, pr, pc, pnd)
-            });
-            let be = bucket_envs as i64;
-            assert!(
-                f64::try_from((lp_b.narrow(0, start, be) - &lp_ref).abs().max()).unwrap() < 1e-5
-            );
-            assert!(f64::try_from((v_b.narrow(0, start, be) - &v_ref).abs().max()).unwrap() < 1e-5);
-            assert!(
-                f64::try_from((pr_b.narrow(0, start, be) - &pr_ref).abs().max()).unwrap() < 1e-5
-            );
-            assert!(
-                f64::try_from((pc_b.narrow(0, start, be) - &pc_ref).abs().max()).unwrap() < 1e-5
-            );
-            assert!(
-                f64::try_from((pnd_b.narrow(0, start, be) - &pnd_ref).abs().max()).unwrap() < 1e-5
-            );
-            assert!(f64::try_from((vc_b.narrow(0, start, be) - v_ref).abs().max()).unwrap() < 1e-5);
-            assert!(
-                f64::try_from((prc_b.narrow(0, start, be) - pr_ref).abs().max()).unwrap() < 1e-5
-            );
-            assert!(
-                f64::try_from((pcc_b.narrow(0, start, be) - pc_ref).abs().max()).unwrap() < 1e-5
-            );
-            assert!(
-                f64::try_from((pndc_b.narrow(0, start, be) - pnd_ref).abs().max()).unwrap() < 1e-5
-            );
+            for (b_idx, &k) in ks.iter().enumerate() {
+                let start = (b_idx * bucket_envs) as i64;
+                let be = bucket_envs as i64;
+                let o_slice = obs.narrow(0, start, be);
+                let m_slice = mask.narrow(0, start, be);
+                let (lp_ref, v_ref, pr_ref, pc_ref, pnd_ref) = tch::no_grad(|| {
+                    let lp = net.forward_actor_steps(&o_slice, &m_slice, k, 0);
+                    let (vl, rl, cl, nl) = net.forward_critic_logits_steps(&o_slice, k, 0);
+                    let v = vl.softmax(-1, Kind::Float).matmul(&net.bin_centers);
+                    let pr = rl.sigmoid();
+                    let pc = cl.sigmoid();
+                    let pnd = &pc * nl.sigmoid();
+                    (lp, v, pr, pc, pnd)
+                });
+                assert!(
+                    f64::try_from((lp_b.narrow(0, start, be) - &lp_ref).abs().max()).unwrap()
+                        < 1e-5
+                );
+                assert!(
+                    f64::try_from((v_b.narrow(0, start, be) - &v_ref).abs().max()).unwrap() < 1e-5
+                );
+                assert!(
+                    f64::try_from((pr_b.narrow(0, start, be) - &pr_ref).abs().max()).unwrap()
+                        < 1e-5
+                );
+                assert!(
+                    f64::try_from((pc_b.narrow(0, start, be) - &pc_ref).abs().max()).unwrap()
+                        < 1e-5
+                );
+                assert!(
+                    f64::try_from((pnd_b.narrow(0, start, be) - &pnd_ref).abs().max()).unwrap()
+                        < 1e-5
+                );
+                assert!(
+                    f64::try_from((vc_b.narrow(0, start, be) - v_ref).abs().max()).unwrap() < 1e-5
+                );
+                assert!(
+                    f64::try_from((prc_b.narrow(0, start, be) - pr_ref).abs().max()).unwrap()
+                        < 1e-5
+                );
+                assert!(
+                    f64::try_from((pcc_b.narrow(0, start, be) - pc_ref).abs().max()).unwrap()
+                        < 1e-5
+                );
+                assert!(
+                    f64::try_from((pndc_b.narrow(0, start, be) - pnd_ref).abs().max()).unwrap()
+                        < 1e-5
+                );
+            }
         }
+
+        // All-empty entity tokens case.
+        let (e_obs, e_mask) = make_all_empty_entity_obs(NUM_BUCKETS);
+        let (lp_e, _, _, _, _) = net.infer_bucketed_full(&e_obs, &e_mask, 1, [1, 2, 2, 4]);
+        assert!(bool::try_from(lp_e.isfinite().all()).unwrap());
     }
 
     #[test]
     fn truncated_bptt_flows_gradients_to_encoders_and_think_block() {
+        let data = GameData::load_default().unwrap();
+        let states = collect_real_phase_states(&data);
+        let (obs, mask) = states_to_tensors(&data, &states);
         let arch = ThinkArch {
             d_model: 32,
             attn_heads: 4,
             ffn_dim: 64,
         };
         let net = LatentThinkNet::new(Device::Cpu, arch).unwrap();
-        let (obs, mask) = make_masked_obs(4, 41);
+        let required = [
+            "global_enc",
+            "slot_enc",
+            "offer_enc",
+            "x_ln",
+            "inj_proj",
+            "attn_qkv",
+            "ffn_gate_up",
+            "step_ln",
+        ];
+
+        // Actor gradients + exact detach parity against manual 4-step no_grad warmup + 4 live steps.
         let lp = net.forward_actor_steps(&obs, &mask, 8, 4);
-        let loss = lp.where_scalarother(&mask, 0.0).sum(Kind::Float);
-        let vars = net.actor_vs.variables();
-        let mut names = Vec::new();
-        let mut tensors = Vec::new();
-        for (name, t) in &vars {
-            if name.contains("global_enc")
-                || name.contains("slot_enc")
-                || name.contains("offer_enc")
-                || name.contains("inj_proj")
-                || name.contains("attn_qkv")
-                || name.contains("ffn_gate_up")
-                || name.contains("step_ln")
-            {
-                names.push(name.clone());
-                tensors.push(t.shallow_clone());
+        let loss_a = lp.where_scalarother(&mask, 0.0).sum(Kind::Float);
+        let mut a_names = Vec::new();
+        let mut a_tensors = Vec::new();
+        for (name, t) in net.actor_vs.variables() {
+            if required.iter().any(|r| name.contains(r)) {
+                a_names.push(name);
+                a_tensors.push(t);
             }
         }
-        let grads = Tensor::run_backward(&[&loss], &tensors, false, false);
-        assert!(!grads.is_empty());
-        for (name, g) in names.iter().zip(grads.iter()) {
-            assert!(g.defined(), "missing gradient for {name}");
+        let grads_a = Tensor::run_backward(&[&loss_a], &a_tensors, false, false);
+        assert!(!grads_a.is_empty());
+        for (name, g) in a_names.iter().zip(grads_a.iter()) {
+            assert!(g.defined(), "missing actor gradient for {name}");
             let norm = f64::try_from(g.norm()).unwrap();
             assert!(
                 norm.is_finite() && norm > 0.0,
-                "zero or non-finite gradient for {name}: {norm}"
+                "zero or non-finite actor gradient for {name}: {norm}"
+            );
+        }
+
+        // Manual truncated BPTT reference: 4 no_grad steps -> detach -> re-encode -> 4 grad steps.
+        let s_warm = tch::no_grad(|| {
+            let (x_ng, tv_ng, tvf_ng) = net.actor_trunk.encode_static(&obs);
+            let mut s = Tensor::zeros([obs.size()[0], 7, arch.d_model], (x_ng.kind(), Device::Cpu));
+            for _ in 0..4 {
+                s = net.actor_trunk.think_step(&s, &x_ng, &tv_ng, &tvf_ng);
+            }
+            s
+        })
+        .detach();
+        let (x_live, tv_live, tvf_live) = net.actor_trunk.encode_static(&obs);
+        let mut s_live = s_warm;
+        for _ in 0..4 {
+            s_live = net
+                .actor_trunk
+                .think_step(&s_live, &x_live, &tv_live, &tvf_live);
+        }
+        let lp_ref = net.actor_heads_from_state(&s_live, &mask);
+        let loss_ref = lp_ref.where_scalarother(&mask, 0.0).sum(Kind::Float);
+        let grads_ref = Tensor::run_backward(&[&loss_ref], &a_tensors, false, false);
+        for ((name, g), gr) in a_names.iter().zip(grads_a.iter()).zip(grads_ref.iter()) {
+            let diff = f64::try_from((g - gr).abs().max()).unwrap();
+            assert!(
+                diff < 1e-6,
+                "truncated BPTT detach parity mismatch for {name}: diff={diff}"
+            );
+        }
+
+        // Critic trunk gradients across all required modules including x_ln.
+        let (vl, rl, cl, nl) = net.forward_critic_logits_steps(&obs, 8, 4);
+        let loss_c =
+            vl.sum(Kind::Float) + rl.sum(Kind::Float) + cl.sum(Kind::Float) + nl.sum(Kind::Float);
+        let mut c_names = Vec::new();
+        let mut c_tensors = Vec::new();
+        for (name, t) in net.critic_vs.variables() {
+            if required.iter().any(|r| name.contains(r)) {
+                c_names.push(name);
+                c_tensors.push(t);
+            }
+        }
+        let grads_c = Tensor::run_backward(&[&loss_c], &c_tensors, false, false);
+        assert!(!grads_c.is_empty());
+        for (name, g) in c_names.iter().zip(grads_c.iter()) {
+            assert!(g.defined(), "missing critic gradient for {name}");
+            let norm = f64::try_from(g.norm()).unwrap();
+            assert!(
+                norm.is_finite() && norm > 0.0,
+                "zero or non-finite critic gradient for {name}: {norm}"
             );
         }
     }
@@ -3467,15 +3818,17 @@ mod tests {
 
     #[test]
     fn adaptive_halting_matches_bounds_and_fixed_k() {
+        let data = GameData::load_default().unwrap();
+        let states = collect_real_phase_states(&data);
+        let batch = states.len();
+        let (obs_t, mask_t) = states_to_tensors(&data, &states);
         let arch = ThinkArch {
             d_model: 32,
             attn_heads: 4,
             ffn_dim: 64,
         };
         let net = LatentThinkNet::new(Device::Cpu, arch).unwrap();
-        let batch = 4usize;
         let max_k = 6usize;
-        let (obs_t, mask_t) = make_masked_obs(batch, 53);
         let mut obs = vec![0.0f32; batch * OBS_DIM];
         let mut mask = vec![false; batch * NUM_ACTIONS];
         obs_t
@@ -3486,6 +3839,17 @@ mod tests {
             .flatten(0, -1)
             .contiguous()
             .copy_data(&mut mask, batch * NUM_ACTIONS);
+
+        // max_k = 1 finishes on step 1 and matches fixed K = 1.
+        let mut lp_one = vec![0.0f32; batch * NUM_ACTIONS];
+        let mut used_one = vec![0usize; batch];
+        let mut lp_ref_one = vec![0.0f32; batch * NUM_ACTIONS];
+        net.infer_actor_adaptive_batch(&obs, &mask, batch, 1.0, 1, &mut lp_one, &mut used_one);
+        net.infer_actor_fixed_k_batch(&obs, &mask, batch, 1, &mut lp_ref_one);
+        assert_eq!(used_one, vec![1; batch]);
+        for (a, b) in lp_one.iter().zip(lp_ref_one.iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
 
         // With kl_threshold = 0.0, KL >= 0 can never be strictly less than 0.0 -> runs to max_k.
         let mut lp_max = vec![0.0f32; batch * NUM_ACTIONS];
@@ -3508,5 +3872,336 @@ mod tests {
         for (a, b) in lp_k2.iter().zip(lp_ref_k2.iter()) {
             assert!((a - b).abs() < 1e-5, "adaptive k=2 diff: {a} vs {b}");
         }
+
+        // Partial halting: choose threshold strictly between min and max KL(K2 || K1).
+        let mut k1_k2 = vec![vec![0.0f32; batch * NUM_ACTIONS]; 2];
+        net.infer_actor_multi_k_batch(&obs, &mask, batch, &[1, 2], &mut k1_k2);
+        let kls: Vec<f64> = (0..batch)
+            .map(|r| {
+                let s = r * NUM_ACTIONS;
+                let e = s + NUM_ACTIONS;
+                policy_shift_kl_and_flip(&states[r], &mask[s..e], &k1_k2[0][s..e], &k1_k2[1][s..e])
+                    .0
+            })
+            .collect();
+        let min_kl = kls.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_kl = kls.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_kl > min_kl, "expected diverse KL(K2||K1) across phases");
+        let mid_thr = 0.5 * (min_kl + max_kl);
+        let mut lp_part = vec![0.0f32; batch * NUM_ACTIONS];
+        let mut used_part = vec![0usize; batch];
+        net.infer_actor_adaptive_batch(
+            &obs,
+            &mask,
+            batch,
+            mid_thr,
+            max_k,
+            &mut lp_part,
+            &mut used_part,
+        );
+        assert!(used_part.contains(&2));
+        assert!(used_part.iter().any(|&k| k > 2));
+        for (row, &uk) in used_part.iter().enumerate() {
+            let mut ref_row = vec![0.0f32; NUM_ACTIONS];
+            net.infer_actor_fixed_k_batch(
+                &obs[row * OBS_DIM..(row + 1) * OBS_DIM],
+                &mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS],
+                1,
+                uk,
+                &mut ref_row,
+            );
+            for (a, b) in lp_part[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                .iter()
+                .zip(ref_row.iter())
+            {
+                assert!(
+                    (a - b).abs() < 1e-5,
+                    "row {row} (used_k={uk}) mismatch: {a} vs {b}"
+                );
+            }
+        }
+
+        // Verify negative roundoff clamps to 0.0 while NaN is preserved.
+        let raw = Tensor::from_slice(&[-1.0e-6f32, 0.25, f32::NAN]);
+        let clamped = Vec::<f32>::try_from(clamp_non_neg_preserving_nan(&raw)).unwrap();
+        assert_eq!(clamped[0], 0.0);
+        assert_eq!(clamped[1], 0.25);
+        assert!(clamped[2].is_nan());
+    }
+
+    #[test]
+    fn multi_k_streaming_forward_matches_separate_fixed_k() {
+        let data = GameData::load_default().unwrap();
+        let states = collect_real_phase_states(&data);
+        let batch = states.len();
+        let (obs_t, mask_t) = states_to_tensors(&data, &states);
+        let mut obs = vec![0.0f32; batch * OBS_DIM];
+        let mut mask = vec![false; batch * NUM_ACTIONS];
+        obs_t
+            .flatten(0, -1)
+            .contiguous()
+            .copy_data(&mut obs, batch * OBS_DIM);
+        mask_t
+            .flatten(0, -1)
+            .contiguous()
+            .copy_data(&mut mask, batch * NUM_ACTIONS);
+
+        let arch = ThinkArch {
+            d_model: 32,
+            attn_heads: 4,
+            ffn_dim: 64,
+        };
+        let net = LatentThinkNet::new(Device::Cpu, arch).unwrap();
+        let ks = [1usize, 2, 4, 8];
+        let mut multi_lps: Vec<Vec<f32>> = (0..ks.len())
+            .map(|_| vec![0.0f32; batch * NUM_ACTIONS])
+            .collect();
+        net.infer_actor_multi_k_batch(&obs, &mask, batch, &ks, &mut multi_lps);
+
+        for (ki, &k) in ks.iter().enumerate() {
+            let mut ref_lp = vec![0.0f32; batch * NUM_ACTIONS];
+            net.infer_actor_fixed_k_batch(&obs, &mask, batch, k, &mut ref_lp);
+            for (a, b) in multi_lps[ki].iter().zip(ref_lp.iter()) {
+                assert!((a - b).abs() < 1e-5, "multi_k K={k} mismatch: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn policy_shift_uses_greedy_evaluator_and_flags_empty_and_nan() {
+        let data = GameData::load_default().unwrap();
+
+        // SoulShop Buy-vs-Leave flip: raw argmax stays 47 (0.41 -> 0.53), while Buy sum flips
+        // from 0.59 (0.30 + 0.29) to 0.47 (0.24 + 0.23).
+        let mut shop_st = ChallengeState::new(&data, 1);
+        shop_st.phase = Phase::SoulShop;
+        let mut shop_mask = [false; NUM_ACTIONS];
+        shop_mask[44] = true;
+        shop_mask[45] = true;
+        shop_mask[47] = true;
+        let mut prev_lp = [-1.0e9f32; NUM_ACTIONS];
+        prev_lp[44] = 0.30f32.ln();
+        prev_lp[45] = 0.29f32.ln();
+        prev_lp[47] = 0.41f32.ln();
+        let mut cur_lp = [-1.0e9f32; NUM_ACTIONS];
+        cur_lp[44] = 0.24f32.ln();
+        cur_lp[45] = 0.23f32.ln();
+        cur_lp[47] = 0.53f32.ln();
+        let (kl, flipped) = policy_shift_kl_and_flip(&shop_st, &shop_mask, &prev_lp, &cur_lp);
+        assert!(kl.is_finite() && kl > 0.0);
+        assert!(flipped, "expected Buy->Leave evaluator flip");
+
+        // Symmetric unknown slots 1 & 2: swapping their probs keeps canonical greedy action equal.
+        let mouth = 0u8;
+        let hell = data.hellspirytus_idx as u8;
+        let mut sym_st = ChallengeState::new(&data, 1);
+        sym_st.phase = Phase::SelectGlass;
+        sym_st.glass_drinks = [hell, mouth, mouth];
+        sym_st.glass_opened = [true, false, false];
+        sym_st.belief = BoardBelief::from_dealt([hell, mouth, mouth]);
+        sym_st.belief.observe_original_slot(0, hell);
+        let mut sym_mask = [false; NUM_ACTIONS];
+        sym_mask[24] = true;
+        sym_mask[25] = true;
+        sym_mask[26] = true;
+        let mut sym_prev = [-1.0e9f32; NUM_ACTIONS];
+        sym_prev[24] = 0.38f32.ln();
+        sym_prev[25] = 0.30f32.ln();
+        sym_prev[26] = 0.32f32.ln();
+        let mut sym_cur = [-1.0e9f32; NUM_ACTIONS];
+        sym_cur[24] = 0.38f32.ln();
+        sym_cur[25] = 0.32f32.ln();
+        sym_cur[26] = 0.30f32.ln();
+        // Symmetric unknown slots 1 & 2: flat argmax stays on slot 0 (0.38), while
+        // `select_greedy_action` pools class (1, 2) mass (0.62 > 0.38) and picks the higher
+        // member within the class (26 for 0.32 > 0.30, 25 when swapped to 0.32 > 0.30).
+        let (sym_kl, sym_flipped) =
+            policy_shift_kl_and_flip(&sym_st, &sym_mask, &sym_prev, &sym_cur);
+        assert!(sym_kl.is_finite() && sym_kl > 0.0);
+        assert_eq!(select_greedy_action(&sym_st, &sym_prev, &sym_mask), 26);
+        assert_eq!(select_greedy_action(&sym_st, &sym_cur, &sym_mask), 25);
+        assert!(
+            sym_flipped,
+            "evaluator flips 26 -> 25 within pooled symmetric class while flat argmax stays 24"
+        );
+        let mut sym_same = [-1.0e9f32; NUM_ACTIONS];
+        sym_same[24] = 0.38f32.ln();
+        sym_same[25] = 0.29f32.ln();
+        sym_same[26] = 0.33f32.ln();
+        let (same_kl, same_flipped) =
+            policy_shift_kl_and_flip(&sym_st, &sym_mask, &sym_prev, &sym_same);
+        assert!(same_kl.is_finite() && same_kl > 0.0);
+        assert!(
+            !same_flipped,
+            "keeping slot 2 highest within the pooled class must not flip 26 -> 26"
+        );
+
+        // Empty accumulators report N/A(n=0).
+        assert_eq!(KAcc::default().format_val(), "N/A(n=0)");
+        assert_eq!(ShiftAcc::default().format_val(), "N/A(n=0)");
+
+        // Non-finite log-probs return NaN KL and ShiftAcc exposes it instead of clamping to 0.
+        let mut bad_lp = cur_lp;
+        bad_lp[44] = f32::NAN;
+        let (bad_kl, _) = policy_shift_kl_and_flip(&shop_st, &shop_mask, &prev_lp, &bad_lp);
+        assert!(bad_kl.is_nan());
+        let mut s_acc = ShiftAcc::default();
+        s_acc.add(bad_kl, true);
+        assert!(s_acc.format_val().contains("kl=NaN"));
+    }
+
+    #[test]
+    fn resume_preserves_existing_best_checkpoint_and_rejects_arch_mismatch() {
+        let data = GameData::load_default().unwrap();
+        let arch = ThinkArch {
+            d_model: 32,
+            attn_heads: 4,
+            ffn_dim: 64,
+        };
+        let eval_eps = 8usize;
+        let mut candidates = Vec::new();
+        for seed in 1..24u64 {
+            tch::manual_seed(seed as i64);
+            let net = LatentThinkNet::new(Device::Cpu, arch).unwrap();
+            let ev = eval_greedy_think_fixed_k(&data, &net, eval_eps, PPO_VAL_SEED, 2);
+            candidates.push((seed, ev, net));
+        }
+        let mut pair = None;
+        'outer: for i in 0..candidates.len() {
+            for j in 0..candidates.len() {
+                if i == j {
+                    continue;
+                }
+                if is_better_eval(&candidates[i].1, &candidates[j].1)
+                    && !is_better_eval(&candidates[j].1, &candidates[i].1)
+                {
+                    pair = Some((i, j));
+                    break 'outer;
+                }
+            }
+        }
+        let (good_i, worse_i) = pair.expect("expected distinct eval ranking among seeds 1..24");
+        let good_net = &candidates[good_i].2;
+        let worse_net = &candidates[worse_i].2;
+
+        let out_dir = tmp_path("resume_best_guard");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let best_path = out_dir.join("best.ot");
+        let metrics_path = out_dir.join("best_metrics.json");
+        let worse_path = out_dir.join("worse_resume.ot");
+        good_net.save(&best_path).unwrap();
+        worse_net.save(&worse_path).unwrap();
+        let sentinel_metrics = "{\"sentinel\":\"keep_best\"}\n";
+        std::fs::write(&metrics_path, sentinel_metrics).unwrap();
+        let orig_best_bytes = std::fs::read(&best_path).unwrap();
+
+        let cfg = ThinkTrainConfig {
+            total_steps: 32,
+            num_envs: 8,
+            rollout_steps: 4,
+            minibatch_size: 8,
+            max_train_k: 2,
+            bptt_steps: 2,
+            eval_ks: vec![2],
+            device: Device::Cpu,
+            lr: 1e-12,
+            gae_lambda: 0.95,
+            epochs: 1,
+            clip_eps: 0.2,
+            value_coef: 1.0,
+            clear_coef: 1.0,
+            ent_start: 0.0,
+            ent_end: 0.0,
+            eval_every_updates: 1,
+            eval_episodes: eval_eps,
+            seed: 42,
+            arch: None,
+            out_dir: out_dir.clone(),
+            snapshot_mode: SnapshotMode::V9,
+            snapshot_bank_path: None,
+            resume_path: Some(worse_path.clone()),
+        };
+        run_think_training(&data, &cfg).unwrap();
+        assert_eq!(
+            std::fs::read(&best_path).unwrap(),
+            orig_best_bytes,
+            "existing best.ot must not be overwritten by worse resumed run"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&metrics_path).unwrap(),
+            sentinel_metrics,
+            "existing best_metrics.json must not be overwritten by worse resumed run"
+        );
+
+        // Incompatible best.ot architecture must fail fast without overwriting best.ot.
+        let other_arch = ThinkArch {
+            d_model: 64,
+            attn_heads: 4,
+            ffn_dim: 128,
+        };
+        let other_net = LatentThinkNet::new(Device::Cpu, other_arch).unwrap();
+        other_net.save(&best_path).unwrap();
+        let other_best_bytes = std::fs::read(&best_path).unwrap();
+        assert!(run_think_training(&data, &cfg).is_err());
+        assert_eq!(std::fs::read(&best_path).unwrap(), other_best_bytes);
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn overflow_and_invalid_configs_fail_before_creating_out_dir() {
+        let mut rng = Rng::new(123);
+        let ks_max = sample_bucket_ks(usize::MAX, &mut rng);
+        assert!(ks_max[0] >= 1 && ks_max.windows(2).all(|w| w[0] <= w[1]));
+
+        assert!(validate_eval_episodes(0).is_err());
+        assert!(validate_eval_episodes(usize::MAX).is_err());
+
+        let data = GameData::load_default().unwrap();
+        let out_ep = tmp_path("no_dir_eval_overflow");
+        let cfg_ep = ThinkTrainConfig {
+            total_steps: 64,
+            num_envs: 8,
+            rollout_steps: 8,
+            minibatch_size: 16,
+            max_train_k: 4,
+            bptt_steps: 2,
+            eval_ks: vec![1, 2],
+            device: Device::Cpu,
+            lr: 3e-4,
+            gae_lambda: 0.95,
+            epochs: 1,
+            clip_eps: 0.2,
+            value_coef: 1.0,
+            clear_coef: 1.0,
+            ent_start: 0.01,
+            ent_end: 0.0,
+            eval_every_updates: 1,
+            eval_episodes: usize::MAX,
+            seed: 42,
+            arch: Some(ThinkArch {
+                d_model: 32,
+                attn_heads: 4,
+                ffn_dim: 64,
+            }),
+            out_dir: out_ep.clone(),
+            snapshot_mode: SnapshotMode::V9,
+            snapshot_bank_path: None,
+            resume_path: None,
+        };
+        assert!(run_think_training(&data, &cfg_ep).is_err());
+        assert!(!out_ep.exists());
+
+        let out_arch = tmp_path("no_dir_bad_arch");
+        let mut cfg_arch = cfg_ep;
+        cfg_arch.eval_episodes = 4;
+        cfg_arch.arch = Some(ThinkArch {
+            d_model: 1,
+            attn_heads: 1,
+            ffn_dim: 64,
+        });
+        cfg_arch.out_dir = out_arch.clone();
+        assert!(run_think_training(&data, &cfg_arch).is_err());
+        assert!(!out_arch.exists());
     }
 }
