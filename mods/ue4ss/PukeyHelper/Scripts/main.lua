@@ -512,9 +512,9 @@ local function reset_round_state(is_fresh_run, preserve_board_reroll)
         tracker.phase = "Resolving"
         reset_board_state(is_fresh_run)
     end
+    tracker.shop_is_lose = false
     tracker.trip_death_pending = false
     if is_fresh_run then
-        tracker.shop_is_lose = false
         tracker.shop_saw_assignments = false
         tracker.shop_assignments_ready = false
         tracker.shop_force_advise = false
@@ -1187,6 +1187,7 @@ local bp_hook_specs = {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_BustBartender.GA_MainGameState_BustBartender_C:K2_ActivateAbility",
         cb = function()
             record_hook_event("BP:BustBartender")
+            tracker.shop_is_lose = false
             tracker.trip_death_pending = false
             tracker.hoh_window_active = false
             clear_pending_trick_cancel()
