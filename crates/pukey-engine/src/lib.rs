@@ -186,30 +186,53 @@ pub const HL_GAUSS_SIGMA: f32 = 0.75 * BIN_WIDTH;
 
 type SlotSymClass = (search::SlotSig, f32, usize, f32);
 
-/// Picks the best slot action within `base..base+3`, aggregating probability mass over
-/// observationally identical slots (`search::slot_signature`) so split hidden-glass mass
-/// beats a lower-mass distinct slot.
+#[inline]
+fn sanitize_lp(lp: f32) -> f32 {
+    if lp.is_nan() { f32::NEG_INFINITY } else { lp }
+}
+
+#[inline]
+fn logaddexp(a: f32, b: f32) -> f32 {
+    let a = sanitize_lp(a);
+    let b = sanitize_lp(b);
+    if a == f32::NEG_INFINITY {
+        return b;
+    }
+    if b == f32::NEG_INFINITY {
+        return a;
+    }
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    if hi.is_infinite() {
+        return hi;
+    }
+    hi + (lo - hi).exp().ln_1p()
+}
+
+/// Picks the best slot action within `base..base+3`, aggregating probability mass in log-space
+/// over observationally identical slots (`search::slot_signature`) so split hidden-glass mass
+/// beats a lower-mass distinct slot without `exp()` underflow or `NaN` poisoning.
 fn collect_slot_sym_classes(
     state: &ChallengeState,
     log_probs: &[f32],
     mask: &[bool],
     base: usize,
-) -> ([Option<SlotSymClass>; 3], f32) {
+) -> ([Option<SlotSymClass>; 3], f32, bool) {
     let mut classes: [Option<SlotSymClass>; 3] = [None, None, None];
-    let mut total_prob = 0.0f32;
+    let mut total_lp = f32::NEG_INFINITY;
+    let mut has_any = false;
     for s in 0..3 {
         let idx = base + s;
         if !mask[idx] {
             continue;
         }
-        let lp = log_probs[idx];
-        let p = lp.exp();
-        total_prob += p;
+        let lp = sanitize_lp(log_probs[idx]);
+        total_lp = logaddexp(total_lp, lp);
+        has_any = true;
         let sig = search::slot_signature(state, s);
         let mut matched = false;
         for c in classes.iter_mut().flatten() {
             if c.0 == sig {
-                c.1 += p;
+                c.1 = logaddexp(c.1, lp);
                 if lp > c.3 {
                     c.2 = idx;
                     c.3 = lp;
@@ -221,13 +244,13 @@ fn collect_slot_sym_classes(
         if !matched {
             for slot in &mut classes {
                 if slot.is_none() {
-                    *slot = Some((sig, p, idx, lp));
+                    *slot = Some((sig, lp, idx, lp));
                     break;
                 }
             }
         }
     }
-    (classes, total_prob)
+    (classes, total_lp, has_any)
 }
 
 fn check_flat_group(
@@ -235,42 +258,53 @@ fn check_flat_group(
     mask: &[bool],
     start: usize,
     len: usize,
-    best_prob: &mut f32,
+    best_lp: &mut f32,
+    has_best: &mut bool,
     best_act: &mut usize,
 ) {
-    let mut group_prob = 0.0f32;
+    let mut group_lp = f32::NEG_INFINITY;
     let mut group_best = usize::MAX;
     let mut group_best_lp = f32::NEG_INFINITY;
     for offset in 0..len {
         let idx = start + offset;
         if mask[idx] {
-            let lp = log_probs[idx];
-            group_prob += lp.exp();
-            if lp > group_best_lp {
+            let lp = sanitize_lp(log_probs[idx]);
+            group_lp = logaddexp(group_lp, lp);
+            if group_best == usize::MAX || lp > group_best_lp {
                 group_best_lp = lp;
                 group_best = idx;
             }
         }
     }
-    if group_best != usize::MAX && group_prob > *best_prob {
-        *best_prob = group_prob;
+    if group_best != usize::MAX && (!*has_best || group_lp > *best_lp) {
+        *best_lp = group_lp;
+        *has_best = true;
         *best_act = group_best;
     }
 }
 
-/// Hierarchical 2-stage greedy selection on factorized log-probabilities with symmetry-class
-/// probability pooling for `SelectGlass` and targeted `TrickPhase` families.
+/// Hierarchical 2-stage greedy selection on factorized log-probabilities with log-space
+/// symmetry-class probability pooling for `SelectGlass` and targeted `TrickPhase` families.
 pub fn select_greedy_action(state: &ChallengeState, log_probs: &[f32], mask: &[bool]) -> usize {
-    let mut best_prob = -1.0f32;
-    let mut best_act = 0usize;
+    let mut best_lp = f32::NEG_INFINITY;
+    let mut has_best = false;
+    let mut best_act = mask.iter().position(|&m| m).unwrap_or(0);
 
     for idx in 0..9 {
-        check_flat_group(log_probs, mask, idx, 1, &mut best_prob, &mut best_act);
+        check_flat_group(
+            log_probs,
+            mask,
+            idx,
+            1,
+            &mut best_lp,
+            &mut has_best,
+            &mut best_act,
+        );
     }
     for fam in 0..5 {
         let base = 9 + fam * 3;
-        let (classes, fam_prob) = collect_slot_sym_classes(state, log_probs, mask, base);
-        if fam_prob > best_prob {
+        let (classes, fam_lp, fam_has_any) = collect_slot_sym_classes(state, log_probs, mask, base);
+        if fam_has_any && (!has_best || fam_lp > best_lp) {
             let mut best_cls: Option<(f32, usize)> = None;
             for (_, cp, act, _) in classes.into_iter().flatten() {
                 if best_cls.is_none_or(|(bp, _)| cp > bp) {
@@ -278,23 +312,49 @@ pub fn select_greedy_action(state: &ChallengeState, log_probs: &[f32], mask: &[b
                 }
             }
             if let Some((_, act)) = best_cls {
-                best_prob = fam_prob;
+                best_lp = fam_lp;
+                has_best = true;
                 best_act = act;
             }
         }
     }
-    let (sg_classes, _) = collect_slot_sym_classes(state, log_probs, mask, 24);
+    let (sg_classes, _, _) = collect_slot_sym_classes(state, log_probs, mask, 24);
     for (_, cp, act, _) in sg_classes.into_iter().flatten() {
-        if cp > best_prob {
-            best_prob = cp;
+        if !has_best || cp > best_lp {
+            best_lp = cp;
+            has_best = true;
             best_act = act;
         }
     }
     for idx in 27..44 {
-        check_flat_group(log_probs, mask, idx, 1, &mut best_prob, &mut best_act);
+        check_flat_group(
+            log_probs,
+            mask,
+            idx,
+            1,
+            &mut best_lp,
+            &mut has_best,
+            &mut best_act,
+        );
     }
-    check_flat_group(log_probs, mask, 44, 3, &mut best_prob, &mut best_act);
-    check_flat_group(log_probs, mask, 47, 1, &mut best_prob, &mut best_act);
+    check_flat_group(
+        log_probs,
+        mask,
+        44,
+        3,
+        &mut best_lp,
+        &mut has_best,
+        &mut best_act,
+    );
+    check_flat_group(
+        log_probs,
+        mask,
+        47,
+        1,
+        &mut best_lp,
+        &mut has_best,
+        &mut best_act,
+    );
 
     best_act
 }
@@ -338,5 +398,66 @@ mod tests {
         lp_tr[10] = 0.30f32.ln();
         lp_tr[11] = 0.32f32.ln();
         assert_eq!(select_greedy_action(&st, &lp_tr, &mask_tr), 11);
+    }
+
+    #[test]
+    fn select_greedy_action_handles_underflow_neginf_and_nan_legally() {
+        let data = GameData::load_default().unwrap();
+        let mouth = 0u8;
+        let hell = data.hellspirytus_idx as u8;
+        let mut st = ChallengeState::new(&data, 2);
+        st.phase = Phase::SelectGlass;
+        st.glass_drinks = [hell, mouth, mouth];
+        st.glass_opened = [true, false, false];
+        st.belief = BoardBelief::from_dealt([hell, mouth, mouth]);
+        st.belief.observe_original_slot(0, hell);
+
+        // 1. Deeply negative log-probs: logaddexp(-200, -200) = -199.307 beats -199.5 (no exp underflow).
+        let mut mask_sg = [false; NUM_ACTIONS];
+        mask_sg[24] = true;
+        mask_sg[25] = true;
+        mask_sg[26] = true;
+        let mut lp_under = [f32::NEG_INFINITY; NUM_ACTIONS];
+        lp_under[24] = -199.5;
+        lp_under[25] = -200.0;
+        lp_under[26] = -200.0;
+        assert_eq!(select_greedy_action(&st, &lp_under, &mask_sg), 25);
+
+        // 2. All -inf and all NaN legal masks in SoulShop must still return a legal action (never 0).
+        st.phase = Phase::SoulShop;
+        let mut mask_ss = [false; NUM_ACTIONS];
+        mask_ss[44] = true;
+        mask_ss[45] = true;
+        mask_ss[47] = true;
+        let lp_neginf = [f32::NEG_INFINITY; NUM_ACTIONS];
+        let act_neginf = select_greedy_action(&st, &lp_neginf, &mask_ss);
+        assert!(
+            mask_ss[act_neginf],
+            "expected legal action, got {act_neginf}"
+        );
+        let lp_nan = [f32::NAN; NUM_ACTIONS];
+        let act_nan = select_greedy_action(&st, &lp_nan, &mask_ss);
+        assert!(mask_ss[act_nan], "expected legal action, got {act_nan}");
+
+        // 3. Mixed NaN + finite sibling in SelectGlass and TrickPhase selects the finite sibling.
+        st.phase = Phase::SelectGlass;
+        let mut lp_mixed_sg = [f32::NEG_INFINITY; NUM_ACTIONS];
+        lp_mixed_sg[24] = -5.0;
+        lp_mixed_sg[25] = f32::NAN;
+        lp_mixed_sg[26] = -1.0;
+        assert_eq!(select_greedy_action(&st, &lp_mixed_sg, &mask_sg), 26);
+
+        st.phase = Phase::TrickPhase;
+        let mut mask_tr = [false; NUM_ACTIONS];
+        mask_tr[2] = true;
+        mask_tr[9] = true;
+        mask_tr[10] = true;
+        mask_tr[11] = true;
+        let mut lp_mixed_tr = [f32::NEG_INFINITY; NUM_ACTIONS];
+        lp_mixed_tr[2] = -2.0;
+        lp_mixed_tr[9] = -5.0;
+        lp_mixed_tr[10] = f32::NAN;
+        lp_mixed_tr[11] = -0.5;
+        assert_eq!(select_greedy_action(&st, &lp_mixed_tr, &mask_tr), 11);
     }
 }

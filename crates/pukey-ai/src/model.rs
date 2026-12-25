@@ -420,11 +420,11 @@ impl EquivariantTrunk {
             .view([b, 7, 3 * ed]);
         let ctx = pukey_cuda::fused_attn7(
             &qkv,
-            &tok_valid,
             self.attn_q_ln.ws.as_ref().expect("attn_q_ln weight"),
             self.attn_q_ln.bs.as_ref().expect("attn_q_ln bias"),
             self.attn_k_ln.ws.as_ref().expect("attn_k_ln weight"),
             self.attn_k_ln.bs.as_ref().expect("attn_k_ln bias"),
+            &tok_valid,
             self.arch.attn_heads,
         );
         let attn_out = self

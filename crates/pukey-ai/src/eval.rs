@@ -2167,7 +2167,7 @@ impl OracleMatrix {
 }
 
 /// Runs Inner/Outer Critic calibration (`v_rounds`, `v_round`, `p_clear`, `p_nd` vs empirical
-/// returns/outcomes) plus MoE Block-1/Block-2 expert routing breakdown and Policy-vs-Search disagreement matrix.
+/// returns/outcomes) plus Policy-vs-Search disagreement matrix.
 pub fn diagnose_model(
     data: &GameData,
     net: &PolicyValueNet,
