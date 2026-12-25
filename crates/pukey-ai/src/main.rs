@@ -1,6 +1,7 @@
 mod distill;
 mod eval;
 mod gpu_eval;
+mod latent_think;
 mod mcts;
 mod model;
 mod optim;
@@ -22,6 +23,7 @@ use crate::distill::{DistillConfig, run_distillation, validate_crn_config};
 use crate::eval::{
     AgentMode, diagnose_model, eval_agent, eval_cliff_snapshots, format_cliff_summary,
 };
+use crate::latent_think::{ThinkArch, ThinkTrainConfig, run_think_eval, run_think_training};
 use crate::model::{
     ModelArch, PolicyValueNet, cpu_net_from_model, select_device, select_greedy_action,
 };
@@ -233,6 +235,90 @@ enum Command {
         #[arg(long, default_value = "auto")]
         device: String,
     },
+    /// Train the experimental pure-RL 7-token looped latent-thinking network.
+    ThinkTrain {
+        #[arg(long, default_value_t = 30_000_000)]
+        steps: usize,
+        #[arg(long, default_value_t = 256)]
+        envs: usize,
+        #[arg(long, default_value_t = 256)]
+        rollout_steps: usize,
+        #[arg(long, default_value_t = 1024)]
+        minibatch_size: usize,
+        #[arg(long, default_value_t = 12)]
+        max_train_k: usize,
+        #[arg(long, default_value_t = 4)]
+        bptt_steps: usize,
+        #[arg(long, default_value = "1,2,4,8,16")]
+        eval_ks: String,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value_t = 3e-4)]
+        lr: f64,
+        #[arg(long, default_value_t = 0.015)]
+        ent_start: f64,
+        #[arg(long, default_value_t = 0.002)]
+        ent_end: f64,
+        #[arg(long, default_value_t = 15)]
+        eval_every: usize,
+        #[arg(long, default_value_t = 128)]
+        eval_episodes: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        d_model: Option<i64>,
+        #[arg(long)]
+        attn_heads: Option<i64>,
+        #[arg(long)]
+        ffn_dim: Option<i64>,
+        #[arg(long)]
+        resume: Option<PathBuf>,
+        #[arg(long, default_value = "checkpoints/latent_think")]
+        out_dir: PathBuf,
+        #[arg(long, value_enum, default_value_t = SnapshotMode::V9)]
+        snapshot_mode: SnapshotMode,
+        #[arg(long)]
+        snapshot_bank: Option<PathBuf>,
+    },
+    /// Evaluate a looped latent-thinking checkpoint across fixed K, policy shift, and adaptive halting.
+    ThinkEval {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        episodes: usize,
+        #[arg(long, default_value = "1,2,4,8,16,32")]
+        ks: String,
+        #[arg(long)]
+        adaptive_kl: Option<f64>,
+        #[arg(long, default_value_t = 32)]
+        adaptive_max_k: usize,
+        #[arg(long, default_value = "auto")]
+        device: String,
+        #[arg(long, default_value_t = 20_000)]
+        seed: u64,
+    },
+}
+
+fn parse_ks_csv(raw: &str) -> Result<Vec<usize>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("K list must not be empty");
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            bail!("Empty entry in K list '{raw}'");
+        }
+        let k: usize = p
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid integer '{p}' in K list '{raw}'"))?;
+        if k == 0 {
+            bail!("All K values must be >= 1 (got 0 in '{raw}')");
+        }
+        out.push(k);
+    }
+    Ok(out)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1011,6 +1097,98 @@ fn main() -> Result<()> {
             device,
         } => {
             build_cliff_bench(&data, &out, count, seed, model.as_deref(), &device)?;
+        }
+        Command::ThinkTrain {
+            steps,
+            envs,
+            rollout_steps,
+            minibatch_size,
+            max_train_k,
+            bptt_steps,
+            eval_ks,
+            device,
+            lr,
+            ent_start,
+            ent_end,
+            eval_every,
+            eval_episodes,
+            seed,
+            d_model,
+            attn_heads,
+            ffn_dim,
+            resume,
+            out_dir,
+            snapshot_mode,
+            snapshot_bank,
+        } => {
+            let dev = select_device(&device)?;
+            let mut parsed_eval_ks = parse_ks_csv(&eval_ks)?;
+            parsed_eval_ks.sort_unstable();
+            parsed_eval_ks.dedup();
+            let arch = if resume.is_some()
+                && d_model.is_none()
+                && attn_heads.is_none()
+                && ffn_dim.is_none()
+            {
+                None
+            } else {
+                let a = ThinkArch {
+                    d_model: d_model.unwrap_or(ThinkArch::DEFAULT_256.d_model),
+                    attn_heads: attn_heads.unwrap_or(ThinkArch::DEFAULT_256.attn_heads),
+                    ffn_dim: ffn_dim.unwrap_or(ThinkArch::DEFAULT_256.ffn_dim),
+                };
+                a.validate()?;
+                Some(a)
+            };
+            let cfg = ThinkTrainConfig {
+                total_steps: steps,
+                num_envs: envs,
+                rollout_steps,
+                minibatch_size,
+                max_train_k,
+                bptt_steps,
+                eval_ks: parsed_eval_ks,
+                device: dev,
+                lr,
+                gae_lambda: 0.95,
+                epochs: 3,
+                clip_eps: 0.2,
+                value_coef: 1.0,
+                clear_coef: 1.0,
+                ent_start,
+                ent_end,
+                eval_every_updates: eval_every,
+                eval_episodes,
+                seed,
+                arch,
+                out_dir,
+                snapshot_mode,
+                snapshot_bank_path: snapshot_bank,
+                resume_path: resume,
+            };
+            run_think_training(&data, &cfg)?;
+        }
+        Command::ThinkEval {
+            model,
+            episodes,
+            ks,
+            adaptive_kl,
+            adaptive_max_k,
+            device,
+            seed,
+        } => {
+            let dev = select_device(&device)?;
+            let parsed_ks = parse_ks_csv(&ks)?;
+            run_think_eval(
+                &data,
+                &model,
+                dev,
+                episodes,
+                parsed_ks,
+                adaptive_kl,
+                adaptive_max_k,
+                seed,
+            )?;
         }
     }
     Ok(())
@@ -3805,6 +3983,15 @@ mod tests {
                 }
                 _ => panic!("expected Command::Distill"),
             }
+        }
+    }
+
+    #[test]
+    fn parse_ks_csv_validates_lists() {
+        assert_eq!(parse_ks_csv("1,2,4,8").unwrap(), vec![1, 2, 4, 8]);
+        assert_eq!(parse_ks_csv(" 1 , 4 ").unwrap(), vec![1, 4]);
+        for bad in ["", "   ", "0", "1,0,2", "1,,2", "abc", "1,foo"] {
+            assert!(parse_ks_csv(bad).is_err(), "expected error for '{bad}'");
         }
     }
 }
