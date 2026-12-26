@@ -4662,8 +4662,17 @@ mod tests {
         let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         let cpu = cpu_net_from_model(&net);
         let normal_st = ChallengeState::new(&data, 505);
+        let mouth = 0u8;
         let mut crisis_st = ChallengeState::new(&data, 506);
-        crisis_st.lp = 0;
+        crisis_st.phase = Phase::SelectGlass;
+        crisis_st.player_alcohol = crisis_st.player_alcohol_max - 1;
+        crisis_st.fam_alcohol = 0;
+        crisis_st.glass_drinks = [mouth, mouth, mouth];
+        crisis_st.glass_intact = [true, true, true];
+        crisis_st.glass_opened = [false, false, false];
+        crisis_st.glass_mult = [1, 1, 1];
+        crisis_st.belief = BoardBelief::from_dealt([mouth, mouth, mouth]);
+        crisis_st.validate(&data).expect("valid R1 crisis board");
 
         let out = collect_policy_episodes_batched(
             &data,
@@ -4784,21 +4793,28 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         let cpu = cpu_net_from_model(&net);
-        let hell = data.hellspirytus_idx as u8;
+        let mouth = 0u8;
         let mut st = ChallengeState::new(&data, 909);
-        st.round = 99;
-        st.lp = 2;
+        let lvl = data.player_level(20);
+        st.player_level = 20;
+        st.max_lp = lvl.lp.clamp(0, 5);
+        st.lp = st.max_lp - 1;
         st.total_busts = 1;
+        st.base_player_alcohol_max = lvl.alcohol_max;
+        st.hand_limit = lvl.hand_limit;
+        st.recompute_player_alcohol_max(&data);
+        st.round = 99;
         st.phase = Phase::SelectGlass;
         st.player_alcohol = 0;
-        st.player_alcohol_max = 100;
-        st.fam_alcohol = st.fam_alcohol_max;
-        st.glass_drinks = [hell, hell, hell];
+        st.fam_alcohol = st.fam_alcohol_max - 1;
+        st.glass_drinks = [mouth, mouth, mouth];
         st.glass_intact = [true, true, true];
         st.glass_opened = [false, false, false];
-        st.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        st.glass_mult = [1, 1, 1];
+        st.belief = BoardBelief::from_dealt([mouth, mouth, mouth]);
         st.first_player_pick = None;
         st.double_fist_remaining = 0;
+        st.validate(&data).expect("valid Lv.20 R99 state");
 
         let mut cache = LeafCache::new();
         let out = collect_anchor_search_episode_from(

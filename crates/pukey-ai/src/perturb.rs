@@ -21,6 +21,7 @@ const PERTURB_INIT_WORLD_MIX: u64 = 0xbf58_476d_1ce4_e5b9;
 const PERTURB_ACT_MIX: u64 = 0xd6e8_feb8_6659_fd93;
 const PERTURB_POST_WORLD_MIX: u64 = 0x94d0_49bb_1331_11eb;
 const PERTURB_POST_ENV_MIX: u64 = 0x517c_c1b7_2722_0a95;
+const PERTURB_UNIFORM_K_MIX: u64 = 0x7777_3333_5555_9999;
 
 /// Validates `probe-starts` CLI dimensions before loading models or banks.
 pub fn validate_probe_args(count: usize, max_uniform_k: usize) -> Result<()> {
@@ -96,14 +97,23 @@ fn sample_policy_anchored_plan(rng: &mut Rng) -> WarmupPlan {
     }
 }
 
+/// Non-linearly combines `call_seed` and `st_seed` so strided iteration seeds never cancel.
+#[inline]
+fn mix_seed_key(call_seed: u64, st_seed: u64) -> u64 {
+    let a = Rng::new(call_seed ^ PERTURB_PLAN_RNG_MIX).next_u64();
+    let b = Rng::new(st_seed ^ PERTURB_WARMUP_ENV_MIX).next_u64();
+    Rng::new(a.wrapping_add(b.rotate_left(29))).next_u64()
+}
+
 #[inline]
 fn plan_for_seed(call_seed: u64, st_seed: u64) -> WarmupPlan {
-    let mut prng = Rng::new(call_seed ^ st_seed ^ PERTURB_PLAN_RNG_MIX);
+    let key = mix_seed_key(call_seed, st_seed);
+    let mut prng = Rng::new(key ^ PERTURB_PLAN_RNG_MIX);
     sample_policy_anchored_plan(&mut prng)
 }
 
-/// Resamples hidden `glass_drinks` uniformly from belief-consistent worlds while preserving all
-/// opened glasses and Heaven-or-Hell overrides.
+/// Resamples hidden `glass_drinks` weighted by belief-consistent world probabilities while
+/// preserving all opened glasses and Heaven-or-Hell overrides.
 fn resample_hidden_glasses(st: &mut ChallengeState, rng: &mut Rng) {
     if !st.is_board_phase() {
         return;
@@ -225,7 +235,7 @@ pub fn sample_tempered_action(
 }
 
 struct WarmupEp {
-    call_seed: u64,
+    base_key: u64,
     seed: u64,
     initial_state: ChallengeState,
     st: ChallengeState,
@@ -244,16 +254,18 @@ struct WarmupEp {
 
 impl WarmupEp {
     fn new(base: &ChallengeState, call_seed: u64, st_seed: u64, plan: WarmupPlan) -> Self {
-        // Derive every RNG stream strictly from `(call_seed, st_seed)` (never `idx`) so
-        // counterfactual twins sharing `st_seed` retain identical plans and common random numbers.
+        // Derive every RNG stream from non-linearly mixed `(call_seed, st_seed)` (never `idx`) so
+        // counterfactual twins sharing `st_seed` retain identical plans and common random numbers,
+        // while strided iterations never cancel via XOR.
+        let base_key = mix_seed_key(call_seed, st_seed);
         let mut initial_state = base.clone();
-        let mut init_world_rng = Rng::new(call_seed ^ st_seed ^ PERTURB_INIT_WORLD_MIX);
+        let mut init_world_rng = Rng::new(base_key ^ PERTURB_INIT_WORLD_MIX);
         resample_hidden_glasses(&mut initial_state, &mut init_world_rng);
-        initial_state.rng = Rng::new(call_seed ^ st_seed ^ PERTURB_WARMUP_ENV_MIX);
+        initial_state.rng = Rng::new(base_key ^ PERTURB_WARMUP_ENV_MIX);
         let st = initial_state.clone();
-        let act_rng = Rng::new(call_seed ^ st_seed ^ PERTURB_ACT_MIX);
+        let act_rng = Rng::new(base_key ^ PERTURB_ACT_MIX);
         Self {
-            call_seed,
+            base_key,
             seed: st_seed,
             initial_state,
             st,
@@ -334,7 +346,7 @@ impl WarmupEp {
                 .front()
                 .cloned()
                 .unwrap_or(self.initial_state);
-            let mut post_world_rng = Rng::new(self.call_seed ^ self.seed ^ PERTURB_POST_WORLD_MIX);
+            let mut post_world_rng = Rng::new(self.base_key ^ PERTURB_POST_WORLD_MIX);
             resample_hidden_glasses(&mut self.st, &mut post_world_rng);
             let (cnt, _) = count_legal_actions(data, &self.st, &mut self.step_mask);
             self.legal_count = cnt;
@@ -346,7 +358,7 @@ impl WarmupEp {
                 self.st.round
             );
         }
-        self.st.rng = Rng::new(self.call_seed ^ self.seed ^ PERTURB_POST_ENV_MIX);
+        self.st.rng = Rng::new(self.base_key ^ PERTURB_POST_ENV_MIX);
         PerturbedStart {
             state: self.st,
             seed: self.seed,
@@ -692,10 +704,12 @@ fn report_probe_arm(
         .count();
     let rew_total_cnt = rew_clear_cnt + rew_fail_cnt;
     let busted_cnt = starts.iter().filter(|s| s.busted_during_warmup).count();
-    let k_tgt_mean = starts.iter().map(|s| s.k_target).sum::<usize>() as f64 / nf;
+    let k_tgt_sum: u128 = starts.iter().map(|s| s.k_target as u128).sum();
+    let k_tgt_mean = (k_tgt_sum as f64) / nf;
     let mut ks: Vec<usize> = starts.iter().map(|s| s.k_taken).collect();
     ks.sort_unstable();
-    let k_mean = ks.iter().sum::<usize>() as f64 / nf;
+    let k_sum: u128 = ks.iter().map(|&k| k as u128).sum();
+    let k_mean = (k_sum as f64) / nf;
     let k_p50 = percentile_usize(&ks, 50, 100);
     let k_p90 = percentile_usize(&ks, 90, 100);
 
@@ -810,6 +824,37 @@ fn report_probe_arm(
 
 type SearchChunkStats = (usize, usize, f64, usize, usize);
 
+fn validate_and_compute_search_kl(
+    pi: &[f32; NUM_ACTIONS],
+    root_lp: &[f32; NUM_ACTIONS],
+    round: usize,
+    phase: Phase,
+) -> Result<f64> {
+    let mut p_sum = 0.0f64;
+    let mut row_kl = 0.0f64;
+    for (a, &p) in pi.iter().enumerate() {
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            bail!("invalid search prob ({p}) at action {a} (round={round}, phase={phase:?})");
+        }
+        p_sum += p as f64;
+        if p > 1e-12 {
+            let lp = root_lp[a];
+            if !lp.is_finite() {
+                bail!(
+                    "non-finite root_lp ({lp}) at action {a} with search prob {p} (round={round}, phase={phase:?})"
+                );
+            }
+            row_kl += (p as f64) * ((p.ln() - lp) as f64);
+        }
+    }
+    if !(0.99..=1.01).contains(&p_sum) {
+        bail!(
+            "search prob distribution does not sum to 1 (sum={p_sum}, round={round}, phase={phase:?})"
+        );
+    }
+    Ok(row_kl)
+}
+
 fn eval_search_chunk(
     data: &GameData,
     backend: EvalBackend<'_>,
@@ -829,19 +874,7 @@ fn eval_search_chunk(
         if dec.has_bust_risk {
             br += 1;
         }
-        for (a, &p) in dec.pi.iter().enumerate() {
-            if p > 1e-12 {
-                let root_lp = dec.root_lp[a];
-                if !root_lp.is_finite() {
-                    bail!(
-                        "non-finite root_lp ({root_lp}) at action {a} with search prob {p} (round={}, phase={:?})",
-                        st.round,
-                        st.phase
-                    );
-                }
-                kl_sum += (p as f64) * ((p.ln() - root_lp) as f64);
-            }
-        }
+        kl_sum += validate_and_compute_search_kl(&dec.pi, &dec.root_lp, st.round, st.phase)?;
     }
     Ok((n, dis, kl_sum, lc, br))
 }
@@ -926,6 +959,7 @@ pub fn probe_start_distributions(
     let mut rng = Rng::new(seed ^ 0x4444_8888);
     let base_states = bank.sample_bank_states(data, count, 0.35, &mut rng, seed ^ 0x4444_8888);
 
+    let probe_call_seed = seed ^ 0x61c8_8646_80b5_83eb;
     let raw_plans = vec![
         WarmupPlan {
             k_target: 0,
@@ -935,12 +969,16 @@ pub fn probe_start_distributions(
         base_states.len()
     ];
     let max_k_range = max_uniform_k.checked_add(1).expect("validated above");
-    let mut u_rng = Rng::new(seed ^ 0x7777_3333);
-    let uniform_plans: Vec<WarmupPlan> = (0..base_states.len())
-        .map(|_| WarmupPlan {
-            k_target: u_rng.gen_range(max_k_range),
-            temp: 1.0,
-            eps_uniform: 1.0,
+    let uniform_plans: Vec<WarmupPlan> = base_states
+        .iter()
+        .map(|(_, st_seed)| {
+            let mut k_rng =
+                Rng::new(mix_seed_key(probe_call_seed, *st_seed) ^ PERTURB_UNIFORM_K_MIX);
+            WarmupPlan {
+                k_target: k_rng.gen_range(max_k_range),
+                temp: 1.0,
+                eps_uniform: 1.0,
+            }
         })
         .collect();
 
@@ -957,16 +995,16 @@ pub fn probe_start_distributions(
         None => "Cpu".to_string(),
     };
 
-    let raw_starts = run_uniform_eps(data, &base_states, seed ^ 0x1111_2222, &raw_plans);
-    let uni_starts = run_uniform_eps(data, &base_states, seed ^ 0x3333_4444, &uniform_plans);
+    let raw_starts = run_uniform_eps(data, &base_states, probe_call_seed, &raw_plans);
+    let uni_starts = run_uniform_eps(data, &base_states, probe_call_seed, &uniform_plans);
     let pol_starts = if let Some((_, ref mut srv)) = gpu_eval {
-        perturb_bank_states_gpu(data, srv, &base_states, seed ^ 0x61c8_8646_80b5_83eb)
+        perturb_bank_states_gpu(data, srv, &base_states, probe_call_seed)
     } else {
         perturb_bank_states_batched(
             data,
             EvalBackend::Cpu(cpu_net.as_ref().unwrap()),
             &base_states,
-            seed ^ 0x61c8_8646_80b5_83eb,
+            probe_call_seed,
         )
     };
 
@@ -1186,21 +1224,28 @@ mod tests {
         assert!(fail_res[0].state.validate(&data).is_ok());
         assert!(fail_res[0].has_choice);
 
-        let hell = data.hellspirytus_idx as u8;
+        let mouth = 0u8;
         let mut clear_st = ChallengeState::new(&data, 888);
-        clear_st.round = 99;
-        clear_st.lp = 2;
+        let lvl = data.player_level(20);
+        clear_st.player_level = 20;
+        clear_st.max_lp = lvl.lp.clamp(0, 5);
+        clear_st.lp = clear_st.max_lp - 1;
         clear_st.total_busts = 1;
+        clear_st.base_player_alcohol_max = lvl.alcohol_max;
+        clear_st.hand_limit = lvl.hand_limit;
+        clear_st.recompute_player_alcohol_max(&data);
+        clear_st.round = 99;
         clear_st.phase = Phase::SelectGlass;
         clear_st.player_alcohol = 0;
-        clear_st.player_alcohol_max = 100;
-        clear_st.fam_alcohol = clear_st.fam_alcohol_max;
-        clear_st.glass_drinks = [hell, hell, hell];
+        clear_st.fam_alcohol = clear_st.fam_alcohol_max - 1;
+        clear_st.glass_drinks = [mouth, mouth, mouth];
         clear_st.glass_intact = [true, true, true];
         clear_st.glass_opened = [false, false, false];
-        clear_st.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        clear_st.glass_mult = [1, 1, 1];
+        clear_st.belief = BoardBelief::from_dealt([mouth, mouth, mouth]);
         clear_st.first_player_pick = None;
         clear_st.double_fist_remaining = 0;
+        clear_st.validate(&data).expect("valid Lv.20 R99 state");
         let clear_res = run_uniform_eps(
             &data,
             &[(clear_st, 888)],
@@ -1214,6 +1259,7 @@ mod tests {
         assert_eq!(clear_res.len(), 1);
         assert_eq!(clear_res[0].rewind, WarmupRewind::Cleared);
         assert!(!clear_res[0].state.is_terminal());
+        assert!(clear_res[0].state.validate(&data).is_ok());
         assert!(clear_res[0].has_choice);
     }
 
@@ -1249,6 +1295,25 @@ mod tests {
             seen.insert(copy.glass_drinks);
         }
         assert!(seen.len() > 1, "expected multiple consistent worlds");
+
+        let mut ov_st = ChallengeState::new(&data, 124);
+        ov_st.phase = Phase::SelectGlass;
+        ov_st.glass_drinks = [hell, mouth, water];
+        ov_st.glass_intact = [true, true, true];
+        ov_st.glass_opened = [true, false, false];
+        ov_st.belief = BoardBelief::from_dealt([water, mouth, water]);
+        ov_st.belief.set_override(0, hell);
+        for s in 0..32u64 {
+            let mut copy = ov_st.clone();
+            let mut rng = Rng::new(2000 + s);
+            resample_hidden_glasses(&mut copy, &mut rng);
+            assert_eq!(copy.glass_drinks[0], hell);
+            assert!(
+                copy.belief
+                    .validate_against_board(&copy.glass_drinks, &copy.glass_opened)
+                    .is_ok()
+            );
+        }
     }
 
     #[test]
@@ -1288,9 +1353,11 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let mut st = ChallengeState::new(&data, 321);
         st.phase = Phase::SoulShop;
+        st.shop_searches_left = 1;
         st.shop_is_lose = false;
         st.trip_death_pending = false;
         st.shop_offers = [None, None, None];
+        st.validate(&data).expect("valid raw SoulShop state");
         let out = run_uniform_eps(
             &data,
             &[(st, 321)],
@@ -1303,8 +1370,101 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].state.phase, Phase::SoulShop);
+        assert!(out[0].state.validate(&data).is_ok());
         assert!(!out[0].has_choice);
         assert_eq!(out[0].rewind, WarmupRewind::None);
+    }
+
+    #[test]
+    fn seed_key_does_not_cancel_across_strided_iterations() {
+        let data = GameData::load_default().unwrap();
+        let b = 0x4444_8888u64;
+        let c = 0x61c8_8646_80b5_83ebu64;
+        let s0 = 500_000u64;
+        let s1 = 600_000u64;
+        for j in 0..32u64 {
+            let k0 = mix_seed_key(s0 ^ c, (s0 ^ b).wrapping_add(j));
+            let k1 = mix_seed_key(s1 ^ c, (s1 ^ b).wrapping_add(j));
+            assert_ne!(k0, k1, "seed keys collided at j={j}");
+        }
+        let st = ChallengeState::new(&data, 42);
+        let zero = [WarmupPlan {
+            k_target: 0,
+            temp: 1.0,
+            eps_uniform: 0.0,
+        }];
+        let out0 = run_uniform_eps(&data, &[(st.clone(), s0 ^ b)], s0 ^ c, &zero);
+        let out1 = run_uniform_eps(&data, &[(st, s1 ^ b)], s1 ^ c, &zero);
+        assert_ne!(out0[0].state.rng, out1[0].state.rng);
+    }
+
+    #[test]
+    fn probe_raw_and_uniform_zero_share_initial_world_and_twins_share_uniform_k() {
+        let data = GameData::load_default().unwrap();
+        let hell = data.hellspirytus_idx as u8;
+        let mouth = 0u8;
+        let water = data
+            .drinks
+            .iter()
+            .position(|d| d.alcohol < 0)
+            .expect("water drink") as u8;
+        let mut st = ChallengeState::new(&data, 707);
+        st.phase = Phase::SelectGlass;
+        st.glass_drinks = [hell, mouth, water];
+        st.glass_intact = [true, true, true];
+        st.glass_opened = [false, false, false];
+        st.belief = BoardBelief::from_dealt([hell, mouth, water]);
+        st.validate(&data).expect("valid multi-world board");
+
+        let probe_call_seed = 20_000u64 ^ 0x61c8_8646_80b5_83eb;
+        let zero_plan = [WarmupPlan {
+            k_target: 0,
+            temp: 1.0,
+            eps_uniform: 0.0,
+        }];
+        let uni_zero_plan = [WarmupPlan {
+            k_target: 0,
+            temp: 1.0,
+            eps_uniform: 1.0,
+        }];
+        let raw = run_uniform_eps(&data, &[(st.clone(), 111)], probe_call_seed, &zero_plan);
+        let uni = run_uniform_eps(&data, &[(st, 111)], probe_call_seed, &uni_zero_plan);
+        assert_eq!(raw[0].state.glass_drinks, uni[0].state.glass_drinks);
+        assert_eq!(raw[0].state.rng, uni[0].state.rng);
+
+        let shared_seed = 222u64;
+        let k0 = Rng::new(mix_seed_key(probe_call_seed, shared_seed) ^ PERTURB_UNIFORM_K_MIX)
+            .gen_range(121);
+        let k1 = Rng::new(mix_seed_key(probe_call_seed, shared_seed) ^ PERTURB_UNIFORM_K_MIX)
+            .gen_range(121);
+        assert_eq!(k0, k1);
+    }
+
+    #[test]
+    fn validate_and_compute_search_kl_rejects_nan_mass_and_non_finite_lp() {
+        let mut lp = [-1.0f32; NUM_ACTIONS];
+        let mut pi_nan = [0.0f32; NUM_ACTIONS];
+        pi_nan[0] = f32::NAN;
+        assert!(validate_and_compute_search_kl(&pi_nan, &lp, 1, Phase::BoardReroll).is_err());
+
+        let mut pi_neg = [0.0f32; NUM_ACTIONS];
+        pi_neg[0] = -0.1;
+        pi_neg[1] = 1.1;
+        assert!(validate_and_compute_search_kl(&pi_neg, &lp, 1, Phase::BoardReroll).is_err());
+
+        let pi_zero = [0.0f32; NUM_ACTIONS];
+        assert!(validate_and_compute_search_kl(&pi_zero, &lp, 1, Phase::BoardReroll).is_err());
+
+        let mut pi_ok = [0.0f32; NUM_ACTIONS];
+        pi_ok[0] = 0.5;
+        pi_ok[1] = 0.5;
+        lp[0] = f32::NEG_INFINITY;
+        assert!(validate_and_compute_search_kl(&pi_ok, &lp, 1, Phase::BoardReroll).is_err());
+
+        lp[0] = 0.5f32.ln();
+        lp[1] = 0.5f32.ln();
+        let kl = validate_and_compute_search_kl(&pi_ok, &lp, 1, Phase::BoardReroll).unwrap();
+        assert!(kl.abs() < 1e-6);
     }
 
     #[test]
