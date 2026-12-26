@@ -416,7 +416,7 @@ impl JsonErrTracker {
 }
 
 enum StateProcessOutcome {
-    Ok(Box<AdviceOutput>, bool, u64),
+    Ok(Box<AdviceOutput>, bool, u64, bool),
     ParseErr(serde_json::Error),
     Panic(String),
 }
@@ -432,10 +432,11 @@ fn process_state_guarded(
         Err(err) => return StateProcessOutcome::ParseErr(err),
     };
     let hud_visible = snap.hud_visible;
+    let clear_latch = snap.hoh_board_unattributed;
     match catch_unwind(AssertUnwindSafe(|| {
         session.process_snapshot(data, net, &snap)
     })) {
-        Ok(out) => StateProcessOutcome::Ok(Box::new(out), hud_visible, snap.board_gen),
+        Ok(out) => StateProcessOutcome::Ok(Box::new(out), hud_visible, snap.board_gen, clear_latch),
         Err(payload) => {
             let msg = if let Some(s) = payload.downcast_ref::<&str>() {
                 (*s).to_string()
@@ -463,6 +464,7 @@ struct PendingStateCommit {
     advice: Box<AdviceOutput>,
     visible: bool,
     board: u64,
+    clear_latch: bool,
 }
 
 struct WorkerState {
@@ -476,6 +478,7 @@ struct WorkerState {
     last_logged_warning: Option<String>,
     visible: bool,
     board: u64,
+    clear_latch: bool,
     latch: Option<(u64, Action)>,
     seen_reload: u64,
     stale_state: Option<StaleFile>,
@@ -503,6 +506,7 @@ impl WorkerState {
             last_logged_warning: None,
             visible: false,
             board: 0,
+            clear_latch: false,
             latch: None,
             seen_reload,
             stale_state,
@@ -579,6 +583,7 @@ impl WorkerState {
             self.advice = commit.advice;
             self.visible = commit.visible;
             self.board = commit.board;
+            self.clear_latch = commit.clear_latch;
             if self.advice.status == "error" {
                 append_log(env.log_path, &self.advice.message)
             }
@@ -597,18 +602,22 @@ impl WorkerState {
         let active_screen = synced_screen(self.screen.as_ref(), self.advice.seq);
         let screen_synced = active_screen.is_some();
         let flight = active_screen.is_some_and(|s| s.waiting_glass_select || s.hoh_coinflip_open);
-        update_latch(
-            &mut self.latch,
-            self.board,
-            &self.advice.phase,
-            self.advice.status == "ok",
-            self.advice
-                .best_action
-                .as_ref()
-                .and_then(|r| Action::from_index(r.action)),
-            flight,
-            screen_synced,
-        );
+        if self.clear_latch {
+            self.latch = None;
+        } else {
+            update_latch(
+                &mut self.latch,
+                self.board,
+                &self.advice.phase,
+                self.advice.status == "ok",
+                self.advice
+                    .best_action
+                    .as_ref()
+                    .and_then(|r| Action::from_index(r.action)),
+                flight,
+                screen_synced,
+            );
+        }
         on_render(
             self.visible,
             &OverlayContext {
@@ -659,8 +668,8 @@ impl WorkerState {
                             env.net,
                             &read.raw,
                         ) {
-                            StateProcessOutcome::Ok(advice, visible, board) => {
-                                Some((advice, visible, board))
+                            StateProcessOutcome::Ok(advice, visible, board, clear_latch) => {
+                                Some((advice, visible, board, clear_latch))
                             }
                             StateProcessOutcome::ParseErr(err)
                                 if self.err_tracker.record_error(&read.raw) =>
@@ -673,6 +682,7 @@ impl WorkerState {
                                     )),
                                     true,
                                     self.board,
+                                    true,
                                 ))
                             }
                             StateProcessOutcome::ParseErr(_) => None,
@@ -684,17 +694,19 @@ impl WorkerState {
                                 )),
                                 true,
                                 self.board,
+                                true,
                             )),
                         };
                         if env.reload.current_gen() != self.seen_reload {
                             return true;
                         }
-                        if let Some((advice, visible, board)) = result {
+                        if let Some((advice, visible, board, clear_latch)) = result {
                             pending_commit = Some(PendingStateCommit {
                                 raw: read.raw,
                                 advice,
                                 visible,
                                 board,
+                                clear_latch,
                             });
                             dirty = true;
                         }
@@ -834,7 +846,7 @@ mod tests {
         let raw = fs::read_to_string(&state_path).unwrap();
 
         let (out, hud_visible) = match process_state_guarded(&mut session, &data, &net, &raw) {
-            StateProcessOutcome::Ok(out, vis, _) => (*out, vis),
+            StateProcessOutcome::Ok(out, vis, _, _) => (*out, vis),
             StateProcessOutcome::ParseErr(err) => panic!("unexpected parse error: {err}"),
             StateProcessOutcome::Panic(msg) => panic!("unexpected panic: {msg}"),
         };
@@ -1448,7 +1460,7 @@ mod tests {
         let state_raw = serde_json::to_string(&snap).unwrap();
 
         let mut ws = WorkerState::new(0, None, None);
-        let StateProcessOutcome::Ok(advice, visible, board) =
+        let StateProcessOutcome::Ok(advice, visible, board, clear_latch) =
             process_state_guarded(&mut ws.session, &data, &net, &state_raw)
         else {
             panic!("expected valid processed state");
@@ -1458,6 +1470,7 @@ mod tests {
             advice,
             visible,
             board,
+            clear_latch,
         };
         let env = WorkerEnv {
             data: &data,
@@ -1740,6 +1753,67 @@ fn latch_tracks_board_and_pending_selection() {
         true,
     );
     assert_eq!(l, None);
+
+    // Active HoH cast pending (`clear_latch = false`) preserves latch during flight,
+    // while `hoh_board_unattributed` (`clear_latch = true`) clears it immediately via commit_and_render
+    // and keeps the overlay empty.
+    let dir = std::env::temp_dir().join("pukey_helper_clear_latch_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let data = GameData::load_embedded().unwrap();
+    let net = CpuNet::new_deterministic_for_test();
+    let reload = ReloadTracker::new();
+    let env = WorkerEnv {
+        data: &data,
+        net: &net,
+        screen_path: &dir.join("screen.json"),
+        advice_path: &dir.join("advice.json"),
+        log_path: &dir.join("engine.log"),
+        reload: &reload,
+    };
+    let mut ws = WorkerState::new(0, None, None);
+    ws.board = 1;
+    ws.latch = Some((1, hoh));
+    let mut waiting_advice = make_status_advice(10, "waiting", "Ambiguous Heaven or Hell");
+    waiting_advice.phase = "TrickPhase".to_string();
+    ws.screen = Some(ScreenLayout {
+        state_seq: 10,
+        waiting_glass_select: true,
+        ..Default::default()
+    });
+    ws.commit_and_render(
+        &env,
+        true,
+        Some(PendingStateCommit {
+            raw: "pending".to_string(),
+            advice: Box::new(waiting_advice.clone()),
+            visible: true,
+            board: 1,
+            clear_latch: false,
+        }),
+        |_, _| {},
+    );
+    assert_eq!(ws.latch, Some((1, hoh)));
+    let mut captured_model = None;
+    ws.commit_and_render(
+        &env,
+        true,
+        Some(PendingStateCommit {
+            raw: "unattributed".to_string(),
+            advice: Box::new(waiting_advice),
+            visible: true,
+            board: 1,
+            clear_latch: true,
+        }),
+        |vis, ctx| {
+            captured_model = Some(crate::overlay::build_overlay_model(vis, ctx));
+        },
+    );
+    assert_eq!(ws.latch, None);
+    let model = captured_model.unwrap();
+    assert!(model.banner.is_none());
+    assert!(model.boxes.is_empty());
+    let _ = fs::remove_dir_all(&dir);
 
     l = Some((1, act));
     update_latch(&mut l, 2, "Resolving", false, None, true, false);

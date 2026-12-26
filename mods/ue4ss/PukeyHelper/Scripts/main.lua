@@ -1021,8 +1021,19 @@ local function install_native_hooks()
             pcall(function() main_sub = ctx:get() end)
             main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
             if is_valid_uobj(main_sub) and is_valid_uobj(used_card) then
-                if not same_uobj(safe_get(main_sub, "TrickCancelSkillItem"), used_card) then
+                local cancel_item = safe_get(main_sub, "TrickCancelSkillItem")
+                if not is_valid_uobj(cancel_item) then
                     return
+                end
+                if not same_uobj(cancel_item, used_card) then
+                    local ok_a, addr_a = pcall(function() return cancel_item:GetAddress() end)
+                    local ok_b, addr_b = pcall(function() return used_card:GetAddress() end)
+                    local distinct_addr = ok_a and ok_b and addr_a ~= nil and addr_b ~= nil and addr_a ~= addr_b
+                    local cancel_id = safe_get(cancel_item, "SkillItemID")
+                    local distinct_id = type(cancel_id) == "number" and math.floor(cancel_id) ~= sk_id
+                    if distinct_addr or distinct_id or sk_id ~= 8 then
+                        return
+                    end
                 end
             end
             record_hook_event("NotifyTrickUsed:" .. sk_id)
@@ -1115,7 +1126,12 @@ local function install_native_hooks()
         function(ctx)
             local main_sub = nil
             pcall(function() main_sub = ctx:get() end)
-            clear_pending_trick_cancel(main_sub)
+            main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
+            if tracker.hoh_cast_pending or tracker.cancel_window_was_open then
+                reconcile_pending_trick_cancel(main_sub, find_subsystem("BCS_PlayerProgressSubsystem"))
+            else
+                clear_pending_trick_cancel(main_sub)
+            end
         end
     )
 
@@ -1405,6 +1421,13 @@ local bp_hook_specs = {
                 tracker.hoh_board_unattributed = true
                 tracker.hoh_cast_pending = false
             end
+            if tracker.last_used_trick_id == 8 then
+                tracker.last_used_trick_id = nil
+                tracker.pending_cancel_card = nil
+                tracker.pending_cancel_card_absent = false
+                tracker.pending_trick_prev_val = nil
+                tracker.cancel_window_was_open = false
+            end
         end,
     },
 }
@@ -1592,6 +1615,25 @@ local function build_idle_snapshot()
         coins = 0,
         fam_rule_gauge_known = true,
         hoh_attribution_ambiguous = false,
+        hoh_board_unattributed = false,
+    }
+end
+
+local function build_transient_wait_snapshot()
+    return {
+        seq = tracker.seq,
+        hud_visible = tracker.enabled_hud,
+        phase = "Resolving",
+        board_gen = math.floor(tracker.board_gen),
+        round = math.max(1, math.min(99, math.floor(tracker.last_round > 0 and tracker.last_round or 1))),
+        player_alcohol = 0,
+        player_alcohol_max = 15,
+        fam_alcohol = 0,
+        lp = 0,
+        coins = 0,
+        fam_rule_gauge_known = true,
+        hoh_attribution_ambiguous = tracker.hoh_cast_pending or tracker.hoh_board_unattributed,
+        hoh_board_unattributed = tracker.hoh_board_unattributed,
     }
 end
 
@@ -1685,26 +1727,34 @@ local function build_live_snapshot()
     local search_sub = find_subsystem("BCS_SearchModeSubsystem")
     if not is_valid_uobj(prog_sub) then
         if tracker.phase ~= "Idle" then
-            tracker.phase = "Idle"
-            reset_board_state(false)
+            return build_transient_wait_snapshot()
         end
         return build_idle_snapshot()
     end
 
-    local is_challenge = (safe_call(prog_sub, "IsInChallengeMode") == true)
-    local main_active = is_valid_uobj(main_sub) and (safe_call(main_sub, "IsInGamePhase") == true)
-    local search_active = is_valid_uobj(search_sub) and (safe_call(search_sub, "IsInGamePhase") == true)
+    local is_challenge_res, ok_challenge = safe_call(prog_sub, "IsInChallengeMode")
+    local main_res, ok_main = safe_call(main_sub, "IsInGamePhase")
+    local search_res, ok_search = safe_call(search_sub, "IsInGamePhase")
+    local is_challenge = (ok_challenge and is_challenge_res == true)
+    local main_active = (ok_main and main_res == true)
+    local search_active = (ok_search and search_res == true)
     local in_event = (is_valid_uobj(main_sub) and safe_get(main_sub, "bIsEventScene") == true)
         or (is_valid_uobj(search_sub) and safe_get(search_sub, "bIsEventScene") == true)
 
     if not is_challenge or in_event or (not main_active and not search_active) then
-        if not main_active and not search_active then
+        local confirmed_out_of_game = (ok_challenge and is_challenge_res == false)
+            or (ok_main and main_res == false and ok_search and search_res == false)
+        if confirmed_out_of_game then
             if tracker.phase ~= "Idle" then
                 tracker.phase = "Idle"
                 reset_board_state(false)
             end
+            return build_idle_snapshot()
         end
-        return build_idle_snapshot()
+        if in_event or tracker.phase == "Idle" then
+            return build_idle_snapshot()
+        end
+        return build_transient_wait_snapshot()
     end
 
     local effective_phase = tracker.phase
@@ -2135,6 +2185,7 @@ local function build_live_snapshot()
         fam_rule_gauge = emitted_gauge,
         fam_rule_gauge_known = fam_gauge_known,
         hoh_attribution_ambiguous = hoh_attribution_ambiguous,
+        hoh_board_unattributed = tracker.hoh_board_unattributed,
         reroll_count = paid_rerolls,
         free_changes_left = free_changes_left,
         ui_reroll_cost = (finite(ui_cost) and ui_cost >= 0) and math.floor(ui_cost) or json.null,

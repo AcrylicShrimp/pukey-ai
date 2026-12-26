@@ -183,6 +183,8 @@ pub struct LiveStateSnapshot {
     #[serde(default)]
     pub hoh_attribution_ambiguous: bool,
     #[serde(default)]
+    pub hoh_board_unattributed: bool,
+    #[serde(default)]
     pub shop_searches_left: i32,
     #[serde(default)]
     pub shop_total_offers: Option<usize>,
@@ -402,7 +404,7 @@ impl AdvisorSession {
             Phase::BoardReroll | Phase::TrickPhase | Phase::SelectGlass
         );
         if is_board {
-            if snap.hoh_attribution_ambiguous {
+            if snap.hoh_attribution_ambiguous || snap.hoh_board_unattributed {
                 return Ok(AdviceOutput {
                     seq: snap.seq,
                     status: "waiting".to_string(),
@@ -419,6 +421,20 @@ impl AdvisorSession {
                     shop: None,
                     search_ms: start.elapsed().as_secs_f64() * 1000.0,
                 });
+            }
+            if phase != Phase::BoardReroll
+                && snap.glasses.iter().any(|g| {
+                    g.intact
+                        && g.opened
+                        && g.known_drink_id.is_none()
+                        && g.overridden_drink_id.is_none()
+                })
+            {
+                return Ok(waiting_output(
+                    snap,
+                    "Waiting for opened glass drink data...",
+                    start,
+                ));
             }
             self.update_belief(data, snap, phase);
             if !self.belief_locked {
@@ -1463,6 +1479,7 @@ pub fn snapshot_from_challenge_state(
         shop_is_lose: st.shop_is_lose,
         trip_death_pending: Some(st.trip_death_pending),
         hoh_attribution_ambiguous: false,
+        hoh_board_unattributed: false,
         shop_searches_left: st.shop_searches_left,
         shop_total_offers,
         shop_scanned_soul_ids,
@@ -1599,6 +1616,7 @@ mod tests {
             shop_is_lose: false,
             trip_death_pending: Some(false),
             hoh_attribution_ambiguous: false,
+            hoh_board_unattributed: false,
             shop_searches_left: 0,
             shop_total_offers: None,
             shop_scanned_soul_ids: Vec::new(),
@@ -2457,5 +2475,44 @@ mod tests {
         let resumed = amb_sess.process_snapshot(&data, &net, &amb_snap);
         assert_eq!(resumed.status, "ok");
         assert!(resumed.warning.is_none());
+
+        // Opened intact glass missing both IDs waits without reusing stale override or altering belief.
+        let mut ovr_snap = amb_snap.clone();
+        ovr_snap.seq = 4;
+        ovr_snap.glasses[1].opened = true;
+        ovr_snap.glasses[1].overridden_drink_id = Some(30);
+        let ovr_out = amb_sess.process_snapshot(&data, &net, &ovr_snap);
+        assert_eq!(ovr_out.status, "ok");
+        let ovr_belief = amb_sess.belief;
+        let mut missing_id_snap = ovr_snap.clone();
+        missing_id_snap.seq = 5;
+        missing_id_snap.glasses[1].known_drink_id = None;
+        missing_id_snap.glasses[1].overridden_drink_id = None;
+        let missing_out = amb_sess.process_snapshot(&data, &net, &missing_id_snap);
+        assert_eq!(missing_out.status, "waiting");
+        assert!(missing_out.best_action.is_none());
+        assert_eq!(
+            amb_sess.belief.consistent_worlds().len,
+            ovr_belief.consistent_worlds().len
+        );
+        let mut rec_snap = ovr_snap;
+        rec_snap.seq = 6;
+        rec_snap.glasses[1].overridden_drink_id = Some(40);
+        let rec_out = amb_sess.process_snapshot(&data, &net, &rec_snap);
+        assert_eq!(rec_out.status, "ok");
+
+        // hoh_board_unattributed alone holds advice with HoH warning even if hoh_attribution_ambiguous is false.
+        let mut unattr_snap = rec_snap;
+        unattr_snap.seq = 7;
+        unattr_snap.hoh_attribution_ambiguous = false;
+        unattr_snap.hoh_board_unattributed = true;
+        let unattr_out = amb_sess.process_snapshot(&data, &net, &unattr_snap);
+        assert_eq!(unattr_out.status, "waiting");
+        assert!(
+            unattr_out
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Ambiguous Heaven or Hell"))
+        );
     }
 }
