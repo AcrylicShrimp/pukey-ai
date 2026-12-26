@@ -26,7 +26,7 @@ use crate::eval::{
 use crate::model::{
     ModelArch, PolicyValueNet, cpu_net_from_model, select_device, select_greedy_action,
 };
-use crate::perturb::probe_start_distributions;
+use crate::perturb::{probe_start_distributions, validate_probe_args};
 use crate::snapshot_bank::{
     SnapshotMode, generate_explore_random, load_cliff_bench_jsonl, save_cliff_bench_jsonl,
 };
@@ -1040,6 +1040,7 @@ fn main() -> Result<()> {
             device,
             seed,
         } => {
+            validate_probe_args(count, max_uniform_k)?;
             let dev = select_device(&device)?;
             let net = PolicyValueNet::load_from_path(&model, dev, None)?;
             let bank = crate::snapshot_bank::SnapshotBank::load_jsonl(&snapshot_bank, &data)?;

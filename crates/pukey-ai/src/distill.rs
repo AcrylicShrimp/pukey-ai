@@ -959,9 +959,7 @@ fn step_pol_ep(
         ep.prev_win_shops.clear();
     }
 
-    let record_trace = matches!(ep.origin, EpOrigin::CleanFresh | EpOrigin::PerturbedBank)
-        || (ep.origin.is_perturbed_explore() && !is_perturb_step);
-    if record_trace {
+    if track_harvest {
         ep.mc_trace.push(McTraceStep {
             obs_slot,
             round: cur_round.min(99) as u8,
@@ -2214,6 +2212,7 @@ fn collect_anchor_search_episode_from(
     cliff_round: Option<usize>,
     leaf_cache: &mut LeafCache,
 ) -> AnchorEpisodeOut {
+    let start_busts = st.total_busts;
     let mut obs_tmp = [0.0f32; OBS_DIM];
     let mut mask_tmp = [false; NUM_ACTIONS];
     let mut lp_tmp = [0.0f32; NUM_ACTIONS];
@@ -2322,7 +2321,7 @@ fn collect_anchor_search_episode_from(
         Some(mr) => cleared || st.round > mr,
         None => cleared,
     };
-    let survived_zero_death = survived_clear && st.total_busts == 0;
+    let survived_zero_death = survived_clear && st.total_busts == start_busts;
     AnchorEpisodeOut {
         survived_clear,
         survived_zero_death,
@@ -2913,7 +2912,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         let bank_dagger_roots: Vec<ChallengeState> = perturbed_starts[..bank_pol_end]
             .iter()
             .chain(perturbed_starts[bank_anchor_end..].iter())
-            .filter(|p| p.legal_count > 1 && !p.state.is_terminal())
+            .filter(|p| p.has_choice && !p.state.is_terminal())
             .map(|p| p.state.clone())
             .collect();
 
@@ -4662,14 +4661,15 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
         let cpu = cpu_net_from_model(&net);
-        let mut bank_st = ChallengeState::new(&data, 505);
-        bank_st.lp = 0;
+        let normal_st = ChallengeState::new(&data, 505);
+        let mut crisis_st = ChallengeState::new(&data, 506);
+        crisis_st.lp = 0;
 
         let out = collect_policy_episodes_batched(
             &data,
             EvalBackend::Cpu(&cpu),
             0,
-            &[bank_st],
+            &[normal_st, crisis_st],
             9_000,
             64,
         );
@@ -4681,13 +4681,21 @@ mod tests {
         assert_eq!(out.pol_col_clr, 0.0);
         assert_eq!(out.pol_col_nd, 0.0);
         assert_eq!(out.explore_eps, 0);
-        assert!(!out.harvested.is_empty() || !out.crn_cands.is_empty());
+        assert!(
+            !out.crn_cands.is_empty(),
+            "expected PerturbedBank to produce CRN candidates"
+        );
+        assert!(
+            !out.harvested.is_empty(),
+            "expected PerturbedBank bust/crisis to harvest DAgger states"
+        );
     }
 
     #[test]
     fn explore_fresh_post_perturb_bust_replays_from_perturbed_state() {
         let data = GameData::load_default().unwrap();
         let cool_act = Action::UseCoolOff.to_index();
+        let mouth = 0u8;
         let mut ep = PolEpState::new_fresh(
             &data,
             1234,
@@ -4700,19 +4708,109 @@ mod tests {
                 rng_seed: 99,
             }),
         );
-        ep.st.round = 3;
-        ep.st.phase = Phase::BoardReroll;
-        ep.st.lp = 0;
+        let expected_pre_bust_alc = ep.st.player_alcohol_max - 1;
+        ep.st.player_alcohol = expected_pre_bust_alc;
+        ep.st.fam_alcohol = 0;
+        ep.st.glass_drinks = [mouth, mouth, mouth];
+        ep.st.glass_intact = [true, true, true];
+        ep.st.glass_opened = [false, false, false];
+        ep.st.glass_mult = [1, 1, 1];
+        ep.st.belief = BoardBelief::from_dealt([mouth, mouth, mouth]);
+        ep.st.validate(&data).expect("valid R1 board");
+
         fast_forward_pol_ep(&data, &mut ep, cool_act, 1);
-        let first_act = ep.step_mask.iter().position(|&ok| ok).unwrap();
         if let EpOrigin::ExploreFresh(plan) = &mut ep.origin {
             plan.perturbed = true;
         }
-        step_pol_ep(&data, &mut ep, first_act, true, cool_act, 1);
-        assert_eq!(ep.round_start_snap.round, ep.st.round);
+        step_pol_ep(
+            &data,
+            &mut ep,
+            Action::AcceptBoard.to_index(),
+            true,
+            cool_act,
+            1,
+        );
         assert_eq!(ep.round_start_snap.phase, ep.st.phase);
         assert!(ep.round_actions.is_empty());
         assert!(ep.cur_win_shops.is_empty());
         assert!(ep.prev_win_shops.is_empty());
+
+        // Advance post-perturbation turns without manually overwriting `round_start_snap`.
+        fast_forward_pol_ep(&data, &mut ep, cool_act, 1);
+        if ep.st.phase == Phase::TrickPhase {
+            step_pol_ep(
+                &data,
+                &mut ep,
+                Action::EndTrickPhase.to_index(),
+                false,
+                cool_act,
+                1,
+            );
+            fast_forward_pol_ep(&data, &mut ep, cool_act, 1);
+        }
+        assert_eq!(ep.st.phase, Phase::SelectGlass);
+        step_pol_ep(
+            &data,
+            &mut ep,
+            Action::SelectGlass(0).to_index(),
+            false,
+            cool_act,
+            1,
+        );
+        assert_eq!(ep.st.total_busts, 1);
+        assert!(ep.st.is_terminal());
+        assert!(
+            !ep.harvested.is_empty(),
+            "expected post-perturb bust harvest"
+        );
+        assert!(ep.harvested.iter().all(|s| s.round == 1));
+        assert!(
+            ep.harvested
+                .iter()
+                .all(|s| s.player_alcohol == expected_pre_bust_alc)
+        );
+        assert!(ep.harvested.iter().all(|s| s.validate(&data).is_ok()));
+
+        let finalized = finalize_pol_episodes(vec![(0, ep)], Vec::new());
+        assert!(finalized.mc.len() > 0);
+        assert!(finalized.mc.ret.iter().all(|&v| v == 0.0));
+        assert!(finalized.mc.round_win.iter().all(|&v| v == 0.0));
+        assert!(finalized.mc.run_clear.iter().all(|&v| v == 0.0));
+        assert!(finalized.mc.run_nd.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn bank_anchor_zero_death_counts_only_further_busts() {
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let cpu = cpu_net_from_model(&net);
+        let hell = data.hellspirytus_idx as u8;
+        let mut st = ChallengeState::new(&data, 909);
+        st.round = 99;
+        st.lp = 2;
+        st.total_busts = 1;
+        st.phase = Phase::SelectGlass;
+        st.player_alcohol = 0;
+        st.player_alcohol_max = 100;
+        st.fam_alcohol = st.fam_alcohol_max;
+        st.glass_drinks = [hell, hell, hell];
+        st.glass_intact = [true, true, true];
+        st.glass_opened = [false, false, false];
+        st.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        st.first_player_pick = None;
+        st.double_fist_remaining = 0;
+
+        let mut cache = LeafCache::new();
+        let out = collect_anchor_search_episode_from(
+            &data,
+            EvalBackend::Cpu(&cpu),
+            st,
+            909,
+            None,
+            None,
+            &mut cache,
+        );
+        assert!(out.survived_clear);
+        assert!(out.survived_zero_death);
     }
 }

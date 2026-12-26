@@ -6,26 +6,53 @@ use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 use tch::Device;
 
+use crate::eval::{AgentMode, CliffEvalSummary, eval_cliff_snapshots_gpu};
 use crate::gpu_eval::{CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
-use crate::model::{PolicyValueNet, cpu_net_from_model, select_greedy_action};
+use crate::model::{PolicyValueNet, cpu_net_from_model};
 use crate::snapshot_bank::SnapshotBank;
+
+/// Maximum `--count` accepted by `probe-starts` to avoid oversized allocations.
+pub const MAX_PROBE_COUNT: usize = 16_384;
 
 const PERTURB_REWIND_WINDOW: usize = 6;
 const PERTURB_PLAN_RNG_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
-const PERTURB_POST_RNG_MIX: u64 = 0x517c_c1b7_2722_0a95;
-const PERTURB_IDX_MIX: u64 = 0xbf58_476d_1ce4_e5b9;
-const PERTURB_OUT_MIX: u64 = 0x94d0_49bb_1331_11eb;
+const PERTURB_WARMUP_ENV_MIX: u64 = 0x243f_6a88_85a3_08d3;
+const PERTURB_INIT_WORLD_MIX: u64 = 0xbf58_476d_1ce4_e5b9;
 const PERTURB_ACT_MIX: u64 = 0xd6e8_feb8_6659_fd93;
+const PERTURB_POST_WORLD_MIX: u64 = 0x94d0_49bb_1331_11eb;
+const PERTURB_POST_ENV_MIX: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Validates `probe-starts` CLI dimensions before loading models or banks.
+pub fn validate_probe_args(count: usize, max_uniform_k: usize) -> Result<()> {
+    if count == 0 {
+        bail!("probe-starts requires --count > 0");
+    }
+    if count > MAX_PROBE_COUNT {
+        bail!("probe-starts --count {count} exceeds maximum {MAX_PROBE_COUNT}");
+    }
+    if max_uniform_k.checked_add(1).is_none() {
+        bail!("probe-starts --max-uniform-k {max_uniform_k} overflows range bound");
+    }
+    Ok(())
+}
+
+/// Terminal reason that triggered a rewind back into the safe pre-terminal decision window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmupRewind {
+    None,
+    Cleared,
+    Failed,
+}
 
 /// Non-terminal start state produced by multi-scale warmup perturbation from a `SnapshotBank` entry.
 #[derive(Debug, Clone)]
 pub struct PerturbedStart {
     pub state: ChallengeState,
     pub seed: u64,
-    pub legal_count: usize,
+    pub has_choice: bool,
     pub k_target: usize,
     pub k_taken: usize,
-    pub rewound_on_death: bool,
+    pub rewind: WarmupRewind,
     pub busted_during_warmup: bool,
 }
 
@@ -67,6 +94,58 @@ fn sample_policy_anchored_plan(rng: &mut Rng) -> WarmupPlan {
             eps_uniform: 0.05,
         }
     }
+}
+
+#[inline]
+fn plan_for_seed(call_seed: u64, st_seed: u64) -> WarmupPlan {
+    let mut prng = Rng::new(call_seed ^ st_seed ^ PERTURB_PLAN_RNG_MIX);
+    sample_policy_anchored_plan(&mut prng)
+}
+
+/// Resamples hidden `glass_drinks` uniformly from belief-consistent worlds while preserving all
+/// opened glasses and Heaven-or-Hell overrides.
+fn resample_hidden_glasses(st: &mut ChallengeState, rng: &mut Rng) {
+    if !st.is_board_phase() {
+        return;
+    }
+    let worlds = st.belief.consistent_worlds();
+    if worlds.len <= 1 {
+        return;
+    }
+    let total_w: f32 = worlds.entries[..worlds.len].iter().map(|e| e.1).sum();
+    if !total_w.is_finite() || total_w <= 0.0 {
+        return;
+    }
+    let target = rng.next_f32() * total_w;
+    let mut acc = 0.0f32;
+    let mut picked = worlds.entries[worlds.len - 1].0;
+    for &(drinks, w) in &worlds.entries[..worlds.len] {
+        acc += w;
+        if target < acc {
+            picked = drinks;
+            break;
+        }
+    }
+    st.glass_drinks = picked;
+}
+
+fn count_legal_actions(
+    data: &GameData,
+    st: &ChallengeState,
+    mask: &mut [bool; NUM_ACTIONS],
+) -> (usize, usize) {
+    st.legal_action_mask(data, mask);
+    let mut cnt = 0usize;
+    let mut first = 0usize;
+    for (i, &ok) in mask.iter().enumerate() {
+        if ok {
+            if cnt == 0 {
+                first = i;
+            }
+            cnt += 1;
+        }
+    }
+    (cnt, first)
 }
 
 /// Samples a legal action from tempered policy logits with an optional uniform-random override.
@@ -146,7 +225,7 @@ pub fn sample_tempered_action(
 }
 
 struct WarmupEp {
-    idx: usize,
+    call_seed: u64,
     seed: u64,
     initial_state: ChallengeState,
     st: ChallengeState,
@@ -156,7 +235,7 @@ struct WarmupEp {
     k_taken: usize,
     temp: f32,
     eps_uniform: f32,
-    rewound_on_death: bool,
+    rewind: WarmupRewind,
     busted_during_warmup: bool,
     step_obs: [f32; OBS_DIM],
     step_mask: [bool; NUM_ACTIONS],
@@ -164,15 +243,18 @@ struct WarmupEp {
 }
 
 impl WarmupEp {
-    fn new(idx: usize, base: &ChallengeState, seed: u64, plan: WarmupPlan) -> Self {
-        let mix = (idx as u64).wrapping_add(1).wrapping_mul(PERTURB_IDX_MIX);
+    fn new(base: &ChallengeState, call_seed: u64, st_seed: u64, plan: WarmupPlan) -> Self {
+        // Derive every RNG stream strictly from `(call_seed, st_seed)` (never `idx`) so
+        // counterfactual twins sharing `st_seed` retain identical plans and common random numbers.
         let mut initial_state = base.clone();
-        initial_state.rng = Rng::new(seed ^ PERTURB_PLAN_RNG_MIX ^ mix);
+        let mut init_world_rng = Rng::new(call_seed ^ st_seed ^ PERTURB_INIT_WORLD_MIX);
+        resample_hidden_glasses(&mut initial_state, &mut init_world_rng);
+        initial_state.rng = Rng::new(call_seed ^ st_seed ^ PERTURB_WARMUP_ENV_MIX);
         let st = initial_state.clone();
-        let act_rng = Rng::new(seed ^ PERTURB_ACT_MIX ^ mix);
+        let act_rng = Rng::new(call_seed ^ st_seed ^ PERTURB_ACT_MIX);
         Self {
-            idx,
-            seed,
+            call_seed,
+            seed: st_seed,
             initial_state,
             st,
             safe_ring: VecDeque::with_capacity(PERTURB_REWIND_WINDOW),
@@ -181,7 +263,7 @@ impl WarmupEp {
             k_taken: 0,
             temp: plan.temp,
             eps_uniform: plan.eps_uniform,
-            rewound_on_death: false,
+            rewind: WarmupRewind::None,
             busted_during_warmup: false,
             step_obs: [0.0; OBS_DIM],
             step_mask: [false; NUM_ACTIONS],
@@ -199,22 +281,18 @@ impl WarmupEp {
         self.st.is_terminal() || self.legal_count == 0 || self.k_taken >= self.k_target
     }
 
+    fn init_for_warmup(&mut self, data: &GameData) {
+        if self.k_target == 0 {
+            let (cnt, _) = count_legal_actions(data, &self.st, &mut self.step_mask);
+            self.legal_count = cnt;
+            return;
+        }
+        self.fast_forward_to_choice(data);
+    }
+
     fn fast_forward_to_choice(&mut self, data: &GameData) {
         while !self.st.is_terminal() {
-            self.st.legal_action_mask(data, &mut self.step_mask);
-            let mut cnt = 0usize;
-            let mut first = 0usize;
-            for (i, &ok) in self.step_mask.iter().enumerate() {
-                if ok {
-                    if cnt == 0 {
-                        first = i;
-                    }
-                    cnt += 1;
-                    if cnt > 1 {
-                        break;
-                    }
-                }
-            }
+            let (cnt, first) = count_legal_actions(data, &self.st, &mut self.step_mask);
             self.legal_count = cnt;
             if cnt == 0 {
                 break;
@@ -246,62 +324,57 @@ impl WarmupEp {
     }
 
     fn finalize(mut self, data: &GameData) -> PerturbedStart {
-        if self.st.is_terminal() || self.legal_count == 0 {
+        if self.st.is_terminal() {
+            self.rewind = match self.st.phase {
+                Phase::Terminal { cleared: true } => WarmupRewind::Cleared,
+                _ => WarmupRewind::Failed,
+            };
             self.st = self
                 .safe_ring
                 .front()
                 .cloned()
                 .unwrap_or(self.initial_state);
-            self.rewound_on_death = true;
-            self.st.legal_action_mask(data, &mut self.step_mask);
-            self.legal_count = self.step_mask.iter().filter(|&&ok| ok).count();
+            let mut post_world_rng = Rng::new(self.call_seed ^ self.seed ^ PERTURB_POST_WORLD_MIX);
+            resample_hidden_glasses(&mut self.st, &mut post_world_rng);
+            let (cnt, _) = count_legal_actions(data, &self.st, &mut self.step_mask);
+            self.legal_count = cnt;
+        } else {
+            assert!(
+                self.legal_count > 0,
+                "non-terminal state has zero legal actions in warmup (phase={:?}, round={})",
+                self.st.phase,
+                self.st.round
+            );
         }
-        let out_mix = (self.idx as u64)
-            .wrapping_add(1)
-            .wrapping_mul(PERTURB_OUT_MIX);
-        self.st.rng = Rng::new(self.seed ^ PERTURB_POST_RNG_MIX ^ out_mix);
+        self.st.rng = Rng::new(self.call_seed ^ self.seed ^ PERTURB_POST_ENV_MIX);
         PerturbedStart {
             state: self.st,
             seed: self.seed,
-            legal_count: self.legal_count,
+            has_choice: self.legal_count > 1,
             k_target: self.k_target,
             k_taken: self.k_taken,
-            rewound_on_death: self.rewound_on_death,
+            rewind: self.rewind,
             busted_during_warmup: self.busted_during_warmup,
         }
     }
 }
 
-fn plan_for_item(seed: u64, idx: usize) -> WarmupPlan {
-    let mut prng = Rng::new(
-        seed ^ PERTURB_PLAN_RNG_MIX ^ ((idx as u64).wrapping_add(1).wrapping_mul(PERTURB_IDX_MIX)),
-    );
-    sample_policy_anchored_plan(&mut prng)
-}
-
-fn build_planned_eps(
-    base_states: &[(ChallengeState, u64)],
-    plans: &[WarmupPlan],
-) -> Vec<(usize, WarmupEp)> {
-    let mut eps = Vec::with_capacity(base_states.len());
-    for (idx, ((st, st_seed), &plan)) in base_states.iter().zip(plans.iter()).enumerate() {
-        if st.is_terminal() {
-            continue;
-        }
-        eps.push((idx, WarmupEp::new(idx, st, *st_seed, plan)));
-    }
-    eps
-}
-
 fn run_uniform_eps(
     data: &GameData,
     base_states: &[(ChallengeState, u64)],
+    call_seed: u64,
     plans: &[WarmupPlan],
 ) -> Vec<PerturbedStart> {
-    let mut out: Vec<(usize, PerturbedStart)> = build_planned_eps(base_states, plans)
-        .into_par_iter()
-        .map(|(idx, mut ep)| {
-            ep.fast_forward_to_choice(data);
+    let mut out: Vec<(usize, PerturbedStart)> = base_states
+        .par_iter()
+        .zip(plans.par_iter())
+        .enumerate()
+        .filter_map(|(idx, ((st, st_seed), &plan))| {
+            if st.is_terminal() {
+                return None;
+            }
+            let mut ep = WarmupEp::new(st, call_seed, *st_seed, plan);
+            ep.init_for_warmup(data);
             while ep.needs_nn() {
                 let Some(act) =
                     sample_tempered_action(&[], &ep.step_mask, ep.temp, 1.0, &mut ep.act_rng)
@@ -311,7 +384,7 @@ fn run_uniform_eps(
                 ep.step_with_action(data, act);
                 ep.fast_forward_to_choice(data);
             }
-            (idx, ep.finalize(data))
+            Some((idx, ep.finalize(data)))
         })
         .collect();
     out.sort_unstable_by_key(|(idx, _)| *idx);
@@ -322,46 +395,48 @@ fn perturb_with_plans_gpu(
     data: &GameData,
     server: &mut GpuEvalServer,
     base_states: &[(ChallengeState, u64)],
+    call_seed: u64,
     plans: &[WarmupPlan],
 ) -> Vec<PerturbedStart> {
-    let pending = build_planned_eps(base_states, plans);
-    if pending.is_empty() {
+    if base_states.is_empty() {
         return Vec::new();
     }
-    let total = pending.len();
+    let total = base_states.len();
     let slot_cap = total.min(MAX_GPU_BATCH);
     let mut active: Vec<(usize, WarmupEp)> = Vec::with_capacity(slot_cap);
     let mut finished: Vec<(usize, PerturbedStart)> = Vec::with_capacity(total);
-    let mut next_ep = 0usize;
+    let mut src_iter = base_states
+        .iter()
+        .zip(plans.iter())
+        .enumerate()
+        .filter(|(_, ((st, _), _))| !st.is_terminal());
 
-    let mut iter_pending = pending.into_iter();
-    let refill = |act: &mut Vec<(usize, WarmupEp)>,
-                  fin: &mut Vec<(usize, PerturbedStart)>,
-                  src: &mut std::vec::IntoIter<(usize, WarmupEp)>,
-                  cnt: &mut usize| {
-        while act.len() < slot_cap {
-            let Some((idx, mut ep)) = src.next() else {
-                break;
-            };
-            *cnt += 1;
-            ep.fast_forward_to_choice(data);
-            if ep.is_done() {
-                fin.push((idx, ep.finalize(data)));
-            } else {
-                act.push((idx, ep));
+    let refill =
+        |act: &mut Vec<(usize, WarmupEp)>,
+         fin: &mut Vec<(usize, PerturbedStart)>,
+         src: &mut dyn Iterator<Item = (usize, (&(ChallengeState, u64), &WarmupPlan))>| {
+            while act.len() < slot_cap {
+                let Some((idx, ((st, st_seed), &plan))) = src.next() else {
+                    break;
+                };
+                let mut ep = WarmupEp::new(st, call_seed, *st_seed, plan);
+                ep.init_for_warmup(data);
+                if ep.is_done() {
+                    fin.push((idx, ep.finalize(data)));
+                } else {
+                    act.push((idx, ep));
+                }
             }
-        }
-    };
+        };
 
     while active.len() < slot_cap {
-        let Some(item) = iter_pending.next() else {
+        let Some((idx, ((st, st_seed), &plan))) = src_iter.next() else {
             break;
         };
-        next_ep += 1;
-        active.push(item);
+        active.push((idx, WarmupEp::new(st, call_seed, *st_seed, plan)));
     }
     active.par_iter_mut().with_min_len(128).for_each(|(_, ep)| {
-        ep.fast_forward_to_choice(data);
+        ep.init_for_warmup(data);
     });
     let mut i = 0usize;
     while i < active.len() {
@@ -372,7 +447,7 @@ fn perturb_with_plans_gpu(
             i += 1;
         }
     }
-    refill(&mut active, &mut finished, &mut iter_pending, &mut next_ep);
+    refill(&mut active, &mut finished, &mut src_iter);
 
     while !active.is_empty() {
         let n = active.len();
@@ -445,7 +520,7 @@ fn perturb_with_plans_gpu(
             }
         }
         if any_done {
-            refill(&mut active, &mut finished, &mut iter_pending, &mut next_ep);
+            refill(&mut active, &mut finished, &mut src_iter);
         }
     }
 
@@ -457,43 +532,42 @@ fn perturb_with_plans_batched(
     data: &GameData,
     backend: EvalBackend<'_>,
     base_states: &[(ChallengeState, u64)],
+    call_seed: u64,
     plans: &[WarmupPlan],
 ) -> Vec<PerturbedStart> {
-    let all_eps = build_planned_eps(base_states, plans);
-    if all_eps.is_empty() {
+    if base_states.is_empty() {
         return Vec::new();
     }
-    let total = all_eps.len();
+    let total = base_states.len();
     let chunk_size = total
         .div_ceil(rayon::current_num_threads().max(1))
         .clamp(8, 32);
 
-    let mut finished: Vec<(usize, PerturbedStart)> = all_eps
+    let mut finished: Vec<(usize, PerturbedStart)> = base_states
         .par_chunks(chunk_size)
-        .flat_map(|chunk| {
-            let mut active: Vec<(usize, WarmupEp)> = Vec::with_capacity(chunk.len());
-            let mut local_fin: Vec<(usize, PerturbedStart)> = Vec::with_capacity(chunk.len());
-            for (idx, ep_ref) in chunk {
-                let mut ep = WarmupEp::new(
-                    *idx,
-                    &ep_ref.initial_state,
-                    ep_ref.seed,
-                    WarmupPlan {
-                        k_target: ep_ref.k_target,
-                        temp: ep_ref.temp,
-                        eps_uniform: ep_ref.eps_uniform,
-                    },
-                );
-                ep.fast_forward_to_choice(data);
+        .zip(plans.par_chunks(chunk_size))
+        .enumerate()
+        .flat_map(|(c_idx, (st_chunk, plan_chunk))| {
+            let mut active: Vec<(usize, WarmupEp)> = Vec::with_capacity(st_chunk.len());
+            let mut local_fin: Vec<(usize, PerturbedStart)> = Vec::with_capacity(st_chunk.len());
+            for (local_i, ((st, st_seed), &plan)) in
+                st_chunk.iter().zip(plan_chunk.iter()).enumerate()
+            {
+                if st.is_terminal() {
+                    continue;
+                }
+                let idx = c_idx * chunk_size + local_i;
+                let mut ep = WarmupEp::new(st, call_seed, *st_seed, plan);
+                ep.init_for_warmup(data);
                 if ep.is_done() {
-                    local_fin.push((*idx, ep.finalize(data)));
+                    local_fin.push((idx, ep.finalize(data)));
                 } else {
-                    active.push((*idx, ep));
+                    active.push((idx, ep));
                 }
             }
-            let mut batch_obs = Vec::with_capacity(chunk.len() * OBS_DIM);
-            let mut batch_mask = Vec::with_capacity(chunk.len() * NUM_ACTIONS);
-            let mut batch_lp = vec![0.0f32; chunk.len() * NUM_ACTIONS];
+            let mut batch_obs = Vec::with_capacity(st_chunk.len() * OBS_DIM);
+            let mut batch_mask = Vec::with_capacity(st_chunk.len() * NUM_ACTIONS);
+            let mut batch_lp = vec![0.0f32; st_chunk.len() * NUM_ACTIONS];
 
             while !active.is_empty() {
                 let nn_n = active.len();
@@ -505,26 +579,24 @@ fn perturb_with_plans_batched(
                 }
                 backend.infer_batch_actor_seq(&batch_obs, &batch_mask, nn_n, &mut batch_lp);
 
-                let mut slot = 0usize;
-                for row in 0..nn_n {
+                // Step every row 1-to-1 with `batch_lp` BEFORE removing finished items.
+                for (row, (_, ep)) in active.iter_mut().enumerate() {
                     let lp = &batch_lp[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
-                    let act_opt = {
-                        let ep = &mut active[slot].1;
-                        sample_tempered_action(
-                            lp,
-                            &ep.step_mask,
-                            ep.temp,
-                            ep.eps_uniform,
-                            &mut ep.act_rng,
-                        )
-                    };
-                    if let Some(act) = act_opt {
-                        let ep = &mut active[slot].1;
+                    if let Some(act) = sample_tempered_action(
+                        lp,
+                        &ep.step_mask,
+                        ep.temp,
+                        ep.eps_uniform,
+                        &mut ep.act_rng,
+                    ) {
                         ep.step_with_action(data, act);
                         ep.fast_forward_to_choice(data);
                     } else {
-                        active[slot].1.legal_count = 0;
+                        ep.legal_count = 0;
                     }
+                }
+                let mut slot = 0usize;
+                while slot < active.len() {
                     if active[slot].1.is_done() {
                         let (idx, ep) = active.swap_remove(slot);
                         local_fin.push((idx, ep.finalize(data)));
@@ -548,10 +620,11 @@ pub fn perturb_bank_states_gpu(
     base_states: &[(ChallengeState, u64)],
     seed: u64,
 ) -> Vec<PerturbedStart> {
-    let plans: Vec<WarmupPlan> = (0..base_states.len())
-        .map(|idx| plan_for_item(seed, idx))
+    let plans: Vec<WarmupPlan> = base_states
+        .iter()
+        .map(|(_, st_seed)| plan_for_seed(seed, *st_seed))
         .collect();
-    perturb_with_plans_gpu(data, server, base_states, &plans)
+    perturb_with_plans_gpu(data, server, base_states, seed, &plans)
 }
 
 /// Applies the multi-scale policy-anchored perturbation schedule using CPU/batched `EvalBackend`.
@@ -561,321 +634,11 @@ pub fn perturb_bank_states_batched(
     base_states: &[(ChallengeState, u64)],
     seed: u64,
 ) -> Vec<PerturbedStart> {
-    let plans: Vec<WarmupPlan> = (0..base_states.len())
-        .map(|idx| plan_for_item(seed, idx))
-        .collect();
-    perturb_with_plans_batched(data, backend, base_states, &plans)
-}
-
-struct RolloutOutcome {
-    cleared: bool,
-    no_further_bust: bool,
-    round_survived: bool,
-}
-
-fn eval_greedy_outcomes_gpu(
-    data: &GameData,
-    server: &mut GpuEvalServer,
-    starts: &[PerturbedStart],
-    eval_seed: u64,
-) -> Vec<RolloutOutcome> {
-    if starts.is_empty() {
-        return Vec::new();
-    }
-    struct EvalEp {
-        idx: usize,
-        st: ChallengeState,
-        start_busts: u16,
-        round_decided: bool,
-        round_survived: bool,
-        cleared: bool,
-        step_obs: [f32; OBS_DIM],
-        step_mask: [bool; NUM_ACTIONS],
-        legal_count: usize,
-    }
-    impl EvalEp {
-        fn fast_forward(&mut self, data: &GameData) {
-            while !self.st.is_terminal() {
-                self.st.legal_action_mask(data, &mut self.step_mask);
-                let mut cnt = 0usize;
-                let mut first = 0usize;
-                for (i, &ok) in self.step_mask.iter().enumerate() {
-                    if ok {
-                        if cnt == 0 {
-                            first = i;
-                        }
-                        cnt += 1;
-                        if cnt > 1 {
-                            break;
-                        }
-                    }
-                }
-                self.legal_count = cnt;
-                if cnt == 0 {
-                    break;
-                }
-                if cnt > 1 {
-                    self.st.write_obs(data, &mut self.step_obs);
-                    return;
-                }
-                self.step_one(data, first);
-            }
-            if self.st.is_terminal() {
-                self.legal_count = 0;
-            }
-        }
-        fn step_one(&mut self, data: &GameData, act: usize) {
-            let res = self.st.step(data, act);
-            self.cleared = res.cleared;
-            if !self.round_decided {
-                if res.player_busted {
-                    self.round_decided = true;
-                    self.round_survived = false;
-                } else if res.round_advanced || res.cleared {
-                    self.round_decided = true;
-                    self.round_survived = true;
-                }
-            }
-        }
-        fn is_done(&self) -> bool {
-            self.st.is_terminal() || self.legal_count == 0
-        }
-    }
-
-    let mut iter_src = starts
+    let plans: Vec<WarmupPlan> = base_states
         .iter()
-        .enumerate()
-        .map(|(idx, s)| {
-            let mut st = s.state.clone();
-            st.rng =
-                Rng::new(eval_seed ^ ((idx as u64).wrapping_add(1).wrapping_mul(PERTURB_IDX_MIX)));
-            EvalEp {
-                idx,
-                start_busts: st.total_busts,
-                st,
-                round_decided: false,
-                round_survived: false,
-                cleared: false,
-                step_obs: [0.0; OBS_DIM],
-                step_mask: [false; NUM_ACTIONS],
-                legal_count: 0,
-            }
-        })
-        .collect::<Vec<_>>()
-        .into_iter();
-    let slot_cap = starts.len().min(MAX_GPU_BATCH);
-    let mut active: Vec<EvalEp> = Vec::with_capacity(slot_cap);
-    let mut finished: Vec<(usize, RolloutOutcome)> = Vec::with_capacity(starts.len());
-    let finish_ep = |ep: EvalEp| -> (usize, RolloutOutcome) {
-        (
-            ep.idx,
-            RolloutOutcome {
-                cleared: ep.cleared,
-                no_further_bust: ep.cleared && ep.st.total_busts == ep.start_busts,
-                round_survived: ep.round_decided && ep.round_survived,
-            },
-        )
-    };
-    while active.len() < slot_cap {
-        let Some(mut ep) = iter_src.next() else {
-            break;
-        };
-        ep.fast_forward(data);
-        if ep.is_done() {
-            finished.push(finish_ep(ep));
-        } else {
-            active.push(ep);
-        }
-    }
-    while !active.is_empty() {
-        let n = active.len();
-        {
-            let (obs_dst, mask_dst) = server.stage_inputs_mut(n);
-            for (row, ep) in active.iter().enumerate() {
-                obs_dst[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&ep.step_obs);
-                mask_dst[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&ep.step_mask);
-            }
-        }
-        let lp_src = server.run_actor_staged(n);
-        let mut i = 0usize;
-        for row in 0..n {
-            let lp = &lp_src[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
-            let act = select_greedy_action(&active[i].st, lp, &active[i].step_mask);
-            active[i].step_one(data, act);
-            active[i].fast_forward(data);
-            if active[i].is_done() {
-                let done = active.swap_remove(i);
-                finished.push(finish_ep(done));
-                if let Some(mut nxt) = iter_src.next() {
-                    nxt.fast_forward(data);
-                    if nxt.is_done() {
-                        finished.push(finish_ep(nxt));
-                    } else {
-                        active.push(nxt);
-                    }
-                }
-            } else {
-                i += 1;
-            }
-        }
-    }
-    finished.sort_unstable_by_key(|(idx, _)| *idx);
-    finished.into_iter().map(|(_, o)| o).collect()
-}
-
-fn eval_greedy_outcomes_batched(
-    data: &GameData,
-    backend: EvalBackend<'_>,
-    starts: &[PerturbedStart],
-    eval_seed: u64,
-) -> Vec<RolloutOutcome> {
-    if starts.is_empty() {
-        return Vec::new();
-    }
-    let chunk_size = starts
-        .len()
-        .div_ceil(rayon::current_num_threads().max(1))
-        .clamp(4, 32);
-    let mut indexed: Vec<(usize, RolloutOutcome)> = starts
-        .par_chunks(chunk_size)
-        .enumerate()
-        .flat_map(|(c_idx, chunk)| {
-            let mut batch_obs = Vec::with_capacity(chunk.len() * OBS_DIM);
-            let mut batch_mask = Vec::with_capacity(chunk.len() * NUM_ACTIONS);
-            let mut batch_lp = vec![0.0f32; chunk.len() * NUM_ACTIONS];
-
-            struct Ep {
-                idx: usize,
-                st: ChallengeState,
-                start_busts: u16,
-                round_decided: bool,
-                round_survived: bool,
-                cleared: bool,
-                obs: [f32; OBS_DIM],
-                mask: [bool; NUM_ACTIONS],
-                legal_cnt: usize,
-            }
-            let ff = |ep: &mut Ep| {
-                while !ep.st.is_terminal() {
-                    ep.st.legal_action_mask(data, &mut ep.mask);
-                    let mut cnt = 0usize;
-                    let mut first = 0usize;
-                    for (i, &ok) in ep.mask.iter().enumerate() {
-                        if ok {
-                            if cnt == 0 {
-                                first = i;
-                            }
-                            cnt += 1;
-                            if cnt > 1 {
-                                break;
-                            }
-                        }
-                    }
-                    ep.legal_cnt = cnt;
-                    if cnt == 0 {
-                        break;
-                    }
-                    if cnt > 1 {
-                        ep.st.write_obs(data, &mut ep.obs);
-                        return;
-                    }
-                    let res = ep.st.step(data, first);
-                    ep.cleared = res.cleared;
-                    if !ep.round_decided {
-                        if res.player_busted {
-                            ep.round_decided = true;
-                            ep.round_survived = false;
-                        } else if res.round_advanced || res.cleared {
-                            ep.round_decided = true;
-                            ep.round_survived = true;
-                        }
-                    }
-                }
-                if ep.st.is_terminal() {
-                    ep.legal_cnt = 0;
-                }
-            };
-
-            let mut active = Vec::with_capacity(chunk.len());
-            let mut fin = Vec::with_capacity(chunk.len());
-            for (local_i, s) in chunk.iter().enumerate() {
-                let idx = c_idx * chunk_size + local_i;
-                let mut st = s.state.clone();
-                st.rng = Rng::new(
-                    eval_seed ^ ((idx as u64).wrapping_add(1).wrapping_mul(PERTURB_IDX_MIX)),
-                );
-                let mut ep = Ep {
-                    idx,
-                    start_busts: st.total_busts,
-                    st,
-                    round_decided: false,
-                    round_survived: false,
-                    cleared: false,
-                    obs: [0.0; OBS_DIM],
-                    mask: [false; NUM_ACTIONS],
-                    legal_cnt: 0,
-                };
-                ff(&mut ep);
-                if ep.st.is_terminal() || ep.legal_cnt == 0 {
-                    fin.push((
-                        ep.idx,
-                        RolloutOutcome {
-                            cleared: ep.cleared,
-                            no_further_bust: ep.cleared && ep.st.total_busts == ep.start_busts,
-                            round_survived: ep.round_decided && ep.round_survived,
-                        },
-                    ));
-                } else {
-                    active.push(ep);
-                }
-            }
-
-            while !active.is_empty() {
-                let nn_n = active.len();
-                batch_obs.clear();
-                batch_mask.clear();
-                for ep in &active {
-                    batch_obs.extend_from_slice(&ep.obs);
-                    batch_mask.extend_from_slice(&ep.mask);
-                }
-                backend.infer_batch_actor_seq(&batch_obs, &batch_mask, nn_n, &mut batch_lp);
-                let mut slot = 0usize;
-                for row in 0..nn_n {
-                    let lp = &batch_lp[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
-                    let act = select_greedy_action(&active[slot].st, lp, &active[slot].mask);
-                    let res = active[slot].st.step(data, act);
-                    active[slot].cleared = res.cleared;
-                    if !active[slot].round_decided {
-                        if res.player_busted {
-                            active[slot].round_decided = true;
-                            active[slot].round_survived = false;
-                        } else if res.round_advanced || res.cleared {
-                            active[slot].round_decided = true;
-                            active[slot].round_survived = true;
-                        }
-                    }
-                    ff(&mut active[slot]);
-                    if active[slot].st.is_terminal() || active[slot].legal_cnt == 0 {
-                        let done = active.swap_remove(slot);
-                        fin.push((
-                            done.idx,
-                            RolloutOutcome {
-                                cleared: done.cleared,
-                                no_further_bust: done.cleared
-                                    && done.st.total_busts == done.start_busts,
-                                round_survived: done.round_decided && done.round_survived,
-                            },
-                        ));
-                    } else {
-                        slot += 1;
-                    }
-                }
-            }
-            fin
-        })
+        .map(|(_, st_seed)| plan_for_seed(seed, *st_seed))
         .collect();
-    indexed.sort_unstable_by_key(|(idx, _)| *idx);
-    indexed.into_iter().map(|(_, o)| o).collect()
+    perturb_with_plans_batched(data, backend, base_states, seed, &plans)
 }
 
 fn phase_bucket(phase: Phase) -> Option<usize> {
@@ -902,7 +665,7 @@ fn report_probe_arm(
     name: &str,
     data: &GameData,
     starts: &[PerturbedStart],
-    outcomes: &[RolloutOutcome],
+    cliff: &CliffEvalSummary,
     pc: &[f32],
     pnd: &[f32],
     search_stats: (usize, f64, f64, f64, f64),
@@ -918,8 +681,16 @@ fn report_probe_arm(
         .filter(|s| s.state.validate(data).is_ok())
         .count();
     let non_term_cnt = starts.iter().filter(|s| !s.state.is_terminal()).count();
-    let multi_cnt = starts.iter().filter(|s| s.legal_count > 1).count();
-    let rewound_cnt = starts.iter().filter(|s| s.rewound_on_death).count();
+    let multi_cnt = starts.iter().filter(|s| s.has_choice).count();
+    let rew_clear_cnt = starts
+        .iter()
+        .filter(|s| s.rewind == WarmupRewind::Cleared)
+        .count();
+    let rew_fail_cnt = starts
+        .iter()
+        .filter(|s| s.rewind == WarmupRewind::Failed)
+        .count();
+    let rew_total_cnt = rew_clear_cnt + rew_fail_cnt;
     let busted_cnt = starts.iter().filter(|s| s.busted_during_warmup).count();
     let k_tgt_mean = starts.iter().map(|s| s.k_target).sum::<usize>() as f64 / nf;
     let mut ks: Vec<usize> = starts.iter().map(|s| s.k_taken).collect();
@@ -934,7 +705,7 @@ fn report_probe_arm(
     let mut alc_ratio_sum = 0.0f64;
     let mut hand_sum = 0.0f64;
     let mut coins_sum = 0.0f64;
-    let mut builds: HashSet<(u64, usize)> = HashSet::with_capacity(n);
+    let mut unique_souls: HashSet<u64> = HashSet::with_capacity(n);
     for s in starts {
         if let Some(p) = phase_bucket(s.state.phase) {
             phase_cnt[p] += 1;
@@ -950,7 +721,7 @@ fn report_probe_arm(
         alc_ratio_sum += s.state.player_alcohol as f64 / s.state.player_alcohol_max.max(1) as f64;
         hand_sum += s.state.hand.len() as f64;
         coins_sum += s.state.coins as f64;
-        builds.insert((s.state.owned_unique_souls, s.state.round / 10));
+        unique_souls.insert(s.state.owned_unique_souls);
     }
     let phase_h_bits: f64 = phase_cnt
         .iter()
@@ -961,9 +732,9 @@ fn report_probe_arm(
         })
         .sum();
 
-    let emp_clr = outcomes.iter().filter(|o| o.cleared).count() as f64 * 100.0 / nf;
-    let emp_nfb = outcomes.iter().filter(|o| o.no_further_bust).count() as f64 * 100.0 / nf;
-    let emp_rsurv = outcomes.iter().filter(|o| o.round_survived).count() as f64 * 100.0 / nf;
+    let emp_clr = cliff.rescue_clear_rate * 100.0;
+    let emp_nfb = cliff.clean_rescue_rate * 100.0;
+    let emp_rsurv = cliff.round_survival_rate * 100.0;
 
     let mean_pc = pc.iter().map(|&v| v as f64).sum::<f64>() / nf;
     let mean_pnd = pnd.iter().map(|&v| v as f64).sum::<f64>() / nf;
@@ -983,12 +754,14 @@ fn report_probe_arm(
     let (sn, dis_pct, mean_kl, low_conf_pct, bust_risk_pct) = search_stats;
     println!("\n=== {name} (n={n}) ===");
     println!(
-        "  Warmup   : valid={:.1}% non_term={:.1}% multi_choice={:.1}% | k_tgt={k_tgt_mean:.1} k_taken(mean={k_mean:.1}, p50={k_p50}, p90={k_p90}) | raw_surv={:.1}% rewound={:.1}% busted_warmup={:.1}%",
+        "  Warmup   : valid={:.1}% non_term={:.1}% multi_choice={:.1}% | k_tgt={k_tgt_mean:.1} k_taken(mean={k_mean:.1}, p50={k_p50}, p90={k_p90}) | raw_surv={:.1}% rewound={:.1}%(death={:.1}%, clear={:.1}%) busted_warmup={:.1}%",
         valid_cnt as f64 * 100.0 / nf,
         non_term_cnt as f64 * 100.0 / nf,
         multi_cnt as f64 * 100.0 / nf,
-        (n - rewound_cnt) as f64 * 100.0 / nf,
-        rewound_cnt as f64 * 100.0 / nf,
+        (n - rew_total_cnt) as f64 * 100.0 / nf,
+        rew_total_cnt as f64 * 100.0 / nf,
+        rew_fail_cnt as f64 * 100.0 / nf,
+        rew_clear_cnt as f64 * 100.0 / nf,
         busted_cnt as f64 * 100.0 / nf,
     );
     println!(
@@ -1001,7 +774,7 @@ fn report_probe_arm(
         phase_cnt[5] as f64 * 100.0 / nf,
     );
     println!(
-        "  State    : R[1-9={:.1}% 10-25={:.1}% 26-55={:.1}% 56-99={:.1}%] | LP[0={:.1}% 1={:.1}% 2={:.1}% 3={:.1}%] | alc={:.2} hand={:.2} coins={:.1} builds={}/{n} ({:.1}%)",
+        "  State    : R[1-9={:.1}% 10-25={:.1}% 26-55={:.1}% 56-99={:.1}%] | LP[0={:.1}% 1={:.1}% 2={:.1}% 3={:.1}%] | alc={:.2} hand={:.2} coins={:.1} unique_souls={}/{n} ({:.1}%)",
         round_cnt[0] as f64 * 100.0 / nf,
         round_cnt[1] as f64 * 100.0 / nf,
         round_cnt[2] as f64 * 100.0 / nf,
@@ -1013,8 +786,8 @@ fn report_probe_arm(
         alc_ratio_sum / nf,
         hand_sum / nf,
         coins_sum / nf,
-        builds.len(),
-        builds.len() as f64 * 100.0 / nf,
+        unique_souls.len(),
+        unique_souls.len() as f64 * 100.0 / nf,
     );
     println!(
         "  Recovery : emp_clr={emp_clr:.1}% emp_no_bust={emp_nfb:.1}% emp_round_surv={emp_rsurv:.1}% | critic(p_clr={:.1}%, p_nd={:.1}%) cal_err(clr={:+.1}pp, nd={:+.1}pp)",
@@ -1035,20 +808,58 @@ fn report_probe_arm(
     );
 }
 
+type SearchChunkStats = (usize, usize, f64, usize, usize);
+
+fn eval_search_chunk(
+    data: &GameData,
+    backend: EvalBackend<'_>,
+    chunk: &[&ChallengeState],
+) -> Result<SearchChunkStats> {
+    let mut cache = LeafCache::new();
+    let (mut n, mut dis, mut kl_sum, mut lc, mut br) = (0usize, 0usize, 0.0f64, 0usize, 0usize);
+    for st in chunk {
+        let dec = select_action_for_distill_cached(data, backend, st, &mut cache);
+        n += 1;
+        if dec.disagreed {
+            dis += 1;
+        }
+        if dec.low_conf {
+            lc += 1;
+        }
+        if dec.has_bust_risk {
+            br += 1;
+        }
+        for (a, &p) in dec.pi.iter().enumerate() {
+            if p > 1e-12 {
+                let root_lp = dec.root_lp[a];
+                if !root_lp.is_finite() {
+                    bail!(
+                        "non-finite root_lp ({root_lp}) at action {a} with search prob {p} (round={}, phase={:?})",
+                        st.round,
+                        st.phase
+                    );
+                }
+                kl_sum += (p as f64) * ((p.ln() - root_lp) as f64);
+            }
+        }
+    }
+    Ok((n, dis, kl_sum, lc, br))
+}
+
 fn eval_search_signal(
     data: &GameData,
     backend: EvalBackend<'_>,
     starts: &[PerturbedStart],
     search_sample: usize,
-) -> (usize, f64, f64, f64, f64) {
+) -> Result<(usize, f64, f64, f64, f64)> {
     let selected: Vec<&ChallengeState> = starts
         .iter()
-        .filter(|s| s.legal_count > 1 && !s.state.is_terminal())
+        .filter(|s| s.has_choice && !s.state.is_terminal())
         .take(search_sample)
         .map(|s| &s.state)
         .collect();
     if selected.is_empty() {
-        return (0, 0.0, 0.0, 0.0, 0.0);
+        return Ok((0, 0.0, 0.0, 0.0, 0.0));
     }
     let chunk_size = selected
         .len()
@@ -1058,35 +869,14 @@ fn eval_search_signal(
             rayon::current_num_threads().max(1)
         })
         .max(1);
-    let parts: Vec<(usize, usize, f64, usize, usize)> = if backend.is_gpu() {
+    let parts: Vec<Result<SearchChunkStats>> = if backend.is_gpu() {
         std::thread::scope(|s| {
             let handles: Vec<_> = selected
                 .chunks(chunk_size)
                 .map(|chunk| {
                     s.spawn(move || {
                         let _wg = backend.register_worker();
-                        let mut cache = LeafCache::new();
-                        let (mut n, mut dis, mut kl_sum, mut lc, mut br) = (0, 0, 0.0f64, 0, 0);
-                        for st in chunk {
-                            let dec =
-                                select_action_for_distill_cached(data, backend, st, &mut cache);
-                            n += 1;
-                            if dec.disagreed {
-                                dis += 1;
-                            }
-                            if dec.low_conf {
-                                lc += 1;
-                            }
-                            if dec.has_bust_risk {
-                                br += 1;
-                            }
-                            for (a, &p) in dec.pi.iter().enumerate() {
-                                if p > 1e-12 && dec.root_lp[a].is_finite() {
-                                    kl_sum += (p as f64) * ((p.ln() - dec.root_lp[a]) as f64);
-                                }
-                            }
-                        }
-                        (n, dis, kl_sum, lc, br)
+                        eval_search_chunk(data, backend, chunk)
                     })
                 })
                 .collect();
@@ -1095,33 +885,12 @@ fn eval_search_signal(
     } else {
         selected
             .par_chunks(chunk_size)
-            .map(|chunk| {
-                let mut cache = LeafCache::new();
-                let (mut n, mut dis, mut kl_sum, mut lc, mut br) = (0, 0, 0.0f64, 0, 0);
-                for st in chunk {
-                    let dec = select_action_for_distill_cached(data, backend, st, &mut cache);
-                    n += 1;
-                    if dec.disagreed {
-                        dis += 1;
-                    }
-                    if dec.low_conf {
-                        lc += 1;
-                    }
-                    if dec.has_bust_risk {
-                        br += 1;
-                    }
-                    for (a, &p) in dec.pi.iter().enumerate() {
-                        if p > 1e-12 && dec.root_lp[a].is_finite() {
-                            kl_sum += (p as f64) * ((p.ln() - dec.root_lp[a]) as f64);
-                        }
-                    }
-                }
-                (n, dis, kl_sum, lc, br)
-            })
+            .map(|chunk| eval_search_chunk(data, backend, chunk))
             .collect()
     };
     let (mut n, mut dis, mut kl_sum, mut lc, mut br) = (0usize, 0usize, 0.0f64, 0usize, 0usize);
-    for (pn, pd, pk, pl, pb) in parts {
+    for res in parts {
+        let (pn, pd, pk, pl, pb) = res?;
         n += pn;
         dis += pd;
         kl_sum += pk;
@@ -1129,13 +898,13 @@ fn eval_search_signal(
         br += pb;
     }
     let nf = n.max(1) as f64;
-    (
+    Ok((
         n,
         dis as f64 * 100.0 / nf,
         (kl_sum / nf).max(0.0),
         lc as f64 * 100.0 / nf,
         br as f64 * 100.0 / nf,
-    )
+    ))
 }
 
 /// Empirically benchmarks `RawBank (K=0)` vs `UniformRandom (0..=max_uniform_k)` vs
@@ -1149,9 +918,7 @@ pub fn probe_start_distributions(
     max_uniform_k: usize,
     seed: u64,
 ) -> Result<()> {
-    if count == 0 {
-        bail!("probe-starts requires --count > 0");
-    }
+    validate_probe_args(count, max_uniform_k)?;
     if bank.is_empty() {
         bail!("probe-starts requires a non-empty SnapshotBank");
     }
@@ -1167,28 +934,32 @@ pub fn probe_start_distributions(
         };
         base_states.len()
     ];
+    let max_k_range = max_uniform_k.checked_add(1).expect("validated above");
     let mut u_rng = Rng::new(seed ^ 0x7777_3333);
     let uniform_plans: Vec<WarmupPlan> = (0..base_states.len())
         .map(|_| WarmupPlan {
-            k_target: u_rng.gen_range(max_uniform_k.saturating_add(1)),
+            k_target: u_rng.gen_range(max_k_range),
             temp: 1.0,
             eps_uniform: 1.0,
         })
         .collect();
 
     let mut gpu_eval = match net.device() {
-        Device::Cuda(dev_idx) if pukey_cuda::is_available() => Some(GpuEvalServer::capture(
+        Device::Cuda(dev_idx) if pukey_cuda::is_available() => Some((
             dev_idx,
-            net,
-            CaptureMode::ActorCritic,
+            GpuEvalServer::capture(dev_idx, net, CaptureMode::ActorCritic),
         )),
         _ => None,
     };
     let cpu_net = gpu_eval.is_none().then(|| cpu_net_from_model(net));
+    let backend_label = match gpu_eval.as_ref() {
+        Some((dev_idx, _)) => format!("Gpu({dev_idx})"),
+        None => "Cpu".to_string(),
+    };
 
-    let raw_starts = run_uniform_eps(data, &base_states, &raw_plans);
-    let uni_starts = run_uniform_eps(data, &base_states, &uniform_plans);
-    let pol_starts = if let Some(ref mut srv) = gpu_eval {
+    let raw_starts = run_uniform_eps(data, &base_states, seed ^ 0x1111_2222, &raw_plans);
+    let uni_starts = run_uniform_eps(data, &base_states, seed ^ 0x3333_4444, &uniform_plans);
+    let pol_starts = if let Some((_, ref mut srv)) = gpu_eval {
         perturb_bank_states_gpu(data, srv, &base_states, seed ^ 0x61c8_8646_80b5_83eb)
     } else {
         perturb_bank_states_batched(
@@ -1206,7 +977,7 @@ pub fn probe_start_distributions(
     ];
 
     println!(
-        "Start-State Distribution Probe: count={} search_sample={} max_uniform_k={} seed={} device={:?}",
+        "Start-State Distribution Probe: count={} search_sample={} max_uniform_k={} seed={} backend={backend_label} model_device={:?}",
         base_states.len(),
         search_sample,
         max_uniform_k,
@@ -1214,15 +985,25 @@ pub fn probe_start_distributions(
         net.device()
     );
 
-    for (arm_idx, (name, starts)) in arms.iter().enumerate() {
-        let eval_seed = seed ^ 0x243f_6a88_85a3_08d3 ^ ((arm_idx as u64).wrapping_mul(0x1000_0001));
-        let outcomes = if let Some(ref mut srv) = gpu_eval {
-            eval_greedy_outcomes_gpu(data, srv, starts, eval_seed)
+    let eval_seed = seed ^ 0x243f_6a88_85a3_08d3;
+    for (name, starts) in &arms {
+        let states: Vec<ChallengeState> = starts.iter().map(|s| s.state.clone()).collect();
+        let cliff = if let Some((_, ref mut srv)) = gpu_eval {
+            srv.serve_while(|client| {
+                eval_cliff_snapshots_gpu(
+                    data,
+                    EvalBackend::Gpu(client),
+                    &states,
+                    AgentMode::Policy,
+                    eval_seed,
+                )
+            })
         } else {
-            eval_greedy_outcomes_batched(
+            eval_cliff_snapshots_gpu(
                 data,
                 EvalBackend::Cpu(cpu_net.as_ref().unwrap()),
-                starts,
+                &states,
+                AgentMode::Policy,
                 eval_seed,
             )
         };
@@ -1236,7 +1017,7 @@ pub fn probe_start_distributions(
         let mut out_pr = vec![0.0f32; starts.len()];
         let mut out_pc = vec![0.0f32; starts.len()];
         let mut out_pnd = vec![0.0f32; starts.len()];
-        if let Some(ref mut srv) = gpu_eval {
+        if let Some((_, ref mut srv)) = gpu_eval {
             for off in (0..starts.len()).step_by(MAX_GPU_BATCH) {
                 let len = MAX_GPU_BATCH.min(starts.len() - off);
                 srv.stage_obs_mut(len)
@@ -1260,27 +1041,19 @@ pub fn probe_start_distributions(
             );
         }
 
-        let search_stats = if let Some(ref mut srv) = gpu_eval {
+        let search_stats = if let Some((_, ref mut srv)) = gpu_eval {
             srv.serve_while(|client| {
                 eval_search_signal(data, EvalBackend::Gpu(client), starts, search_sample)
-            })
+            })?
         } else {
             eval_search_signal(
                 data,
                 EvalBackend::Cpu(cpu_net.as_ref().unwrap()),
                 starts,
                 search_sample,
-            )
+            )?
         };
-        report_probe_arm(
-            name,
-            data,
-            starts,
-            &outcomes,
-            &out_pc,
-            &out_pnd,
-            search_stats,
-        );
+        report_probe_arm(name, data, starts, &cliff, &out_pc, &out_pnd, search_stats);
     }
     println!("\nProbe completed in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(())
@@ -1289,8 +1062,9 @@ pub fn probe_start_distributions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ModelArch;
+    use crate::model::{ModelArch, cpu_net_from_model};
     use crate::snapshot_bank::generate_explore_random;
+    use pukey_sim::belief::BoardBelief;
 
     #[test]
     fn sample_tempered_action_respects_mask_and_handles_non_finite() {
@@ -1339,7 +1113,7 @@ mod tests {
             assert!(x.state.validate(&data).is_ok());
             assert_eq!(x.k_target, y.k_target);
             assert_eq!(x.k_taken, y.k_taken);
-            assert_eq!(x.rewound_on_death, y.rewound_on_death);
+            assert_eq!(x.rewind, y.rewind);
             assert_eq!(x.state.round, y.state.round);
             assert_eq!(x.state.phase, y.state.phase);
             assert_eq!(x.state.rng, y.state.rng);
@@ -1347,25 +1121,198 @@ mod tests {
     }
 
     #[test]
-    fn rewind_before_terminal_recovers_live_crisis_state() {
+    fn cpu_batched_warmup_matches_single_item_across_mixed_k() {
         let data = GameData::load_default().unwrap();
-        let mut st = ChallengeState::new(&data, 777);
-        st.lp = 0;
-        let plans = [WarmupPlan {
-            k_target: 400,
-            temp: 1.0,
-            eps_uniform: 1.0,
-        }];
-        let res = run_uniform_eps(&data, &[(st, 777)], &plans);
-        assert_eq!(res.len(), 1);
-        let s = &res[0];
-        assert!(
-            s.rewound_on_death,
-            "expected lethal random warmup to rewind"
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let cpu = cpu_net_from_model(&net);
+        let ks = [1usize, 2, 3, 1, 4, 2, 5, 1];
+        let base: Vec<(ChallengeState, u64)> = generate_explore_random(&data, ks.len(), 2468)
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (s, 50_000 + i as u64))
+            .collect();
+        let plans: Vec<WarmupPlan> = ks
+            .iter()
+            .map(|&k| WarmupPlan {
+                k_target: k,
+                temp: 0.2,
+                eps_uniform: 0.0,
+            })
+            .collect();
+        let call_seed = 77_123u64;
+        let batched =
+            perturb_with_plans_batched(&data, EvalBackend::Cpu(&cpu), &base, call_seed, &plans);
+        assert_eq!(batched.len(), base.len());
+        for (i, got) in batched.iter().enumerate() {
+            let single = perturb_with_plans_batched(
+                &data,
+                EvalBackend::Cpu(&cpu),
+                &base[i..i + 1],
+                call_seed,
+                &plans[i..i + 1],
+            );
+            assert_eq!(single.len(), 1);
+            let exp = &single[0];
+            assert_eq!(got.k_taken, exp.k_taken);
+            assert_eq!(got.rewind, exp.rewind);
+            assert_eq!(got.state.round, exp.state.round);
+            assert_eq!(got.state.phase, exp.state.phase);
+            assert_eq!(got.state.coins, exp.state.coins);
+            assert_eq!(got.state.player_alcohol, exp.state.player_alcohol);
+            assert_eq!(got.state.glass_drinks, exp.state.glass_drinks);
+            assert_eq!(got.state.rng, exp.state.rng);
+        }
+    }
+
+    #[test]
+    fn warmup_distinguishes_r99_clear_rewind_from_death_rewind() {
+        let data = GameData::load_default().unwrap();
+
+        let mut fail_st = ChallengeState::new(&data, 777);
+        fail_st.lp = 0;
+        let fail_res = run_uniform_eps(
+            &data,
+            &[(fail_st, 777)],
+            11,
+            &[WarmupPlan {
+                k_target: 400,
+                temp: 1.0,
+                eps_uniform: 1.0,
+            }],
         );
-        assert!(!s.state.is_terminal());
-        assert!(s.state.validate(&data).is_ok());
-        assert!(s.legal_count > 1);
+        assert_eq!(fail_res.len(), 1);
+        assert_eq!(fail_res[0].rewind, WarmupRewind::Failed);
+        assert!(!fail_res[0].state.is_terminal());
+        assert!(fail_res[0].state.validate(&data).is_ok());
+        assert!(fail_res[0].has_choice);
+
+        let hell = data.hellspirytus_idx as u8;
+        let mut clear_st = ChallengeState::new(&data, 888);
+        clear_st.round = 99;
+        clear_st.lp = 2;
+        clear_st.total_busts = 1;
+        clear_st.phase = Phase::SelectGlass;
+        clear_st.player_alcohol = 0;
+        clear_st.player_alcohol_max = 100;
+        clear_st.fam_alcohol = clear_st.fam_alcohol_max;
+        clear_st.glass_drinks = [hell, hell, hell];
+        clear_st.glass_intact = [true, true, true];
+        clear_st.glass_opened = [false, false, false];
+        clear_st.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        clear_st.first_player_pick = None;
+        clear_st.double_fist_remaining = 0;
+        let clear_res = run_uniform_eps(
+            &data,
+            &[(clear_st, 888)],
+            22,
+            &[WarmupPlan {
+                k_target: 10,
+                temp: 1.0,
+                eps_uniform: 1.0,
+            }],
+        );
+        assert_eq!(clear_res.len(), 1);
+        assert_eq!(clear_res[0].rewind, WarmupRewind::Cleared);
+        assert!(!clear_res[0].state.is_terminal());
+        assert!(clear_res[0].has_choice);
+    }
+
+    #[test]
+    fn resample_hidden_glasses_preserves_opened_and_belief_validity() {
+        let data = GameData::load_default().unwrap();
+        let hell = data.hellspirytus_idx as u8;
+        let mouth = 0u8;
+        let water = data
+            .drinks
+            .iter()
+            .position(|d| d.alcohol < 0)
+            .expect("water drink") as u8;
+        let mut st = ChallengeState::new(&data, 123);
+        st.phase = Phase::SelectGlass;
+        st.glass_drinks = [hell, mouth, water];
+        st.glass_intact = [true, true, true];
+        st.glass_opened = [true, false, false];
+        st.belief = BoardBelief::from_dealt([hell, mouth, water]);
+        st.belief.observe_original_slot(0, hell);
+
+        let mut seen = HashSet::new();
+        for s in 0..32u64 {
+            let mut copy = st.clone();
+            let mut rng = Rng::new(1000 + s);
+            resample_hidden_glasses(&mut copy, &mut rng);
+            assert_eq!(copy.glass_drinks[0], hell);
+            assert!(
+                copy.belief
+                    .validate_against_board(&copy.glass_drinks, &copy.glass_opened)
+                    .is_ok()
+            );
+            seen.insert(copy.glass_drinks);
+        }
+        assert!(seen.len() > 1, "expected multiple consistent worlds");
+    }
+
+    #[test]
+    fn shared_seed_twins_preserve_warmup_plan_and_post_rng() {
+        let data = GameData::load_default().unwrap();
+        let st = ChallengeState::new(&data, 555);
+        let shared_seed = 90_000u64;
+        let call_seed = 12_345u64;
+        let pair = [(st.clone(), shared_seed), (st, shared_seed)];
+        let plans: Vec<WarmupPlan> = pair
+            .iter()
+            .map(|(_, s)| plan_for_seed(call_seed, *s))
+            .collect();
+        assert_eq!(plans[0].k_target, plans[1].k_target);
+        assert_eq!(plans[0].temp, plans[1].temp);
+        assert_eq!(plans[0].eps_uniform, plans[1].eps_uniform);
+
+        let zero_plans = [
+            WarmupPlan {
+                k_target: 0,
+                temp: 1.0,
+                eps_uniform: 0.0,
+            },
+            WarmupPlan {
+                k_target: 0,
+                temp: 1.0,
+                eps_uniform: 0.0,
+            },
+        ];
+        let out = run_uniform_eps(&data, &pair, call_seed, &zero_plans);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].state.rng, out[1].state.rng);
+    }
+
+    #[test]
+    fn k_zero_preserves_raw_state_without_fast_forward() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 321);
+        st.phase = Phase::SoulShop;
+        st.shop_is_lose = false;
+        st.trip_death_pending = false;
+        st.shop_offers = [None, None, None];
+        let out = run_uniform_eps(
+            &data,
+            &[(st, 321)],
+            44,
+            &[WarmupPlan {
+                k_target: 0,
+                temp: 1.0,
+                eps_uniform: 0.0,
+            }],
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].state.phase, Phase::SoulShop);
+        assert!(!out[0].has_choice);
+        assert_eq!(out[0].rewind, WarmupRewind::None);
+    }
+
+    #[test]
+    fn validate_probe_args_rejects_zero_oversized_and_max_k_overflow() {
+        assert!(validate_probe_args(0, 120).is_err());
+        assert!(validate_probe_args(MAX_PROBE_COUNT + 1, 120).is_err());
+        assert!(validate_probe_args(16, usize::MAX).is_err());
+        assert!(validate_probe_args(16, 120).is_ok());
     }
 
     #[test]

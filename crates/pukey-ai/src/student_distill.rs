@@ -310,7 +310,7 @@ fn fast_forward_ep(data: &GameData, ep: &mut EpState, stride: usize) {
 
 enum RolloutSpec<'a> {
     Fresh { episodes: usize, base_seed: u64 },
-    Bank(&'a [(ChallengeState, u64)]),
+    Bank(&'a [ChallengeState]),
 }
 
 impl RolloutSpec<'_> {
@@ -332,7 +332,7 @@ impl RolloutSpec<'_> {
                 let plan = make_explore_plan(idx, n_clean, *base_seed);
                 EpState::new(data, *base_seed + idx as u64, plan)
             }
-            Self::Bank(states) => EpState::new_bank(states[idx].0.clone()),
+            Self::Bank(states) => EpState::new_bank(states[idx].clone()),
         }
     }
 }
@@ -705,21 +705,21 @@ fn collect_round_states(
             bank.sample_bank_states(data, bank_eps, 0.35, rng, round_seed ^ 0x4444_8888);
         let perturb_seed = round_seed ^ 0x61c8_8646_80b5_83eb;
         if let Some(srv) = gpu_eval {
-            let perturbed_pairs: Vec<(ChallengeState, u64)> =
+            let perturbed_states: Vec<ChallengeState> =
                 perturb_bank_states_gpu(data, srv, &bank_states, perturb_seed)
                     .into_iter()
-                    .map(|p| (p.state, p.seed))
+                    .map(|p| p.state)
                     .collect();
-            let bank_spec = RolloutSpec::Bank(&perturbed_pairs);
+            let bank_spec = RolloutSpec::Bank(&perturbed_states);
             collect_episodes_gpu(data, srv, bank_spec, stride)
         } else {
             let backend = EvalBackend::Cpu(cpu_net.expect("CPU rollout requires CpuNet"));
-            let perturbed_pairs: Vec<(ChallengeState, u64)> =
+            let perturbed_states: Vec<ChallengeState> =
                 perturb_bank_states_batched(data, backend, &bank_states, perturb_seed)
                     .into_iter()
-                    .map(|p| (p.state, p.seed))
+                    .map(|p| p.state)
                     .collect();
-            let bank_spec = RolloutSpec::Bank(&perturbed_pairs);
+            let bank_spec = RolloutSpec::Bank(&perturbed_states);
             collect_episodes_batched(data, backend, bank_spec, stride)
         }
     } else {
