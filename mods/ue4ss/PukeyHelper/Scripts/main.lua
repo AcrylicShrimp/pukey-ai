@@ -75,9 +75,9 @@ local tracker = {
     reroll_in_progress_turn = nil,
     board_ability = nil,
     board_ability_turn = -1,
-    overridden_slots = {},    -- [slot0_based] = true when replaced by Heaven or Hell
-    last_observed_ids = {},   -- [slot0_based] = drink_id for override change detection
-    hoh_window_active = false,
+    overridden_slots = {},        -- [slot0_based] = true when directly matched by BP:HoH:ChangeDrink
+    hoh_cast_pending = false,     -- true from NotifyTrickUsed(8) until BP:HoH:ChangeDrink or trick cancel
+    hoh_board_unattributed = false, -- true when any HoH cast on this board could not be deterministically attributed
     turn_rerolls_used = 0,
     last_turn = -1,
     last_dealt_round = 0,
@@ -104,9 +104,6 @@ local tracker = {
     fam_gauge_total = 0,
     fam_gauge_synced = false,
     fam_suggest_gauge_pending = false,
-    hoh_pending_slots = {},
-    hoh_locked_ambiguous_slots = {},
-    last_drink_addrs = {},
     shop_saw_assignments = false,
     shop_assignments_ready = false,
     shop_force_advise = false,
@@ -238,31 +235,14 @@ local function read_fam_gauge_raw(main_sub)
     return raw_val, gmax_val
 end
 
-local function read_uobj_address(obj)
-    if not is_valid_uobj(obj) then
-        return nil
-    end
-    local ok, addr = pcall(function()
-        return obj:GetAddress()
-    end)
-    if ok and addr ~= nil then
-        return addr
-    end
-    return nil
-end
-
--- Returns `true` (same address), `false` (distinct valid non-nil addresses), or `nil` (indeterminate).
-local function compare_uobj(a, b)
-    local addr_a = read_uobj_address(a)
-    local addr_b = read_uobj_address(b)
-    if addr_a == nil or addr_b == nil then
-        return nil
-    end
-    return addr_a == addr_b
-end
-
 local function same_uobj(a, b)
-    return compare_uobj(a, b) == true
+    if not is_valid_uobj(a) or not is_valid_uobj(b) then
+        return false
+    end
+    local ok, addr_a, addr_b = pcall(function()
+        return a:GetAddress(), b:GetAddress()
+    end)
+    return ok and addr_a ~= nil and addr_b ~= nil and addr_a == addr_b
 end
 
 local function find_subsystem(class_short_name)
@@ -525,16 +505,11 @@ local function drain_hook_events()
     return events
 end
 
-local function close_hoh_window(resolved)
-    if not resolved then
-        for slot0, v in pairs(tracker.hoh_pending_slots) do
-            if v then
-                tracker.hoh_locked_ambiguous_slots[slot0] = true
-            end
-        end
+local function finalize_pending_hoh(attributed)
+    if tracker.hoh_cast_pending and not attributed then
+        tracker.hoh_board_unattributed = true
     end
-    tracker.hoh_pending_slots = {}
-    tracker.hoh_window_active = false
+    tracker.hoh_cast_pending = false
 end
 
 local function clear_turn_trick_flags()
@@ -543,7 +518,7 @@ local function clear_turn_trick_flags()
     tracker.bell_of_confusion_active = false
     tracker.skip_player_pick = false
     tracker.pukey_kiss_active = false
-    close_hoh_window(false)
+    finalize_pending_hoh(false)
     tracker.last_used_trick_id = nil
     tracker.pending_cancel_card = nil
     tracker.pending_cancel_card_absent = false
@@ -564,11 +539,8 @@ local function reset_board_state(bump_gen)
     tracker.is_shuffled = false
     tracker.pre_shuffle_drinks = nil
     tracker.overridden_slots = {}
-    tracker.hoh_pending_slots = {}
-    tracker.hoh_locked_ambiguous_slots = {}
-    tracker.last_observed_ids = {}
-    tracker.last_drink_addrs = {}
-    tracker.hoh_window_active = false
+    tracker.hoh_cast_pending = false
+    tracker.hoh_board_unattributed = false
 end
 
 local function reset_round_state(is_fresh_run, preserve_board_reroll)
@@ -681,12 +653,7 @@ local function revert_canceled_trick(sk_id, prev_val)
         local casts = tracker.pending_doping_casts
         casts[prev_val.tier] = math.max(0, casts[prev_val.tier] - 1)
     elseif sk_id == 8 then
-        if prev_val == true then
-            tracker.hoh_pending_slots = {}
-            tracker.hoh_window_active = true
-        else
-            close_hoh_window(true)
-        end
+        tracker.hoh_cast_pending = false
     elseif sk_id == 9 then
         tracker.pukey_kiss_active = (prev_val == true)
     end
@@ -1064,19 +1031,19 @@ local function install_native_hooks()
             tracker.pending_cancel_card_absent = is_valid_uobj(used_card)
                 and (not hand_contains_uobj(find_subsystem("BCS_PlayerProgressSubsystem"), used_card))
             if sk_id == 2 then
-                close_hoh_window(false)
+                finalize_pending_hoh(false)
                 tracker.pending_trick_prev_val = tracker.double_fist_remaining
                 tracker.double_fist_remaining = 2
             elseif sk_id == 5 then
-                close_hoh_window(false)
+                finalize_pending_hoh(false)
                 tracker.pending_trick_prev_val = tracker.bell_of_confusion_active
                 tracker.bell_of_confusion_active = true
             elseif sk_id == 6 then
-                close_hoh_window(false)
+                finalize_pending_hoh(false)
                 tracker.pending_trick_prev_val = tracker.skip_player_pick
                 tracker.skip_player_pick = true
             elseif sk_id == 7 then
-                close_hoh_window(false)
+                finalize_pending_hoh(false)
                 local prog = find_subsystem("BCS_PlayerProgressSubsystem")
                 local soul = find_subsystem("BCS_SoulSubsystem")
                 local status = safe_get(safe_get(main_sub, "Player"), "DrinkerStatus")
@@ -1098,18 +1065,15 @@ local function install_native_hooks()
                 tracker.pending_doping_casts[tier] = tracker.pending_doping_casts[tier] + 1
                 tracker.pending_trick_prev_val = { tier = tier }
             elseif sk_id == 8 then
-                local prev_active = tracker.hoh_window_active
-                if prev_active then
-                    close_hoh_window(false)
-                end
-                tracker.pending_trick_prev_val = prev_active
-                tracker.hoh_window_active = true
+                finalize_pending_hoh(false)
+                tracker.pending_trick_prev_val = nil
+                tracker.hoh_cast_pending = true
             elseif sk_id == 9 then
-                close_hoh_window(false)
+                finalize_pending_hoh(false)
                 tracker.pending_trick_prev_val = tracker.pukey_kiss_active
                 tracker.pukey_kiss_active = true
             else
-                close_hoh_window(false)
+                finalize_pending_hoh(false)
                 tracker.pending_trick_prev_val = nil
             end
         end
@@ -1217,13 +1181,13 @@ local function install_native_hooks()
 end
 
 local function enter_resolving_phase()
-    close_hoh_window(false)
+    clear_pending_trick_cancel()
+    finalize_pending_hoh(false)
     tracker.fam_suggest_gauge_pending = false
     tracker.reroll_in_progress_round = nil
     tracker.reroll_in_progress_turn = nil
     tracker.board_ability = nil
     tracker.board_ability_turn = -1
-    clear_pending_trick_cancel()
     if tracker.phase ~= "BoardReroll"
         and tracker.phase ~= "FamRuleSuggest"
         and tracker.phase ~= "SoulShop"
@@ -1318,7 +1282,8 @@ local bp_hook_specs = {
             if tracker.phase ~= "SelectGlass" then
                 tracker.phase = "TrickPhase"
             end
-            close_hoh_window(false)
+            clear_pending_trick_cancel()
+            finalize_pending_hoh(false)
             tracker.board_pouring = true
             tracker.is_shuffled = true
         end,
@@ -1327,10 +1292,10 @@ local bp_hook_specs = {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/State/GA_MainGameState_SelectGlassPlayer.GA_MainGameState_SelectGlassPlayer_C:K2_ActivateAbility",
         cb = function()
             record_hook_event("BP:SelectGlassPlayer")
-            close_hoh_window(false)
+            clear_pending_trick_cancel()
+            finalize_pending_hoh(false)
             tracker.board_pouring = true
             tracker.is_shuffled = true
-            clear_pending_trick_cancel()
             tracker.phase = tracker.skip_player_pick and "Resolving" or "SelectGlass"
         end,
     },
@@ -1385,8 +1350,8 @@ local bp_hook_specs = {
             tracker.shop_is_lose = false
             tracker.trip_death_pending = false
             tracker.trip_death_known = true
-            close_hoh_window(false)
             clear_pending_trick_cancel()
+            finalize_pending_hoh(false)
             local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
             local win_count = read_win_count(prog_sub)
             local cleared_round = is_valid_uobj(prog_sub) and math.floor(safe_get(prog_sub, "ClearedRound") or 0) or 0
@@ -1409,15 +1374,16 @@ local bp_hook_specs = {
             tracker.trip_death_pending = false
             tracker.trip_death_known = true
             tracker.phase = "TerminalFailed"
-            close_hoh_window(false)
             clear_pending_trick_cancel()
+            finalize_pending_hoh(false)
         end,
     },
     {
         fn_path = "/Game/Bacchus/Gameplay/MainGame/SkillItem/Skill/Ability/GA_SkillEffect_SelectGlass_ChangeDrinkByCoinflip.GA_SkillEffect_SelectGlass_ChangeDrinkByCoinflip_C:Change Drink",
         cb = function(ctx)
             record_hook_event("BP:HoH:ChangeDrink")
-            local matched = false
+            local matched_slot0 = nil
+            local match_count = 0
             pcall(function()
                 local ability = ctx:get()
                 local sel_glass = safe_get(ability, "Selected Glass")
@@ -1426,19 +1392,18 @@ local bp_hook_specs = {
                     local glasses = read_visual_glasses(main_sub)
                     for i = 1, 3 do
                         if same_uobj(glasses[i], sel_glass) then
-                            tracker.overridden_slots[i - 1] = true
-                            tracker.last_observed_ids[i - 1] = nil
-                            tracker.last_drink_addrs[i - 1] = nil
-                            tracker.hoh_pending_slots[i - 1] = nil
-                            matched = true
+                            matched_slot0 = i - 1
+                            match_count = match_count + 1
                         end
                     end
                 end
             end)
-            if matched then
-                close_hoh_window(true)
+            if match_count == 1 then
+                tracker.overridden_slots[matched_slot0] = true
+                finalize_pending_hoh(true)
             else
-                tracker.hoh_window_active = true
+                tracker.hoh_board_unattributed = true
+                tracker.hoh_cast_pending = false
             end
         end,
     },
@@ -1952,20 +1917,11 @@ local function build_live_snapshot()
     local glasses = {}
     local player_pick_count = 0
     local picked_slot0 = nil
-    local slot_info = {}
-    local any_definite_change = false
-    local fresh_hoh_count = 0
-    local addr_pending_count = 0
-    local unresolvable_hoh_count = 0
-    local unreadable_hoh_count = 0
+    local hoh_attribution_ambiguous = tracker.hoh_cast_pending or tracker.hoh_board_unattributed
     for s = 1, 3 do
-        local slot0 = s - 1
-        local prev_obs_id = tracker.last_observed_ids[slot0]
-        local prev_addr = tracker.last_drink_addrs[slot0]
-        local already_ovr = (tracker.overridden_slots[slot0] == true)
-        local is_locked_amb = (tracker.hoh_locked_ambiguous_slots[slot0] == true)
         local g = visual_glasses[s]
         if is_valid_uobj(g) then
+            local slot0 = s - 1
             local sel_by = safe_get(g, "SelectedBy")
             local is_player_pick = same_uobj(sel_by, player)
             if is_player_pick then
@@ -1976,138 +1932,24 @@ local function build_live_snapshot()
             local opened = (safe_get(g, "bIsOpenedToPlayer") == true)
             local eff = safe_get(g, "EffectToDrink")
             local mult = math.max(1, math.floor((safe_get(eff, "Multiplier") or 1.0) + 0.5))
-            local d_id = nil
-            local cur_addr = nil
-            local definite_change = false
-            local fresh_hoh_cand = false
-            local addr_pending_hoh = false
-            local unresolvable_hoh_cand = false
-            local unreadable_hoh = false
-            if effective_phase ~= "BoardReroll" then
-                if opened then
-                    local d_obj = safe_get(g, "DrinkData")
-                    local raw_id = safe_get(d_obj, "DrinkID")
-                    if type(raw_id) == "number" and raw_id > 0 then
-                        d_id = math.floor(raw_id)
-                        cur_addr = read_uobj_address(d_obj)
-                        local addr_cmp = nil
-                        if prev_addr ~= nil and cur_addr ~= nil then
-                            addr_cmp = (cur_addr == prev_addr)
-                        end
-                        definite_change = (addr_cmp == false) or (prev_obs_id ~= nil and prev_obs_id ~= d_id)
-                        fresh_hoh_cand = (not already_ovr) and (not definite_change) and (not is_locked_amb) and prev_obs_id == nil and (d_id == 30 or d_id == 40)
-                        addr_pending_hoh = (not definite_change) and prev_addr ~= nil and cur_addr == nil and (d_id == 30 or d_id == 40)
-                        unresolvable_hoh_cand = (not definite_change) and (not fresh_hoh_cand) and (not addr_pending_hoh) and (d_id == 30 or d_id == 40) and (is_locked_amb or (prev_addr == nil and (prev_obs_id ~= nil or already_ovr)))
-                    else
-                        unreadable_hoh = true
-                    end
-                elseif prev_obs_id ~= nil or prev_addr ~= nil or already_ovr then
-                    unreadable_hoh = true
-                end
-            end
-            if definite_change then
-                any_definite_change = true
-            end
-            if fresh_hoh_cand then
-                fresh_hoh_count = fresh_hoh_count + 1
-            end
-            if addr_pending_hoh then
-                addr_pending_count = addr_pending_count + 1
-            end
-            if unresolvable_hoh_cand then
-                unresolvable_hoh_count = unresolvable_hoh_count + 1
-            end
-            if unreadable_hoh then
-                unreadable_hoh_count = unreadable_hoh_count + 1
-            end
-            slot_info[s] = {
-                valid = true,
-                intact = intact,
-                opened = opened,
-                mult = mult,
-                d_id = d_id,
-                cur_addr = cur_addr,
-                definite_change = definite_change,
-                fresh_hoh_cand = fresh_hoh_cand,
-                addr_pending_hoh = addr_pending_hoh,
-                unresolvable_hoh_cand = unresolvable_hoh_cand,
-                unreadable_hoh = unreadable_hoh,
-            }
-        else
-            local unreadable_hoh = (effective_phase ~= "BoardReroll") and (prev_obs_id ~= nil or prev_addr ~= nil or already_ovr)
-            if unreadable_hoh then
-                unreadable_hoh_count = unreadable_hoh_count + 1
-            end
-            slot_info[s] = { valid = false, unreadable_hoh = unreadable_hoh }
-        end
-    end
-
-    if any_definite_change then
-        for s = 1, 3 do
-            if slot_info[s].definite_change then
-                tracker.overridden_slots[s - 1] = true
-            end
-        end
-        if tracker.hoh_window_active then
-            close_hoh_window(true)
-        end
-    elseif tracker.hoh_window_active then
-        local recoverable_pending_count = addr_pending_count + unreadable_hoh_count
-        local total_hoh_cands = fresh_hoh_count + addr_pending_count + unresolvable_hoh_count + unreadable_hoh_count
-        tracker.hoh_pending_slots = {}
-        if total_hoh_cands == 1 and fresh_hoh_count == 1 then
-            for s = 1, 3 do
-                if slot_info[s].fresh_hoh_cand then
-                    tracker.overridden_slots[s - 1] = true
-                end
-            end
-            close_hoh_window(true)
-        elseif total_hoh_cands >= 2 and recoverable_pending_count == 0 and fresh_hoh_count >= 1 then
-            for s = 1, 3 do
-                local info = slot_info[s]
-                if info.fresh_hoh_cand or info.unresolvable_hoh_cand then
-                    tracker.hoh_locked_ambiguous_slots[s - 1] = true
-                end
-            end
-            close_hoh_window(true)
-        elseif total_hoh_cands >= 1 then
-            for s = 1, 3 do
-                local info = slot_info[s]
-                if info.fresh_hoh_cand or info.addr_pending_hoh or info.unresolvable_hoh_cand or info.unreadable_hoh then
-                    tracker.hoh_pending_slots[s - 1] = true
-                end
-            end
-        end
-    end
-
-    for s = 1, 3 do
-        local info = slot_info[s]
-        if info.valid then
             local known_id = json.null
             local ovr_id = json.null
-            if info.d_id ~= nil then
-                local slot0 = s - 1
-                local is_held = (tracker.hoh_pending_slots[slot0] == true)
-                    or (tracker.hoh_locked_ambiguous_slots[slot0] == true)
-                if tracker.overridden_slots[slot0] then
-                    ovr_id = info.d_id
-                elseif is_held then
-                    known_id = json.null
-                    ovr_id = json.null
-                else
-                    known_id = info.d_id
-                end
-                if not is_held then
-                    tracker.last_observed_ids[slot0] = info.d_id
-                    if info.cur_addr ~= nil then
-                        tracker.last_drink_addrs[slot0] = info.cur_addr
+            if opened and effective_phase ~= "BoardReroll" then
+                local d_obj = safe_get(g, "DrinkData")
+                local raw_id = safe_get(d_obj, "DrinkID")
+                if type(raw_id) == "number" and raw_id > 0 then
+                    local d_id = math.floor(raw_id)
+                    if tracker.overridden_slots[slot0] then
+                        ovr_id = d_id
+                    elseif not hoh_attribution_ambiguous then
+                        known_id = d_id
                     end
                 end
             end
             glasses[s] = json.object({
-                intact = info.intact,
-                opened = info.opened,
-                mult = info.mult,
+                intact = intact,
+                opened = opened,
+                mult = mult,
                 known_drink_id = known_id,
                 overridden_drink_id = ovr_id,
             })
@@ -2121,8 +1963,6 @@ local function build_live_snapshot()
             })
         end
     end
-    local hoh_attribution_ambiguous = (next(tracker.hoh_pending_slots) ~= nil)
-        or (next(tracker.hoh_locked_ambiguous_slots) ~= nil)
 
     if effective_phase == "SelectGlass" and (
         tracker.skip_player_pick
