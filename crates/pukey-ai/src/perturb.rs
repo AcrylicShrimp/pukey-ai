@@ -70,10 +70,11 @@ fn log_uniform(rng: &mut Rng, lo: f32, hi: f32) -> f32 {
     (lo.ln() + rng.next_f32() * ratio).exp()
 }
 
-/// Multi-scale policy-anchored perturbation schedule:
+/// Hybrid policy-anchored + uniform-random stress perturbation schedule:
 /// - 20% pristine bank state (`K = 0`)
-/// - 50% short tactical drift (`K = 1..=20`, `T in [1.5, 4.5]`, `eps = 0.10`)
-/// - 30% medium multi-round build drift (`K = 21..=80`, `T in [1.2, 2.5]`, `eps = 0.05`)
+/// - 40% short tactical drift (`K = 1..=20`, `T in [1.5, 4.5]`, `eps = 0.10`)
+/// - 25% medium multi-round build drift (`K = 21..=80`, `T in [1.2, 2.5]`, `eps = 0.05`)
+/// - 15% uniform-random stress drift (`K = 1..=60`, `T = 1.0`, `eps = 1.0`, with rewind)
 fn sample_policy_anchored_plan(rng: &mut Rng) -> WarmupPlan {
     let u = rng.next_f32();
     if u < 0.20 {
@@ -82,17 +83,23 @@ fn sample_policy_anchored_plan(rng: &mut Rng) -> WarmupPlan {
             temp: 1.0,
             eps_uniform: 0.0,
         }
-    } else if u < 0.70 {
+    } else if u < 0.60 {
         WarmupPlan {
             k_target: 1 + rng.gen_range(20),
             temp: log_uniform(rng, 1.5, 4.5),
             eps_uniform: 0.10,
         }
-    } else {
+    } else if u < 0.85 {
         WarmupPlan {
             k_target: 21 + rng.gen_range(60),
             temp: log_uniform(rng, 1.2, 2.5),
             eps_uniform: 0.05,
+        }
+    } else {
+        WarmupPlan {
+            k_target: 1 + rng.gen_range(60),
+            temp: 1.0,
+            eps_uniform: 1.0,
         }
     }
 }
@@ -1021,7 +1028,7 @@ pub fn probe_start_distributions(
     let arms = [
         ("RawBank (K=0)", raw_starts),
         ("UniformRandom (0..=max_k)", uni_starts),
-        ("PolicyAnchored (multi-scale)", pol_starts),
+        ("PolicyAnchored (hybrid)", pol_starts),
     ];
 
     println!(
@@ -1498,5 +1505,38 @@ mod tests {
             bank.push_explore(st);
         }
         probe_start_distributions(&data, &net, &bank, 4, 2, 16, 999).unwrap();
+    }
+
+    #[test]
+    fn sample_policy_anchored_plan_matches_hybrid_bucket_schedule() {
+        let mut rng = Rng::new(2026_1226);
+        let n = 4_000usize;
+        let mut counts = [0usize; 4];
+        for _ in 0..n {
+            let p = sample_policy_anchored_plan(&mut rng);
+            if p.k_target == 0 && (p.eps_uniform - 0.0).abs() < 1e-6 {
+                assert!((p.temp - 1.0).abs() < 1e-6);
+                counts[0] += 1;
+            } else if (1..=20).contains(&p.k_target) && (p.eps_uniform - 0.10).abs() < 1e-6 {
+                assert!((1.5 - 1e-5..=4.5 + 1e-5).contains(&p.temp));
+                counts[1] += 1;
+            } else if (21..=80).contains(&p.k_target) && (p.eps_uniform - 0.05).abs() < 1e-6 {
+                assert!((1.2 - 1e-5..=2.5 + 1e-5).contains(&p.temp));
+                counts[2] += 1;
+            } else if (1..=60).contains(&p.k_target) && (p.eps_uniform - 1.0).abs() < 1e-6 {
+                assert!((p.temp - 1.0).abs() < 1e-6);
+                counts[3] += 1;
+            } else {
+                panic!("unexpected warmup plan: {p:?}");
+            }
+        }
+        let expected = [0.20f64, 0.40, 0.25, 0.15];
+        for (i, (&c, &exp)) in counts.iter().zip(expected.iter()).enumerate() {
+            let frac = (c as f64) / (n as f64);
+            assert!(
+                (frac - exp).abs() <= 0.03,
+                "bucket {i} proportion {frac:.4} outside {exp:.2} +/- 0.03 (counts={counts:?})"
+            );
+        }
     }
 }
