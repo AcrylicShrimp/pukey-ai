@@ -4804,6 +4804,7 @@ mod tests {
         st.hand_limit = lvl.hand_limit;
         st.recompute_player_alcohol_max(&data);
         st.round = 99;
+        st.fam_alcohol_max = data.challenge_fam_alcohol_max(99);
         st.phase = Phase::SelectGlass;
         st.player_alcohol = 0;
         st.fam_alcohol = st.fam_alcohol_max - 1;

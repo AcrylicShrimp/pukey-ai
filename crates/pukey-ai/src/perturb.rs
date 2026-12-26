@@ -940,25 +940,11 @@ fn eval_search_signal(
     ))
 }
 
-/// Empirically benchmarks `RawBank (K=0)` vs `UniformRandom (0..=max_uniform_k)` vs
-/// `PolicyAnchored (multi-scale)` starting from the exact same `SnapshotBank` sample.
-pub fn probe_start_distributions(
-    data: &GameData,
-    net: &PolicyValueNet,
-    bank: &SnapshotBank,
-    count: usize,
-    search_sample: usize,
+fn build_probe_plans(
+    base_states: &[(ChallengeState, u64)],
     max_uniform_k: usize,
     seed: u64,
-) -> Result<()> {
-    validate_probe_args(count, max_uniform_k)?;
-    if bank.is_empty() {
-        bail!("probe-starts requires a non-empty SnapshotBank");
-    }
-    let t0 = Instant::now();
-    let mut rng = Rng::new(seed ^ 0x4444_8888);
-    let base_states = bank.sample_bank_states(data, count, 0.35, &mut rng, seed ^ 0x4444_8888);
-
+) -> (u64, Vec<WarmupPlan>, Vec<WarmupPlan>) {
     let probe_call_seed = seed ^ 0x61c8_8646_80b5_83eb;
     let raw_plans = vec![
         WarmupPlan {
@@ -981,6 +967,30 @@ pub fn probe_start_distributions(
             }
         })
         .collect();
+    (probe_call_seed, raw_plans, uniform_plans)
+}
+
+/// Empirically benchmarks `RawBank (K=0)` vs `UniformRandom (0..=max_uniform_k)` vs
+/// `PolicyAnchored (multi-scale)` starting from the exact same `SnapshotBank` sample.
+pub fn probe_start_distributions(
+    data: &GameData,
+    net: &PolicyValueNet,
+    bank: &SnapshotBank,
+    count: usize,
+    search_sample: usize,
+    max_uniform_k: usize,
+    seed: u64,
+) -> Result<()> {
+    validate_probe_args(count, max_uniform_k)?;
+    if bank.is_empty() {
+        bail!("probe-starts requires a non-empty SnapshotBank");
+    }
+    let t0 = Instant::now();
+    let mut rng = Rng::new(seed ^ 0x4444_8888);
+    let base_states = bank.sample_bank_states(data, count, 0.35, &mut rng, seed ^ 0x4444_8888);
+
+    let (probe_call_seed, raw_plans, uniform_plans) =
+        build_probe_plans(&base_states, max_uniform_k, seed);
 
     let mut gpu_eval = match net.device() {
         Device::Cuda(dev_idx) if pukey_cuda::is_available() => Some((
@@ -1235,6 +1245,7 @@ mod tests {
         clear_st.hand_limit = lvl.hand_limit;
         clear_st.recompute_player_alcohol_max(&data);
         clear_st.round = 99;
+        clear_st.fam_alcohol_max = data.challenge_fam_alcohol_max(99);
         clear_st.phase = Phase::SelectGlass;
         clear_st.player_alcohol = 0;
         clear_st.fam_alcohol = clear_st.fam_alcohol_max - 1;
@@ -1416,28 +1427,31 @@ mod tests {
         st.belief = BoardBelief::from_dealt([hell, mouth, water]);
         st.validate(&data).expect("valid multi-world board");
 
-        let probe_call_seed = 20_000u64 ^ 0x61c8_8646_80b5_83eb;
-        let zero_plan = [WarmupPlan {
-            k_target: 0,
-            temp: 1.0,
-            eps_uniform: 0.0,
-        }];
-        let uni_zero_plan = [WarmupPlan {
-            k_target: 0,
-            temp: 1.0,
-            eps_uniform: 1.0,
-        }];
-        let raw = run_uniform_eps(&data, &[(st.clone(), 111)], probe_call_seed, &zero_plan);
-        let uni = run_uniform_eps(&data, &[(st, 111)], probe_call_seed, &uni_zero_plan);
+        let base_zero = [(st.clone(), 111)];
+        let (zero_call_seed, raw_plans, uni_zero_plans) = build_probe_plans(&base_zero, 0, 20_000);
+        assert_eq!(uni_zero_plans[0].k_target, 0);
+        assert!((uni_zero_plans[0].eps_uniform - 1.0).abs() < 1e-6);
+        let raw = run_uniform_eps(&data, &base_zero, zero_call_seed, &raw_plans);
+        let uni = run_uniform_eps(&data, &base_zero, zero_call_seed, &uni_zero_plans);
         assert_eq!(raw[0].state.glass_drinks, uni[0].state.glass_drinks);
         assert_eq!(raw[0].state.rng, uni[0].state.rng);
 
-        let shared_seed = 222u64;
-        let k0 = Rng::new(mix_seed_key(probe_call_seed, shared_seed) ^ PERTURB_UNIFORM_K_MIX)
-            .gen_range(121);
-        let k1 = Rng::new(mix_seed_key(probe_call_seed, shared_seed) ^ PERTURB_UNIFORM_K_MIX)
-            .gen_range(121);
-        assert_eq!(k0, k1);
+        let batch_a = [
+            (st.clone(), 111),
+            (st.clone(), 222),
+            (st.clone(), 333),
+            (st.clone(), 222),
+        ];
+        let batch_b = [(st.clone(), 222), (st, 444)];
+        let (call_seed_a, _, uni_a) = build_probe_plans(&batch_a, 120, 20_000);
+        let (call_seed_b, _, uni_b) = build_probe_plans(&batch_b, 120, 20_000);
+        assert_eq!(call_seed_a, call_seed_b);
+        assert_eq!(uni_a[1].k_target, uni_a[3].k_target);
+        assert_eq!(uni_a[1].k_target, uni_b[0].k_target);
+        for plan in &uni_a {
+            assert!(plan.k_target <= 120);
+            assert!((plan.eps_uniform - 1.0).abs() < 1e-6);
+        }
     }
 
     #[test]
