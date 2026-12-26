@@ -4,7 +4,7 @@ Reinforcement learning and Belief Expectimax Search AI for **PUKEY GODDESS SHOT 
 
 > Unofficial fan research project for **PUKEY GODDESS SHOT TRICK**. Uses non-generative reinforcement learning and Expectimax search only; `data/*.json` contains clean numeric-only balance and rule tables with zero official dialogue, descriptions, localization, or game assets.
 
-Built on a pure-Rust simulator, decoupled 7-Token Entity-Attention + Shared/Soft MoE Actor/Critic networks, an Inner/Outer 4-head physical Critic trained with pure `1.0 / 0.0` round-clear rewards, custom CUDA kernels & CUDA Graphs, and AlphaZero-style Policy+Value Iteration (PVI).
+Built on a pure-Rust simulator, decoupled 7-Token Entity-Attention + QK-Norm Dense SwiGLU Hybrid Actor/Critic networks (`v12`, conditional Zero-Death head, 420-dim observation), an Inner/Outer 4-head physical Critic trained with pure `1.0 / 0.0` round-clear rewards, custom CUDA kernels & CUDA Graphs, and AlphaZero-style Policy+Value Iteration (PVI).
 
 ---
 
@@ -21,13 +21,24 @@ Trained from scratch on a single RTX 4090 (~2.5 hours total) using PPO followed 
 | `20000` (`v9-student`) | Policy-only | 2,000 | **89.95%** | **68.60%** | 89.72 | 2.47 | **11.95** |
 | `20000` (`v9-student`) | Track-B Cliff Rescue | 512 | **85.35%** (`57.42%` clean) | — | — | — | 14.32 |
 | `20000` (`v9-student`) | Belief Search | 64 | **96.88%** | **79.69%** | 96.00 | **2.73** | 12.05 |
+| `20000` (`v12-teacher`) | Policy-only | 2,000 | **96.15%** | **70.15%** | 95.44 | 2.60 | 11.84 |
+| `20000` (`v12-teacher`) | Track-B Cliff Rescue | 512 | **92.58%** (`70.70%` clean) | — | — | — | 12.63 |
+| `20000` (`v12-teacher`) | Belief Search | 64 | **96.88%** | 62.50% | 96.22 | 2.52 | 11.74 |
+| `20000` (`v12-student`) | Policy-only | 2,000 | **93.95%** | **61.15%** | 93.46 | 2.45 | **11.63** |
+| `20000` (`v12-student`) | Track-B Cliff Rescue | 512 | **91.99%** (`66.80%` clean) | — | — | — | 12.38 |
+| `20000` (`v12-student`) | Belief Search | 64 | **93.75%** | 59.38% | 96.03 | 2.50 | 11.67 |
 
-- **Policy-Search Convergence**: Policy-only matches Belief Search on **99.1%** of decisions and clears **99.84%** of runs that reach Round 27 (`100%` past Round 8 with Search).
+*Note: `v12` models are evaluated under the updated Ver.1.0.2 ruleset (including `END05`) and 420-dim observation encoding, so metrics are not strictly apples-to-apples with `v8`/`v9`.*
+
+- **`v12` QK-Norm Dense SwiGLU Hybrid**:
+  - **Policy–Search Convergence**: Teacher agrees with Belief Search on **99.8%** of decisions (`0.2%` disagreement; Student: **99.7%**, `0.3%` disagreement), with **0 deaths across Rounds 27–80** in 2,000 held-out episodes for both Teacher and Student.
+  - **Calibrated Early-Round Critic**: Positive remaining-round explained variance across early regimes (Teacher `RemR EV`: `R1-8 +0.098`, `R9* +0.187`, `R10-18 +0.218`, `LP=0 +0.140`, `ALL +0.988`; Student `ALL +0.985`).
+  - **Swappable `.pukey` Weights**: Both `pukey_v12_teacher.pukey` (`TEACHER_512`) and `pukey_v12_student.pukey` (`STUDENT_256`) load in `PukeyHelper` via `config.json` `"model"` without code changes.
 - **`v9-student` Teacher→Student Distillation**: Trained `TEACHER_512` (`120M` PPO + `48` PVI iters with separated `SnapshotBank` & 9-tree CRN counterfactual twins) and distilled into compact `STUDENT_256` (`85.35%` Track-B Cliff Rescue, `79.69%` Search zero-death, `11.95 t/R`, `20.5%` lower inference latency than Teacher).
-- **Emergent Strategy**: Without hand-crafted rules or turn-count reward shaping, the agent discovered high-tempo burst combos (`~11.95–13.7` turns/round, stacking `Blessing`, `Bell of Confusion`, `Heaven or Hell`, and `Double-Fist`) alongside a `Doping` + `Demon's Liver` discard coin engine to fund late-game rerolls.
+- **Emergent Strategy**: Without hand-crafted rules or turn-count reward shaping, the agent discovered high-tempo burst combos (`~11.6–13.7` turns/round, stacking `Blessing`, `Bell of Confusion`, `Heaven or Hell`, and `Double-Fist`) alongside a `Doping` + `Demon's Liver` discard coin engine to fund late-game rerolls.
 
 See **[docs/training-recipe.md](docs/training-recipe.md)** for the full architecture, multi-stage training schedule, calibration diagnostics, and ablations.
-Pretrained **`v9-student`** weights (`best.ot` and LibTorch-free `model.pukey`) are available on **[GitHub Releases (`v9-student`)](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v9-student)** (previous release: **[`v8-champion`](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v8-champion)**).
+Pretrained **`v12`** weights (Teacher & Student `.pukey` and `.ot` checkpoints) are available on **[GitHub Releases (`v12`)](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v12)** (previous releases: **[`v9-student`](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v9-student)**, **[`v8-champion`](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v8-champion)**).
 
 ---
 
@@ -48,7 +59,7 @@ See **[mods/ue4ss/PukeyHelper/INSTALL.md](mods/ue4ss/PukeyHelper/INSTALL.md)** f
 - **Simulator (`pukey-sim`)**: Pure-Rust Challenge Mode simulator using clean numeric-only balance tables (`data/*.json`), paired with an exact analytical belief tracker over hidden drink configurations. See [docs/game-rules.md](docs/game-rules.md) for the complete ruleset.
 - **Inference, Search & Advisor Engine (`pukey-engine`)**: LibTorch-free pure-Rust CPU inference, Belief Expectimax Search (`SearchBackend` unifying CPU & CUDA-Graph inference), `.pukey` weight codec, and stateful Fair-Play `AdvisorSession`.
 - **In-Game Helper DLL & Verifier (`pukey-helper`)**: Windows `cdylib` (`pukey_helper.dll`) loaded by RE-UE4SS Lua plus `pukey-helper-sim` verifying 100% Fair-Play action parity against direct search.
-- **Actor/Critic Network & Training (`pukey-ai`)**: Separate Actor and Critic backbones combining 7-token masked entity self-attention (global state, 3 glass slots, 3 Soul Shop offers) with DeepSeek-style Shared+Soft MoE residual blocks, trained via PPO + AlphaZero PVI over the 4-head Inner/Outer Critic.
+- **Actor/Critic Network & Training (`pukey-ai`)**: Separate Actor and Critic backbones combining 7-token masked entity self-attention (global state, 3 glass slots, 3 Soul Shop offers) with QK-Norm Dense SwiGLU residual blocks (`v12`, conditional Zero-Death head, 420-dim observation), trained via PPO + AlphaZero PVI over the 4-head Inner/Outer Critic.
 - **CUDA & BLAS Acceleration (`pukey-cuda`, `pukey-blas`)**: Custom `nvcc` fused kernels, static CUDA Graphs, 2-stream Actor/Critic PPO (`~95k steps/s` on RTX 4090), BF16 Critic autocast, CBLAS (`Accelerate` / `OpenBLAS`), and a pure-Rust tiled FMA fallback (`fallback.rs`) for Windows.
 
 ---

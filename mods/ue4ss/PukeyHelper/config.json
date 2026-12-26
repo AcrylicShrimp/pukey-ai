@@ -1,4 +1,5 @@
 {
   "enabled": true,
-  "poll_ms": 20
+  "poll_ms": 20,
+  "model": "model.pukey"
 }
