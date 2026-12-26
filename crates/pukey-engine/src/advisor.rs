@@ -181,6 +181,8 @@ pub struct LiveStateSnapshot {
     #[serde(default)]
     pub trip_death_pending: Option<bool>,
     #[serde(default)]
+    pub hoh_attribution_ambiguous: bool,
+    #[serde(default)]
     pub shop_searches_left: i32,
     #[serde(default)]
     pub shop_total_offers: Option<usize>,
@@ -400,6 +402,24 @@ impl AdvisorSession {
             Phase::BoardReroll | Phase::TrickPhase | Phase::SelectGlass
         );
         if is_board {
+            if snap.hoh_attribution_ambiguous {
+                return Ok(AdviceOutput {
+                    seq: snap.seq,
+                    status: "waiting".to_string(),
+                    message:
+                        "Ambiguous Heaven or Hell slot attribution; holding advice for this board"
+                            .to_string(),
+                    warning: Some("WARN: Ambiguous Heaven or Hell slot attribution".to_string()),
+                    round: snap.round,
+                    phase: snap.phase.clone(),
+                    eval: None,
+                    best_action: None,
+                    recommendations: Vec::new(),
+                    slots: Vec::new(),
+                    shop: None,
+                    search_ms: start.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
             self.update_belief(data, snap, phase);
             if !self.belief_locked {
                 return Ok(waiting_output(
@@ -1442,6 +1462,7 @@ pub fn snapshot_from_challenge_state(
         glasses,
         shop_is_lose: st.shop_is_lose,
         trip_death_pending: Some(st.trip_death_pending),
+        hoh_attribution_ambiguous: false,
         shop_searches_left: st.shop_searches_left,
         shop_total_offers,
         shop_scanned_soul_ids,
@@ -1577,6 +1598,7 @@ mod tests {
             ],
             shop_is_lose: false,
             trip_death_pending: Some(false),
+            hoh_attribution_ambiguous: false,
             shop_searches_left: 0,
             shop_total_offers: None,
             shop_scanned_soul_ids: Vec::new(),
@@ -2401,5 +2423,39 @@ mod tests {
         lim_st.step(&data, Action::UseResettingShot.to_index());
         assert_eq!(lim_st.hand.len(), 1);
         assert!(lim_st.hand[0].sealed);
+
+        // Ambiguous HoH attribution holds advice without updating belief, then resumes cleanly.
+        let mut amb_base = ChallengeState::new(&data, 13);
+        amb_base.phase = Phase::SelectGlass;
+        amb_base.glass_intact = [true; 3];
+        amb_base.glass_opened = [false; 3];
+        let mut amb_sess = AdvisorSession::new();
+        let mut amb_snap = snapshot_from_challenge_state(&data, &amb_base, 1, 1);
+        let init_out = amb_sess.process_snapshot(&data, &net, &amb_snap);
+        assert_eq!(init_out.status, "ok");
+        let saved_belief = amb_sess.belief;
+        amb_snap.seq = 2;
+        amb_snap.hoh_attribution_ambiguous = true;
+        amb_snap.glasses[0].opened = true;
+        amb_snap.glasses[0].known_drink_id = Some(30);
+        let amb_out = amb_sess.process_snapshot(&data, &net, &amb_snap);
+        assert_eq!(amb_out.status, "waiting");
+        assert!(
+            amb_out
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Ambiguous Heaven or Hell"))
+        );
+        assert_eq!(
+            amb_sess.belief.consistent_worlds().len,
+            saved_belief.consistent_worlds().len
+        );
+        amb_snap.seq = 3;
+        amb_snap.hoh_attribution_ambiguous = false;
+        amb_snap.glasses[0].opened = false;
+        amb_snap.glasses[0].known_drink_id = None;
+        let resumed = amb_sess.process_snapshot(&data, &net, &amb_snap);
+        assert_eq!(resumed.status, "ok");
+        assert!(resumed.warning.is_none());
     }
 }

@@ -1608,6 +1608,7 @@ fn run_student_distillation_with_teacher(
     let mut global_epoch = 0usize;
 
     let mut best_summary: Option<EvalSummary> = None;
+    let mut total_stalled = 0usize;
     let mut initial_actor_kl: Option<f64> = None;
     let mut final_actor_kl = 0.0f64;
     let mut initial_critic_loss: Option<f64> = None;
@@ -1776,6 +1777,7 @@ fn run_student_distillation_with_teacher(
         );
         let dt_ev = t_ev.elapsed().as_secs_f64();
 
+        total_stalled += eval_sum.stalled;
         student.save(&cfg.out_dir.join("latest.ot"))?;
         let best_updated = eval_sum.episodes > 0
             && best_summary
@@ -1821,22 +1823,19 @@ fn run_student_distillation_with_teacher(
         }
     }
 
-    if let Some(ref pukey_path) = cfg.export_pukey {
-        let best_student = PolicyValueNet::load_from_path(
-            &cfg.out_dir.join("best.ot"),
-            Device::Cpu,
-            Some(cfg.student_arch),
-        )?;
-        let (bytes, max_diff) = crate::export_and_verify_pukey(data, &best_student, pukey_path)?;
-        println!(
-            "Exported best Student {} ({bytes} bytes), verified roundtrip parity max_diff={max_diff:.3e}",
-            pukey_path.display()
-        );
-    }
+    let best_student_eval = finalize_student_best_and_export(
+        data,
+        &cfg.out_dir,
+        cfg.student_arch,
+        cfg.export_pukey.as_deref(),
+        cfg.rounds,
+        total_stalled,
+        best_summary,
+    )?;
 
     Ok(StudentDistillReport {
         teacher_eval,
-        best_student_eval: best_summary.expect("rounds >= 1 validated"),
+        best_student_eval,
         initial_actor_kl: initial_actor_kl.unwrap_or(0.0),
         final_actor_kl,
         initial_critic_loss: initial_critic_loss.unwrap_or(0.0),
@@ -1844,6 +1843,35 @@ fn run_student_distillation_with_teacher(
         final_top1_agree,
         dataset_size: dataset.len(),
     })
+}
+
+fn finalize_student_best_and_export(
+    data: &GameData,
+    out_dir: &Path,
+    student_arch: ModelArch,
+    export_pukey: Option<&Path>,
+    rounds: usize,
+    total_stalled: usize,
+    best_summary: Option<EvalSummary>,
+) -> Result<EvalSummary> {
+    let Some(best_student_eval) = best_summary else {
+        anyhow::bail!(
+            "student distillation produced 0 completed evaluation episodes across {rounds} round(s) (stalled={total_stalled}); no best checkpoint was selected or exported"
+        );
+    };
+    if let Some(pukey_path) = export_pukey {
+        let best_student = PolicyValueNet::load_from_path(
+            &out_dir.join("best.ot"),
+            Device::Cpu,
+            Some(student_arch),
+        )?;
+        let (bytes, max_diff) = crate::export_and_verify_pukey(data, &best_student, pukey_path)?;
+        println!(
+            "Exported best Student {} ({bytes} bytes), verified roundtrip parity max_diff={max_diff:.3e}",
+            pukey_path.display()
+        );
+    }
+    Ok(best_student_eval)
 }
 
 #[cfg(test)]
@@ -2590,5 +2618,83 @@ mod tests {
             counts[(gidx / 100) as usize] += 1;
         }
         assert_eq!(counts, [150, 100, 50, 50]);
+    }
+
+    #[test]
+    fn finalize_student_best_rejects_all_stalled_without_exporting_stale_best() {
+        let data = GameData::load_default().unwrap();
+        let tmp = TestTempDir::new("all_stalled");
+        let stale_best = tmp.path().join("best.ot");
+        let export_path = tmp.path().join("student.pukey");
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        net.save(&stale_best).unwrap();
+
+        let err_no_export = finalize_student_best_and_export(
+            &data,
+            tmp.path(),
+            ModelArch::STUDENT_256,
+            None,
+            2,
+            4,
+            None,
+        )
+        .expect_err("expected error when 0 completed episodes");
+        assert!(err_no_export.to_string().contains("stalled=4"));
+
+        let err_with_export = finalize_student_best_and_export(
+            &data,
+            tmp.path(),
+            ModelArch::STUDENT_256,
+            Some(&export_path),
+            2,
+            4,
+            None,
+        )
+        .expect_err("expected error before touching stale best.ot");
+        assert!(err_with_export.to_string().contains("0 completed"));
+        assert!(!export_path.exists());
+
+        // Round 1 stalled (episodes=0), round 2 valid (episodes=2): selects round 2 and exports.
+        let r1 = EvalSummary {
+            agent: "policy".to_string(),
+            episodes: 0,
+            stalled: 2,
+            mean_round: 0.0,
+            median_round: 0.0,
+            max_round: 0,
+            clear_rate: 0.0,
+            zero_death_rate: 0.0,
+            mean_final_level: 0.0,
+            mean_final_coins: 0.0,
+            mean_lp_remaining: 0.0,
+            mean_turns_per_round: 0.0,
+            total_steps: 0,
+            wall_secs: 0.0,
+        };
+        let r2 = EvalSummary {
+            episodes: 2,
+            stalled: 0,
+            mean_round: 5.0,
+            ..r1.clone()
+        };
+        let mut best: Option<EvalSummary> = None;
+        assert!(!(r1.episodes > 0 && best.as_ref().is_none_or(|b| is_better_eval(&r1, b))));
+        if r2.episodes > 0 && best.as_ref().is_none_or(|b| is_better_eval(&r2, b)) {
+            best = Some(r2.clone());
+            net.save(&stale_best).unwrap();
+        }
+        let chosen = finalize_student_best_and_export(
+            &data,
+            tmp.path(),
+            ModelArch::STUDENT_256,
+            Some(&export_path),
+            2,
+            2,
+            best,
+        )
+        .unwrap();
+        assert_eq!(chosen.episodes, 2);
+        assert_eq!(chosen.mean_round, 5.0);
+        assert!(export_path.exists());
     }
 }

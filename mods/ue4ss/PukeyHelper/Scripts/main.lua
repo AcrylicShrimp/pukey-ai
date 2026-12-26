@@ -104,6 +104,7 @@ local tracker = {
     fam_gauge_total = 0,
     fam_gauge_synced = false,
     fam_suggest_gauge_pending = false,
+    hoh_ambiguous_slots = {},
     last_drink_uobjs = {},
     shop_saw_assignments = false,
     shop_assignments_ready = false,
@@ -202,6 +203,18 @@ local FAM_GAUGE_RESET_HOOK = "/Script/Bacchus.BCS_MainGameSubsystem:ResetFamRule
 local function fam_gauge_hooks_ready()
     return tracker.hooks_installed[FAM_GAUGE_DRINK_HOOK] == true
         and tracker.hooks_installed[FAM_GAUGE_RESET_HOOK] == true
+end
+
+local function read_fam_gauge_raw(main_sub)
+    if not is_valid_uobj(main_sub) then
+        return nil, nil
+    end
+    local raw = safe_get(main_sub, "FamRuleGauge")
+    local gmax = safe_get(main_sub, "FamRuleGaugeMax")
+    if not finite(raw) or raw < 0 or not finite(gmax) or gmax < 1 then
+        return nil, nil
+    end
+    return math.floor(raw), math.floor(gmax)
 end
 
 local function has_uobj_address(obj)
@@ -519,6 +532,7 @@ local function reset_board_state(bump_gen)
     tracker.is_shuffled = false
     tracker.pre_shuffle_drinks = nil
     tracker.overridden_slots = {}
+    tracker.hoh_ambiguous_slots = {}
     tracker.last_known_ids = {}
     tracker.last_drink_uobjs = {}
     tracker.hoh_window_active = false
@@ -871,12 +885,15 @@ local function install_native_hooks()
                 local arr = drinks_param and drinks_param:get() or nil
                 if arr ~= nil then
                     local n = 0
+                    local item_bad = false
                     local ok_arr = foreach_tarray(arr, function(_, item)
                         if is_valid_uobj(item) then
                             n = n + 1
+                        else
+                            item_bad = true
                         end
                     end)
-                    if ok_arr then
+                    if ok_arr and not item_bad then
                         count = n
                     end
                 end
@@ -892,15 +909,24 @@ local function install_native_hooks()
             if type(mult) ~= "number" or mult < 1 then
                 mult = 1
                 if is_valid_uobj(main_sub) then
+                    local fam_bad = false
                     local ok_fam = foreach_tarray(safe_get(main_sub, "CurrentFamSkills"), function(_, fa)
+                        if not is_valid_uobj(fa) then
+                            fam_bad = true
+                            return
+                        end
                         local fid = safe_get(fa, "SkillItemID")
+                        if type(fid) ~= "number" then
+                            fam_bad = true
+                            return
+                        end
                         if fid == 2 then
                             mult = 3
                         elseif fid == 1 and mult < 2 then
                             mult = 2
                         end
                     end)
-                    if not ok_fam then
+                    if not ok_fam or fam_bad then
                         tracker.fam_gauge_synced = false
                         return
                     end
@@ -918,19 +944,22 @@ local function install_native_hooks()
             local main_sub = nil
             pcall(function() main_sub = ctx:get() end)
             main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
-            local gmax = is_valid_uobj(main_sub) and math.max(1, math.floor(safe_get(main_sub, "FamRuleGaugeMax") or 3)) or 3
-            if tracker.fam_gauge_synced then
-                tracker.fam_gauge_total = math.max(0, tracker.fam_gauge_total - gmax)
-            elseif is_valid_uobj(main_sub) then
-                local raw = math.max(0, math.floor(safe_get(main_sub, "FamRuleGauge") or 0))
-                if raw < gmax then
+            local raw, gmax = read_fam_gauge_raw(main_sub)
+            if raw == nil then
+                tracker.fam_gauge_synced = false
+            elseif raw < gmax then
+                tracker.fam_gauge_total = raw
+                tracker.fam_gauge_synced = fam_gauge_hooks_ready()
+            elseif tracker.fam_gauge_synced then
+                local next_total = tracker.fam_gauge_total - gmax
+                if next_total < raw then
                     tracker.fam_gauge_total = raw
-                    if fam_gauge_hooks_ready() then
-                        tracker.fam_gauge_synced = true
-                    end
+                    tracker.fam_gauge_synced = false
                 else
-                    tracker.fam_gauge_total = math.max(tracker.fam_gauge_total, raw)
+                    tracker.fam_gauge_total = next_total
                 end
+            else
+                tracker.fam_gauge_total = math.max(tracker.fam_gauge_total, raw)
             end
         end
     )
@@ -1544,6 +1573,7 @@ local function build_idle_snapshot()
         lp = 0,
         coins = 0,
         fam_rule_gauge_known = true,
+        hoh_attribution_ambiguous = false,
     }
 end
 
@@ -1871,7 +1901,9 @@ local function build_live_snapshot()
     local picked_slot0 = nil
     local slot_info = {}
     local any_definite_change = false
+    local any_addr_pending = false
     local fresh_hoh_count = 0
+    local addr_pending_count = 0
     for s = 1, 3 do
         local g = visual_glasses[s]
         if is_valid_uobj(g) then
@@ -1890,6 +1922,7 @@ local function build_live_snapshot()
             local already_ovr = false
             local definite_change = false
             local fresh_hoh_cand = false
+            local addr_pending_hoh = false
             if opened and effective_phase ~= "BoardReroll" then
                 d_obj = safe_get(g, "DrinkData")
                 local raw_id = safe_get(d_obj, "DrinkID")
@@ -1905,11 +1938,16 @@ local function build_live_snapshot()
                     end
                     definite_change = (not already_ovr) and ((addr_cmp == false) or (prev_id ~= nil and prev_id ~= d_id))
                     fresh_hoh_cand = (not already_ovr) and (not definite_change) and prev_id == nil and (d_id == 30 or d_id == 40)
+                    addr_pending_hoh = (not already_ovr) and (not definite_change) and prev_obj ~= nil and addr_cmp == nil and (d_id == 30 or d_id == 40)
                     if definite_change then
                         any_definite_change = true
                     end
                     if fresh_hoh_cand then
                         fresh_hoh_count = fresh_hoh_count + 1
+                    end
+                    if addr_pending_hoh then
+                        any_addr_pending = true
+                        addr_pending_count = addr_pending_count + 1
                     end
                 end
             end
@@ -1923,6 +1961,7 @@ local function build_live_snapshot()
                 already_ovr = already_ovr,
                 definite_change = definite_change,
                 fresh_hoh_cand = fresh_hoh_cand,
+                addr_pending_hoh = addr_pending_hoh,
             }
         else
             slot_info[s] = { valid = false }
@@ -1933,18 +1972,33 @@ local function build_live_snapshot()
         for s = 1, 3 do
             if slot_info[s].definite_change then
                 tracker.overridden_slots[s - 1] = true
+                tracker.hoh_ambiguous_slots[s - 1] = nil
             end
         end
-        tracker.hoh_window_active = false
-    elseif tracker.hoh_window_active and fresh_hoh_count >= 1 then
-        if fresh_hoh_count == 1 then
+        if tracker.hoh_window_active then
+            tracker.hoh_ambiguous_slots = {}
+            tracker.hoh_window_active = false
+        end
+    elseif tracker.hoh_window_active then
+        local total_hoh_cands = fresh_hoh_count + addr_pending_count
+        if total_hoh_cands == 1 and fresh_hoh_count == 1 then
             for s = 1, 3 do
                 if slot_info[s].fresh_hoh_cand then
                     tracker.overridden_slots[s - 1] = true
                 end
             end
+            tracker.hoh_ambiguous_slots = {}
+            tracker.hoh_window_active = false
+        elseif total_hoh_cands >= 2 then
+            for s = 1, 3 do
+                if slot_info[s].fresh_hoh_cand then
+                    tracker.hoh_ambiguous_slots[s - 1] = true
+                end
+            end
+            if not any_addr_pending then
+                tracker.hoh_window_active = false
+            end
         end
-        tracker.hoh_window_active = false
     end
 
     for s = 1, 3 do
@@ -1956,11 +2010,14 @@ local function build_live_snapshot()
                 local slot0 = s - 1
                 if tracker.overridden_slots[slot0] then
                     ovr_id = info.d_id
+                elseif tracker.hoh_ambiguous_slots[slot0] then
+                    known_id = json.null
+                    ovr_id = json.null
                 else
                     tracker.last_known_ids[slot0] = info.d_id
                     known_id = info.d_id
                 end
-                if has_uobj_address(info.d_obj) then
+                if not tracker.hoh_ambiguous_slots[slot0] and has_uobj_address(info.d_obj) then
                     tracker.last_drink_uobjs[slot0] = info.d_obj
                 end
             end
@@ -1981,6 +2038,7 @@ local function build_live_snapshot()
             })
         end
     end
+    local hoh_attribution_ambiguous = (next(tracker.hoh_ambiguous_slots) ~= nil)
 
     if effective_phase == "SelectGlass" and (
         tracker.skip_player_pick
@@ -2085,28 +2143,32 @@ local function build_live_snapshot()
         challenge_l4 = is_l4
     end
 
-    local raw_gauge = in_combat and math.max(0, math.floor(safe_get(main_sub, "FamRuleGauge") or 0)) or 0
-    local gauge_max = in_combat and math.max(1, math.floor(safe_get(main_sub, "FamRuleGaugeMax") or 3)) or 3
-    if in_combat and effective_phase ~= "FamRuleSuggest" and raw_gauge < gauge_max then
-        if not tracker.fam_gauge_synced or tracker.fam_gauge_total < gauge_max then
-            tracker.fam_gauge_total = raw_gauge
-            if fam_gauge_hooks_ready() then
-                tracker.fam_gauge_synced = true
-            end
-        end
-    end
     local emitted_gauge = 0
+    local fam_gauge_known = true
     if in_combat then
-        local base_gauge = tracker.fam_gauge_synced and tracker.fam_gauge_total or math.max(tracker.fam_gauge_total, raw_gauge)
-        if effective_phase == "FamRuleSuggest" and tracker.fam_suggest_gauge_pending then
-            emitted_gauge = math.max(0, base_gauge - gauge_max)
+        local raw_gauge, gauge_max = read_fam_gauge_raw(main_sub)
+        if raw_gauge == nil then
+            tracker.fam_gauge_synced = false
+            emitted_gauge = tracker.fam_gauge_total
+            fam_gauge_known = false
         else
-            emitted_gauge = base_gauge
+            local stable_phase = effective_phase ~= "FamRuleSuggest" and effective_phase ~= "Resolving"
+            if stable_phase and raw_gauge < gauge_max then
+                tracker.fam_gauge_total = raw_gauge
+                tracker.fam_gauge_synced = fam_gauge_hooks_ready()
+            elseif stable_phase and tracker.fam_gauge_synced and tracker.fam_gauge_total < raw_gauge then
+                tracker.fam_gauge_total = raw_gauge
+                tracker.fam_gauge_synced = false
+            end
+            local base_gauge = tracker.fam_gauge_synced and tracker.fam_gauge_total or math.max(tracker.fam_gauge_total, raw_gauge)
+            if effective_phase == "FamRuleSuggest" and tracker.fam_suggest_gauge_pending then
+                emitted_gauge = math.max(0, base_gauge - gauge_max)
+            else
+                emitted_gauge = base_gauge
+            end
+            fam_gauge_known = tracker.fam_gauge_synced or (stable_phase and raw_gauge < gauge_max)
         end
     end
-    local fam_gauge_known = (not in_combat)
-        or tracker.fam_gauge_synced
-        or (effective_phase ~= "FamRuleSuggest" and raw_gauge < gauge_max)
 
     local emitted_trip_death = false
     if effective_phase == "SoulShop" and is_lose then
@@ -2140,6 +2202,7 @@ local function build_live_snapshot()
         hand_limit = hand_limit,
         fam_rule_gauge = emitted_gauge,
         fam_rule_gauge_known = fam_gauge_known,
+        hoh_attribution_ambiguous = hoh_attribution_ambiguous,
         reroll_count = paid_rerolls,
         free_changes_left = free_changes_left,
         ui_reroll_cost = (finite(ui_cost) and ui_cost >= 0) and math.floor(ui_cost) or json.null,

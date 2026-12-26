@@ -1061,6 +1061,8 @@ struct CollectedPolData {
     mc: McDataset,
     pol_col_clr: f64,
     pol_col_nd: f64,
+    pol_col_done: usize,
+    pol_col_stalled: usize,
     explore_eps: usize,
     bank_crisis: Vec<ChallengeState>,
     bank_rewinds: Vec<ChallengeState>,
@@ -1075,9 +1077,13 @@ fn finalize_pol_episodes(
     indexed_eps.sort_unstable_by_key(|(idx, _)| *idx);
     let eps: Vec<PolEpState> = indexed_eps.into_iter().map(|(_, ep)| ep).collect();
 
-    let clean_cnt = eps
+    let pol_col_done = eps
         .iter()
         .filter(|ep| ep.origin.is_clean_fresh() && ep.st.is_terminal())
+        .count();
+    let pol_col_stalled = eps
+        .iter()
+        .filter(|ep| ep.origin.is_clean_fresh() && !ep.st.is_terminal())
         .count();
     let explore_eps = eps
         .iter()
@@ -1096,15 +1102,15 @@ fn finalize_pol_episodes(
                 && ep.st.total_busts == 0
         })
         .count();
-    let pol_col_clr = if clean_cnt == 0 {
+    let pol_col_clr = if pol_col_done == 0 {
         0.0
     } else {
-        (cleared_cnt as f64) * 100.0 / (clean_cnt as f64)
+        (cleared_cnt as f64) * 100.0 / (pol_col_done as f64)
     };
-    let pol_col_nd = if clean_cnt == 0 {
+    let pol_col_nd = if pol_col_done == 0 {
         0.0
     } else {
-        (zero_deaths as f64) * 100.0 / (clean_cnt as f64)
+        (zero_deaths as f64) * 100.0 / (pol_col_done as f64)
     };
 
     // Compute per-episode MC labels in parallel while keeping each episode's `mc_obs` chunk
@@ -1250,6 +1256,8 @@ fn finalize_pol_episodes(
         mc,
         pol_col_clr,
         pol_col_nd,
+        pol_col_done,
+        pol_col_stalled,
         explore_eps,
         bank_crisis,
         bank_rewinds,
@@ -1300,6 +1308,8 @@ fn collect_policy_episodes_gpu(
             mc: McDataset::default(),
             pol_col_clr: 0.0,
             pol_col_nd: 0.0,
+            pol_col_done: 0,
+            pol_col_stalled: 0,
             explore_eps: 0,
             bank_crisis: Vec::new(),
             bank_rewinds: Vec::new(),
@@ -1444,6 +1454,8 @@ fn collect_policy_episodes_batched(
             mc: McDataset::default(),
             pol_col_clr: 0.0,
             pol_col_nd: 0.0,
+            pol_col_done: 0,
+            pol_col_stalled: 0,
             explore_eps: 0,
             bank_crisis: Vec::new(),
             bank_rewinds: Vec::new(),
@@ -2787,6 +2799,24 @@ fn run_crn_root_chunk(
 /// Runs AlphaZero Policy+Value Iteration (PVI):
 /// batched GPU/CPU episode collection + bust action-replay DAgger + Greedy/ES MC & CRN Critic refit,
 /// stratified 3-pool actor updates with decayed DAgger weights and grouped `AdamW`.
+fn maybe_update_distill_best(
+    net: &PolicyValueNet,
+    out_dir: &Path,
+    summary: &crate::eval::EvalSummary,
+    best_summary: &mut Option<crate::eval::EvalSummary>,
+) -> Result<bool> {
+    let better = summary.episodes > 0
+        && best_summary
+            .as_ref()
+            .is_none_or(|b| is_better_eval(summary, b));
+    if better {
+        *best_summary = Some(summary.clone());
+        net.save(&out_dir.join("best.ot"))?;
+        write_metrics_json(&out_dir.join("best_metrics.json"), summary)?;
+    }
+    Ok(better)
+}
+
 pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path) -> Result<()> {
     validate_crn_config(cfg.crn_roots, cfg.crn_seeds)?;
     std::fs::create_dir_all(&cfg.out_dir)?;
@@ -2797,7 +2827,6 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         resume_path.display(),
         net.arch()
     );
-    net.save(&cfg.out_dir.join("best.ot"))?;
 
     let mut bank = if let Some(ref p) = cfg.snapshot_bank_path {
         SnapshotBank::load_jsonl(p, data)?
@@ -2871,13 +2900,15 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             None,
         )
     };
-    let mut best_summary = base_sum.clone();
-    write_metrics_json(&cfg.out_dir.join("best_metrics.json"), &base_sum)?;
+    let mut best_summary: Option<crate::eval::EvalSummary> = None;
+    maybe_update_distill_best(&net, &cfg.out_dir, &base_sum, &mut best_summary)?;
     println!(
-        "iter=0/{} baseline pol_clr={:5.1}% pol_nd={:5.1}% pol_lp={:.3} t/R={:.2} pol_lvl={:4.1} ev_r={:.2}",
+        "iter=0/{} baseline pol_clr={:5.1}% pol_nd={:5.1}%({}ok/{}st) pol_lp={:.3} t/R={:.2} pol_lvl={:4.1} ev_r={:.2}",
         cfg.iters,
         base_sum.clear_rate * 100.0,
         base_sum.zero_death_rate * 100.0,
+        base_sum.episodes,
+        base_sum.stalled,
         base_sum.mean_lp_remaining,
         base_sum.mean_turns_per_round,
         base_sum.mean_final_level,
@@ -2972,7 +3003,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         let bank_dagger_roots: Vec<ChallengeState> = perturbed_starts[..bank_pol_end]
             .iter()
             .chain(perturbed_starts[bank_anchor_end..].iter())
-            .filter(|p| p.has_choice && !p.state.is_terminal())
+            .filter(|p| p.has_choice && !crate::eval::is_rollout_stopped(&p.state))
             .map(|p| p.state.clone())
             .collect();
 
@@ -3003,6 +3034,8 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         let mc_data = collected.mc;
         let pol_col_clr = collected.pol_col_clr;
         let pol_col_nd = collected.pol_col_nd;
+        let pol_col_done = collected.pol_col_done;
+        let pol_col_stalled = collected.pol_col_stalled;
         let explore_eps = collected.explore_eps;
         let mut shop_harvested = Vec::new();
         let mut combat_harvested = Vec::new();
@@ -3659,6 +3692,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         let dag_dis_pct = (dagger_dis as f64) * 100.0 / (dagger_new.max(1) as f64);
 
         let anch_done = anchor_res.iter().filter(|r| r.completed).count();
+        let anch_stalled = anchor_res.len() - anch_done;
         let (srch_clr, srch_nd) = if anch_done == 0 {
             (0.0, 0.0)
         } else {
@@ -3679,6 +3713,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             )
         };
         let cliff_done = cliff_res.iter().filter(|r| r.completed).count();
+        let cliff_stalled = cliff_res.len() - cliff_done;
         let cliff_clr = if cliff_done == 0 {
             0.0
         } else {
@@ -3690,6 +3725,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
                 / (cliff_done as f64)
         };
         let bank_done = bank_anchor_res.iter().filter(|r| r.completed).count();
+        let bank_stalled = bank_anchor_res.len() - bank_done;
         let (bank_srch_clr, bank_srch_nd) = if bank_done == 0 {
             (0.0, 0.0)
         } else {
@@ -3938,11 +3974,13 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             "crn=0".to_string()
         };
         println!(
-            "iter={}/{} col={:5.1}%/{:5.1}% es={} bank_pol={} dag_new={:5} dag_pool={:6} dag_dis={:4.1}% srch={:5.1}%/{:5.1}% bank_srch={:5.1}%/{:5.1}%({}) cliff=R{:2}({:5.1}%/{}) mc={:6} {} | pol_clr={:5.1}% pol_nd={:5.1}% pol_lp={:.3} t/R={:.2} pol_lvl={:4.1} | ce={:.4} ent={:.3} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} elapsed={:.1}s [pol={:.1}s ref={:.1}s srch={:.1}s act={:.1}s ev={:.1}s cache={:.1}% skip={} gate_dis={}/{}]",
+            "iter={}/{} col={:5.1}%/{:5.1}%({}ok/{}st) es={} bank_pol={} dag_new={:5} dag_pool={:6} dag_dis={:4.1}% srch={:5.1}%/{:5.1}%({}ok/{}st) bank_srch={:5.1}%/{:5.1}%({}ok/{}st) cliff=R{:2}({:5.1}%/{}ok/{}st) mc={:6} {} | pol_clr={:5.1}% pol_nd={:5.1}%({}ok/{}st) pol_lp={:.3} t/R={:.2} pol_lvl={:4.1} | ce={:.4} ent={:.3} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} elapsed={:.1}s [pol={:.1}s ref={:.1}s srch={:.1}s act={:.1}s ev={:.1}s cache={:.1}% skip={} gate_dis={}/{}]",
             iter + 1,
             cfg.iters,
             pol_col_clr,
             pol_col_nd,
+            pol_col_done,
+            pol_col_stalled,
             explore_eps,
             bank_pol_states.len(),
             dagger_new,
@@ -3950,16 +3988,22 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             dag_dis_pct,
             srch_clr,
             srch_nd,
+            anch_done,
+            anch_stalled,
             bank_srch_clr,
             bank_srch_nd,
             bank_srch_n,
+            bank_stalled,
             cliff_round.unwrap_or(0),
             cliff_clr,
-            cliff_eps,
+            cliff_done,
+            cliff_stalled,
             n_mc,
             crn_str,
             summary.clear_rate * 100.0,
             summary.zero_death_rate * 100.0,
+            summary.episodes,
+            summary.stalled,
             summary.mean_lp_remaining,
             summary.mean_turns_per_round,
             summary.mean_final_level,
@@ -3984,11 +4028,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         println!("{}", anch_stats.fmt_line("Anchor"));
 
         net.save(&cfg.out_dir.join("latest.ot"))?;
-        if is_better_eval(&summary, &best_summary) {
-            best_summary = summary.clone();
-            net.save(&cfg.out_dir.join("best.ot"))?;
-            write_metrics_json(&cfg.out_dir.join("best_metrics.json"), &summary)?;
-        }
+        maybe_update_distill_best(&net, &cfg.out_dir, &summary, &mut best_summary)?;
         eval_and_record_cliff(data, &mut gpu_eval, &net, &cfg.cliff_states, &cfg.out_dir)?;
         if !bank.is_empty() {
             bank.save_jsonl(&cfg.out_dir.join("snapshot_bank.jsonl"))?;
@@ -4913,5 +4953,59 @@ mod tests {
         );
         assert!(out.survived_clear);
         assert!(out.survived_zero_death);
+    }
+
+    #[test]
+    fn maybe_update_distill_best_skips_zero_completed_and_tracks_stalled_counts() {
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let dir =
+            std::env::temp_dir().join(format!("pukey_distill_best_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stalled_sum = crate::eval::EvalSummary {
+            agent: "policy".to_string(),
+            episodes: 0,
+            stalled: 3,
+            mean_round: 0.0,
+            median_round: 0.0,
+            max_round: 0,
+            clear_rate: 0.0,
+            zero_death_rate: 0.0,
+            mean_final_level: 0.0,
+            mean_final_coins: 0.0,
+            mean_lp_remaining: 0.0,
+            mean_turns_per_round: 0.0,
+            total_steps: 0,
+            wall_secs: 0.0,
+        };
+        let valid_sum = crate::eval::EvalSummary {
+            episodes: 2,
+            stalled: 1,
+            mean_round: 4.0,
+            ..stalled_sum.clone()
+        };
+        let mut best: Option<crate::eval::EvalSummary> = None;
+        assert!(!maybe_update_distill_best(&net, &dir, &stalled_sum, &mut best).unwrap());
+        assert!(best.is_none());
+        assert!(!dir.join("best.ot").exists());
+        assert!(!dir.join("best_metrics.json").exists());
+
+        assert!(maybe_update_distill_best(&net, &dir, &valid_sum, &mut best).unwrap());
+        assert_eq!(best.as_ref().unwrap().episodes, 2);
+        assert!(dir.join("best.ot").exists());
+        assert!(dir.join("best_metrics.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut done_ep = make_pol_ep(&data, 1, &[], 10, 0);
+        done_ep.st.phase = Phase::Terminal { cleared: true };
+        done_ep.cleared = true;
+        let mut stalled_ep = make_pol_ep(&data, 2, &[], 10, 1);
+        stalled_ep.st.turn_in_round = 80;
+        let fin = finalize_pol_episodes(vec![(0, done_ep), (1, stalled_ep)], Vec::new());
+        assert_eq!(fin.pol_col_done, 1);
+        assert_eq!(fin.pol_col_stalled, 1);
+        assert!((fin.pol_col_clr - 100.0).abs() < 1e-9);
     }
 }

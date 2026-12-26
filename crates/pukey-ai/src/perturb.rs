@@ -292,15 +292,23 @@ impl WarmupEp {
 
     #[inline]
     fn needs_nn(&self) -> bool {
-        self.k_taken < self.k_target && !self.st.is_terminal() && self.legal_count > 1
+        self.k_taken < self.k_target
+            && !crate::eval::is_rollout_stopped(&self.st)
+            && self.legal_count > 1
     }
 
     #[inline]
     fn is_done(&self) -> bool {
-        self.st.is_terminal() || self.legal_count == 0 || self.k_taken >= self.k_target
+        crate::eval::is_rollout_stopped(&self.st)
+            || self.legal_count == 0
+            || self.k_taken >= self.k_target
     }
 
     fn init_for_warmup(&mut self, data: &GameData) {
+        if crate::eval::is_rollout_stopped(&self.st) {
+            self.legal_count = 0;
+            return;
+        }
         if self.k_target == 0 {
             let (cnt, _) = count_legal_actions(data, &self.st, &mut self.step_mask);
             self.legal_count = cnt;
@@ -310,7 +318,7 @@ impl WarmupEp {
     }
 
     fn fast_forward_to_choice(&mut self, data: &GameData) {
-        while !self.st.is_terminal() {
+        while !crate::eval::is_rollout_stopped(&self.st) {
             let (cnt, first) = count_legal_actions(data, &self.st, &mut self.step_mask);
             self.legal_count = cnt;
             if cnt == 0 {
@@ -325,7 +333,7 @@ impl WarmupEp {
                 self.busted_during_warmup = true;
             }
         }
-        if self.st.is_terminal() {
+        if crate::eval::is_rollout_stopped(&self.st) {
             self.legal_count = 0;
         }
     }
@@ -342,7 +350,10 @@ impl WarmupEp {
         self.k_taken += 1;
     }
 
-    fn finalize(mut self, data: &GameData) -> PerturbedStart {
+    fn finalize(mut self, data: &GameData) -> Option<PerturbedStart> {
+        if crate::eval::is_rollout_stalled(&self.st) {
+            return None;
+        }
         if self.st.is_terminal() {
             self.rewind = match self.st.phase {
                 Phase::Terminal { cleared: true } => WarmupRewind::Cleared,
@@ -353,6 +364,9 @@ impl WarmupEp {
                 .front()
                 .cloned()
                 .unwrap_or(self.initial_state);
+            if crate::eval::is_rollout_stalled(&self.st) {
+                return None;
+            }
             let mut post_world_rng = Rng::new(self.base_key ^ PERTURB_POST_WORLD_MIX);
             resample_hidden_glasses(&mut self.st, &mut post_world_rng);
             let (cnt, _) = count_legal_actions(data, &self.st, &mut self.step_mask);
@@ -366,7 +380,7 @@ impl WarmupEp {
             );
         }
         self.st.rng = Rng::new(self.base_key ^ PERTURB_POST_ENV_MIX);
-        PerturbedStart {
+        Some(PerturbedStart {
             state: self.st,
             seed: self.seed,
             has_choice: self.legal_count > 1,
@@ -374,7 +388,7 @@ impl WarmupEp {
             k_taken: self.k_taken,
             rewind: self.rewind,
             busted_during_warmup: self.busted_during_warmup,
-        }
+        })
     }
 }
 
@@ -389,7 +403,7 @@ fn run_uniform_eps(
         .zip(plans.par_iter())
         .enumerate()
         .filter_map(|(idx, ((st, st_seed), &plan))| {
-            if st.is_terminal() {
+            if crate::eval::is_rollout_stopped(st) {
                 return None;
             }
             let mut ep = WarmupEp::new(st, call_seed, *st_seed, plan);
@@ -403,7 +417,7 @@ fn run_uniform_eps(
                 ep.step_with_action(data, act);
                 ep.fast_forward_to_choice(data);
             }
-            Some((idx, ep.finalize(data)))
+            ep.finalize(data).map(|ps| (idx, ps))
         })
         .collect();
     out.sort_unstable_by_key(|(idx, _)| *idx);
@@ -428,7 +442,7 @@ fn perturb_with_plans_gpu(
         .iter()
         .zip(plans.iter())
         .enumerate()
-        .filter(|(_, ((st, _), _))| !st.is_terminal());
+        .filter(|(_, ((st, _), _))| !crate::eval::is_rollout_stopped(st));
 
     let refill =
         |act: &mut Vec<(usize, WarmupEp)>,
@@ -441,7 +455,9 @@ fn perturb_with_plans_gpu(
                 let mut ep = WarmupEp::new(st, call_seed, *st_seed, plan);
                 ep.init_for_warmup(data);
                 if ep.is_done() {
-                    fin.push((idx, ep.finalize(data)));
+                    if let Some(ps) = ep.finalize(data) {
+                        fin.push((idx, ps));
+                    }
                 } else {
                     act.push((idx, ep));
                 }
@@ -461,7 +477,9 @@ fn perturb_with_plans_gpu(
     while i < active.len() {
         if active[i].1.is_done() {
             let (idx, ep) = active.swap_remove(i);
-            finished.push((idx, ep.finalize(data)));
+            if let Some(ps) = ep.finalize(data) {
+                finished.push((idx, ps));
+            }
         } else {
             i += 1;
         }
@@ -533,7 +551,9 @@ fn perturb_with_plans_gpu(
             if active[slot].1.is_done() {
                 any_done = true;
                 let (idx, ep) = active.swap_remove(slot);
-                finished.push((idx, ep.finalize(data)));
+                if let Some(ps) = ep.finalize(data) {
+                    finished.push((idx, ps));
+                }
             } else {
                 slot += 1;
             }
@@ -572,14 +592,16 @@ fn perturb_with_plans_batched(
             for (local_i, ((st, st_seed), &plan)) in
                 st_chunk.iter().zip(plan_chunk.iter()).enumerate()
             {
-                if st.is_terminal() {
+                if crate::eval::is_rollout_stopped(st) {
                     continue;
                 }
                 let idx = c_idx * chunk_size + local_i;
                 let mut ep = WarmupEp::new(st, call_seed, *st_seed, plan);
                 ep.init_for_warmup(data);
                 if ep.is_done() {
-                    local_fin.push((idx, ep.finalize(data)));
+                    if let Some(ps) = ep.finalize(data) {
+                        local_fin.push((idx, ps));
+                    }
                 } else {
                     active.push((idx, ep));
                 }
@@ -618,7 +640,9 @@ fn perturb_with_plans_batched(
                 while slot < active.len() {
                     if active[slot].1.is_done() {
                         let (idx, ep) = active.swap_remove(slot);
-                        local_fin.push((idx, ep.finalize(data)));
+                        if let Some(ps) = ep.finalize(data) {
+                            local_fin.push((idx, ps));
+                        }
                     } else {
                         slot += 1;
                     }
@@ -1538,5 +1562,46 @@ mod tests {
                 "bucket {i} proportion {frac:.4} outside {exp:.2} +/- 0.03 (counts={counts:?})"
             );
         }
+    }
+
+    #[test]
+    fn warmup_drops_stalled_inputs_and_turn_80_transitions() {
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let cpu = cpu_net_from_model(&net);
+
+        let mut st_80 = ChallengeState::new(&data, 1);
+        st_80.turn_in_round = 80;
+
+        let mut st_79 = ChallengeState::new(&data, 2);
+        st_79.phase = Phase::DiscardExcess;
+        st_79.turn_in_round = 79;
+        st_79.hand_limit = 2;
+        st_79.hand = pukey_sim::state::HandBuf::from_slice(
+            &[pukey_sim::state::HandCard {
+                kind: pukey_sim::action::CardKind::Active(pukey_sim::state::TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            }; 3],
+        );
+
+        let p_zero = WarmupPlan {
+            k_target: 0,
+            temp: 1.0,
+            eps_uniform: 0.0,
+        };
+        let p_step = WarmupPlan {
+            k_target: 2,
+            temp: 1.0,
+            eps_uniform: 0.0,
+        };
+        let inputs = vec![(st_80, 1u64), (st_79, 2u64)];
+        let plans = vec![p_zero, p_step];
+
+        assert!(run_uniform_eps(&data, &inputs, 77, &plans).is_empty());
+        assert!(
+            perturb_with_plans_batched(&data, EvalBackend::Cpu(&cpu), &inputs, 77, &plans)
+                .is_empty()
+        );
     }
 }
