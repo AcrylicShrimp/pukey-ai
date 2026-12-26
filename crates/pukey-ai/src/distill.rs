@@ -23,6 +23,7 @@ use crate::model::{
     select_greedy_action,
 };
 use crate::optim::FlatAdamW;
+use crate::perturb::{perturb_bank_states_batched, perturb_bank_states_gpu};
 use crate::snapshot_bank::{
     MIN_MILESTONE_REWIND_ROUND, RECENT_CRISIS_TTL, SnapshotBank, SnapshotSource,
     generate_explore_random,
@@ -564,7 +565,7 @@ fn build_crn_candidate(
 }
 
 fn maybe_record_crn_candidate(ep: &mut PolEpState, ep_idx: usize, lp: &[f32]) {
-    if ep.explore.is_some() || ep.legal_count <= 1 {
+    if matches!(ep.origin, EpOrigin::ExploreFresh(_)) || ep.legal_count <= 1 {
         return;
     }
     let hash_key = splitmix64_cand(ep.base_ep_hash_seed ^ (ep.step_count as u64).wrapping_add(1));
@@ -607,6 +608,31 @@ fn maybe_record_crn_candidate(ep: &mut PolEpState, ep_idx: usize, lp: &[f32]) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EpOrigin {
+    CleanFresh,
+    ExploreFresh(ExplorePlan),
+    PerturbedBank,
+}
+
+impl EpOrigin {
+    #[inline]
+    fn is_clean_fresh(self) -> bool {
+        matches!(self, Self::CleanFresh)
+    }
+
+    #[inline]
+    fn is_perturbed_explore(self) -> bool {
+        matches!(self, Self::ExploreFresh(p) if p.perturbed)
+    }
+
+    #[inline]
+    fn tracks_harvest(self) -> bool {
+        matches!(self, Self::CleanFresh | Self::PerturbedBank)
+            || matches!(self, Self::ExploreFresh(p) if p.perturbed)
+    }
+}
+
 struct PolEpState {
     st: ChallengeState,
     round_start_snap: ChallengeState,
@@ -623,7 +649,7 @@ struct PolEpState {
     mc_trace: Vec<McTraceStep>,
     crn_cands: Vec<CrnCandidate>,
     base_ep_hash_seed: u64,
-    explore: Option<ExplorePlan>,
+    origin: EpOrigin,
     step_count: usize,
     round_step_count: usize,
     cleared: bool,
@@ -633,10 +659,14 @@ struct PolEpState {
 }
 
 impl PolEpState {
-    fn new(data: &GameData, seed: u64, explore: Option<ExplorePlan>) -> Self {
+    fn new_fresh(data: &GameData, seed: u64, explore: Option<ExplorePlan>) -> Self {
         let st = ChallengeState::new(data, seed);
+        let origin = match explore {
+            Some(plan) => EpOrigin::ExploreFresh(plan),
+            None => EpOrigin::CleanFresh,
+        };
         let mut round_history = VecDeque::with_capacity(16);
-        if explore.is_none() {
+        if origin.is_clean_fresh() {
             round_history.push_back(st.clone());
         }
         Self {
@@ -655,7 +685,34 @@ impl PolEpState {
             mc_trace: Vec::with_capacity(256),
             crn_cands: Vec::new(),
             base_ep_hash_seed: splitmix64_cand(seed ^ 0x243f_6a88_85a3_08d3),
-            explore,
+            origin,
+            step_count: 0,
+            round_step_count: 0,
+            cleared: false,
+            step_obs: [0.0; OBS_DIM],
+            step_mask: [false; NUM_ACTIONS],
+            legal_count: 0,
+        }
+    }
+
+    fn new_bank(st: ChallengeState, seed: u64) -> Self {
+        Self {
+            round_start_snap: st.clone(),
+            st,
+            round_history: VecDeque::new(),
+            round_actions: Vec::with_capacity(64),
+            prev_win_shops: Vec::new(),
+            cur_win_shops: Vec::new(),
+            bust_rounds: Vec::with_capacity(4),
+            harvested: Vec::new(),
+            bank_crisis: Vec::new(),
+            bank_rewinds: Vec::new(),
+            bank_survivals: Vec::new(),
+            mc_obs: Vec::new(),
+            mc_trace: Vec::with_capacity(256),
+            crn_cands: Vec::new(),
+            base_ep_hash_seed: splitmix64_cand(seed ^ 0x243f_6a88_85a3_08d3),
+            origin: EpOrigin::PerturbedBank,
             step_count: 0,
             round_step_count: 0,
             cleared: false,
@@ -693,7 +750,7 @@ fn make_explore_plan(idx: usize, n_clean: usize, base_seed: u64) -> Option<Explo
 #[inline]
 fn choose_pol_action(ep: &mut PolEpState, lp: &[f32]) -> (usize, bool) {
     let greedy = select_greedy_action(&ep.st, lp, &ep.step_mask);
-    if let Some(plan) = ep.explore.as_mut()
+    if let EpOrigin::ExploreFresh(plan) = &mut ep.origin
         && !plan.perturbed
         && ep.legal_count > 1
         && ep.st.round >= plan.target_round
@@ -835,9 +892,11 @@ fn should_capture_mc(ep: &PolEpState, mc_stride: usize, is_perturb_step: bool) -
         || ep.st.lp == 0
         || ep.st.phase == Phase::SoulShop
         || ep.step_count.is_multiple_of(late_stride);
-    match ep.explore {
-        None => common,
-        Some(plan) => plan.perturbed && (plan.post_steps < ROUND_HEAD_STRIDE1_STEPS || common),
+    match ep.origin {
+        EpOrigin::CleanFresh | EpOrigin::PerturbedBank => common,
+        EpOrigin::ExploreFresh(plan) => {
+            plan.perturbed && (plan.post_steps < ROUND_HEAD_STRIDE1_STEPS || common)
+        }
     }
 }
 
@@ -855,7 +914,8 @@ fn step_pol_ep(
     let win_turn = eff_turn;
     let rounds_cleared = ep.st.rounds_cleared() as u8;
     let busts_so_far = ep.st.total_busts;
-    let is_unperturbed = ep.explore.is_none();
+    let is_clean_fresh = ep.origin.is_clean_fresh();
+    let track_harvest = ep.origin.tracks_harvest() && !is_perturb_step;
 
     let capture_mc = should_capture_mc(ep, mc_stride, is_perturb_step);
     let obs_slot = if capture_mc {
@@ -866,7 +926,7 @@ fn step_pol_ep(
         None
     };
 
-    if is_unperturbed {
+    if track_harvest {
         if ep.legal_count > 1
             && ep.st.phase == Phase::TrickPhase
             && ep.st.cool_off_would_self_destruct(data)
@@ -884,15 +944,23 @@ fn step_pol_ep(
     ep.cleared = res.cleared;
     ep.step_count += 1;
     ep.round_step_count += 1;
-    if let Some(plan) = ep.explore.as_mut()
+    if let EpOrigin::ExploreFresh(plan) = &mut ep.origin
         && plan.perturbed
         && !is_perturb_step
     {
         plan.post_steps += 1;
     }
 
-    let record_trace =
-        is_unperturbed || ep.explore.is_some_and(|p| p.perturbed && !is_perturb_step);
+    // Re-anchor bust replay at the post-perturbation state so post-perturb busts replay cleanly.
+    if is_perturb_step {
+        ep.round_start_snap = ep.st.clone();
+        ep.round_actions.clear();
+        ep.cur_win_shops.clear();
+        ep.prev_win_shops.clear();
+    }
+
+    let record_trace = matches!(ep.origin, EpOrigin::CleanFresh | EpOrigin::PerturbedBank)
+        || (ep.origin.is_perturbed_explore() && !is_perturb_step);
     if record_trace {
         ep.mc_trace.push(McTraceStep {
             obs_slot,
@@ -909,7 +977,7 @@ fn step_pol_ep(
     }
 
     if res.player_busted {
-        if is_unperturbed {
+        if is_clean_fresh {
             ep.bust_rounds.push(cur_round.min(99));
             if !ep.round_start_snap.is_terminal() {
                 ep.bank_crisis.push(ep.round_start_snap.clone());
@@ -920,6 +988,8 @@ fn step_pol_ep(
                 ep.bank_crisis.push(shop_st.clone());
             }
             collect_rewind_snapshots(&ep.round_history, cur_round, &mut ep.bank_rewinds);
+        }
+        if track_harvest {
             ep.harvested.append(&mut ep.prev_win_shops);
             replay_round_tail_on_bust(
                 data,
@@ -933,19 +1003,19 @@ fn step_pol_ep(
         }
         ep.round_step_count = 0;
     } else if res.round_advanced {
-        if is_unperturbed {
+        if track_harvest {
             std::mem::swap(&mut ep.prev_win_shops, &mut ep.cur_win_shops);
             ep.cur_win_shops.clear();
             ep.round_start_snap = ep.st.clone();
             ep.round_actions.clear();
-            if !ep.st.is_terminal() {
-                if ep.round_history.len() >= 16 {
-                    ep.round_history.pop_front();
-                }
-                ep.round_history.push_back(ep.st.clone());
-                if ep.st.round >= 5 && (ep.st.round.is_multiple_of(10) || ep.st.lp == 0) {
-                    ep.bank_survivals.push(ep.st.clone());
-                }
+        }
+        if is_clean_fresh && !ep.st.is_terminal() {
+            if ep.round_history.len() >= 16 {
+                ep.round_history.pop_front();
+            }
+            ep.round_history.push_back(ep.st.clone());
+            if ep.st.round >= 5 && (ep.st.round.is_multiple_of(10) || ep.st.lp == 0) {
+                ep.bank_survivals.push(ep.st.clone());
             }
         }
         ep.round_step_count = 0;
@@ -1002,18 +1072,18 @@ fn finalize_pol_episodes(
     indexed_eps.sort_unstable_by_key(|(idx, _)| *idx);
     let eps: Vec<PolEpState> = indexed_eps.into_iter().map(|(_, ep)| ep).collect();
 
-    let clean_cnt = eps.iter().filter(|ep| ep.explore.is_none()).count();
+    let clean_cnt = eps.iter().filter(|ep| ep.origin.is_clean_fresh()).count();
     let explore_eps = eps
         .iter()
-        .filter(|ep| ep.explore.is_some_and(|p| p.perturbed))
+        .filter(|ep| ep.origin.is_perturbed_explore())
         .count();
     let cleared_cnt = eps
         .iter()
-        .filter(|ep| ep.explore.is_none() && ep.cleared)
+        .filter(|ep| ep.origin.is_clean_fresh() && ep.cleared)
         .count();
     let zero_deaths = eps
         .iter()
-        .filter(|ep| ep.explore.is_none() && ep.cleared && ep.st.total_busts == 0)
+        .filter(|ep| ep.origin.is_clean_fresh() && ep.cleared && ep.st.total_busts == 0)
         .count();
     let pol_col_clr = (cleared_cnt as f64) * 100.0 / (clean_cnt.max(1) as f64);
     let pol_col_nd = (zero_deaths as f64) * 100.0 / (clean_cnt.max(1) as f64);
@@ -1038,7 +1108,7 @@ fn finalize_pol_episodes(
     let parts: Vec<EpMcPart> = eps
         .into_par_iter()
         .map(|ep| {
-            let is_clean_fresh = ep.explore.is_none();
+            let is_clean_fresh = ep.origin.is_clean_fresh();
             let n = ep.mc_obs.len() / OBS_DIM;
             let mut obs_slots = Vec::with_capacity(n);
             let mut ret = Vec::with_capacity(n);
@@ -1151,11 +1221,28 @@ fn finalize_pol_episodes(
 }
 
 #[inline]
-fn make_fresh_pol_ep(data: &GameData, episodes: usize, base_seed: u64, idx: usize) -> PolEpState {
-    let n_explore = if episodes >= 10 { episodes / 5 } else { 0 };
-    let n_clean = episodes - n_explore;
-    let plan = make_explore_plan(idx, n_clean, base_seed);
-    PolEpState::new(data, base_seed + idx as u64, plan)
+fn make_pol_ep(
+    data: &GameData,
+    fresh_episodes: usize,
+    bank_starts: &[ChallengeState],
+    base_seed: u64,
+    idx: usize,
+) -> PolEpState {
+    if idx < fresh_episodes {
+        let n_explore = if fresh_episodes >= 10 {
+            fresh_episodes / 5
+        } else {
+            0
+        };
+        let n_clean = fresh_episodes - n_explore;
+        let plan = make_explore_plan(idx, n_clean, base_seed);
+        PolEpState::new_fresh(data, base_seed + idx as u64, plan)
+    } else {
+        PolEpState::new_bank(
+            bank_starts[idx - fresh_episodes].clone(),
+            base_seed.wrapping_add(idx as u64),
+        )
+    }
 }
 
 /// Synchronous main-thread lockstep GPU policy rollout collector writing observations directly
@@ -1163,10 +1250,12 @@ fn make_fresh_pol_ep(data: &GameData, episodes: usize, base_seed: u64, idx: usiz
 fn collect_policy_episodes_gpu(
     data: &GameData,
     server: &mut GpuEvalServer,
-    episodes: usize,
+    fresh_episodes: usize,
+    bank_starts: &[ChallengeState],
     base_seed: u64,
     max_cand_pool: usize,
 ) -> CollectedPolData {
+    let episodes = fresh_episodes + bank_starts.len();
     if episodes == 0 {
         return CollectedPolData {
             harvested: Vec::new(),
@@ -1197,7 +1286,7 @@ fn collect_policy_episodes_gpu(
         while act.len() < slot_cap && *next < episodes {
             let idx = *next;
             *next += 1;
-            let mut ep = make_fresh_pol_ep(data, episodes, base_seed, idx);
+            let mut ep = make_pol_ep(data, fresh_episodes, bank_starts, base_seed, idx);
             fast_forward_pol_ep(data, &mut ep, cool_act, mc_stride);
             if ep.st.is_terminal() {
                 heap.drain_ep(&mut ep.crn_cands);
@@ -1230,7 +1319,10 @@ fn collect_policy_episodes_gpu(
     while active.len() < slot_cap && next_ep < episodes {
         let idx = next_ep;
         next_ep += 1;
-        active.push((idx, make_fresh_pol_ep(data, episodes, base_seed, idx)));
+        active.push((
+            idx,
+            make_pol_ep(data, fresh_episodes, bank_starts, base_seed, idx),
+        ));
     }
     active.par_iter_mut().with_min_len(128).for_each(|(_, ep)| {
         fast_forward_pol_ep(data, ep, cool_act, mc_stride);
@@ -1298,10 +1390,12 @@ fn collect_policy_episodes_gpu(
 fn collect_policy_episodes_batched(
     data: &GameData,
     backend: EvalBackend<'_>,
-    episodes: usize,
+    fresh_episodes: usize,
+    bank_starts: &[ChallengeState],
     base_seed: u64,
     max_cand_pool: usize,
 ) -> CollectedPolData {
+    let episodes = fresh_episodes + bank_starts.len();
     if episodes == 0 {
         return CollectedPolData {
             harvested: Vec::new(),
@@ -1340,7 +1434,10 @@ fn collect_policy_episodes_batched(
                 if idx >= episodes {
                     break;
                 }
-                act.push((idx, make_fresh_pol_ep(data, episodes, base_seed, idx)));
+                act.push((
+                    idx,
+                    make_pol_ep(data, fresh_episodes, bank_starts, base_seed, idx),
+                ));
             }
         };
 
@@ -2108,15 +2205,15 @@ struct AnchorEpisodeOut {
     gate_rk_disagreed: usize,
 }
 
-fn collect_anchor_search_episode(
+fn collect_anchor_search_episode_from(
     data: &GameData,
     backend: EvalBackend<'_>,
+    mut st: ChallengeState,
     ep_seed: u64,
     max_round: Option<usize>,
     cliff_round: Option<usize>,
     leaf_cache: &mut LeafCache,
 ) -> AnchorEpisodeOut {
-    let mut st = ChallengeState::new(data, ep_seed);
     let mut obs_tmp = [0.0f32; OBS_DIM];
     let mut mask_tmp = [false; NUM_ACTIONS];
     let mut lp_tmp = [0.0f32; NUM_ACTIONS];
@@ -2759,18 +2856,87 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             };
 
         let pol_cpu_net = gpu_eval.is_none().then(|| cpu_net_from_model(&net));
+        let bank_pol_eps = if !bank.is_empty() && cfg.policy_episodes >= 10 {
+            cfg.policy_episodes / 5
+        } else {
+            0
+        };
+        let fresh_pol_eps = cfg.policy_episodes - bank_pol_eps;
+        let bank_anchor_eps = if !bank.is_empty() && cfg.anchor_episodes >= 4 {
+            cfg.anchor_episodes / 4
+        } else {
+            0
+        };
+        let bank_dagger_cap = if !bank.is_empty() && cfg.policy_episodes >= 10 {
+            (cfg.policy_episodes / 2).min(MAX_HARVESTED_PER_ITER / 6)
+        } else {
+            0
+        };
+        let n_bank_needed = if bank.is_empty() {
+            0
+        } else {
+            bank_pol_eps + bank_anchor_eps + bank_dagger_cap.saturating_sub(bank_pol_eps)
+        };
+        let perturbed_starts = if n_bank_needed > 0 {
+            let base_states = bank.sample_bank_states(
+                data,
+                n_bank_needed,
+                0.35,
+                &mut rng,
+                pol_seed ^ 0x4444_8888,
+            );
+            let perturb_seed = pol_seed ^ 0x61c8_8646_80b5_83eb;
+            if let Some(ref mut srv) = gpu_eval {
+                perturb_bank_states_gpu(data, srv, &base_states, perturb_seed)
+            } else {
+                perturb_bank_states_batched(
+                    data,
+                    EvalBackend::Cpu(pol_cpu_net.as_ref().unwrap()),
+                    &base_states,
+                    perturb_seed,
+                )
+            }
+        } else {
+            Vec::new()
+        };
+        let bank_pol_end = bank_pol_eps.min(perturbed_starts.len());
+        let bank_anchor_end = (bank_pol_end + bank_anchor_eps).min(perturbed_starts.len());
+        let bank_pol_states: Vec<ChallengeState> = perturbed_starts[..bank_pol_end]
+            .iter()
+            .map(|p| p.state.clone())
+            .collect();
+        let bank_anchor_starts: Vec<(ChallengeState, u64)> = perturbed_starts
+            [bank_pol_end..bank_anchor_end]
+            .iter()
+            .map(|p| (p.state.clone(), p.seed))
+            .collect();
+        let bank_dagger_roots: Vec<ChallengeState> = perturbed_starts[..bank_pol_end]
+            .iter()
+            .chain(perturbed_starts[bank_anchor_end..].iter())
+            .filter(|p| p.legal_count > 1 && !p.state.is_terminal())
+            .map(|p| p.state.clone())
+            .collect();
+
         let max_cand_pool = if cfg.crn_roots > 0 {
             cfg.crn_roots.saturating_mul(24).clamp(1024, 4096)
         } else {
             0
         };
         let collected = if let Some(ref mut srv) = gpu_eval {
-            collect_policy_episodes_gpu(data, srv, cfg.policy_episodes, pol_seed, max_cand_pool)
+            collect_policy_episodes_gpu(
+                data,
+                srv,
+                fresh_pol_eps,
+                &bank_pol_states,
+                pol_seed,
+                max_cand_pool,
+            )
         } else {
             collect_policy_episodes_batched(
                 data,
                 EvalBackend::Cpu(pol_cpu_net.as_ref().unwrap()),
-                cfg.policy_episodes,
+                fresh_pol_eps,
+                &bank_pol_states,
                 pol_seed,
                 max_cand_pool,
             )
@@ -2788,10 +2954,13 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
                 combat_harvested.push(st);
             }
         }
-        let shop_harvested = sample_ordered_cap(shop_harvested, MAX_HARVESTED_PER_ITER, &mut rng);
-        let combat_cap = MAX_HARVESTED_PER_ITER.saturating_sub(shop_harvested.len());
+        let bank_dagger = sample_ordered_cap(bank_dagger_roots, bank_dagger_cap, &mut rng);
+        let rem_cap = MAX_HARVESTED_PER_ITER.saturating_sub(bank_dagger.len());
+        let shop_harvested = sample_ordered_cap(shop_harvested, rem_cap, &mut rng);
+        let combat_cap = rem_cap.saturating_sub(shop_harvested.len());
         let mut harvested = sample_ordered_cap(combat_harvested, combat_cap, &mut rng);
         harvested.extend(shop_harvested);
+        harvested.extend(bank_dagger);
 
         for st in collected.bank_crisis {
             bank.push_crisis(st);
@@ -3211,16 +3380,21 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         enum SearchTask<'a> {
             Anchor(u64),
             Cliff(u64),
+            BankAnchor(&'a ChallengeState, u64),
             Dagger(&'a [ChallengeState]),
         }
         enum SearchOut {
             Anchor(AnchorEpisodeOut),
             Cliff(AnchorEpisodeOut),
+            BankAnchor(AnchorEpisodeOut),
             Dagger(Vec<LabeledCrisis>, usize, usize),
         }
 
         let mut tasks: Vec<SearchTask<'_>> = Vec::with_capacity(
-            cfg.anchor_episodes + cliff_eps + harvested.len().div_ceil(DAGGER_TASK_CHUNK),
+            cfg.anchor_episodes
+                + cliff_eps
+                + bank_anchor_starts.len()
+                + harvested.len().div_ceil(DAGGER_TASK_CHUNK),
         );
         for ep in 0..cfg.anchor_episodes {
             tasks.push(SearchTask::Anchor(
@@ -3231,6 +3405,9 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             tasks.push(SearchTask::Cliff(
                 cfg.seed + 75_000 + (iter as u64) * 100_000 + ep as u64,
             ));
+        }
+        for (st, seed) in &bank_anchor_starts {
+            tasks.push(SearchTask::BankAnchor(st, *seed));
         }
         for chunk in harvested.chunks(DAGGER_TASK_CHUNK) {
             tasks.push(SearchTask::Dagger(chunk));
@@ -3254,9 +3431,10 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
                     }
                     let out = match tasks[t_idx] {
                         SearchTask::Anchor(ep_seed) => {
-                            SearchOut::Anchor(collect_anchor_search_episode(
+                            SearchOut::Anchor(collect_anchor_search_episode_from(
                                 data,
                                 backend,
+                                ChallengeState::new(data, ep_seed),
                                 ep_seed,
                                 None,
                                 cliff_round,
@@ -3264,11 +3442,23 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
                             ))
                         }
                         SearchTask::Cliff(ep_seed) => {
-                            SearchOut::Cliff(collect_anchor_search_episode(
+                            SearchOut::Cliff(collect_anchor_search_episode_from(
                                 data,
                                 backend,
+                                ChallengeState::new(data, ep_seed),
                                 ep_seed,
                                 cliff_round,
+                                cliff_round,
+                                &mut leaf_cache,
+                            ))
+                        }
+                        SearchTask::BankAnchor(st, ep_seed) => {
+                            SearchOut::BankAnchor(collect_anchor_search_episode_from(
+                                data,
+                                backend,
+                                st.clone(),
+                                ep_seed,
+                                None,
                                 cliff_round,
                                 &mut leaf_cache,
                             ))
@@ -3369,12 +3559,14 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         let mut labeled = Vec::with_capacity(harvested.len());
         let mut anchor_res = Vec::with_capacity(cfg.anchor_episodes);
         let mut cliff_res = Vec::with_capacity(cliff_eps);
+        let mut bank_anchor_res = Vec::with_capacity(bank_anchor_starts.len());
         let mut cache_hits = 0usize;
         let mut cache_total = 0usize;
         for out in outputs {
             match out {
                 SearchOut::Anchor(a) => anchor_res.push(a),
                 SearchOut::Cliff(c) => cliff_res.push(c),
+                SearchOut::BankAnchor(b) => bank_anchor_res.push(b),
                 SearchOut::Dagger(mut items, hits, tot) => {
                     labeled.append(&mut items);
                     cache_hits += hits;
@@ -3418,12 +3610,33 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             (cliff_res.iter().filter(|r| r.survived_clear).count() as f64) * 100.0
                 / (cliff_res.len() as f64)
         };
+        let bank_srch_clr = if bank_anchor_res.is_empty() {
+            0.0
+        } else {
+            (bank_anchor_res.iter().filter(|r| r.survived_clear).count() as f64) * 100.0
+                / (bank_anchor_res.len() as f64)
+        };
+        let bank_srch_nd = if bank_anchor_res.is_empty() {
+            0.0
+        } else {
+            (bank_anchor_res
+                .iter()
+                .filter(|r| r.survived_zero_death)
+                .count() as f64)
+                * 100.0
+                / (bank_anchor_res.len() as f64)
+        };
+        let bank_srch_n = bank_anchor_res.len();
         let mut anch_stats = PhaseStats::default();
         let mut anchor_batch = SampleBatch::default();
         let mut gate_skips = 0usize;
         let mut gate_rk_checked = 0usize;
         let mut gate_rk_disagreed = 0usize;
-        for ep in anchor_res.into_iter().chain(cliff_res) {
+        for ep in anchor_res
+            .into_iter()
+            .chain(cliff_res)
+            .chain(bank_anchor_res)
+        {
             anch_stats.merge(&ep.stats);
             anchor_batch.extend(&ep.batch);
             cache_hits += ep.cache_hits;
@@ -3642,17 +3855,21 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
             "crn=0".to_string()
         };
         println!(
-            "iter={}/{} col={:5.1}%/{:5.1}% es={} dag_new={:5} dag_pool={:6} dag_dis={:4.1}% srch={:5.1}%/{:5.1}% cliff=R{:2}({:5.1}%/{}) mc={:6} {} | pol_clr={:5.1}% pol_nd={:5.1}% pol_lp={:.3} t/R={:.2} pol_lvl={:4.1} | ce={:.4} ent={:.3} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} elapsed={:.1}s [pol={:.1}s ref={:.1}s srch={:.1}s act={:.1}s ev={:.1}s cache={:.1}% skip={} gate_dis={}/{}]",
+            "iter={}/{} col={:5.1}%/{:5.1}% es={} bank_pol={} dag_new={:5} dag_pool={:6} dag_dis={:4.1}% srch={:5.1}%/{:5.1}% bank_srch={:5.1}%/{:5.1}%({}) cliff=R{:2}({:5.1}%/{}) mc={:6} {} | pol_clr={:5.1}% pol_nd={:5.1}% pol_lp={:.3} t/R={:.2} pol_lvl={:4.1} | ce={:.4} ent={:.3} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} elapsed={:.1}s [pol={:.1}s ref={:.1}s srch={:.1}s act={:.1}s ev={:.1}s cache={:.1}% skip={} gate_dis={}/{}]",
             iter + 1,
             cfg.iters,
             pol_col_clr,
             pol_col_nd,
             explore_eps,
+            bank_pol_states.len(),
             dagger_new,
             dagger_pool.len(),
             dag_dis_pct,
             srch_clr,
             srch_nd,
+            bank_srch_clr,
+            bank_srch_nd,
+            bank_srch_n,
             cliff_round.unwrap_or(0),
             cliff_clr,
             cliff_eps,
@@ -4047,7 +4264,7 @@ mod tests {
     fn crn_depth_stratification_preserves_early_buckets_under_late_flood() {
         const EARLY_STEPS: [usize; 8] = [0, 16, 24, 48, 64, 80, 96, 112];
         let data = GameData::load_default().unwrap();
-        let mut ep = PolEpState::new(&data, 202, None);
+        let mut ep = PolEpState::new_fresh(&data, 202, None);
         ep.st.write_obs(&data, &mut ep.step_obs);
         ep.st.legal_action_mask(&data, &mut ep.step_mask);
         ep.legal_count = ep.step_mask.iter().filter(|&&ok| ok).count();
@@ -4438,5 +4655,64 @@ mod tests {
             boards.len() > 1,
             "CRN first reroll must produce distinct boards across seeds"
         );
+    }
+
+    #[test]
+    fn perturbed_bank_episodes_feed_mc_crn_harvest_without_polluting_bank_or_clean_metrics() {
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let cpu = cpu_net_from_model(&net);
+        let mut bank_st = ChallengeState::new(&data, 505);
+        bank_st.lp = 0;
+
+        let out = collect_policy_episodes_batched(
+            &data,
+            EvalBackend::Cpu(&cpu),
+            0,
+            &[bank_st],
+            9_000,
+            64,
+        );
+        assert!(out.mc.len() > 0);
+        assert!(out.bank_crisis.is_empty());
+        assert!(out.bank_rewinds.is_empty());
+        assert!(out.bank_survivals.is_empty());
+        assert!(out.mc.fail_rounds.is_empty());
+        assert_eq!(out.pol_col_clr, 0.0);
+        assert_eq!(out.pol_col_nd, 0.0);
+        assert_eq!(out.explore_eps, 0);
+        assert!(!out.harvested.is_empty() || !out.crn_cands.is_empty());
+    }
+
+    #[test]
+    fn explore_fresh_post_perturb_bust_replays_from_perturbed_state() {
+        let data = GameData::load_default().unwrap();
+        let cool_act = Action::UseCoolOff.to_index();
+        let mut ep = PolEpState::new_fresh(
+            &data,
+            1234,
+            Some(ExplorePlan {
+                target_round: 1,
+                shop_only: false,
+                skip_choices: 0,
+                perturbed: false,
+                post_steps: 0,
+                rng_seed: 99,
+            }),
+        );
+        ep.st.round = 3;
+        ep.st.phase = Phase::BoardReroll;
+        ep.st.lp = 0;
+        fast_forward_pol_ep(&data, &mut ep, cool_act, 1);
+        let first_act = ep.step_mask.iter().position(|&ok| ok).unwrap();
+        if let EpOrigin::ExploreFresh(plan) = &mut ep.origin {
+            plan.perturbed = true;
+        }
+        step_pol_ep(&data, &mut ep, first_act, true, cool_act, 1);
+        assert_eq!(ep.round_start_snap.round, ep.st.round);
+        assert_eq!(ep.round_start_snap.phase, ep.st.phase);
+        assert!(ep.round_actions.is_empty());
+        assert!(ep.cur_win_shops.is_empty());
+        assert!(ep.prev_win_shops.is_empty());
     }
 }

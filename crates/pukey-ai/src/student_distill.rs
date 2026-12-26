@@ -18,6 +18,7 @@ use crate::model::{
     cpu_net_from_model, select_greedy_action,
 };
 use crate::optim::FlatAdamW;
+use crate::perturb::{perturb_bank_states_batched, perturb_bank_states_gpu};
 use crate::snapshot_bank::{SnapshotBank, generate_explore_random};
 
 const MAX_STUDENT_DATASET: usize = 480_000;
@@ -702,16 +703,24 @@ fn collect_round_states(
         let bank_eps = (cfg.episodes / 4).max(8).min(cfg.episodes);
         let bank_states =
             bank.sample_bank_states(data, bank_eps, 0.35, rng, round_seed ^ 0x4444_8888);
-        let bank_spec = RolloutSpec::Bank(&bank_states);
+        let perturb_seed = round_seed ^ 0x61c8_8646_80b5_83eb;
         if let Some(srv) = gpu_eval {
+            let perturbed_pairs: Vec<(ChallengeState, u64)> =
+                perturb_bank_states_gpu(data, srv, &bank_states, perturb_seed)
+                    .into_iter()
+                    .map(|p| (p.state, p.seed))
+                    .collect();
+            let bank_spec = RolloutSpec::Bank(&perturbed_pairs);
             collect_episodes_gpu(data, srv, bank_spec, stride)
         } else {
-            collect_episodes_batched(
-                data,
-                EvalBackend::Cpu(cpu_net.expect("CPU rollout requires CpuNet")),
-                bank_spec,
-                stride,
-            )
+            let backend = EvalBackend::Cpu(cpu_net.expect("CPU rollout requires CpuNet"));
+            let perturbed_pairs: Vec<(ChallengeState, u64)> =
+                perturb_bank_states_batched(data, backend, &bank_states, perturb_seed)
+                    .into_iter()
+                    .map(|p| (p.state, p.seed))
+                    .collect();
+            let bank_spec = RolloutSpec::Bank(&perturbed_pairs);
+            collect_episodes_batched(data, backend, bank_spec, stride)
         }
     } else {
         CollectedStates::default()

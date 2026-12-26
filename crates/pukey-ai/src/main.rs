@@ -4,6 +4,7 @@ mod gpu_eval;
 mod mcts;
 mod model;
 mod optim;
+mod perturb;
 mod snapshot_bank;
 mod student_distill;
 mod train;
@@ -25,6 +26,7 @@ use crate::eval::{
 use crate::model::{
     ModelArch, PolicyValueNet, cpu_net_from_model, select_device, select_greedy_action,
 };
+use crate::perturb::probe_start_distributions;
 use crate::snapshot_bank::{
     SnapshotMode, generate_explore_random, load_cliff_bench_jsonl, save_cliff_bench_jsonl,
 };
@@ -232,6 +234,23 @@ enum Command {
         model: Option<PathBuf>,
         #[arg(long, default_value = "auto")]
         device: String,
+    },
+    /// Empirically benchmark start-state distributions (RawBank vs UniformRandom vs PolicyAnchored).
+    ProbeStarts {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        snapshot_bank: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        count: usize,
+        #[arg(long, default_value_t = 128)]
+        search_sample: usize,
+        #[arg(long, default_value_t = 120)]
+        max_uniform_k: usize,
+        #[arg(long, default_value = "cpu")]
+        device: String,
+        #[arg(long, default_value_t = 20_000)]
+        seed: u64,
     },
 }
 
@@ -1011,6 +1030,28 @@ fn main() -> Result<()> {
             device,
         } => {
             build_cliff_bench(&data, &out, count, seed, model.as_deref(), &device)?;
+        }
+        Command::ProbeStarts {
+            model,
+            snapshot_bank,
+            count,
+            search_sample,
+            max_uniform_k,
+            device,
+            seed,
+        } => {
+            let dev = select_device(&device)?;
+            let net = PolicyValueNet::load_from_path(&model, dev, None)?;
+            let bank = crate::snapshot_bank::SnapshotBank::load_jsonl(&snapshot_bank, &data)?;
+            probe_start_distributions(
+                &data,
+                &net,
+                &bank,
+                count,
+                search_sample,
+                max_uniform_k,
+                seed,
+            )?;
         }
     }
     Ok(())
