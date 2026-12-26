@@ -4,7 +4,7 @@ Reinforcement learning and Belief Expectimax Search AI for **PUKEY GODDESS SHOT 
 
 > Unofficial fan research project for **PUKEY GODDESS SHOT TRICK**. Uses non-generative reinforcement learning and Expectimax search only; `data/*.json` contains clean numeric-only balance and rule tables with zero official dialogue, descriptions, localization, or game assets.
 
-Built on a pure-Rust simulator, decoupled 7-Token Entity-Attention + QK-Norm Dense SwiGLU Hybrid Actor/Critic networks (`v12`, conditional Zero-Death head, 420-dim observation), an Inner/Outer 4-head physical Critic trained with pure `1.0 / 0.0` round-clear rewards, custom CUDA kernels & CUDA Graphs, and AlphaZero-style Policy+Value Iteration (PVI).
+Built on a pure-Rust simulator, decoupled 7-Token Entity-Attention + QK-Norm Dense SwiGLU Hybrid Actor/Critic networks (`ModelArch::DEFAULT`, 512-dim, conditional Zero-Death head, 420-dim observation), an Inner/Outer 4-head physical Critic trained with pure `1.0 / 0.0` round-clear rewards, custom CUDA kernels & CUDA Graphs, CUDA-Graph-native EMA weights, and AlphaZero-style Policy+Value Iteration (PVI).
 
 ---
 
@@ -27,18 +27,25 @@ Trained from scratch on a single RTX 4090 (~2.5 hours total) using PPO followed 
 | `20000` (`v12-student`) | Policy-only | 2,000 | **93.95%** | **61.15%** | 93.46 | 2.45 | **11.63** |
 | `20000` (`v12-student`) | Track-B Cliff Rescue | 512 | **91.99%** (`66.80%` clean) | — | — | — | 12.38 |
 | `20000` (`v12-student`) | Belief Search | 64 | **93.75%** | 59.38% | 96.03 | 2.50 | 11.67 |
+| `20000` (`v13`) | Policy-only | 2,000 | **97.40%** | **69.00%** | **96.67** | **2.62** | 11.92 |
+| `20000` (`v13`) | Track-B Cliff Rescue | 510 (`2` stalled) | **95.29%** (`69.80%` clean) | — | — | — | 13.36 |
+| `20000` (`v13`) | Belief Search | 64 | **98.44%** | 68.75% | **97.47** | **2.63** | 11.97 |
 
-*Note: `v12` models are evaluated under the updated Ver.1.0.2 ruleset (including `END05`) and 420-dim observation encoding, so metrics are not strictly apples-to-apples with `v8`/`v9`.*
+*Note: `v13` is evaluated under the full-audit Ver.1.0.2 ruleset (including Issue #2 fixes, `END05`, and external 80-turn stop guards) and 420-dim observation encoding, so metrics are not strictly apples-to-apples with historical `v8`/`v9`/`v12` runs.*
 
+- **`v13` Full-Audit Ver.1.0.2 + Perturbed-PVI + EMA**:
+  - **Rule Fidelity & Live Bridge**: Fixes all four reported Ver.1.0.2 mismatches plus full flow/effects audit findings (`Last Call` + `Pukey Kiss`, `Breakthrough` + `Femme's Blessing`, `Blessed Soul` Fixed-only exemption, `Double-Fist` pre-draw snapshot, per-glass `Demon's Liver`/`Bad Buzz`, `Water` multipliers/HoH bypass, non-decrementing `BuySoulOffer` searches), `FamRuleGaugeMax` UE5 reflection lookup, and deterministic fail-closed `BP:HoH:ChangeDrink` tracking.
+  - **Perturbed-Start PVI & EMA Polish**: Warm-started on a fresh pure-Ver.1.0.2 `SnapshotBank` (`pvi1`→`pvi3`) and polished with CUDA-Graph-native EMA (`pvi4_ema/latest.ot`), cutting failures vs the `v12` baseline on Ver.1.0.2 (`95.70%` / `60.50%` ND, `86` deaths) by **`-39.5%`** (`52` deaths: `R1-26=49`, **`R27-80=0`**, `R81-99=3`, `end06=0`).
+  - **Policy–Search Convergence & Critic Calibration**: Agrees with Belief Search on **99.9%** of decisions (`0.1%` disagreement; `LP=0`: `0.5%`, `kl=0.000`), with `R10-18 RemR EV +0.813` (`mae=0.16`, `C br=0.0003`) and `ALL RemR EV +0.991` (`mae=0.18`).
+  - **Unified Single Model**: Drops the legacy Student distillation pipeline in favor of a single `24 MB` `.pukey` model (`pukey_v13.pukey`); Fair-Play `pukey-helper-sim` (`3` eps, `seed=20000`, `VECLIB_MAXIMUM_THREADS=1`, macOS CPU) achieves **`3/3` clear (`2/3` ND), `23,532` decisions, `parity=100.0%`, `mean=4.85 ms` (`p95=12.39 ms`, `max=65.70 ms`)**.
 - **`v12` QK-Norm Dense SwiGLU Hybrid**:
   - **Policy–Search Convergence**: Teacher agrees with Belief Search on **99.8%** of decisions (`0.2%` disagreement; Student: **99.7%**, `0.3%` disagreement), with **0 deaths across Rounds 27–80** in 2,000 held-out episodes for both Teacher and Student.
   - **Calibrated Early-Round Critic**: Positive remaining-round explained variance across early regimes (Teacher `RemR EV`: `R1-8 +0.098`, `R9* +0.187`, `R10-18 +0.218`, `LP=0 +0.140`, `ALL +0.988`; Student `ALL +0.985`).
-  - **Swappable `.pukey` Weights**: Both `pukey_v12_teacher.pukey` (`TEACHER_512`) and `pukey_v12_student.pukey` (`STUDENT_256`) load in `PukeyHelper` via `config.json` `"model"` without code changes.
 - **`v9-student` Teacher→Student Distillation**: Trained `TEACHER_512` (`120M` PPO + `48` PVI iters with separated `SnapshotBank` & 9-tree CRN counterfactual twins) and distilled into compact `STUDENT_256` (`85.35%` Track-B Cliff Rescue, `79.69%` Search zero-death, `11.95 t/R`, `20.5%` lower inference latency than Teacher).
 - **Emergent Strategy**: Without hand-crafted rules or turn-count reward shaping, the agent discovered high-tempo burst combos (`~11.6–13.7` turns/round, stacking `Blessing`, `Bell of Confusion`, `Heaven or Hell`, and `Double-Fist`) alongside a `Doping` + `Demon's Liver` discard coin engine to fund late-game rerolls.
 
 See **[docs/training-recipe.md](docs/training-recipe.md)** for the full architecture, multi-stage training schedule, calibration diagnostics, and ablations.
-Pretrained **`v12`** weights (Teacher & Student `.pukey` and `.ot` checkpoints) are available on **[GitHub Releases (`v12`)](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v12)** (previous releases: **[`v9-student`](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v9-student)**, **[`v8-champion`](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v8-champion)**).
+Pretrained **`v13`** weights (`.pukey` and `.ot` checkpoints) are available on **[GitHub Releases (`v13`)](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v13)** (previous releases: **[`v12`](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v12)**, **[`v9-student`](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v9-student)**, **[`v8-champion`](https://github.com/AcrylicShrimp/pukey-ai/releases/tag/v8-champion)**).
 
 ---
 
