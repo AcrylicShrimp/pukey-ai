@@ -250,7 +250,7 @@ enum SearchNode {
     Max(Vec<SearchNode>),
 }
 
-pub type SlotSig = (bool, bool, i32, bool, [i64; NUM_DRINKS]);
+pub type SlotSig = (bool, bool, i32, i32, bool, [i64; NUM_DRINKS]);
 
 #[inline]
 fn one_hot_action(act: usize) -> [f32; NUM_ACTIONS] {
@@ -869,6 +869,7 @@ pub fn slot_signature(st: &ChallengeState, slot: usize) -> SlotSig {
         st.glass_intact[slot],
         st.glass_opened[slot],
         st.glass_mult[slot],
+        st.slot_rule_mult(slot),
         st.first_player_pick == Some(slot),
         q,
     )
@@ -3375,5 +3376,28 @@ mod tests {
 
         st.shop_searches_left = 0;
         assert_eq!(valid_shop_subsets(&data, &st), vec![0]);
+    }
+
+    #[test]
+    fn slot_signature_distinguishes_dealt_vs_hoh_water_under_double() {
+        let data = GameData::load_default().unwrap();
+        let water_idx = data.water_idx as u8;
+        let mut st = ChallengeState::new(&data, 7);
+        st.phase = Phase::SelectGlass;
+        st.add_active_fam_rule(pukey_sim::state::FAM_DOUBLE);
+        st.glass_drinks = [0, water_idx, water_idx];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [true; 3];
+        st.glass_mult = [1; 3];
+        let mut belief = pukey_sim::belief::BoardBelief::from_dealt([0, water_idx, water_idx]);
+        for (s, &d) in st.glass_drinks.iter().enumerate() {
+            belief.observe_original_slot(s, d);
+        }
+        belief.set_override(2, water_idx);
+        st.belief = belief;
+
+        let mask = [true; NUM_ACTIONS];
+        let eq = symmetric_equiv_actions(&st, &mask, Action::SelectGlass(1).to_index());
+        assert_eq!(eq, vec![Action::SelectGlass(1).to_index()]);
     }
 }

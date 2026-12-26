@@ -217,8 +217,14 @@ impl TraceSnapshot {
                     continue;
                 }
                 if d.alcohol_follows_bartender {
-                    let lo = apply_per_glass(d.ignore_per_glass_effects, 0);
-                    let hi = apply_per_glass(d.ignore_per_glass_effects, 99);
+                    let (lo_raw, hi_raw) = if self.phase != "Resolving" && self.fam_alcohol >= 0 {
+                        let locked = self.fam_alcohol.clamp(0, 99);
+                        (locked, locked)
+                    } else {
+                        (0, 99)
+                    };
+                    let lo = apply_per_glass(d.ignore_per_glass_effects, lo_raw);
+                    let hi = apply_per_glass(d.ignore_per_glass_effects, hi_raw);
                     min = min.min(lo);
                     max = max.max(hi);
                 } else {
@@ -406,23 +412,34 @@ impl Stats {
                 );
                 self.transition_checks += 3;
             }
-            ("SoulShop", "SoulShop") if s.shop_searches_left == p.shop_searches_left => {
+            ("SoulShop", "SoulShop") if s.shop_is_lose == p.shop_is_lose => {
                 let mut added = s
                     .owned_unique_soul_ids
                     .iter()
                     .filter(|id| !p.owned_unique_soul_ids.contains(id));
-                if let Some(id) = added.next()
+                let removed = p
+                    .owned_unique_soul_ids
+                    .iter()
+                    .any(|id| !s.owned_unique_soul_ids.contains(id));
+                if !removed
+                    && let Some(id) = added.next()
                     && added.next().is_none()
                     && let Some(index) = data.find_soul_index_by_id(id)
                     && data.souls[index].category != SoulCategory::Common
                 {
                     self.check(
                         s,
+                        "SoulShop.shop_searches_left",
+                        s.shop_searches_left,
+                        p.shop_searches_left,
+                    );
+                    self.check(
+                        s,
                         "SoulShop.required_coin",
                         p.coins - s.coins,
                         data.souls[index].required_coin,
                     );
-                    self.transition_checks += 1;
+                    self.transition_checks += 2;
                 }
             }
             (phase, "SoulShop") if phase != "SoulShop" => {
@@ -690,7 +707,7 @@ mod tests {
                 stats.active_snapshots,
                 stats.transition_checks
             ),
-            (2, 10, 14)
+            (2, 10, 15)
         );
     }
 
@@ -930,6 +947,19 @@ mod tests {
         .unwrap();
         // Without halve: 7 + 4 = 11 -> searches = 1 + 11/5 = 3; with halve: 7 + 2 = 9 -> 2.
         assert_eq!(buzz_df.searches(&data), (2, 3));
+
+        // Bogus search decrement (2 -> 1) on a single unique-soul purchase must be flagged.
+        let mut frames = fixture(&data);
+        frames[7]["shop_searches_left"] = json!(1);
+        let stats = run(&data, &frames, 50);
+        assert!(
+            stats
+                .reports
+                .iter()
+                .any(|r| r.contains("SoulShop.shop_searches_left")),
+            "expected search decrement mismatch, got {:?}",
+            stats.reports
+        );
     }
 
     #[test]

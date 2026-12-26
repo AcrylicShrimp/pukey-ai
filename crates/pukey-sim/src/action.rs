@@ -12,7 +12,10 @@ pub enum CardKind {
     Active(u8),
     /// `Demon's Liver` level `1..=4` (`SkillItemID 101..=104`), `-1..-4` alcohol offset.
     DemonsLiver(u8),
-    /// `Bad Buzz` (`SkillItemID 201..=204`), `+1` alcohol offset (`FAM_HANGOVER` spawns Lv.1).
+    /// `Bad Buzz` (`SkillItemID 201..=204`), `+1` alcohol offset.
+    /// In Ver.1.0.2 Challenge Mode, `FAM_HANGOVER` spawns only Lv.1 (`201`); Lv.2–4 (`202..=204`)
+    /// are unreachable via normal gameplay, so `CardKind` intentionally collapses `BadBuzz` and
+    /// `DiscardCardType` groups by kind to preserve the fixed `NUM_ACTIONS = 48` action space.
     BadBuzz,
 }
 

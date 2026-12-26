@@ -177,7 +177,7 @@ pub struct LiveStateSnapshot {
     #[serde(default)]
     pub shop_is_lose: bool,
     #[serde(default)]
-    pub trip_death_pending: bool,
+    pub trip_death_pending: Option<bool>,
     #[serde(default)]
     pub shop_searches_left: i32,
     #[serde(default)]
@@ -820,7 +820,7 @@ impl AdvisorSession {
         st.shop_searches_left = snap.shop_searches_left.max(0);
         st.shop_offers = [None; 3];
         st.trip_death_pending =
-            snap.trip_death_pending && phase == Phase::SoulShop && st.shop_is_lose;
+            snap.trip_death_pending.unwrap_or(false) && phase == Phase::SoulShop && st.shop_is_lose;
         if phase == Phase::SoulShop {
             for (k, id_opt) in snap.shop_scanned_soul_ids.iter().take(3).enumerate() {
                 if let Some(id) = id_opt
@@ -976,10 +976,16 @@ impl AdvisorSession {
             None
         };
 
-        let message = recs
-            .first()
-            .map(|r| r.label.clone())
-            .unwrap_or_else(|| "Ready".to_string());
+        let message = if st.phase == Phase::SoulShop
+            && st.shop_is_lose
+            && snap.trip_death_pending.is_none()
+        {
+            "END05 TripDeath status unknown (reloaded inside LoseShop)".to_string()
+        } else {
+            recs.first()
+                .map(|r| r.label.clone())
+                .unwrap_or_else(|| "Ready".to_string())
+        };
 
         AdviceOutput {
             seq: snap.seq,
@@ -1384,7 +1390,7 @@ pub fn snapshot_from_challenge_state(
         dealt_drink_ids,
         glasses,
         shop_is_lose: st.shop_is_lose,
-        trip_death_pending: st.trip_death_pending,
+        trip_death_pending: Some(st.trip_death_pending),
         shop_searches_left: st.shop_searches_left,
         shop_total_offers,
         shop_scanned_soul_ids,
@@ -1518,7 +1524,7 @@ mod tests {
                 },
             ],
             shop_is_lose: false,
-            trip_death_pending: false,
+            trip_death_pending: Some(false),
             shop_searches_left: 0,
             shop_total_offers: None,
             shop_scanned_soul_ids: Vec::new(),
@@ -2230,5 +2236,60 @@ mod tests {
             .unwrap();
         assert!(!st_none.milestone_retry_cleared);
         assert_eq!(st_none.effective_fam_table_level(&data), 4);
+
+        // JSON true / false / null round-trip and unknown trip_death_pending warning.
+        let j_false: LiveStateSnapshot = serde_json::from_value({
+            let mut v = serde_json::to_value(&snap_retry).unwrap();
+            v["challenge_level4_battle"] = serde_json::json!(false);
+            v
+        })
+        .unwrap();
+        assert_eq!(j_false.challenge_level4_battle, Some(false));
+
+        let j_null: LiveStateSnapshot = serde_json::from_value({
+            let mut v = serde_json::to_value(&snap_retry).unwrap();
+            v["challenge_level4_battle"] = serde_json::Value::Null;
+            v
+        })
+        .unwrap();
+        assert_eq!(j_null.challenge_level4_battle, None);
+
+        // Blessed Soul (-3) does not boost Pukey Kiss effective rank or keep_checks.
+        let mut kiss_base = ChallengeState::new(&data, 10);
+        kiss_base.phase = Phase::TrickPhase;
+        kiss_base.player_alcohol_max = 20;
+        kiss_base.player_alcohol = 16;
+        kiss_base.round_req_alcohol_offset = -3;
+        kiss_base.skill_ranks[pukey_sim::state::TRICK_PUKEY_KISS] = 3;
+        let kiss_snap = snapshot_from_challenge_state(&data, &kiss_base, 2, 1);
+        let kiss_st = session
+            .reconstruct_state(&data, &kiss_snap, Phase::TrickPhase)
+            .unwrap();
+        assert_eq!(
+            kiss_st.effective_rank(&data, pukey_sim::state::TRICK_PUKEY_KISS),
+            0
+        );
+
+        // Unknown trip_death_pending inside LoseShop surfaces an explicit warning message.
+        let common_idx = data
+            .souls
+            .iter()
+            .position(|s| s.category == SoulCategory::Common)
+            .expect("common soul");
+        let mut lose = ChallengeState::new(&data, 11);
+        lose.phase = Phase::SoulShop;
+        lose.shop_is_lose = true;
+        lose.shop_searches_left = 1;
+        lose.shop_offers = [Some(common_idx), None, None];
+        let mut lose_snap = snapshot_from_challenge_state(&data, &lose, 3, 1);
+        lose_snap.trip_death_pending = None;
+        let net = crate::cpu_infer::CpuNet::new_deterministic_for_test();
+        let mut sess2 = AdvisorSession::new();
+        let out = sess2.process_snapshot(&data, &net, &lose_snap);
+        assert!(
+            out.message.contains("END05 TripDeath status unknown"),
+            "unexpected message: {}",
+            out.message
+        );
     }
 }

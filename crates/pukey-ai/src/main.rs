@@ -543,7 +543,8 @@ fn main() -> Result<()> {
                     let mut rng = Rng::new(1000 + ep as u64);
                     let mut mask = [false; NUM_ACTIONS];
                     let mut steps = 0usize;
-                    while !st.is_terminal() {
+                    while !st.is_terminal() && st.turn_in_round < eval::MAX_ROLLOUT_TURNS_PER_ROUND
+                    {
                         st.legal_action_mask(&data, &mut mask);
                         let legal: Vec<usize> = mask
                             .iter()
@@ -1246,7 +1247,8 @@ where
                     let mut mask = [false; NUM_ACTIONS];
                     let mut lp = [0.0f32; NUM_ACTIONS];
 
-                    while !st.is_terminal() {
+                    while !st.is_terminal() && st.turn_in_round < eval::MAX_ROLLOUT_TURNS_PER_ROUND
+                    {
                         st.legal_action_mask(data, &mut mask);
                         let mut legal_cnt = 0usize;
                         let mut first_act = 0usize;

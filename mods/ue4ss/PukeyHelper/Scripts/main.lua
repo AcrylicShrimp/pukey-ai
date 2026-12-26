@@ -100,6 +100,10 @@ local tracker = {
     cancel_window_was_open = false,
     shop_is_lose = false,
     trip_death_pending = false,
+    trip_death_known = false,
+    fam_gauge_total = 0,
+    fam_gauge_synced = false,
+    last_drink_uobjs = {},
     shop_saw_assignments = false,
     shop_assignments_ready = false,
     shop_force_advise = false,
@@ -489,6 +493,7 @@ local function reset_board_state(bump_gen)
     tracker.pre_shuffle_drinks = nil
     tracker.overridden_slots = {}
     tracker.last_known_ids = {}
+    tracker.last_drink_uobjs = {}
     tracker.hoh_window_active = false
 end
 
@@ -514,6 +519,9 @@ local function reset_round_state(is_fresh_run, preserve_board_reroll)
     end
     tracker.shop_is_lose = false
     tracker.trip_death_pending = false
+    tracker.trip_death_known = true
+    tracker.fam_gauge_total = 0
+    tracker.fam_gauge_synced = true
     if is_fresh_run then
         tracker.shop_saw_assignments = false
         tracker.shop_assignments_ready = false
@@ -546,8 +554,11 @@ local function on_new_shop_room(is_lose, assignments_ready)
         tracker.shop_is_lose = is_lose
         if is_lose == false then
             tracker.trip_death_pending = false
+            tracker.trip_death_known = true
         end
     end
+    tracker.fam_gauge_total = 0
+    tracker.fam_gauge_synced = true
     tracker.shop_saw_assignments = false
     tracker.shop_assignments_ready = assignments_ready == true
     tracker.shop_force_advise = false
@@ -815,6 +826,70 @@ local function install_native_hooks()
         end,
         function()
             tracker.phase = "FamRuleSuggest"
+        end
+    )
+
+    install_native_hook(
+        "/Script/Bacchus.BCS_MainGameSubsystem:OnBartenderDrinkedForFamRuleGauge",
+        function(ctx, drinks_param)
+            local main_sub = nil
+            pcall(function() main_sub = ctx:get() end)
+            main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
+            local count = nil
+            pcall(function()
+                local arr = drinks_param and drinks_param:get() or nil
+                if arr ~= nil then
+                    local n = 0
+                    foreach_tarray(arr, function(_, item)
+                        if is_valid_uobj(item) then
+                            n = n + 1
+                        end
+                    end)
+                    count = n
+                end
+            end)
+            if count == nil then
+                tracker.fam_gauge_synced = false
+                return
+            end
+            if not tracker.fam_gauge_synced then
+                return
+            end
+            local mult = is_valid_uobj(main_sub) and safe_get(main_sub, "FamRuleGaugeMultiplier") or nil
+            if type(mult) ~= "number" or mult < 1 then
+                mult = 1
+                if is_valid_uobj(main_sub) then
+                    foreach_tarray(safe_get(main_sub, "CurrentFamSkills"), function(_, fa)
+                        local fid = safe_get(fa, "SkillItemID")
+                        if fid == 2 then
+                            mult = 3
+                        elseif fid == 1 and mult < 2 then
+                            mult = 2
+                        end
+                    end)
+                end
+            end
+            tracker.fam_gauge_total = tracker.fam_gauge_total + count * math.floor(mult)
+        end
+    )
+
+    install_native_hook(
+        "/Script/Bacchus.BCS_MainGameSubsystem:ResetFamRuleGauge",
+        function() end,
+        function(ctx)
+            local main_sub = nil
+            pcall(function() main_sub = ctx:get() end)
+            main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
+            local gmax = is_valid_uobj(main_sub) and math.max(1, math.floor(safe_get(main_sub, "FamRuleGaugeMax") or 3)) or 3
+            if tracker.fam_gauge_synced then
+                tracker.fam_gauge_total = math.max(0, tracker.fam_gauge_total - gmax)
+            elseif is_valid_uobj(main_sub) then
+                local raw = math.max(0, math.floor(safe_get(main_sub, "FamRuleGauge") or 0))
+                if raw < gmax then
+                    tracker.fam_gauge_total = raw
+                    tracker.fam_gauge_synced = true
+                end
+            end
         end
     )
 
@@ -1180,6 +1255,7 @@ local bp_hook_specs = {
             tracker.trip_death_pending = (type(p_alc) == "number" and type(p_alc_max) == "number")
                 and (p_alc >= p_alc_max + margin)
                 or false
+            tracker.trip_death_known = (type(p_alc) == "number" and type(p_alc_max) == "number")
             enter_resolving_phase()
         end,
     },
@@ -1189,6 +1265,7 @@ local bp_hook_specs = {
             record_hook_event("BP:BustBartender")
             tracker.shop_is_lose = false
             tracker.trip_death_pending = false
+            tracker.trip_death_known = true
             tracker.hoh_window_active = false
             clear_pending_trick_cancel()
             local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
@@ -1211,6 +1288,7 @@ local bp_hook_specs = {
         cb = function()
             record_hook_event("BP:GameOver")
             tracker.trip_death_pending = false
+            tracker.trip_death_known = true
             tracker.phase = "TerminalFailed"
             tracker.hoh_window_active = false
             clear_pending_trick_cancel()
@@ -1230,6 +1308,7 @@ local bp_hook_specs = {
                     for i = 1, 3 do
                         if same_uobj(glasses[i], sel_glass) then
                             tracker.overridden_slots[i - 1] = true
+                            tracker.last_drink_uobjs[i - 1] = nil
                             matched = true
                         end
                     end
@@ -1762,11 +1841,18 @@ local function build_live_snapshot()
             local known_id = json.null
             local ovr_id = json.null
             if opened and effective_phase ~= "BoardReroll" then
-                local d_id = safe_get(safe_get(g, "DrinkData"), "DrinkID")
+                local d_obj = safe_get(g, "DrinkData")
+                local d_id = safe_get(d_obj, "DrinkID")
                 if type(d_id) == "number" and d_id > 0 then
                     d_id = math.floor(d_id)
                     local slot0 = s - 1
+                    local prev_obj = tracker.last_drink_uobjs[slot0]
+                    local obj_changed = prev_obj ~= nil and is_valid_uobj(d_obj) and not same_uobj(d_obj, prev_obj)
                     if tracker.overridden_slots[slot0] then
+                        ovr_id = d_id
+                    elseif obj_changed then
+                        tracker.overridden_slots[slot0] = true
+                        tracker.hoh_window_active = false
                         ovr_id = d_id
                     elseif tracker.last_known_ids[slot0] and tracker.last_known_ids[slot0] ~= d_id then
                         tracker.overridden_slots[slot0] = true
@@ -1782,6 +1868,7 @@ local function build_live_snapshot()
                         tracker.last_known_ids[slot0] = d_id
                         known_id = d_id
                     end
+                    tracker.last_drink_uobjs[slot0] = d_obj
                 end
             end
 
@@ -1900,7 +1987,38 @@ local function build_live_snapshot()
     end
 
     local pk_status, pk_keep_checks, pending_draw_checks = inspect_player_drinker_effects(p_status)
+    local challenge_l4 = json.null
     local is_l4, ok_l4 = safe_call(prog_sub, "IsChallengeLevel4Battle")
+    if ok_l4 and type(is_l4) == "boolean" then
+        challenge_l4 = is_l4
+    end
+
+    local raw_gauge = in_combat and math.max(0, math.floor(safe_get(main_sub, "FamRuleGauge") or 0)) or 0
+    local gauge_max = in_combat and math.max(1, math.floor(safe_get(main_sub, "FamRuleGaugeMax") or 3)) or 3
+    if in_combat and effective_phase ~= "FamRuleSuggest" and raw_gauge < gauge_max then
+        if not tracker.fam_gauge_synced or tracker.fam_gauge_total < gauge_max then
+            tracker.fam_gauge_total = raw_gauge
+            tracker.fam_gauge_synced = true
+        end
+    end
+    local emitted_gauge = 0
+    if in_combat then
+        local base_gauge = tracker.fam_gauge_synced and tracker.fam_gauge_total or raw_gauge
+        if effective_phase == "FamRuleSuggest" then
+            emitted_gauge = math.max(0, base_gauge - gauge_max)
+        else
+            emitted_gauge = base_gauge
+        end
+    end
+
+    local emitted_trip_death = false
+    if effective_phase == "SoulShop" and is_lose then
+        if tracker.trip_death_known then
+            emitted_trip_death = tracker.trip_death_pending == true
+        else
+            emitted_trip_death = json.null
+        end
+    end
 
     return {
         seq = tracker.seq,
@@ -1908,7 +2026,7 @@ local function build_live_snapshot()
         phase = effective_phase,
         board_gen = math.floor(tracker.board_gen),
         round = round,
-        challenge_level4_battle = (ok_l4 and type(is_l4) == "boolean") and is_l4 or json.null,
+        challenge_level4_battle = challenge_l4,
         turn_in_round = turn_in_round,
         player_level = math.max(1, math.min(20, math.floor(safe_get(prog_sub, "CurrentPlayerLevel") or 1))),
         total_battle_xp = math.max(0, math.floor(safe_get(prog_sub, "CurrentTotalXP") or 0)),
@@ -1923,7 +2041,7 @@ local function build_live_snapshot()
         total_busts = type(raw_max_lp) == "number" and math.max(0, math.floor(raw_max_lp) - math.floor(lp)) or json.null,
         coins = math.max(0, math.floor(safe_get(prog_sub, "CurrentCoins") or 0)),
         hand_limit = hand_limit,
-        fam_rule_gauge = in_combat and math.max(0, math.floor(safe_get(main_sub, "FamRuleGauge") or 0)) or 0,
+        fam_rule_gauge = emitted_gauge,
         reroll_count = paid_rerolls,
         free_changes_left = free_changes_left,
         ui_reroll_cost = (finite(ui_cost) and ui_cost >= 0) and math.floor(ui_cost) or json.null,
@@ -1951,7 +2069,7 @@ local function build_live_snapshot()
         dealt_drink_ids = dealt_ids,
         glasses = glasses,
         shop_is_lose = is_lose,
-        trip_death_pending = (effective_phase == "SoulShop" and is_lose and tracker.trip_death_pending) == true,
+        trip_death_pending = emitted_trip_death,
         shop_searches_left = math.floor(shop_searches),
         shop_total_offers = shop_total,
         shop_scanned_soul_ids = shop_scanned,

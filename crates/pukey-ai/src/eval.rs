@@ -26,6 +26,10 @@ use crate::gpu_eval::{CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
 use crate::mcts::select_action_mcts;
 use crate::model::{PolicyValueNet, cpu_net_from_model, select_greedy_action};
 
+/// Outer rollout guard preventing stalling policies from looping forever during training or eval.
+/// The core `pukey-sim` engine stays pure Ver.1.0.2 with no forced turn limit.
+pub(crate) const MAX_ROLLOUT_TURNS_PER_ROUND: u16 = 80;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EvalSummary {
     pub agent: String,
@@ -719,7 +723,7 @@ pub fn eval_greedy_policy_gpu(
                 round_cleared: false,
                 player_busted: false,
             };
-            while !st.is_terminal() {
+            while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
                 st.legal_action_mask(data, &mut mask);
                 {
                     let (o, m) = server.stage_inputs_mut(1);
@@ -1059,7 +1063,7 @@ pub fn eval_greedy_policy(
             round_cleared: false,
             player_busted: false,
         };
-        while !st.is_terminal() {
+        while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
             st.write_obs(data, &mut obs);
             st.legal_action_mask(data, &mut mask);
             backend.infer_actor_one_tls(&obs, &mask, &mut lp);
@@ -1185,7 +1189,7 @@ pub fn eval_agent(
                         round_cleared: false,
                         player_busted: false,
                     };
-                    while !st.is_terminal() {
+                    while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
                         st.legal_action_mask(data, &mut mask);
                         let legal: Vec<usize> = mask
                             .iter()
@@ -1269,7 +1273,7 @@ pub fn eval_agent(
                         let mut tracker = EpTracker::default();
                         let mut steps = 0usize;
                         let mut turns = 0usize;
-                        while !st.is_terminal() {
+                        while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
                             let act =
                                 select_best_action_cached(data, backend, &st, &mut leaf_cache);
                             if will_cheer(&st, act) {
@@ -1389,7 +1393,7 @@ pub fn eval_agent(
                 let mut tracker = EpTracker::default();
                 let mut steps = 0usize;
                 let mut turns = 0usize;
-                while !st.is_terminal() {
+                while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
                     let act = select_action_mcts(data, &cpu_net, &st, sims);
                     if will_cheer(&st, act) {
                         turns += 1;
@@ -1604,7 +1608,7 @@ impl CliffEp {
         if !self.busted_in_start_round && self.st.rounds_cleared() > self.start_rc {
             self.survived_start_round = true;
         }
-        if res.done {
+        if res.done || self.st.turn_in_round >= MAX_ROLLOUT_TURNS_PER_ROUND {
             self.done_res = Some(res);
         }
         res
@@ -1631,7 +1635,7 @@ fn fast_forward_cliff_ep(data: &GameData, ep: &mut CliffEp) {
         return;
     }
     loop {
-        if ep.st.is_terminal() {
+        if ep.st.is_terminal() || ep.st.turn_in_round >= MAX_ROLLOUT_TURNS_PER_ROUND {
             ep.done_res = Some(StepResult {
                 reward: 0.0,
                 done: true,
@@ -1764,7 +1768,8 @@ fn eval_cliff_snapshots_inner(
                     let (idx, orig) = valid[k];
                     let mut ep = CliffEp::new(orig, idx, base_seed);
                     let mut action_rng = Rng::new(base_seed.wrapping_add((idx as u64) * 7919 + 17));
-                    while !ep.st.is_terminal() {
+                    while !ep.st.is_terminal() && ep.st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND
+                    {
                         ep.st.legal_action_mask(data, &mut mask);
                         let legal: Vec<usize> = mask
                             .iter()
@@ -1882,7 +1887,8 @@ fn eval_cliff_snapshots_inner(
                     }
                     let (idx, orig) = valid[k];
                     let mut ep = CliffEp::new(orig, idx, base_seed);
-                    while !ep.st.is_terminal() {
+                    while !ep.st.is_terminal() && ep.st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND
+                    {
                         let act = select_best_action_cached(data, b, &ep.st, &mut leaf_cache);
                         ep.step_cliff(data, act);
                     }
@@ -1911,7 +1917,8 @@ fn eval_cliff_snapshots_inner(
                     }
                     let (idx, orig) = valid[k];
                     let mut ep = CliffEp::new(orig, idx, base_seed);
-                    while !ep.st.is_terminal() {
+                    while !ep.st.is_terminal() && ep.st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND
+                    {
                         let act = select_action_mcts(data, cpu_net, &ep.st, sims);
                         ep.step_cliff(data, act);
                     }
@@ -2327,7 +2334,7 @@ pub fn diagnose_model(
             let mut mat = OracleMatrix::default();
             mat.shop.ensure_len(data.souls.len());
             let mut cache = LeafCache::new();
-            while !st.is_terminal() {
+            while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
                 st.legal_action_mask(data, &mut mask);
                 let mut legal_count = 0usize;
                 let mut first_act = 0usize;

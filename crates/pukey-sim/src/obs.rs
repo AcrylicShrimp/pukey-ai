@@ -1,8 +1,8 @@
 use crate::action::CardKind;
 use crate::data::{GameData, NUM_ACTIVE_TRICKS, NUM_DRINKS, NUM_FAM_SKILLS, SoulCategory};
 use crate::state::{
-    ChallengeState, FAM_FEMMES_BLESSING, FEMME_BLESSING_MAX_PENALTY, Phase, TRICK_BREAKTHROUGH,
-    TRICK_DEMONS_BLESSING, TRICK_HEAVEN_OR_HELL, TRICK_RESETTING_SHOT,
+    ChallengeState, FAM_FEMMES_BLESSING, FAM_LAST_CALL, FEMME_BLESSING_MAX_PENALTY, Phase,
+    TRICK_BREAKTHROUGH, TRICK_DEMONS_BLESSING, TRICK_HEAVEN_OR_HELL,
 };
 
 pub const GLOBAL_DIM: usize = 198;
@@ -76,7 +76,6 @@ impl ChallengeState {
         let mut active_counts = [0.0f32; NUM_ACTIVE_TRICKS];
         let mut unsealed_active = [false; NUM_ACTIVE_TRICKS];
         let mut sealed_counts = [0.0f32; NUM_ACTIVE_TRICKS];
-        let mut total_active_count = 0usize;
         let mut liver_counts = [0.0f32; 4];
         let mut liver_expiring = [0.0f32; 4];
         let mut bad_buzz_count = 0.0f32;
@@ -94,7 +93,6 @@ impl ChallengeState {
                 CardKind::Active(idx) => {
                     let u = idx as usize;
                     active_counts[u] += 1.0;
-                    total_active_count += 1;
                     if c.sealed {
                         sealed_counts[u] += 1.0;
                     } else {
@@ -298,7 +296,6 @@ impl ChallengeState {
                 && self.locked_trick_type.is_none_or(|l| l as usize == idx)
                 && self.coins >= eff_coin_cost
                 && self.player_alcohol >= self.effective_threshold(data, idx, 0)
-                && (idx != TRICK_RESETTING_SHOT || total_active_count > 1)
                 && (!def.requires_unopened_glass || any_unopened)
                 && (!matches!(
                     idx,
@@ -455,7 +452,7 @@ impl ChallengeState {
                 } else {
                     0.0
                 };
-                out[base + 16] = (gmult.max(1) as f32).ln() / LN_125;
+                out[base + 16] = ((gmult.max(1) as f32).ln() / LN_125).clamp(0.0, 2.0);
 
                 let mut intrinsic_slot_delta = 0.0f32;
                 for &(drinks, w_prob) in worlds.as_slice() {
@@ -496,25 +493,33 @@ impl ChallengeState {
                                           picks_slice: &[usize],
                                           fam_picks: &[usize],
                                           prob: f32| {
+                    let defer_last_call =
+                        self.pukey_kiss_active && self.has_active_fam_rule(FAM_LAST_CALL);
                     // 1. Fam drinks first (`GA_MainGameState_Cheer` order).
                     let mut fam_turn_raw = 0i32;
                     for &fs in fam_picks {
                         let d = data.drink(drinks[fs] as usize);
-                        fam_turn_raw += self.preview_fam_drink_delta(
+                        fam_turn_raw += self.preview_fam_drink_delta_at(
                             d,
                             self.slot_rule_mult(fs),
                             self.glass_mult[fs],
+                            self.fam_alcohol,
                         );
                     }
                     let (next_fam, fam_turn_alc_delta, fam_busted_first) = if !fam_picks.is_empty()
                     {
-                        let eff_delta = self.preview_fam_drink_effective_delta(
+                        let eff_delta = self.preview_fam_drink_effective_delta_opt(
                             data,
                             self.fam_alcohol,
                             fam_turn_raw,
+                            !defer_last_call,
                         );
                         let nf = (self.fam_alcohol + eff_delta).max(0);
-                        (nf, eff_delta, nf >= self.fam_alcohol_max)
+                        (
+                            nf,
+                            eff_delta,
+                            !defer_last_call && nf >= self.fam_alcohol_max,
+                        )
                     } else {
                         (self.fam_alcohol, 0, false)
                     };
@@ -527,7 +532,7 @@ impl ChallengeState {
                             d,
                             self.slot_rule_mult(ps),
                             self.glass_mult[ps],
-                            next_fam,
+                            self.fam_alcohol,
                         );
                         player_turn_sum += self.apply_player_per_glass_effects(d, raw_glass);
                     }
@@ -552,7 +557,10 @@ impl ChallengeState {
                         if self.pukey_kiss_active {
                             player_turn_alc_delta = 0;
                             let shifted = delta.max(0);
-                            final_fam = self.preview_fam_after_drink_from(data, next_fam, shifted);
+                            let eff_shifted = self.preview_fam_drink_effective_delta_opt(
+                                data, next_fam, shifted, true,
+                            );
+                            final_fam = (next_fam + eff_shifted).max(0);
                             next_pl = self.player_alcohol;
                             if final_fam >= self.fam_alcohol_max {
                                 fam_killed = true;
@@ -568,7 +576,6 @@ impl ChallengeState {
 
                         if femme
                             && !fam_picks.is_empty()
-                            && !picks_slice.is_empty()
                             && player_turn_alc_delta <= fam_turn_alc_delta
                         {
                             acc.p_femme_penalty += branch_p;

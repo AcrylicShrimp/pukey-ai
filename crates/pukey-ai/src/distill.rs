@@ -1020,11 +1020,16 @@ fn step_pol_ep(
     }
 }
 
+#[inline]
+fn ep_stopped(st: &ChallengeState) -> bool {
+    st.is_terminal() || st.turn_in_round >= crate::eval::MAX_ROLLOUT_TURNS_PER_ROUND
+}
+
 /// Fast-forwards forced (`legal_count <= 1`) steps on a policy episode until either a real choice
 /// (`legal_count > 1`) is reached (with `ep.step_obs` and `ep.step_mask` populated) or terminal.
 #[inline]
 fn fast_forward_pol_ep(data: &GameData, ep: &mut PolEpState, cool_act: usize, mc_stride: usize) {
-    while !ep.st.is_terminal() {
+    while !ep_stopped(&ep.st) {
         ep.st.legal_action_mask(data, &mut ep.step_mask);
         let mut cnt = 0usize;
         let mut first = 0usize;
@@ -1106,6 +1111,25 @@ fn finalize_pol_episodes(
     let parts: Vec<EpMcPart> = eps
         .into_par_iter()
         .map(|ep| {
+            // Drop stalled rollouts truncated by the outer anti-stall guard so no false loss labels
+            // enter MC critic training.
+            if !ep.st.is_terminal() {
+                return EpMcPart {
+                    obs_chunk: Vec::new(),
+                    obs_slots: Vec::new(),
+                    ret: Vec::new(),
+                    round_win: Vec::new(),
+                    run_clear: Vec::new(),
+                    run_nd: Vec::new(),
+                    round: Vec::new(),
+                    harvested: Vec::new(),
+                    bank_crisis: Vec::new(),
+                    bank_rewinds: Vec::new(),
+                    bank_survivals: Vec::new(),
+                    bust_rounds: Vec::new(),
+                    fail_round: None,
+                };
+            }
             let is_clean_fresh = ep.origin.is_clean_fresh();
             let n = ep.mc_obs.len() / OBS_DIM;
             let mut obs_slots = Vec::with_capacity(n);
@@ -1286,8 +1310,10 @@ fn collect_policy_episodes_gpu(
             *next += 1;
             let mut ep = make_pol_ep(data, fresh_episodes, bank_starts, base_seed, idx);
             fast_forward_pol_ep(data, &mut ep, cool_act, mc_stride);
-            if ep.st.is_terminal() {
-                heap.drain_ep(&mut ep.crn_cands);
+            if ep_stopped(&ep.st) {
+                if ep.st.is_terminal() {
+                    heap.drain_ep(&mut ep.crn_cands);
+                }
                 fin.push((idx, ep));
             } else {
                 act.push((idx, ep));
@@ -1301,10 +1327,12 @@ fn collect_policy_episodes_gpu(
         let mut any = false;
         let mut i = 0usize;
         while i < act.len() {
-            if act[i].1.st.is_terminal() {
+            if ep_stopped(&act[i].1.st) {
                 any = true;
                 let mut done_ep = act.swap_remove(i);
-                heap.drain_ep(&mut done_ep.1.crn_cands);
+                if done_ep.1.st.is_terminal() {
+                    heap.drain_ep(&mut done_ep.1.crn_cands);
+                }
                 fin.push(done_ep);
             } else {
                 i += 1;
@@ -1445,16 +1473,18 @@ fn collect_policy_episodes_batched(
                 let mut any_done = false;
                 for (_, ep) in &mut active {
                     fast_forward_pol_ep(data, ep, cool_act, mc_stride);
-                    if ep.st.is_terminal() {
+                    if ep_stopped(&ep.st) {
                         any_done = true;
                     }
                 }
                 if any_done {
                     let mut i = 0usize;
                     while i < active.len() {
-                        if active[i].1.st.is_terminal() {
+                        if ep_stopped(&active[i].1.st) {
                             let mut done_ep = active.swap_remove(i);
-                            cand_heap.drain_ep(&mut done_ep.1.crn_cands);
+                            if done_ep.1.st.is_terminal() {
+                                cand_heap.drain_ep(&mut done_ep.1.crn_cands);
+                            }
                             finished.push(done_ep);
                         } else {
                             i += 1;
@@ -1491,9 +1521,11 @@ fn collect_policy_episodes_batched(
             }
             let mut slot = 0usize;
             while slot < active.len() {
-                if active[slot].1.st.is_terminal() {
+                if ep_stopped(&active[slot].1.st) {
                     let mut done_ep = active.swap_remove(slot);
-                    cand_heap.drain_ep(&mut done_ep.1.crn_cands);
+                    if done_ep.1.st.is_terminal() {
+                        cand_heap.drain_ep(&mut done_ep.1.crn_cands);
+                    }
                     finished.push(done_ep);
                 } else {
                     slot += 1;
@@ -1629,7 +1661,7 @@ fn fast_forward_crn_ep(
     step_obs: &mut [f32; OBS_DIM],
     step_mask: &mut [bool; NUM_ACTIONS],
 ) {
-    while !st.is_terminal() {
+    while !ep_stopped(st) {
         st.legal_action_mask(data, step_mask);
         let mut cnt = 0usize;
         let mut first = 0usize;
@@ -1895,9 +1927,17 @@ fn finalize_crn_twins(
 
     let k_f = crn_seeds.max(1) as f32;
     let mut abs_dg_sum = 0.0f64;
+    let mut kept_roots = 0usize;
 
     for root_idx in 0..n_roots {
         let base = root_idx * stride;
+        if finished[base..base + stride]
+            .iter()
+            .any(|ep| !ep.st.is_terminal())
+        {
+            continue;
+        }
+        kept_roots += 1;
         let mut branch_sums = [(0.0f32, 0.0f32, 0.0f32); 2];
         for (branch, b_sum) in branch_sums.iter_mut().enumerate() {
             let b_off = base + branch * crn_seeds;
@@ -1966,7 +2006,7 @@ fn finalize_crn_twins(
     }
 
     CrnBatch {
-        n_roots,
+        n_roots: kept_roots,
         crn_seeds,
         post_obs,
         post_ret,
@@ -1983,8 +2023,8 @@ fn finalize_crn_twins(
         bar_clr_b,
         bar_nd_a,
         bar_nd_b,
-        mean_abs_dg: if n_roots > 0 {
-            abs_dg_sum / (n_roots as f64)
+        mean_abs_dg: if kept_roots > 0 {
+            abs_dg_sum / (kept_roots as f64)
         } else {
             0.0
         },
@@ -2017,7 +2057,7 @@ fn collect_crn_twins_gpu(
     let mut finished = Vec::with_capacity(total);
     let mut pending = Vec::with_capacity(total);
     for ep in init_eps {
-        if ep.st.is_terminal() {
+        if ep_stopped(&ep.st) {
             finished.push(ep);
         } else {
             pending.push(ep);
@@ -2091,7 +2131,7 @@ fn collect_crn_twins_gpu(
         }
         let mut i = 0usize;
         while i < active.len() {
-            if active[i].st.is_terminal() {
+            if ep_stopped(&active[i].st) {
                 finished.push(active.swap_remove(i));
             } else {
                 i += 1;
@@ -2140,7 +2180,7 @@ fn collect_crn_twins_batched(
                     break;
                 }
                 let ep = make_crn_twin_ep(data, roots, crn_seeds, base_seed, iter, idx);
-                if ep.st.is_terminal() {
+                if ep_stopped(&ep.st) {
                     fin.push(ep);
                 } else {
                     act.push(ep);
@@ -2173,7 +2213,7 @@ fn collect_crn_twins_batched(
             }
             let mut slot = 0usize;
             while slot < active.len() {
-                if active[slot].st.is_terminal() {
+                if ep_stopped(&active[slot].st) {
                     finished.push(active.swap_remove(slot));
                 } else {
                     slot += 1;
@@ -2226,7 +2266,7 @@ fn collect_anchor_search_episode_from(
     let mut gate_rk_checked = 0usize;
     let mut gate_rk_disagreed = 0usize;
 
-    while !st.is_terminal() && max_round.is_none_or(|mr| st.round <= mr) {
+    while !ep_stopped(&st) && max_round.is_none_or(|mr| st.round <= mr) {
         st.legal_action_mask(data, &mut mask_tmp);
         let legal_count = mask_tmp.iter().filter(|&&ok| ok).count();
         if legal_count <= 1 {

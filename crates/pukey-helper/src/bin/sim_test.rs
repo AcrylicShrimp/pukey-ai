@@ -45,7 +45,7 @@ fn main() -> Result<()> {
         let mut prev_round_turn: Option<(usize, u16)> = None;
         let mut ep_decisions = 0usize;
 
-        while !st.is_terminal() {
+        while !st.is_terminal() && st.turn_in_round < 80 {
             seq += 1;
             let is_board = st.is_board_phase();
             if is_board {
@@ -105,6 +105,14 @@ fn main() -> Result<()> {
 
             prev_action = Action::from_index(oracle.action);
             st.step(&data, oracle.action);
+        }
+
+        if !st.is_terminal() {
+            bail!(
+                "ep={ep} (seed={ep_seed}) stalled at round={} turn={}",
+                st.round,
+                st.turn_in_round
+            );
         }
 
         let cleared = matches!(st.phase, Phase::Terminal { cleared: true });

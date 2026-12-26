@@ -201,7 +201,9 @@ impl EpState {
 
     #[inline]
     fn is_done(&self) -> bool {
-        self.st.is_terminal() || self.legal_count == 0
+        self.st.is_terminal()
+            || self.legal_count == 0
+            || self.st.turn_in_round >= crate::eval::MAX_ROLLOUT_TURNS_PER_ROUND
     }
 }
 
@@ -271,7 +273,7 @@ fn step_ep_state(data: &GameData, ep: &mut EpState, act: usize) {
 /// stopping at terminal, `legal_count == 0` (never recorded), or `legal_count > 1`.
 #[inline]
 fn fast_forward_ep(data: &GameData, ep: &mut EpState, stride: usize) {
-    while !ep.st.is_terminal() {
+    while !ep.st.is_terminal() && ep.st.turn_in_round < crate::eval::MAX_ROLLOUT_TURNS_PER_ROUND {
         ep.st.legal_action_mask(data, &mut ep.step_mask);
         let mut cnt = 0usize;
         let mut first = 0usize;
