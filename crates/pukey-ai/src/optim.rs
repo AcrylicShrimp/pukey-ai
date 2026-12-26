@@ -2,12 +2,52 @@ use tch::{Kind, Tensor, nn};
 
 use crate::model::GROUP_DECAY;
 
+pub const DEFAULT_EMA_DECAY: f64 = 0.9995;
+
+#[inline]
+fn ema_alpha_for_step(step: i32, max_decay: f64) -> f64 {
+    let t = step.max(1) as f64;
+    let decay = max_decay.min((1.0 + t) / (10.0 + t));
+    1.0 - decay
+}
+
+/// Snapshot of contiguous optimizer state buffers preserved across CUDA Graph capture warmup.
+pub struct FlatAdamWSnapshot {
+    flat: Tensor,
+    m: Tensor,
+    v: Tensor,
+    ema: Tensor,
+}
+
+/// RAII guard that swaps online parameters with EMA shadow parameters in-place for evaluation
+/// and checkpoint saving, restoring online weights on drop (including unwind).
+pub struct EmaSwapGuard<'a> {
+    actor: &'a mut FlatAdamW,
+    critic: &'a mut FlatAdamW,
+}
+
+impl<'a> EmaSwapGuard<'a> {
+    pub fn enter(actor: &'a mut FlatAdamW, critic: &'a mut FlatAdamW) -> Self {
+        actor.swap_ema_inplace();
+        critic.swap_ema_inplace();
+        Self { actor, critic }
+    }
+}
+
+impl Drop for EmaSwapGuard<'_> {
+    fn drop(&mut self) {
+        self.actor.swap_ema_inplace();
+        self.critic.swap_ema_inplace();
+    }
+}
+
 /// Sync-free decoupled AdamW over a single contiguous flat parameter buffer per `VarStore`.
 /// Replaces libtorch's per-parameter `nn::AdamW` (~9 kernels x N params) and `tch`'s host-syncing
 /// `clip_grad_norm` (`f64::try_from`) with ~15 device kernels and zero CPU<->GPU syncs per step.
-/// Supports CUDA Graph capture via a 3-float device scalar buffer (`[step_scale, eps_scaled,
-/// wd_scale]`) fed by stream-ordered D2D copies from a pre-uploaded per-epoch schedule tensor,
-/// keeping `f64`-exact bias correction across graph replays with zero pinned host DMA races.
+/// Supports CUDA Graph capture via a 4-float device scalar buffer (`[step_scale, eps_scaled,
+/// wd_scale, ema_alpha]`) fed by stream-ordered D2D copies from a pre-uploaded per-epoch schedule
+/// tensor, keeping `f64`-exact bias correction and EMA updates across graph replays with zero
+/// pinned host DMA races.
 ///
 /// Must be constructed AFTER any `PolicyValueNet::load_from_path(...)` / `load(...)` call
 /// so the flat parameter buffer mirrors the loaded weights.
@@ -18,6 +58,7 @@ pub struct FlatAdamW {
     flat: Tensor,
     m: Tensor,
     v: Tensor,
+    ema: Tensor,
     wd_mask: Tensor,
     step_params_gpu: Tensor,
     t: i32,
@@ -25,6 +66,7 @@ pub struct FlatAdamW {
     beta2: f64,
     eps: f64,
     wd: f64,
+    ema_decay: f64,
 }
 
 impl FlatAdamW {
@@ -65,14 +107,17 @@ impl FlatAdamW {
 
         let m = flat.zeros_like();
         let v = flat.zeros_like();
-        // Initialize `[step_scale=0, eps_scaled=1, wd_scale=0]` so CUDA Graph warmup with zero
-        // gradients evaluates `0.0 / 1.0 = 0.0` (never `0.0 / 0.0 = NaN`).
-        let step_params_gpu = Tensor::from_slice(&[0.0f32, 1.0, 0.0]).to_device(dev);
+        let ema = tch::no_grad(|| flat.copy());
+        // Initialize `[step_scale=0, eps_scaled=1, wd_scale=0, ema_alpha=0]` so CUDA Graph warmup
+        // with zero gradients evaluates `0.0 / 1.0 = 0.0` (never `0.0 / 0.0 = NaN`) and leaves
+        // `ema` unchanged.
+        let step_params_gpu = Tensor::from_slice(&[0.0f32, 1.0, 0.0, 0.0]).to_device(dev);
         Self {
             params,
             flat,
             m,
             v,
+            ema,
             wd_mask,
             step_params_gpu,
             t: 0,
@@ -80,30 +125,48 @@ impl FlatAdamW {
             beta2: 0.999,
             eps: 1.0e-5,
             wd,
+            ema_decay: DEFAULT_EMA_DECAY,
         }
     }
 
-    /// Snapshots `(flat, m, v)` on device before CUDA Graph warmup so capture leaves weights and
-    /// optimizer moments strictly untouched while preserving the captured GPU addresses.
-    pub fn snapshot_state(&self) -> (Tensor, Tensor, Tensor) {
-        tch::no_grad(|| (self.flat.copy(), self.m.copy(), self.v.copy()))
+    /// Snapshots `(flat, m, v, ema)` on device before CUDA Graph warmup so capture leaves weights,
+    /// optimizer moments, and EMA shadow weights strictly untouched while preserving captured GPU
+    /// addresses.
+    pub fn snapshot_state(&self) -> FlatAdamWSnapshot {
+        tch::no_grad(|| FlatAdamWSnapshot {
+            flat: self.flat.copy(),
+            m: self.m.copy(),
+            v: self.v.copy(),
+            ema: self.ema.copy(),
+        })
     }
 
-    /// Restores `(flat, m, v)` strictly in-place (preserving captured CUDA Graph buffer pointers).
-    pub fn restore_state_inplace(&mut self, snap: &(Tensor, Tensor, Tensor)) {
+    /// Restores `(flat, m, v, ema)` strictly in-place (preserving captured CUDA Graph buffer pointers).
+    pub fn restore_state_inplace(&mut self, snap: &FlatAdamWSnapshot) {
         tch::no_grad(|| {
-            self.flat.copy_(&snap.0);
-            self.m.copy_(&snap.1);
-            self.v.copy_(&snap.2);
+            self.flat.copy_(&snap.flat);
+            self.m.copy_(&snap.m);
+            self.v.copy_(&snap.v);
+            self.ema.copy_(&snap.ema);
         });
     }
 
-    /// Advances the host step counter across `lrs` in `f64` and uploads a contiguous `[N, 3]`
-    /// device schedule tensor (`[step_scale, eps_scaled, wd_scale]` per step).
+    /// Swaps online parameters and EMA shadow parameters strictly in-place so all `VarStore` views
+    /// and captured CUDA Graph pointers remain valid.
+    pub fn swap_ema_inplace(&mut self) {
+        tch::no_grad(|| {
+            let tmp = self.flat.copy();
+            self.flat.copy_(&self.ema);
+            self.ema.copy_(&tmp);
+        });
+    }
+
+    /// Advances the host step counter across `lrs` in `f64` and uploads a contiguous `[N, 4]`
+    /// device schedule tensor (`[step_scale, eps_scaled, wd_scale, ema_alpha]` per step).
     /// Pair with [`Self::load_scheduled_step`] before each `CudaGraph::replay()` for 100%
     /// stream-ordered, race-free scalar updates with zero host syncs inside the step loop.
     pub fn build_step_schedule(&mut self, lrs: &[f64]) -> Tensor {
-        let mut host = Vec::with_capacity(lrs.len() * 3);
+        let mut host = Vec::with_capacity(lrs.len() * 4);
         for &lr in lrs {
             self.t += 1;
             let bc1 = 1.0 - self.beta1.powi(self.t);
@@ -111,9 +174,10 @@ impl FlatAdamW {
             host.push((-lr * bc2_sqrt / bc1) as f32);
             host.push((self.eps * bc2_sqrt) as f32);
             host.push((-lr * self.wd) as f32);
+            host.push(ema_alpha_for_step(self.t, self.ema_decay) as f32);
         }
         Tensor::from_slice(&host)
-            .view([lrs.len() as i64, 3])
+            .view([lrs.len() as i64, 4])
             .to_device(self.flat.device())
     }
 
@@ -152,9 +216,11 @@ impl FlatAdamW {
             let step_scale = self.step_params_gpu.narrow(0, 0, 1);
             let eps_scaled = self.step_params_gpu.narrow(0, 1, 1);
             let wd_scale = self.step_params_gpu.narrow(0, 2, 1);
+            let ema_alpha = self.step_params_gpu.narrow(0, 3, 1);
             let mut flat = self.flat.shallow_clone();
             let mut m = self.m.shallow_clone();
             let mut v = self.v.shallow_clone();
+            let mut ema = self.ema.shallow_clone();
             if self.wd > 0.0 {
                 let decay_factor = &self.wd_mask * &wd_scale + 1.0;
                 let _ = flat.g_mul_(&decay_factor);
@@ -164,6 +230,8 @@ impl FlatAdamW {
             let denom = v.sqrt() + &eps_scaled;
             let step_num = &m * &step_scale;
             let _ = flat.addcdiv_(&step_num, &denom);
+            let ema_delta = (&flat - &ema) * &ema_alpha;
+            let _ = ema.g_add_(&ema_delta);
         });
     }
 
@@ -201,6 +269,9 @@ impl FlatAdamW {
             let denom = self.v.sqrt() + (self.eps * bc2_sqrt);
             let step_num = &self.m * (-lr * bc2_sqrt / bc1);
             let _ = self.flat.addcdiv_(&step_num, &denom);
+            let ema_alpha = ema_alpha_for_step(self.t, self.ema_decay) as f32;
+            let ema_delta = (&self.flat - &self.ema) * f64::from(ema_alpha);
+            let _ = self.ema.g_add_(&ema_delta);
         });
     }
 }
@@ -387,9 +458,102 @@ mod tests {
             .max()
             .to_device(Device::Cpu)
             .double_value(&[]);
+        let ema_diff = (&opt_eager.ema - &opt_graph.ema)
+            .abs()
+            .max()
+            .to_device(Device::Cpu)
+            .double_value(&[]);
         assert!(
-            w_diff < 1.0e-4 && b_diff < 1.0e-4,
-            "FlatAdamW CUDA graph mismatch vs eager: w_diff={w_diff}, b_diff={b_diff}"
+            w_diff < 1.0e-4 && b_diff < 1.0e-4 && ema_diff < 1.0e-5,
+            "FlatAdamW CUDA graph mismatch vs eager: w_diff={w_diff}, b_diff={b_diff}, ema_diff={ema_diff}"
+        );
+    }
+
+    #[test]
+    fn flat_adamw_ema_recurrence_snapshot_and_swap_guard() {
+        tch::manual_seed(55);
+        let vs_a = nn::VarStore::new(Device::Cpu);
+        let w_a_init = Tensor::randn([8, 4], (Kind::Float, Device::Cpu));
+        let w_a = (vs_a.root().set_group(GROUP_DECAY)).var_copy("w", &w_a_init);
+        let mut opt_a = FlatAdamW::new(&vs_a, 1.0e-4);
+
+        let vs_c = nn::VarStore::new(Device::Cpu);
+        let w_c_init = Tensor::randn([4, 4], (Kind::Float, Device::Cpu));
+        let w_c = (vs_c.root().set_group(GROUP_DECAY)).var_copy("w", &w_c_init);
+        let mut opt_c = FlatAdamW::new(&vs_c, 1.0e-2);
+
+        let mut ref_ema_a = opt_a.flat.copy();
+        let mut ref_ema_c = opt_c.flat.copy();
+        let x = Tensor::randn([16, 4], (Kind::Float, Device::Cpu));
+        let ya = Tensor::randn([16, 8], (Kind::Float, Device::Cpu));
+        let yc = Tensor::randn([16, 4], (Kind::Float, Device::Cpu));
+
+        let mut snap_after_2 = None;
+        let mut ema_after_2 = None;
+        for step in 1..=5 {
+            let loss_a = (x.matmul(&w_a.tr()) - &ya).square().mean(Kind::Float) * 5.0;
+            opt_a.backward_step(&loss_a, 2.0e-2, 0.5);
+            let alpha_a = ema_alpha_for_step(step, DEFAULT_EMA_DECAY) as f32;
+            ref_ema_a = &ref_ema_a + (&opt_a.flat - &ref_ema_a) * f64::from(alpha_a);
+
+            let loss_c = (x.matmul(&w_c.tr()) - &yc).square().mean(Kind::Float) * 5.0;
+            opt_c.backward_step(&loss_c, 2.0e-2, 0.5);
+            let alpha_c = ema_alpha_for_step(step, DEFAULT_EMA_DECAY) as f32;
+            ref_ema_c = &ref_ema_c + (&opt_c.flat - &ref_ema_c) * f64::from(alpha_c);
+
+            if step == 2 {
+                snap_after_2 = Some(opt_a.snapshot_state());
+                ema_after_2 = Some(opt_a.ema.copy());
+            }
+        }
+
+        let err_a = (&opt_a.ema - &ref_ema_a).abs().max().double_value(&[]);
+        let err_c = (&opt_c.ema - &ref_ema_c).abs().max().double_value(&[]);
+        assert!(
+            err_a < 1.0e-6 && err_c < 1.0e-6,
+            "EMA err: {err_a}, {err_c}"
+        );
+
+        let ptr_a = opt_a.flat.data_ptr();
+        let ptr_c = opt_c.flat.data_ptr();
+        let online_a = opt_a.flat.copy();
+        let online_c = opt_c.flat.copy();
+        let ema_a = opt_a.ema.copy();
+        let ema_c = opt_c.ema.copy();
+        assert!((&online_a - &ema_a).abs().max().double_value(&[]) > 1.0e-4);
+
+        {
+            let _guard = EmaSwapGuard::enter(&mut opt_a, &mut opt_c);
+            assert_eq!(_guard.actor.flat.data_ptr(), ptr_a);
+            assert_eq!(_guard.critic.flat.data_ptr(), ptr_c);
+            let view_diff_a = (&w_a.view([-1]) - &ema_a).abs().max().double_value(&[]);
+            let view_diff_c = (&w_c.view([-1]) - &ema_c).abs().max().double_value(&[]);
+            assert!(view_diff_a == 0.0 && view_diff_c == 0.0);
+        }
+        assert_eq!(opt_a.flat.data_ptr(), ptr_a);
+        assert_eq!(opt_c.flat.data_ptr(), ptr_c);
+        assert!((&opt_a.flat - &online_a).abs().max().double_value(&[]) == 0.0);
+        assert!((&opt_c.flat - &online_c).abs().max().double_value(&[]) == 0.0);
+        assert!((&w_a.view([-1]) - &online_a).abs().max().double_value(&[]) == 0.0);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = EmaSwapGuard::enter(&mut opt_a, &mut opt_c);
+            assert!((&w_a.view([-1]) - &ema_a).abs().max().double_value(&[]) == 0.0);
+            panic!("unwind check");
+        }));
+        assert!(panicked.is_err());
+        assert!((&opt_a.flat - &online_a).abs().max().double_value(&[]) == 0.0);
+        assert!((&opt_c.flat - &online_c).abs().max().double_value(&[]) == 0.0);
+        assert!((&opt_a.ema - &ema_a).abs().max().double_value(&[]) == 0.0);
+
+        opt_a.restore_state_inplace(snap_after_2.as_ref().unwrap());
+        assert_eq!(opt_a.flat.data_ptr(), ptr_a);
+        assert!(
+            (&opt_a.ema - ema_after_2.as_ref().unwrap())
+                .abs()
+                .max()
+                .double_value(&[])
+                == 0.0
         );
     }
 }

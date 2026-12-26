@@ -3426,14 +3426,13 @@ fn print_trace_after(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ModelArch;
     use pukey_sim::belief::BoardBelief;
     use pukey_sim::state::HandBuf;
 
     #[test]
     fn cliff_eval_empty_and_terminal_snapshots_are_zeroed_and_finite() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
 
         let empty_rand = eval_cliff_snapshots(&data, None, &[], AgentMode::Random, 42);
         assert_eq!(empty_rand.agent, "random");
@@ -3476,7 +3475,7 @@ mod tests {
     #[test]
     fn cliff_eval_policy_and_search_are_deterministic_and_bounded() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu_net = cpu_net_from_model(&net);
 
         let snaps: Vec<ChallengeState> = (0..4)
@@ -3603,7 +3602,7 @@ mod tests {
     #[test]
     fn cliff_eval_stalled_snapshots_never_panic_and_are_separated() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
 
         let mut st_79 = ChallengeState::new(&data, 20);
         st_79.phase = Phase::DiscardExcess;
@@ -3676,7 +3675,7 @@ mod tests {
     #[test]
     fn eval_greedy_policy_batched_matches_unbatched_and_traced() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu_net = cpu_net_from_model(&net);
         let (batched8, b8_diags) =
             eval_greedy_policy(&data, EvalBackend::Cpu(&cpu_net), 8, 777, None);

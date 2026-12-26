@@ -6,7 +6,6 @@ mod model;
 mod optim;
 mod perturb;
 mod snapshot_bank;
-mod student_distill;
 mod train;
 
 use anyhow::{Result, bail};
@@ -30,7 +29,6 @@ use crate::perturb::{probe_start_distributions, validate_probe_args};
 use crate::snapshot_bank::{
     SnapshotMode, generate_explore_random, load_cliff_bench_jsonl, save_cliff_bench_jsonl,
 };
-use crate::student_distill::{StudentDistillConfig, run_student_distillation};
 use crate::train::{TrainConfig, run_training};
 
 pub(crate) const MAX_CLIFF_BENCH_COUNT: usize = 4096;
@@ -54,29 +52,12 @@ enum EvalModeArg {
     All,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum ArchArg {
-    Student,
-    Teacher,
-}
-
-impl From<ArchArg> for ModelArch {
-    fn from(arg: ArchArg) -> Self {
-        match arg {
-            ArchArg::Student => ModelArch::STUDENT_256,
-            ArchArg::Teacher => ModelArch::TEACHER_512,
-        }
-    }
-}
-
 #[derive(Subcommand)]
 enum Command {
     /// Benchmark simulator speed and CPU vs MPS network inference throughput.
     Bench {
         #[arg(long, default_value_t = 500)]
         episodes: usize,
-        #[arg(long, value_enum, default_value = "student")]
-        arch: ArchArg,
     },
     /// Train the PPO policy+value network in 99-round Challenge Mode (starting Lv.1).
     Train {
@@ -102,8 +83,6 @@ enum Command {
         eval_episodes: usize,
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        #[arg(long, value_enum)]
-        arch: Option<ArchArg>,
         #[arg(long)]
         resume: Option<PathBuf>,
         #[arg(long, default_value = "checkpoints/challenge")]
@@ -147,39 +126,6 @@ enum Command {
         snapshot_bank: Option<PathBuf>,
         #[arg(long)]
         cliff_bench: Option<PathBuf>,
-    },
-    /// Stationary Teacher -> Student distillation (Stage 3).
-    DistillStudent {
-        #[arg(long)]
-        teacher: PathBuf,
-        #[arg(long, value_enum, default_value = "student")]
-        student_arch: ArchArg,
-        #[arg(long)]
-        resume_student: Option<PathBuf>,
-        #[arg(long, default_value_t = 4)]
-        rounds: usize,
-        #[arg(long, default_value_t = 256)]
-        episodes: usize,
-        #[arg(long, default_value_t = 4)]
-        epochs: usize,
-        #[arg(long, default_value_t = 2048)]
-        batch_size: usize,
-        #[arg(long, default_value = "auto")]
-        device: String,
-        #[arg(long, default_value_t = 1e-3)]
-        lr: f64,
-        #[arg(long, default_value_t = 256)]
-        eval_episodes: usize,
-        #[arg(long, default_value_t = 700_000)]
-        seed: u64,
-        #[arg(long, default_value = "checkpoints/student_distill")]
-        out_dir: PathBuf,
-        #[arg(long)]
-        snapshot_bank: Option<PathBuf>,
-        #[arg(long)]
-        cliff_bench: Option<PathBuf>,
-        #[arg(long)]
-        export_pukey: Option<PathBuf>,
     },
     /// Evaluate Random, Policy, Belief Expectimax Search, and/or Belief MCTS agents over fixed seeds.
     Eval {
@@ -529,10 +475,10 @@ fn main() -> Result<()> {
     let data = GameData::load_default()?;
 
     match cli.cmd {
-        Command::Bench { episodes, arch } => {
-            let model_arch: ModelArch = arch.into();
+        Command::Bench { episodes } => {
+            let model_arch = ModelArch::DEFAULT;
             println!(
-                "NN bench arch: {arch:?} (hidden={}, entity={}, heads={})",
+                "NN bench arch: DEFAULT (hidden={}, entity={}, heads={})",
                 model_arch.hidden_dim, model_arch.entity_dim, model_arch.attn_heads
             );
             let start = Instant::now();
@@ -780,7 +726,6 @@ fn main() -> Result<()> {
             eval_every,
             eval_episodes,
             seed,
-            arch,
             resume,
             out_dir,
             snapshot_mode,
@@ -788,13 +733,12 @@ fn main() -> Result<()> {
             cliff_bench,
         } => {
             let dev = select_device(&device)?;
-            let model_arch = arch.map(ModelArch::from);
             let cliff_states = match cliff_bench {
                 Some(ref p) => crate::snapshot_bank::load_cliff_bench_jsonl(p, &data)?,
                 None => Vec::new(),
             };
             println!(
-                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}, mb={minibatch_size}, arch={arch:?}, snapshot_mode={snapshot_mode:?}, cliff_bench={}",
+                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}, mb={minibatch_size}, snapshot_mode={snapshot_mode:?}, cliff_bench={}",
                 cliff_states.len()
             );
             let cfg = TrainConfig {
@@ -814,7 +758,6 @@ fn main() -> Result<()> {
                 eval_every_updates: eval_every,
                 eval_episodes,
                 seed,
-                arch: model_arch,
                 out_dir,
                 snapshot_mode,
                 snapshot_bank_path: snapshot_bank,
@@ -873,70 +816,6 @@ fn main() -> Result<()> {
                 cliff_states,
             };
             run_distillation(&data, &cfg, &resume)?;
-        }
-        Command::DistillStudent {
-            teacher,
-            student_arch,
-            resume_student,
-            rounds,
-            episodes,
-            epochs,
-            batch_size,
-            device,
-            lr,
-            eval_episodes,
-            seed,
-            out_dir,
-            snapshot_bank,
-            cliff_bench,
-            export_pukey,
-        } => {
-            let dev = select_device(&device)?;
-            let cliff_states = if let Some(ref p) = cliff_bench {
-                let states = load_cliff_bench_jsonl(p, &data)?;
-                println!(
-                    "Loaded {} Track-B cliff bench states from {}",
-                    states.len(),
-                    p.display()
-                );
-                states
-            } else {
-                Vec::new()
-            };
-            let s_arch: ModelArch = student_arch.into();
-            println!(
-                "Starting Stage-3 stationary Student distillation on {dev:?}: rounds={rounds}, episodes={episodes}, epochs={epochs}, batch_size={batch_size}, student_arch={student_arch:?}, teacher={}",
-                teacher.display()
-            );
-            let cfg = StudentDistillConfig {
-                teacher_path: teacher,
-                student_arch: s_arch,
-                resume_student,
-                rounds,
-                episodes,
-                epochs,
-                batch_size,
-                device: dev,
-                lr,
-                eval_episodes,
-                seed,
-                out_dir,
-                snapshot_bank_path: snapshot_bank,
-                cliff_states,
-                export_pukey,
-            };
-            let report = run_student_distillation(&data, &cfg)?;
-            println!(
-                "Student distillation finished: teacher_clr={:.1}% best_stu_clr={:.1}% kl={:.4}->{:.4} crit={:.4}->{:.4} top1={:.1}% dataset={}",
-                report.teacher_eval.clear_rate * 100.0,
-                report.best_student_eval.clear_rate * 100.0,
-                report.initial_actor_kl,
-                report.final_actor_kl,
-                report.initial_critic_loss,
-                report.final_critic_loss,
-                report.final_top1_agree * 100.0,
-                report.dataset_size,
-            );
         }
         Command::Eval {
             mode,
@@ -1385,7 +1264,7 @@ mod tests {
             GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
         };
 
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let obs = Tensor::randn([4, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
         let mut mask_raw = [false; 4 * NUM_ACTIONS];
         mask_raw[0] = true;
@@ -1546,7 +1425,6 @@ mod tests {
             eval_every_updates: 1,
             eval_episodes: 2,
             seed: 77,
-            arch: None,
             out_dir: tmp_dir.path().to_path_buf(),
             snapshot_mode: SnapshotMode::Baseline,
             snapshot_bank_path: None,
@@ -1583,7 +1461,6 @@ mod tests {
             eval_every_updates: 1,
             eval_episodes: 2,
             seed: 88,
-            arch: None,
             out_dir: tmp_dir.path().to_path_buf(),
             snapshot_mode: SnapshotMode::V9,
             snapshot_bank_path: None,
@@ -1625,7 +1502,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            crate::model::TEST_SMALL_ARCH,
         ));
 
         // Round 99 (final round, lp = 0): Slot 0 is guaranteed suicide -> P_clear = 0.0.
@@ -1662,7 +1539,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            crate::model::TEST_SMALL_ARCH,
         ));
 
         // Reproduce guaranteed bust without Pukey Kiss: pl=64/69 with 3x +5 drinks.
@@ -1707,7 +1584,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            crate::model::TEST_SMALL_ARCH,
         ));
 
         // Even with lp=3 (full lives), Zero-Death search marks any bust branch p_nd=0.0,
@@ -1740,7 +1617,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            crate::model::TEST_SMALL_ARCH,
         ));
         let mut mask = [false; NUM_ACTIONS];
 
@@ -1801,7 +1678,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            crate::model::TEST_SMALL_ARCH,
         ));
         let mut mask = [false; NUM_ACTIONS];
 
@@ -1841,7 +1718,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let tmp = UniqueTempDir::new("pukey_distill_smoke");
 
-        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let probe = Tensor::zeros([1, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
         let mask_probe = Tensor::ones([1, NUM_ACTIONS as i64], (tch::Kind::Bool, Device::Cpu));
         let resume = tmp.path().join("init.ot");
@@ -1869,7 +1746,8 @@ mod tests {
         assert!(tmp.path().join("best_metrics.json").exists());
         assert!(tmp.path().join("snapshot_bank.jsonl").exists());
 
-        let mut after_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut after_net =
+            PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         after_net.load(&tmp.path().join("latest.ot")).unwrap();
         let (lp, vl, v, r, c, nd) = tch::no_grad(|| after_net.forward_all(&probe, &mask_probe));
         assert!(bool::try_from(&lp.isfinite().all()).unwrap());
@@ -1885,7 +1763,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let tmp = UniqueTempDir::new("pukey_distill_v9_cliff_smoke");
 
-        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let resume = tmp.path().join("init.ot");
         init_net.save(&resume).unwrap();
 
@@ -1949,7 +1827,7 @@ mod tests {
             st.validate(&data).unwrap();
         }
 
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let rand_sum = eval_cliff_snapshots(&data, None, &loaded, AgentMode::Random, 42);
         let pol_sum = eval_cliff_snapshots(&data, Some(&net), &loaded, AgentMode::Policy, 42);
         for s in [&rand_sum, &pol_sum] {
@@ -2018,7 +1896,7 @@ mod tests {
 
         // Shortfall after model harvesting (rewind_cap=4, crisis_cap=2 => <=6 < 8) must also fail
         // without creating the destination file.
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let model_path = tmp.path().join("init.ot");
         net.save(&model_path).unwrap();
         let shortfall_model_out = tmp.path().join("shortfall_after_model.jsonl");
@@ -2040,7 +1918,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            crate::model::TEST_SMALL_ARCH,
         ));
 
         // Reproduce R9 T4 danger DiscardExcess: lv=1, pl=13/15, lp=0, hand_limit=2,
@@ -2106,7 +1984,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            crate::model::TEST_SMALL_ARCH,
         ));
 
         // Reproduce R9 T5 lethal BoardReroll: lv=1, pl=13/15, lp=0, coins=310,
@@ -2156,7 +2034,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            crate::model::TEST_SMALL_ARCH,
         ));
 
         // Reproduce seed=20038 R1 T3: lv=1, pl=10/15, lp=0, coins=300,
@@ -2199,7 +2077,7 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            crate::model::TEST_SMALL_ARCH,
         ));
 
         // Three unopened identical Water glasses have exact equal utility and identical class
@@ -2232,7 +2110,7 @@ mod tests {
         tch::manual_seed(777);
         let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
             Device::Cpu,
-            ModelArch::STUDENT_256,
+            crate::model::TEST_SMALL_ARCH,
         ));
 
         // pl=14/15, lp=0, fam=253/258 (R99), board=[Water(-3), +1, +5] all unopened,
@@ -2283,7 +2161,7 @@ mod tests {
     #[test]
     fn fam_rule_suggest_no_fake_zero_bust_exploit() {
         let data = GameData::load_default().unwrap();
-        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         // Slightly bias AcceptFamRule over ChangeFamRule when both outcomes have equal bust=1.0.
         tch::no_grad(|| {
             if let Some(bs) = &mut net.actor_fam_rule.bs {
@@ -2336,7 +2214,7 @@ mod tests {
     #[test]
     fn soul_shop_credits_all_slots_and_no_log_gap_pruning() {
         let data = GameData::load_default().unwrap();
-        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         // Heavily bias actor toward LeaveSoulShop (-0.03 vs Buy -4.2) — far beyond old 2.3 gap.
         tch::no_grad(|| {
             let _ = net.actor_shop_decision.ws.fill_(0.0);
@@ -2373,7 +2251,7 @@ mod tests {
         };
         use tch::nn::OptimizerConfig;
 
-        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
 
         // 1. SelectGlass: keep slot features identical, vary only global context.
         let mut obs_a = vec![0.0f32; OBS_DIM];
@@ -2495,7 +2373,7 @@ mod tests {
         };
 
         tch::manual_seed(202);
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         // Explicitly set non-zero LayerNorm biases to test worst-case LayerNorm(bias) leakage.
         tch::no_grad(|| {
             for trunk in [&net.actor_trunk, &net.critic_trunk] {
@@ -2668,7 +2546,7 @@ mod tests {
         use crate::model::select_greedy_action;
 
         tch::manual_seed(303);
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let mut obs = vec![0.0f32; OBS_DIM];
         obs[1] = 1.0;
 
@@ -2721,7 +2599,7 @@ mod tests {
     fn cpu_net_matches_tch_across_all_phases() {
         let data = GameData::load_default().unwrap();
         tch::manual_seed(404);
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         // Perturb all LayerNorm biases slightly so LN parity is thoroughly stressed.
         tch::no_grad(|| {
             for trunk in [&net.actor_trunk, &net.critic_trunk] {
@@ -3083,7 +2961,7 @@ mod tests {
             assert!((mix_exp - 70.0).abs() < 0.05, "mix_exp={mix_exp}");
 
             // Check backward gradients across all 6 phases + all-false empty mask row.
-            let net = PolicyValueNet::new_with_arch(dev, ModelArch::STUDENT_256);
+            let net = PolicyValueNet::new_with_arch(dev, crate::model::TEST_SMALL_ARCH);
             let obs = Tensor::randn([7, OBS_DIM as i64], (tch::Kind::Float, dev));
             let mut m = [false; 7 * NUM_ACTIONS];
             m[0] = true;
@@ -3142,7 +3020,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("pukey_ckpt_roundtrip.ot");
         let _ = std::fs::remove_file(&tmp);
 
-        let net1 = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net1 = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let obs = Tensor::randn([3, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
         let mut m = [false; 3 * NUM_ACTIONS];
         m[0] = true;
@@ -3154,7 +3032,7 @@ mod tests {
         let (lp1, vl1, v1, r1, c1, nd1) = tch::no_grad(|| net1.forward_all(&obs, &mask_t));
 
         net1.save(&tmp).expect("save joint actor+critic checkpoint");
-        let mut net2 = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut net2 = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         net2.load(&tmp).expect("load joint actor+critic checkpoint");
         let (lp2, vl2, v2, r2, c2, nd2) = tch::no_grad(|| net2.forward_all(&obs, &mask_t));
 
@@ -3175,12 +3053,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
-        let student = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
-        let teacher = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
+        let student = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
+        let teacher = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::DEFAULT);
         let s_cpu = cpu_net_from_model(&student);
         let t_cpu = cpu_net_from_model(&teacher);
-        assert_eq!(s_cpu.arch(), ModelArch::STUDENT_256);
-        assert_eq!(t_cpu.arch(), ModelArch::TEACHER_512);
+        assert_eq!(s_cpu.arch(), crate::model::TEST_SMALL_ARCH);
+        assert_eq!(t_cpu.arch(), ModelArch::DEFAULT);
 
         let n = 12usize;
         let mut obs_flat = vec![0.0f32; n * OBS_DIM];
@@ -3204,7 +3082,7 @@ mod tests {
             st.step(&data, legal[rng.gen_range(legal.len())]);
         }
 
-        // 1. TEACHER_512 CpuNet vs PolicyValueNet parity (< 1e-4).
+        // 1. ModelArch::DEFAULT CpuNet vs PolicyValueNet parity (< 1e-4).
         let (tch_lp, tch_v, tch_r, tch_c, tch_nd) =
             teacher.infer_batch_full(&obs_flat, &mask_flat, n);
         let mut t_lp = vec![0.0f32; n * NUM_ACTIONS];
@@ -3230,17 +3108,17 @@ mod tests {
             }
         }
 
-        // 2. `.pukey` round-trip for both STUDENT_256 and TEACHER_512.
+        // 2. `.pukey` round-trip for both TEST_SMALL_ARCH and ModelArch::DEFAULT.
         let s_pukey = tmp_dir.join("student.pukey");
         let t_pukey = tmp_dir.join("teacher.pukey");
         s_cpu.save_pukey(&s_pukey).unwrap();
         t_cpu.save_pukey(&t_pukey).unwrap();
         let s_reloaded = CpuNet::load_pukey(&s_pukey).unwrap();
         let t_reloaded = CpuNet::load_pukey(&t_pukey).unwrap();
-        assert_eq!(s_reloaded.arch(), ModelArch::STUDENT_256);
-        assert_eq!(t_reloaded.arch(), ModelArch::TEACHER_512);
+        assert_eq!(s_reloaded.arch(), crate::model::TEST_SMALL_ARCH);
+        assert_eq!(t_reloaded.arch(), ModelArch::DEFAULT);
 
-        // 3. Isolated vs same-thread interleaved STUDENT_256 / TEACHER_512 TLS inference parity (< 1e-5).
+        // 3. Isolated vs same-thread interleaved TEST_SMALL_ARCH / ModelArch::DEFAULT TLS inference parity (< 1e-5).
         let mut iso_s_lp = vec![0.0f32; n * NUM_ACTIONS];
         let mut iso_s_v = vec![0.0f32; n];
         let mut iso_s_r = vec![0.0f32; n];

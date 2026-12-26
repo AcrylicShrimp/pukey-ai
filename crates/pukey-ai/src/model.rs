@@ -1160,6 +1160,17 @@ pub fn cpu_net_from_model(net: &PolicyValueNet) -> CpuNet {
 }
 
 #[cfg(test)]
+pub(crate) const TEST_SMALL_ARCH: ModelArch = ModelArch {
+    hidden_dim: 256,
+    entity_dim: 64,
+    attn_heads: 4,
+    token_ffn_dim: 128,
+    entity_head_hidden: 64,
+    critic_head_hidden: 128,
+    ffn_dim: 384,
+};
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use pukey_sim::{NUM_ACTIONS, OBS_DIM, action::Action};
@@ -1167,8 +1178,8 @@ mod tests {
     #[test]
     fn teacher_512_forward_shapes_finite_and_fused_fallback() {
         tch::manual_seed(101);
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
-        assert_eq!(net.arch(), ModelArch::TEACHER_512);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::DEFAULT);
+        assert_eq!(net.arch(), ModelArch::DEFAULT);
 
         let obs = Tensor::randn([4, OBS_DIM as i64], (Kind::Float, Device::Cpu));
         let mut mask_raw = [false; 4 * NUM_ACTIONS];
@@ -1229,7 +1240,7 @@ mod tests {
         }
         tch::manual_seed(102);
         let dev = Device::Cuda(0);
-        let net = PolicyValueNet::new_with_arch(dev, ModelArch::TEACHER_512);
+        let net = PolicyValueNet::new_with_arch(dev, ModelArch::DEFAULT);
 
         let obs = Tensor::randn([4, OBS_DIM as i64], (Kind::Float, dev));
         let mut mask_raw = [false; 4 * NUM_ACTIONS];
@@ -1315,8 +1326,8 @@ mod tests {
         let teacher_ckpt = tmp_dir.join("teacher.ot");
 
         for (tag, arch, ckpt_path) in [
-            ("student", ModelArch::STUDENT_256, &student_ckpt),
-            ("teacher", ModelArch::TEACHER_512, &teacher_ckpt),
+            ("student", TEST_SMALL_ARCH, &student_ckpt),
+            ("teacher", ModelArch::DEFAULT, &teacher_ckpt),
         ] {
             tch::manual_seed(if tag == "student" { 201 } else { 202 });
             let net = PolicyValueNet::new_with_arch(Device::Cpu, arch);
@@ -1363,26 +1374,23 @@ mod tests {
         }
 
         // Architecture mismatch via both `load_from_path` and `load`.
-        let err_exp = PolicyValueNet::load_from_path(
-            &student_ckpt,
-            Device::Cpu,
-            Some(ModelArch::TEACHER_512),
-        )
-        .unwrap_err()
-        .to_string();
+        let err_exp =
+            PolicyValueNet::load_from_path(&student_ckpt, Device::Cpu, Some(ModelArch::DEFAULT))
+                .unwrap_err()
+                .to_string();
         assert!(
             err_exp.contains("architecture mismatch"),
             "unexpected expected_arch error: {err_exp}"
         );
 
-        let mut teacher_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::TEACHER_512);
+        let mut teacher_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::DEFAULT);
         let err_t = teacher_net.load(&student_ckpt).unwrap_err().to_string();
         assert!(
             err_t.contains("architecture mismatch"),
             "unexpected error for teacher<-student: {err_t}"
         );
 
-        let mut student_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut student_net = PolicyValueNet::new_with_arch(Device::Cpu, TEST_SMALL_ARCH);
         let err_s = student_net.load(&teacher_ckpt).unwrap_err().to_string();
         assert!(
             err_s.contains("architecture mismatch"),
@@ -1491,7 +1499,7 @@ mod tests {
             "unexpected load_from_path error for Int64 [8] __arch__: {err_load_new}"
         );
 
-        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, TEST_SMALL_ARCH);
         let before_board_w = tch::no_grad(|| net.actor_board.ws.copy());
         let err_in_place = net.load(&bad_shape_path).unwrap_err().to_string();
         assert!(
@@ -1515,11 +1523,11 @@ mod tests {
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
         tch::manual_seed(203);
-        let src_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let src_net = PolicyValueNet::new_with_arch(Device::Cpu, TEST_SMALL_ARCH);
         let valid_ckpt = tmp_dir.join("student_valid.ot");
         src_net.save(&valid_ckpt).unwrap();
 
-        let mut dst_net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let mut dst_net = PolicyValueNet::new_with_arch(Device::Cpu, TEST_SMALL_ARCH);
         let before_board_w = tch::no_grad(|| dst_net.actor_board.ws.copy());
 
         // 1. Missing late parameter `critic.survival_fc2.bias` (while shifting an earlier weight).
@@ -1621,7 +1629,7 @@ mod tests {
 
     #[test]
     fn tch_vs_cpu_net_parity_student_and_teacher() {
-        for (seed, arch) in [(301, ModelArch::STUDENT_256), (302, ModelArch::TEACHER_512)] {
+        for (seed, arch) in [(301, TEST_SMALL_ARCH), (302, ModelArch::DEFAULT)] {
             tch::manual_seed(seed);
             let net = PolicyValueNet::new_with_arch(Device::Cpu, arch);
             let cpu = cpu_net_from_model(&net);

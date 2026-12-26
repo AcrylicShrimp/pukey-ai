@@ -2398,9 +2398,9 @@ mod tests {
         if !has_fused_kernels() {
             return;
         }
-        // STUDENT_256
+        // 256-dim test arch
         eager_trunk_ops_parity(8, 64, 4, 384);
-        // TEACHER_512
+        // DEFAULT 512-dim arch
         eager_trunk_ops_parity(8, 128, 8, 768);
         // Alternate 128/4 fast path
         eager_trunk_ops_parity(8, 128, 4, 512);

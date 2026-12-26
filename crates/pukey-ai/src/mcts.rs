@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn mcts_finds_guaranteed_lethal_and_avoids_immediate_bust() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu_net = crate::model::cpu_net_from_model(&net);
 
         let water = data.water_idx as u8; // +0
@@ -547,7 +547,7 @@ mod tests {
         use pukey_sim::state::{HandBuf, HandCard};
 
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu_net = crate::model::cpu_net_from_model(&net);
 
         let mut st = ChallengeState::new(&data, 302);
@@ -661,7 +661,7 @@ mod tests {
     #[test]
     fn mcts_handles_saturated_round_elapsed_turns_without_overflow() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu_net = crate::model::cpu_net_from_model(&net);
 
         let mut st = ChallengeState::new(&data, 305);

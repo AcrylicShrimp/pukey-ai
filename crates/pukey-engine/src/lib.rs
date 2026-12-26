@@ -19,17 +19,7 @@ pub struct ModelArch {
 }
 
 impl ModelArch {
-    pub const STUDENT_256: Self = Self {
-        hidden_dim: 256,
-        entity_dim: 64,
-        attn_heads: 4,
-        token_ffn_dim: 128,
-        entity_head_hidden: 64,
-        critic_head_hidden: 128,
-        ffn_dim: 384,
-    };
-
-    pub const TEACHER_512: Self = Self {
+    pub const DEFAULT: Self = Self {
         hidden_dim: 512,
         entity_dim: 128,
         attn_heads: 8,

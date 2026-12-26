@@ -1098,7 +1098,7 @@ impl CpuNet {
 
     #[doc(hidden)]
     pub fn new_deterministic_for_test() -> Self {
-        Self::new_deterministic_for_test_with_arch(ModelArch::STUDENT_256)
+        Self::new_deterministic_for_test_with_arch(TEST_SMALL_ARCH)
     }
 
     /// Exports all FP32 actor/critic weights to the LibTorch-free `.pukey` binary format
@@ -2445,6 +2445,16 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
+const TEST_SMALL_ARCH: ModelArch = ModelArch {
+    hidden_dim: 256,
+    entity_dim: 64,
+    attn_heads: 4,
+    token_ffn_dim: 128,
+    entity_head_hidden: 64,
+    critic_head_hidden: 128,
+    ffn_dim: 384,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2579,8 +2589,8 @@ mod tests {
     fn pukey_save_load_roundtrip_and_checksum_rejection_both_arches() {
         let dir = std::env::temp_dir().join(format!("pukey_wt_test_{}", std::process::id()));
         for (tag, arch) in [
-            ("student_256", ModelArch::STUDENT_256),
-            ("teacher_512", ModelArch::TEACHER_512),
+            ("student_256", TEST_SMALL_ARCH),
+            ("teacher_512", ModelArch::DEFAULT),
         ] {
             let path = dir.join(format!("{tag}.pukey"));
             let net = nonzero_test_net(arch, 0x1234_5678 + arch.hidden_dim as u64);
@@ -2603,17 +2613,17 @@ mod tests {
 
     #[test]
     fn pukey_header_validation_rejects_invalid_model_arch() {
-        let mut bad_div = ModelArch::STUDENT_256;
+        let mut bad_div = TEST_SMALL_ARCH;
         bad_div.attn_heads = 3;
         assert!(bad_div.validate().is_err());
 
-        let mut bad_fd = ModelArch::STUDENT_256;
+        let mut bad_fd = TEST_SMALL_ARCH;
         bad_fd.ffn_dim = 4097;
         assert!(bad_fd.validate().is_err());
 
         let dir = std::env::temp_dir().join(format!("pukey_hdr_test_{}", std::process::id()));
         let path = dir.join("base.pukey");
-        let net = CpuNet::new_deterministic_for_test_with_arch(ModelArch::STUDENT_256);
+        let net = CpuNet::new_deterministic_for_test_with_arch(TEST_SMALL_ARCH);
         net.save_pukey(&path).expect("save base");
         let orig = fs::read(&path).expect("read base");
 
@@ -2639,7 +2649,7 @@ mod tests {
         let batch = 24usize;
         let (obs, mask) = make_batch_inputs(batch, 0x9e37_79b9_7f4a_7c15);
 
-        for arch in [ModelArch::STUDENT_256, ModelArch::TEACHER_512] {
+        for arch in [TEST_SMALL_ARCH, ModelArch::DEFAULT] {
             let net = nonzero_test_net(arch, 0xfeed_cafe_0001 + arch.hidden_dim as u64);
             let mut sc = CpuScratch::new();
 
@@ -2713,8 +2723,8 @@ mod tests {
 
     #[test]
     fn same_thread_interleaved_multi_arch_tls_safety() {
-        let student = nonzero_test_net(ModelArch::STUDENT_256, 0x1111_2222_3333_4444);
-        let teacher = nonzero_test_net(ModelArch::TEACHER_512, 0x5555_6666_7777_8888);
+        let student = nonzero_test_net(TEST_SMALL_ARCH, 0x1111_2222_3333_4444);
+        let teacher = nonzero_test_net(ModelArch::DEFAULT, 0x5555_6666_7777_8888);
         let (obs, mask) = make_batch_inputs(8, 0xaaaa_bbbb_cccc_dddd);
 
         // Compute clean per-arch references using fresh local CpuScratch instances.
@@ -2768,7 +2778,7 @@ mod tests {
             t_ref_pnd_b[i] = pnd;
         }
 
-        // Interleave STUDENT_256 -> TEACHER_512 -> STUDENT_256 on ONE_SCRATCH (TLS scalar path).
+        // Interleave TEST_SMALL_ARCH -> DEFAULT -> TEST_SMALL_ARCH on ONE_SCRATCH (TLS scalar path).
         let mut lp = vec![0.0f32; NUM_ACTIONS];
         student.infer_actor_one_tls(&obs[..OBS_DIM], &mask[..NUM_ACTIONS], &mut lp);
         assert_eq!(lp, s_ref_lp1);
@@ -2788,7 +2798,7 @@ mod tests {
             s_ref_c1
         );
 
-        // Interleave STUDENT_256 (8) -> TEACHER_512 (4) -> STUDENT_256 (6) on BLAS_SCRATCH (TLS batch path).
+        // Interleave TEST_SMALL_ARCH (8) -> DEFAULT (4) -> TEST_SMALL_ARCH (6) on BLAS_SCRATCH (TLS batch path).
         let mut b_lp = vec![0.0f32; 8 * NUM_ACTIONS];
         let mut b_v = vec![0.0f32; 8];
         let mut b_pr = vec![0.0f32; 8];
@@ -2805,7 +2815,7 @@ mod tests {
             assert!((b_v[i] - s_ref_v_b[i]).abs() <= 1.0e-5);
         }
 
-        // Smaller batch on TEACHER_512 while BLAS_SCRATCH.cap == 8 exercises cap >= batch && arch != Some(arch).
+        // Smaller batch on DEFAULT while BLAS_SCRATCH.cap == 8 exercises cap >= batch && arch != Some(arch).
         teacher.infer_batch_full_seq(
             &obs[..4 * OBS_DIM],
             &mask[..4 * NUM_ACTIONS],
@@ -2823,7 +2833,7 @@ mod tests {
             assert!((b_v[i] - t_ref_v_b[i]).abs() <= 1.0e-5);
         }
 
-        // Switch back to STUDENT_256 with batch == 6 <= cap (8).
+        // Switch back to TEST_SMALL_ARCH with batch == 6 <= cap (8).
         student.infer_batch_full_seq(
             &obs[..6 * OBS_DIM],
             &mask[..6 * NUM_ACTIONS],
@@ -2849,17 +2859,17 @@ mod tests {
     fn pukey_bounds_oversized_and_truncated_payloads_rejected() {
         // 1. validate() rejects oversized token_ffn_dim, entity_head_hidden, critic_head_hidden.
         for bad_val in [4097, 1_000_000_000] {
-            let mut a = ModelArch::STUDENT_256;
+            let mut a = TEST_SMALL_ARCH;
             a.token_ffn_dim = bad_val;
             assert!(a.validate().is_err());
         }
         for bad_val in [1025, 1_000_000_000] {
-            let mut a = ModelArch::STUDENT_256;
+            let mut a = TEST_SMALL_ARCH;
             a.entity_head_hidden = bad_val;
             assert!(a.validate().is_err());
         }
         for bad_val in [2049, 1_000_000_000] {
-            let mut a = ModelArch::STUDENT_256;
+            let mut a = TEST_SMALL_ARCH;
             a.critic_head_hidden = bad_val;
             assert!(a.validate().is_err());
         }
@@ -2877,14 +2887,14 @@ mod tests {
         assert!(huge_valid_fields.validate().is_ok());
         assert!(huge_valid_fields.expected_pukey_bytes().is_err());
 
-        // 3. expected_pukey_bytes matches actual saved byte count for STUDENT_256 and TEACHER_512.
+        // 3. expected_pukey_bytes matches actual saved byte count for TEST_SMALL_ARCH and DEFAULT.
         let dir = std::env::temp_dir().join(format!("pukey_bounds_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create test dir");
 
         for (tag, arch) in [
-            ("student", ModelArch::STUDENT_256),
-            ("teacher", ModelArch::TEACHER_512),
+            ("student", TEST_SMALL_ARCH),
+            ("teacher", ModelArch::DEFAULT),
         ] {
             let path = dir.join(format!("{tag}.pukey"));
             let net = CpuNet::new_deterministic_for_test_with_arch(arch);
@@ -2944,7 +2954,7 @@ mod tests {
         assert!(CpuNet::load_pukey(&dir).is_err());
 
         let base_path = dir.join("student.pukey");
-        let net = CpuNet::new_deterministic_for_test_with_arch(ModelArch::STUDENT_256);
+        let net = CpuNet::new_deterministic_for_test_with_arch(TEST_SMALL_ARCH);
         net.save_pukey(&base_path).expect("save student");
         let orig = fs::read(&base_path).expect("read student");
 
@@ -2977,7 +2987,7 @@ mod tests {
 
     #[test]
     fn from_parts_validates_trunks_and_heads() {
-        let a1 = ModelArch::STUDENT_256;
+        let a1 = TEST_SMALL_ARCH;
         let a2 = ModelArch {
             hidden_dim: 256,
             entity_dim: 128,
@@ -3071,7 +3081,7 @@ mod tests {
             .unwrap()
         };
 
-        let a1 = ModelArch::STUDENT_256;
+        let a1 = TEST_SMALL_ARCH;
         let a2 = ModelArch {
             hidden_dim: 256,
             entity_dim: 128,
@@ -3194,7 +3204,7 @@ mod tests {
 
     #[test]
     fn same_hidden_dim_varying_widths_tls_safety() {
-        let arch_a = ModelArch::STUDENT_256;
+        let arch_a = TEST_SMALL_ARCH;
         let arch_b = ModelArch {
             hidden_dim: 256,
             entity_dim: 128,

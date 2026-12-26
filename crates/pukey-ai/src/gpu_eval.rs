@@ -1247,12 +1247,12 @@ mod tests {
 
     #[test]
     fn gpu_eval_server_matches_cpu_net_and_sees_inplace_updates() {
-        run_gpu_eval_server_parity(pukey_engine::ModelArch::STUDENT_256);
+        run_gpu_eval_server_parity(crate::model::TEST_SMALL_ARCH);
     }
 
     #[test]
     fn gpu_eval_server_teacher_512_matches_cpu_net_and_sees_inplace_updates() {
-        run_gpu_eval_server_parity(pukey_engine::ModelArch::TEACHER_512);
+        run_gpu_eval_server_parity(pukey_engine::ModelArch::DEFAULT);
     }
 
     #[test]
@@ -1263,7 +1263,7 @@ mod tests {
         tch::manual_seed(303);
         let dev = Device::Cuda(0);
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(dev, pukey_engine::ModelArch::TEACHER_512);
+        let net = PolicyValueNet::new_with_arch(dev, pukey_engine::ModelArch::DEFAULT);
 
         const B: usize = 16;
         const N_TOTAL: usize = 2 * B;

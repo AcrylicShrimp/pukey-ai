@@ -1141,7 +1141,7 @@ pub fn probe_start_distributions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ModelArch, cpu_net_from_model};
+    use crate::model::cpu_net_from_model;
     use crate::snapshot_bank::generate_explore_random;
     use pukey_sim::belief::BoardBelief;
 
@@ -1175,7 +1175,7 @@ mod tests {
     #[test]
     fn perturb_bank_states_produces_valid_deterministic_non_terminal_starts() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu = cpu_net_from_model(&net);
         let base: Vec<(ChallengeState, u64)> = generate_explore_random(&data, 12, 1234)
             .into_iter()
@@ -1202,7 +1202,7 @@ mod tests {
     #[test]
     fn cpu_batched_warmup_matches_single_item_across_mixed_k() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu = cpu_net_from_model(&net);
         let ks = [1usize, 2, 3, 1, 4, 2, 5, 1];
         let base: Vec<(ChallengeState, u64)> = generate_explore_random(&data, ks.len(), 2468)
@@ -1523,7 +1523,7 @@ mod tests {
     #[test]
     fn probe_start_distributions_runs_cleanly_on_tiny_bank() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let mut bank = SnapshotBank::new();
         for st in generate_explore_random(&data, 6, 321) {
             bank.push_explore(st);
@@ -1567,7 +1567,7 @@ mod tests {
     #[test]
     fn warmup_drops_stalled_inputs_and_turn_80_transitions() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu = cpu_net_from_model(&net);
 
         let mut st_80 = ChallengeState::new(&data, 1);

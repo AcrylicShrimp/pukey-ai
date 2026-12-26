@@ -20,7 +20,7 @@ use crate::model::{
     ModelArch, NUM_VALUE_BINS, PolicyValueNet, bce_with_logits_mean, cond_nd_bce_mean,
     cpu_net_from_model, hl_gauss_targets, make_value_bin_edges,
 };
-use crate::optim::FlatAdamW;
+use crate::optim::{EmaSwapGuard, FlatAdamW};
 use crate::snapshot_bank::{
     MIN_MILESTONE_REWIND_ROUND, RECENT_CRISIS_TTL, ResetPlan, SnapshotBank, SnapshotMode,
     SnapshotSource, generate_explore_random,
@@ -139,7 +139,6 @@ pub struct TrainConfig {
     pub eval_every_updates: usize,
     pub eval_episodes: usize,
     pub seed: u64,
-    pub arch: Option<ModelArch>,
     pub out_dir: PathBuf,
     pub snapshot_mode: SnapshotMode,
     pub snapshot_bank_path: Option<PathBuf>,
@@ -1505,13 +1504,11 @@ fn run_training_inner(
     tch::manual_seed(cfg.seed as i64);
     let net = match resume_path {
         Some(p) => {
-            let n = PolicyValueNet::load_from_path(p, cfg.device, cfg.arch)?;
+            let n = PolicyValueNet::load_from_path(p, cfg.device, None)?;
             println!("Resumed weights ({:?}) from {}", n.arch(), p.display());
             n
         }
-        None => {
-            PolicyValueNet::new_with_arch(cfg.device, cfg.arch.unwrap_or(ModelArch::STUDENT_256))
-        }
+        None => PolicyValueNet::new_with_arch(cfg.device, ModelArch::DEFAULT),
     };
 
     let mut actor_opt = FlatAdamW::new(&net.actor_vs, ACTOR_WEIGHT_DECAY);
@@ -2539,55 +2536,63 @@ fn run_training_inner(
                 recent_clears = 0;
                 recent_eps = 0;
 
-                net.save(&latest_ot)?;
-                let t_eval = Instant::now();
-                let (summary, cliff_sum) = if let Some(ref mut server) = gpu_eval {
-                    let (summary, _) =
-                        eval_greedy_policy_gpu(data, server, cfg.eval_episodes, PPO_VAL_SEED, None);
-                    #[cfg(test)]
-                    if let Some(t) = test_telemetry.as_deref_mut() {
-                        t.gpu_eval_updates.push(update + 1);
-                    }
-                    let cliff_sum = (!cliff_states.is_empty()).then(|| {
-                        server.serve_while(|client| {
+                {
+                    let _ema = EmaSwapGuard::enter(&mut actor_opt, &mut critic_opt);
+                    net.save(&latest_ot)?;
+                    let t_eval = Instant::now();
+                    let (summary, cliff_sum) = if let Some(ref mut server) = gpu_eval {
+                        let (summary, _) = eval_greedy_policy_gpu(
+                            data,
+                            server,
+                            cfg.eval_episodes,
+                            PPO_VAL_SEED,
+                            None,
+                        );
+                        #[cfg(test)]
+                        if let Some(t) = test_telemetry.as_deref_mut() {
+                            t.gpu_eval_updates.push(update + 1);
+                        }
+                        let cliff_sum = (!cliff_states.is_empty()).then(|| {
+                            server.serve_while(|client| {
+                                eval_cliff_snapshots_gpu(
+                                    data,
+                                    EvalBackend::Gpu(client),
+                                    cliff_states,
+                                    AgentMode::Policy,
+                                    PPO_VAL_SEED,
+                                )
+                            })
+                        });
+                        #[cfg(test)]
+                        if cliff_sum.is_some()
+                            && let Some(t) = test_telemetry.as_deref_mut()
+                        {
+                            t.gpu_cliff_updates.push(update + 1);
+                        }
+                        (summary, cliff_sum)
+                    } else {
+                        let eval_cpu = cpu_net_from_model(&net);
+                        let (summary, _) = eval_greedy_policy(
+                            data,
+                            EvalBackend::Cpu(&eval_cpu),
+                            cfg.eval_episodes,
+                            PPO_VAL_SEED,
+                            None,
+                        );
+                        let cliff_sum = (!cliff_states.is_empty()).then(|| {
                             eval_cliff_snapshots_gpu(
                                 data,
-                                EvalBackend::Gpu(client),
+                                EvalBackend::Cpu(&eval_cpu),
                                 cliff_states,
                                 AgentMode::Policy,
                                 PPO_VAL_SEED,
                             )
-                        })
-                    });
-                    #[cfg(test)]
-                    if cliff_sum.is_some()
-                        && let Some(t) = test_telemetry.as_deref_mut()
-                    {
-                        t.gpu_cliff_updates.push(update + 1);
-                    }
-                    (summary, cliff_sum)
-                } else {
-                    let eval_cpu = cpu_net_from_model(&net);
-                    let (summary, _) = eval_greedy_policy(
-                        data,
-                        EvalBackend::Cpu(&eval_cpu),
-                        cfg.eval_episodes,
-                        PPO_VAL_SEED,
-                        None,
-                    );
-                    let cliff_sum = (!cliff_states.is_empty()).then(|| {
-                        eval_cliff_snapshots_gpu(
-                            data,
-                            EvalBackend::Cpu(&eval_cpu),
-                            cliff_states,
-                            AgentMode::Policy,
-                            PPO_VAL_SEED,
-                        )
-                    });
-                    (summary, cliff_sum)
-                };
-                let ev_dur = t_eval.elapsed().as_secs_f64();
-                record_eval(&snap, summary, cliff_sum, ev_dur, &latest_ot)?;
+                        });
+                        (summary, cliff_sum)
+                    };
+                    let ev_dur = t_eval.elapsed().as_secs_f64();
+                    record_eval(&snap, summary, cliff_sum, ev_dur, &latest_ot)?;
+                }
             }
         }
         Ok(())
@@ -2954,7 +2959,6 @@ mod tests {
             eval_every_updates: 1,
             eval_episodes: 4,
             seed: 42,
-            arch: Some(ModelArch::TEACHER_512),
             out_dir,
             snapshot_mode: SnapshotMode::V9,
             snapshot_bank_path: None,

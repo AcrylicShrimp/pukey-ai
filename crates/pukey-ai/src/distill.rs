@@ -22,7 +22,7 @@ use crate::model::{
     cond_nd_bce_unreduced, cpu_net_from_model, hl_gauss_targets, make_value_bin_edges,
     select_greedy_action,
 };
-use crate::optim::FlatAdamW;
+use crate::optim::{EmaSwapGuard, FlatAdamW};
 use crate::perturb::{perturb_bank_states_batched, perturb_bank_states_gpu};
 use crate::snapshot_bank::{
     MIN_MILESTONE_REWIND_ROUND, RECENT_CRISIS_TTL, SnapshotBank, SnapshotSource,
@@ -3953,19 +3953,26 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         }
         let dt_act = t_act.elapsed().as_secs_f64();
 
-        let t_ev = Instant::now();
-        let (summary, _) = if let Some(ref mut srv) = gpu_eval {
-            eval_greedy_policy_gpu(data, srv, cfg.eval_episodes, DISTILL_VAL_SEED, None)
-        } else {
-            eval_greedy_policy(
-                data,
-                EvalBackend::Cpu(&cpu_net_from_model(&net)),
-                cfg.eval_episodes,
-                DISTILL_VAL_SEED,
-                None,
-            )
+        let (summary, dt_ev) = {
+            let _ema = EmaSwapGuard::enter(&mut actor_opt, &mut critic_opt);
+            let t_ev = Instant::now();
+            let (summary, _) = if let Some(ref mut srv) = gpu_eval {
+                eval_greedy_policy_gpu(data, srv, cfg.eval_episodes, DISTILL_VAL_SEED, None)
+            } else {
+                eval_greedy_policy(
+                    data,
+                    EvalBackend::Cpu(&cpu_net_from_model(&net)),
+                    cfg.eval_episodes,
+                    DISTILL_VAL_SEED,
+                    None,
+                )
+            };
+            let dt_ev = t_ev.elapsed().as_secs_f64();
+            net.save(&cfg.out_dir.join("latest.ot"))?;
+            maybe_update_distill_best(&net, &cfg.out_dir, &summary, &mut best_summary)?;
+            eval_and_record_cliff(data, &mut gpu_eval, &net, &cfg.cliff_states, &cfg.out_dir)?;
+            (summary, dt_ev)
         };
-        let dt_ev = t_ev.elapsed().as_secs_f64();
         let crn_str = if n_crn_roots > 0 {
             format!(
                 "crn={n_crn_roots}(dG={crn_mean_abs_dg:.2} dV_err={last_dv_err:.2} dV_l={last_dv_loss:.3} t={dt_crn:.1}s)"
@@ -4027,9 +4034,6 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         println!("{}", dag_stats.fmt_line("DAgger"));
         println!("{}", anch_stats.fmt_line("Anchor"));
 
-        net.save(&cfg.out_dir.join("latest.ot"))?;
-        maybe_update_distill_best(&net, &cfg.out_dir, &summary, &mut best_summary)?;
-        eval_and_record_cliff(data, &mut gpu_eval, &net, &cfg.cliff_states, &cfg.out_dir)?;
         if !bank.is_empty() {
             bank.save_jsonl(&cfg.out_dir.join("snapshot_bank.jsonl"))?;
         }
@@ -4041,7 +4045,6 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ModelArch;
     use pukey_sim::belief::BoardBelief;
 
     #[test]
@@ -4103,7 +4106,7 @@ mod tests {
     fn crn_contrast_step_produces_finite_grads_and_reduces_dv_error() {
         let data = GameData::load_default().unwrap();
         tch::manual_seed(123);
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let mut critic_opt = FlatAdamW::new(&net.critic_vs, CRITIC_WEIGHT_DECAY);
         let bin_edges_t = make_value_bin_edges(Device::Cpu);
 
@@ -4783,7 +4786,7 @@ mod tests {
     #[test]
     fn perturbed_bank_episodes_feed_mc_crn_harvest_without_polluting_bank_or_clean_metrics() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu = cpu_net_from_model(&net);
         let normal_st = ChallengeState::new(&data, 505);
         let mouth = 0u8;
@@ -4915,7 +4918,7 @@ mod tests {
     #[test]
     fn bank_anchor_zero_death_counts_only_further_busts() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu = cpu_net_from_model(&net);
         let mouth = 0u8;
         let mut st = ChallengeState::new(&data, 909);
@@ -4958,7 +4961,7 @@ mod tests {
     #[test]
     fn maybe_update_distill_best_skips_zero_completed_and_tracks_stalled_counts() {
         let data = GameData::load_default().unwrap();
-        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let dir =
             std::env::temp_dir().join(format!("pukey_distill_best_guard_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5006,6 +5009,71 @@ mod tests {
         let fin = finalize_pol_episodes(vec![(0, done_ep), (1, stalled_ep)], Vec::new());
         assert_eq!(fin.pol_col_done, 1);
         assert_eq!(fin.pol_col_stalled, 1);
-        assert!((fin.pol_col_clr - 100.0).abs() < 1e-9);
+        assert_eq!(fin.pol_col_clr, 100.0);
+    }
+
+    #[test]
+    fn ema_swap_guard_saves_ema_and_preserves_online_weights() {
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
+        let mut actor_opt = FlatAdamW::new(&net.actor_vs, ACTOR_WEIGHT_DECAY);
+        let mut critic_opt = FlatAdamW::new(&net.critic_vs, CRITIC_WEIGHT_DECAY);
+
+        let sample_name = net
+            .actor_vs
+            .variables()
+            .keys()
+            .find(|k| k.ends_with(".weight"))
+            .expect("actor weight tensor")
+            .clone();
+        for _ in 0..2 {
+            let actor_loss = net.actor_vs.variables()[&sample_name]
+                .square()
+                .mean(Kind::Float)
+                * 10.0;
+            actor_opt.backward_step(&actor_loss, 5.0e-2, 0.5);
+            let critic_loss = net
+                .critic_vs
+                .variables()
+                .values()
+                .next()
+                .unwrap()
+                .square()
+                .mean(Kind::Float)
+                * 10.0;
+            critic_opt.backward_step(&critic_loss, 5.0e-2, 0.5);
+        }
+
+        let online_sample = net.actor_vs.variables()[&sample_name].detach().copy();
+
+        let dir = std::env::temp_dir().join(format!("pukey_ema_save_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let latest_path = dir.join("latest.ot");
+        let ema_sample = {
+            let _ema = EmaSwapGuard::enter(&mut actor_opt, &mut critic_opt);
+            net.save(&latest_path).unwrap();
+            net.actor_vs.variables()[&sample_name].detach().copy()
+        };
+
+        assert!((&online_sample - &ema_sample).abs().max().double_value(&[]) > 1.0e-5);
+        let after_sample = net.actor_vs.variables()[&sample_name].detach().copy();
+        assert!(
+            (&after_sample - &online_sample)
+                .abs()
+                .max()
+                .double_value(&[])
+                == 0.0
+        );
+
+        let reloaded = PolicyValueNet::load_from_path(&latest_path, Device::Cpu, None).unwrap();
+        let reloaded_sample = reloaded.actor_vs.variables()[&sample_name].detach().copy();
+        assert!(
+            (&reloaded_sample - &ema_sample)
+                .abs()
+                .max()
+                .double_value(&[])
+                == 0.0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
