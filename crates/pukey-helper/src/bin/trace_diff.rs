@@ -162,20 +162,47 @@ impl TraceSnapshot {
         {
             return (current, current);
         }
-        let offset: i32 = self
+        let offsets: Vec<i32> = self
             .hand
             .iter()
-            .map(|c| match c.skill_id {
-                101..=104 => CardKind::DemonsLiver(c.skill_id - 100).alcohol_offset(),
-                201..=204 => CardKind::BadBuzz.alcohol_offset(),
-                _ => 0,
+            .filter_map(|c| match c.skill_id {
+                101..=104 => Some(CardKind::DemonsLiver(c.skill_id - 100).alcohol_offset()),
+                201..=204 => Some(CardKind::BadBuzz.alcohol_offset()),
+                _ => None,
             })
-            .sum();
+            .filter(|&off| off != 0)
+            .collect();
+        let apply_per_glass = |ignore_per_glass: bool, raw: i32| -> i32 {
+            let mut val = raw.clamp(-99, 99);
+            if ignore_per_glass {
+                for &off in &offsets {
+                    let cur = val.clamp(-99, 99);
+                    let next = cur + off;
+                    if next > cur {
+                        val = next;
+                    }
+                }
+                val.clamp(-99, 99)
+            } else {
+                for &off in &offsets {
+                    val = val.clamp(-99, 99) + off;
+                }
+                if !offsets.is_empty() && val < 0 {
+                    val = 0;
+                }
+                val.clamp(-99, 99)
+            }
+        };
         // Consider every public candidate, using the dealt multiset for unopened slots.
         let mut low = Vec::new();
         let mut high = Vec::new();
         for g in self.glasses.iter().filter(|g| g.intact) {
             let known = g.overridden_drink_id.or(g.known_drink_id);
+            let slot_mult = if g.overridden_drink_id.is_some() {
+                1
+            } else {
+                self.mult()
+            };
             let mut min = i32::MAX;
             let mut max = i32::MIN;
             for d in &data.drinks {
@@ -190,14 +217,18 @@ impl TraceSnapshot {
                     continue;
                 }
                 if d.alcohol_follows_bartender {
-                    min = min.min(0);
-                    max = max.max(99);
+                    let lo = apply_per_glass(d.ignore_per_glass_effects, 0);
+                    let hi = apply_per_glass(d.ignore_per_glass_effects, 99);
+                    min = min.min(lo);
+                    max = max.max(hi);
                 } else {
-                    let delta = if d.ignore_per_glass_effects {
-                        d.alcohol
-                    } else {
-                        (d.alcohol * self.mult() * g.mult).clamp(-99, 99)
-                    };
+                    let raw = d
+                        .alcohol
+                        .saturating_mul(slot_mult)
+                        .clamp(-99, 99)
+                        .saturating_mul(g.mult)
+                        .clamp(-99, 99);
+                    let delta = apply_per_glass(d.ignore_per_glass_effects, raw);
                     min = min.min(delta);
                     max = max.max(delta);
                 }
@@ -214,8 +245,8 @@ impl TraceSnapshot {
         low.sort_unstable();
         high.sort_unstable();
         let picks = if self.double_fist_remaining > 0 { 2 } else { 1 };
-        let mut min = low.iter().take(picks).sum::<i32>() + offset;
-        let mut max = high.iter().rev().take(picks).sum::<i32>() + offset;
+        let mut min = low.iter().take(picks).sum::<i32>();
+        let mut max = high.iter().rev().take(picks).sum::<i32>();
         if picks == 2 && min > 0 {
             min /= 2;
         }
@@ -375,7 +406,7 @@ impl Stats {
                 );
                 self.transition_checks += 3;
             }
-            ("SoulShop", "SoulShop") if s.shop_searches_left + 1 == p.shop_searches_left => {
+            ("SoulShop", "SoulShop") if s.shop_searches_left == p.shop_searches_left => {
                 let mut added = s
                     .owned_unique_soul_ids
                     .iter()
@@ -621,13 +652,13 @@ mod tests {
             json!({}),
             json!({"board_gen":2,"free_changes_left":0,"ui_reroll_cost":100}),
             json!({"board_gen":4,"reroll_count":2,"ui_reroll_cost":300,"coins":200}),
-            json!({"phase":"TrickPhase","coins":280}),
+            json!({"phase":"TrickPhase","coins":272}),
             json!({"phase":"DiscardExcess","hand":[{},{},{},{}]}),
-            json!({"phase":"Resolving","hand":[{},{}],"coins":360,"active_fam_rule_ids":[]}),
+            json!({"phase":"Resolving","hand":[{},{}],"coins":352,"active_fam_rule_ids":[]}),
             json!({"phase":"SoulShop","shop_searches_left":2}),
-            json!({"owned_unique_soul_ids":[soul.soul_id],"coins":360-soul.required_coin,"shop_searches_left":1}),
+            json!({"owned_unique_soul_ids":[soul.soul_id],"coins":352-soul.required_coin,"shop_searches_left":2}),
             json!({"phase":"Resolving","round":2,"fam_alcohol_max":data.challenge_fam_alcohol_max(2),"fam_alcohol":23}),
-            json!({"phase":"SoulShop","shop_is_lose":true,"lp":level.lp-1,"fam_alcohol":2}),
+            json!({"phase":"SoulShop","shop_is_lose":true,"shop_searches_left":1,"lp":level.lp-1,"fam_alcohol":2}),
         ] {
             state
                 .as_object_mut()
@@ -725,7 +756,7 @@ mod tests {
             &[
                 mk(1, "BoardReroll", 200),
                 mk(2, "Resolving", 200),
-                mk(3, "TrickPhase", 280),
+                mk(3, "TrickPhase", 272),
             ],
             50,
         );
@@ -740,9 +771,9 @@ mod tests {
             &data,
             &[
                 mk(1, "BoardReroll", 200),
-                mk(2, "BoardReroll", 280),
-                mk(3, "Resolving", 280),
-                mk(4, "TrickPhase", 280),
+                mk(2, "BoardReroll", 272),
+                mk(3, "Resolving", 272),
+                mk(4, "TrickPhase", 272),
             ],
             50,
         );
@@ -757,8 +788,8 @@ mod tests {
             &data,
             &[
                 mk(1, "BoardReroll", 200),
-                mk(2, "Resolving", 280),
-                mk(3, "TrickPhase", 279),
+                mk(2, "Resolving", 272),
+                mk(3, "TrickPhase", 271),
             ],
             50,
         );
@@ -847,6 +878,58 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(win_fam_cap.searches(&data), (2, 2));
+    }
+
+    #[test]
+    fn searches_handles_multiplied_water_and_per_glass_liver_bad_buzz() {
+        let data = GameData::load_default().unwrap();
+
+        // Water (-3) blessed x4 under Double (-3 * 2 * 4 = -24), starting at 26 -> 2 (1 search).
+        let blessed_water: TraceSnapshot = serde_json::from_value(json!({
+            "phase": "SelectGlass",
+            "player_alcohol": 26,
+            "active_fam_rule_ids": [1],
+            "dealt_drink_ids": [30, 30, 30],
+            "glasses": [
+                {"intact": true, "known_drink_id": 30, "mult": 4},
+                {"intact": true, "known_drink_id": 30, "mult": 4},
+                {"intact": true, "known_drink_id": 30, "mult": 4}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(blessed_water.searches(&data), (1, 1));
+
+        // HoH-overridden Water ignores Double (-3 * 4 = -12), starting at 26 -> 14 (3 searches).
+        let hoh_water: TraceSnapshot = serde_json::from_value(json!({
+            "phase": "SelectGlass",
+            "player_alcohol": 26,
+            "active_fam_rule_ids": [1],
+            "dealt_drink_ids": [10, 10, 10],
+            "glasses": [
+                {"intact": true, "overridden_drink_id": 30, "mult": 4},
+                {"intact": true, "overridden_drink_id": 30, "mult": 4},
+                {"intact": true, "overridden_drink_id": 30, "mult": 4}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(hoh_water.searches(&data), (3, 3));
+
+        // Double-Fist with Bad Buzz (+1) applies per glass: two +1 glasses -> +4 total (7 -> 11).
+        let buzz_df: TraceSnapshot = serde_json::from_value(json!({
+            "phase": "SelectGlass",
+            "player_alcohol": 7,
+            "double_fist_remaining": 2,
+            "hand": [{"skill_id": 201}],
+            "dealt_drink_ids": [10, 10, 10],
+            "glasses": [
+                {"intact": true, "known_drink_id": 10, "mult": 1},
+                {"intact": true, "known_drink_id": 10, "mult": 1},
+                {"intact": true, "known_drink_id": 10, "mult": 1}
+            ]
+        }))
+        .unwrap();
+        // Without halve: 7 + 4 = 11 -> searches = 1 + 11/5 = 3; with halve: 7 + 2 = 9 -> 2.
+        assert_eq!(buzz_df.searches(&data), (2, 3));
     }
 
     #[test]

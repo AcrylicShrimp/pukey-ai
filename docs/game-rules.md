@@ -84,12 +84,14 @@ Shared helper used by `CalcDrinkDeckBonus`, `ApplyCoinGainedMultiplier`, `Reroll
 Given selected `Drinks` and per-glass float `Multipliers`:
 
 1. **Per-glass scaling**:
-   - Each drink's effective `Alcohol` (`+0x4c`, after any `Blessing` or `Astaquila` bartender-alcohol mirroring unless ignored by `bIgnorePerGlassAlcoholEffects` as on `Water`) is multiplied by its glass multiplier, truncated toward zero (`cvttss2si`), and **clamped to `[-99, +99]`**.
-   - Sum of per-glass alcohol = `delta`; sum of `Drink.TP` (`+0x5c`) = `tp_delta`.
+   - Each drink's effective `Alcohol` (`+0x4c`, after `Double`/`Triple` on `DrinkDeck.Setup` / `Glass.ToBoard` or `Astaquila` bartender-alcohol mirroring) is multiplied by its glass multiplier (`Demon's Blessing`), truncated toward zero (`cvttss2si`), and **clamped to `[-99, +99]`**. Neither `Double`/`Triple` (`0x144dd4250..0x144dd434c`) nor `Drink` (`0x144da9bf2..0x144da9c3a`) skips `bIgnorePerGlassAlcoholEffects` (`Water`), so `Water` (`-3`) scales under `Blessing` and `Double`/`Triple` (e.g., `-3 * 4 = -12`, `-3 * 2 = -6`, `-3 * 2 * 3 = -18`). Mid-turn `Heaven or Hell` glass replacements do not re-broadcast `Bacchus.Event.Glass.ToBoard`, so they bypass `Double`/`Triple` while still receiving `Demon's Blessing`.
+   - **`ApplyPerGlassAlcoholEffects` (`0x144da9910..0x144da9a35`)**: called once per glass (`0x144daa046..0x144daa088`) before turn-level `DrinkResultEffects`. When per-glass effects (`Demon's Liver` / `Bad Buzz`) are present:
+     - For normal drinks (`bIgnorePerGlassAlcoholEffects == 0`): each effect updates `val = clamp(val, -99, 99) + offset`, then floors the glass result at `0` (`if val < 0 { val = 0; }`, `0x144da99ff`) and clamps to `[-99, 99]`.
+     - For `Water` (`bIgnorePerGlassAlcoholEffects != 0`): each effect runs on `cur = clamp(val, -99, 99)` and updates `val = next` **only if `next > cur`** (`0x144da99b3`), with no `0` floor — so `Water` ignores `Demon's Liver` (`-1..-4`) while still taking `Bad Buzz` (`+1`, e.g., `-3 -> -2`).
+   - Sum of post-per-glass alcohol = `delta`; sum of `Drink.TP` (`+0x5c`) = `tp_delta`.
    - Sets strong-drink reaction byte (`+0x1a1`) when `delta >= 5` (Blueprint cheer animation checks `>= 4`).
-2. **`DrinkResultEffects`** (`+0x1a8`, in order):
-   - First applies any `BCS_DrinkResultEffect_AddAlcohol` (`0x144da9ca0`, returns `Value + delta`, e.g., `Bad Buzz` / `Demon's Liver`).
-   - Then runs remaining effects (`slot 87` modifies `delta`, `slot 88` triggers post-side-effects):
+2. **`DrinkResultEffects`** (`+0x1a8`, in order, after the per-glass sum):
+   - Runs remaining turn-level effects (`Double-Fist` halve, `slot 87` modifies `delta`, `slot 88` triggers post-side-effects):
      - **`GiveDeltaAlcohol`** (`Pukey Kiss`): `slot 87` records `Value = max(0, delta)` and sets Player's `delta = 0`; `slot 88` directly adds `Value` to Bartender's `DrinkerStatus` via `0x144dabd10`.
      - **`InvertAlcohol`** (`Demon's Decree`): if `delta == 0` returns `0`; if `delta > 0` returns `-min(delta, max(0, AlcoholCurrent))`; if `delta < 0` returns `clamp(-delta, -99, 99)`.
      - **`OverkillOnly`** (`Last Call`): if `AlcoholMax <= AlcoholCurrent + delta < AlcoholMax + max(1, OverkillAlcoholMargin)`, returns `max(0, AlcoholMax - ResetBelowMax) - AlcoholCurrent` (where `ResetBelowMax = 6` in `OverkillOnlyFinish` CDO).
@@ -115,7 +117,7 @@ Given selected `Drinks` and per-glass float `Multipliers`:
   ```
   `ApplyCoinGainedMultiplier` applies `RoundFloorClamp(val, MainGameSubsystem.CoinGainedMultiplier, RoundCoinGainedMultiplier)`, where `CoinGainedMultiplier` is set to `2.0`/`3.0` by `Double`/`Triple` (`0x144dd40f4`).
 - **`CalcDrinkDeckBonus` (`0x144deced0`)**:
-  - Sums `Alcohol` across `DrinkDeck`, adding `+5` for each special drink (`bIsSpecial != 0`).
+  - Sums `Alcohol` (`+0x4c`, including `Double`/`Triple` scaling on `Water`) across `DrinkDeck`, adding `+5` for each special drink (`bIsSpecial != 0`).
   - Counts multiplicities by `Alcohol` value and takes `max_count`:
     - `max_count == 2`: `total = trunc(total * 1.5)`
     - `max_count == 3`: `total = total * 2`
@@ -223,7 +225,7 @@ Given selected `Drinks` and per-glass float `Multipliers`:
 - **Challenge Mode 99-Round Loop (`DA_GameLevel_05`)**:
   - `ChallengeInitialCoins = 300`, `VictoryCoinMultiplier = 2`, `SoulDropCount = 3`, `UniqueSoulDrawRate = 80`, `RerollCostBase = 50` (`60` from Round 11 via `RerollCostOverrides`).
   - **Challenge Skip Forbidden (`ChallengeSkipOptions`)**: Although `DA_GameLevel_05` defines tip-based round skips (`400` coins / `5` rounds, `800` coins / `10` rounds), skipping rounds is omitted from clean `data/*.json` and intentionally excluded from both the simulator and AI per project rules.
-  - **Level-4 Milestone Bosses (`0x144e0ae40`, `0x144e0c330`, `0x144e06ac0`)**: `Rounds[round - 1].InternalLevel` increments at rounds `{9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99}` (`InternalLevel` `2..12`), toggling `IsChallengeLevel4Battle = true` so `GetFamTableGameLevel()` returns **Level 4** (`14` skills, `15` combos, `ComboBase = 1.0`). Non-milestone rounds use `Rounds[round - 1].FamTableLevel` (`1` in R1–26, `2` in R27–53, `3` in R54–98).
+  - **Level-4 Milestone Bosses (`0x144e0add0`, `0x144e0c2c0`, `0x144e06a88..0x144e06ad5`, `0x144defd13 -> 0x144e09c20`)**: `Rounds[round - 1].InternalLevel` increments at rounds `{9, 18, 27, 36, 45, 54, 63, 72, 81, 90, 99}` (`InternalLevel` `2..12`), setting `bChallengeBattleUsesLevel4` on first entry (`InternalLevel > ChallengeMaxStartedInternalLevel`) so `GetFamTableGameLevel()` returns **Level 4** (`14` skills, `15` combos, `ComboBase = 1.0`). Non-draw battle ends clear `bChallengeBattleUsesLevel4` while keeping `ChallengeMaxStartedInternalLevel`, so **retrying a milestone round after a loss falls back to its normal `FamTableLevel`** (e.g., Level 1 on Round 9), whereas **draw rematches skip that clear and preserve Level 4**. Non-milestone rounds use `Rounds[round - 1].FamTableLevel` (`1` in R1–26, `2` in R27–53, `3` in R54–98).
 - **Player Level Progression (`StartChallengeFromTitle`, `0x144e08b50`, `0x144e0ea9c`, `0x144e055e0`, `0x144e05ec0`)**:
   - Challenge runs initialize at **Level 1** (`AlcoholMax = 15`, `HandLimit = 2`, `LP = 0`, `TrickCount = 0`, `TotalBattleXP = 0`, `RunAlcoholConsumed = 0`) and set the Challenge hard-XP-table flag (`UseHardXPTable = true`, `0x144e0ab40`), evaluating cumulative `XPToThisLevelHard` thresholds (`0, 33, 71, 115, 165, 222, ..., 1934` for Lv.1–20; `HardModifiers.XPMultiplier = 1.0`).
   - During rounds, positive net player intoxication (`delta > 0` in `DrinkerStatus::Drink`, `0x144daa661`) increments `RunAlcoholConsumed` (retained on LP-lose retry).
@@ -241,8 +243,9 @@ Given selected `Drinks` and per-glass float `Multipliers`:
   - `Heaven or Hell` (`ID = 8`): in-game `WB_CoinFlip` lowers coin spin speed (`RotateSpeedPercent` `100% / 50% / 25% / 10%` across Lv.1–4). Modeled deterministically/pessimistically as player choosing desired face (`Water -3` vs `Hellspirytus +9`) with success probability **`[0.50, 0.70, 1.00, 1.00]`** across effective ranks `0..3`, resetting glass multiplier to `1.0` without revealing prior glass identity.
   - `Cool Off` (`ID = 3`): reduces `Player.AlcoholCurrent` (`-8/-8/-8/-10`) and **permanently** reduces `PersistentAlcoholMaxBonus` (`-3/-2/-1/-1` across the entire run, surviving level-ups, round transitions, retries, and draw rematches); reaching `Player.AlcoholMax <= 0` triggers `END06` (`SELF-POLLUTION`) immediate Game Over ignoring remaining LP (`SelfDestructUseCount = 3` is unused in Ver.1.0.2); `Double-Fist`, `Bell of Confusion` (both roll proc % at `Cheer` resolution, not trick cast), `Breakthrough` (`SelectGlass_RemoveGlass` + `SkipSelectGlass`), and `Pukey Kiss` end trick selection and transition immediately to `SelectGlassPlayer`. `Doping` (`ID = 7`) queues `Demon's Liver` cards into post-Cheer `DrawCardEffects` (`GA_MainGameState_DrawCard`).
   - Excess cards over `HandLimit` after `DrawCard` must be discarded for `+20` coins each (coins clamped `<= 999`). Note Blueprint-verified constants: `TrickTax` charges `TrickUseCoinCost = 100` coins per trick card, and `Hangover` turns a random hand card into `DA_SkillItemV2_0201` (`Bad Buzz Lv.1`).
-- **Search Mode / Soul Shop (`0x144e2c0f0`, `0x144e2f670`, `0x144e2f890`)**:
+- **Search Mode / Soul Shop (`0x144e2c0f0`, `0x144e2f670`, `0x144e2f890`, `0x144dcbee2`, `0x144e1b250`, `0x144e1b8d0`)**:
   - `SearchAvailableCount = clamp(1 + Player.AlcoholCurrent / 5, 1, 4)` on win (`1` on lose).
+  - Acquiring a soul sets `bSkipNextSearchCost = 1` (`0x144e1b273`), and `ConsumeSearchCount` (`0x144e1b8d0..0x144e1b934`) clears that flag and returns **without decrementing `remaining_searches`**. Thus as long as `shop_searches_left >= 1`, players can purchase any affordable subset (0, 1, 2, or all 3 offers); the shop auto-closes only when all offers are bought or the player exits (`LeaveSoulShop`).
   - Draws `SoulDropCount = 3` non-duplicate offers: `UniqueSoulDrawRate = 80%` Unique vs `20%` Common (`DrawWeight` weighted without replacement).
   - Challenge Mode rejects souls with `GrantKeyItems.len() != 0` (`Silver` / `Gold` key souls) and bypasses campaign `AllowedGameLevels` / `RequiredUnlockedDrink` locks. Eligible Unique souls are grouped by `DrawSeriesID`, weighted by `max(DrawWeight)` per series, then chosen uniformly within the selected series.
 - **Fam Rule Combos (`0x144df6320`)**:

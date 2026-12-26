@@ -157,6 +157,8 @@ pub struct LiveStateSnapshot {
     #[serde(default)]
     pub round_femme_penalty: Option<i32>,
     #[serde(default)]
+    pub challenge_level4_battle: Option<bool>,
+    #[serde(default)]
     pub unlocked_drink_ids: Vec<i32>,
     #[serde(default)]
     pub skill_ranks: BTreeMap<i32, u8>,
@@ -556,6 +558,10 @@ impl AdvisorSession {
         st.rng = Rng::new(snap.seq.wrapping_add(1));
         st.phase = phase;
         st.round = snap.round.clamp(1, data.challenge.rounds.len());
+        st.milestone_retry_cleared = match snap.challenge_level4_battle {
+            Some(false) => st.is_level4_milestone(data),
+            Some(true) | None => false,
+        };
         st.turn_in_round = snap.turn_in_round;
         st.player_level = snap.player_level.clamp(1, data.player_levels.len());
         st.total_battle_xp = snap.total_battle_xp.max(0);
@@ -1368,6 +1374,7 @@ pub fn snapshot_from_challenge_state(
         fam_change_count: st.fam_change_count,
         pending_fam_base_cost: Some(st.pending_fam_base_cost),
         round_femme_penalty: Some(st.round_femme_penalty),
+        challenge_level4_battle: Some(st.is_level4_milestone(data)),
         unlocked_drink_ids,
         skill_ranks,
         owned_unique_soul_ids,
@@ -1468,6 +1475,7 @@ mod tests {
             fam_change_count: 0,
             pending_fam_base_cost: None,
             round_femme_penalty: None,
+            challenge_level4_battle: None,
             unlocked_drink_ids: vec![10, 20],
             skill_ranks: BTreeMap::new(),
             owned_unique_soul_ids: Vec::new(),
@@ -2189,5 +2197,38 @@ mod tests {
             o_score < n_score - 1.0,
             "expected overkill Lose-Shop utility ({o_score}) well below normal ({n_score})"
         );
+    }
+
+    #[test]
+    fn advisor_respects_challenge_level4_battle_flag_on_milestone_retry() {
+        let data = GameData::load_default().unwrap();
+        let session = AdvisorSession::new();
+        let mut base = ChallengeState::new(&data, 9);
+        base.round = 9;
+        assert_eq!(base.effective_fam_table_level(&data), 4);
+
+        let mut snap_l4 = snapshot_from_challenge_state(&data, &base, 1, 1);
+        snap_l4.challenge_level4_battle = Some(true);
+        let st_l4 = session
+            .reconstruct_state(&data, &snap_l4, Phase::BoardReroll)
+            .unwrap();
+        assert!(!st_l4.milestone_retry_cleared);
+        assert_eq!(st_l4.effective_fam_table_level(&data), 4);
+
+        let mut snap_retry = snap_l4.clone();
+        snap_retry.challenge_level4_battle = Some(false);
+        let st_retry = session
+            .reconstruct_state(&data, &snap_retry, Phase::BoardReroll)
+            .unwrap();
+        assert!(st_retry.milestone_retry_cleared);
+        assert_eq!(st_retry.effective_fam_table_level(&data), 1);
+
+        let mut snap_none = snap_l4;
+        snap_none.challenge_level4_battle = None;
+        let st_none = session
+            .reconstruct_state(&data, &snap_none, Phase::BoardReroll)
+            .unwrap();
+        assert!(!st_none.milestone_retry_cleared);
+        assert_eq!(st_none.effective_fam_table_level(&data), 4);
     }
 }

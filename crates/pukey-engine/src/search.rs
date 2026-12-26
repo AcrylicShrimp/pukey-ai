@@ -2057,12 +2057,12 @@ fn search_discard_excess<B: SearchBackend>(
 }
 
 /// Enumerates all affordable `SoulShop` purchase subset bitmasks `0..8` respecting
-/// `shop_searches_left` and current `coins`.
+/// `shop_searches_left` (buying souls does not consume search count) and current `coins`.
 fn valid_shop_subsets(data: &GameData, state: &ChallengeState) -> Vec<usize> {
-    let max_buys = state.shop_searches_left.max(0) as usize;
+    let can_buy = state.shop_searches_left > 0;
     let mut valid_subsets = Vec::with_capacity(8);
     for sub_mask in 0..8usize {
-        if sub_mask.count_ones() as usize > max_buys {
+        if !can_buy && sub_mask != 0 {
             continue;
         }
         let mut valid = true;
@@ -3353,5 +3353,27 @@ mod tests {
         let eq = symmetric_equiv_actions(&st, &short_mask, 9);
         assert!(!eq.contains(&11));
         assert!(eq.contains(&9));
+    }
+
+    #[test]
+    fn valid_shop_subsets_allows_multi_buy_with_single_search_left() {
+        let data = GameData::load_default().unwrap();
+        let common_idx = data
+            .souls
+            .iter()
+            .position(|s| s.category == pukey_sim::data::SoulCategory::Common)
+            .expect("common soul exists");
+        let mut st = ChallengeState::new(&data, 7);
+        st.phase = Phase::SoulShop;
+        st.shop_is_lose = false;
+        st.shop_searches_left = 1;
+        st.coins = 500;
+        st.shop_offers = [Some(common_idx), Some(common_idx), Some(common_idx)];
+
+        let subsets = valid_shop_subsets(&data, &st);
+        assert_eq!(subsets, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        st.shop_searches_left = 0;
+        assert_eq!(valid_shop_subsets(&data, &st), vec![0]);
     }
 }

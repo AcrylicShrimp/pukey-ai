@@ -430,7 +430,6 @@ impl ChallengeState {
         // 10. Structured Slot representations: 3 x 26 = 78 (strictly board-phase gated)
         if is_board {
             let worlds = self.belief.consistent_worlds();
-            let rule_mult = self.glass_alcohol_rule_mult();
             let femme = self.has_active_fam_rule(FAM_FEMMES_BLESSING);
             let overkill_margin = data.overkill_alcohol_margin.max(1);
 
@@ -443,6 +442,7 @@ impl ChallengeState {
                 out[base..base + NUM_DRINKS].copy_from_slice(&dist);
 
                 let gmult = self.glass_mult[s];
+                let slot_rmult = self.slot_rule_mult(s);
                 out[base + SLOT_INTACT_OFFSET] = 1.0;
                 out[base + 13] = if self.glass_opened[s] { 1.0 } else { 0.0 };
                 out[base + SLOT_FIRST_PICK_OFFSET] = if self.first_player_pick == Some(s) {
@@ -461,7 +461,7 @@ impl ChallengeState {
                 for &(drinks, w_prob) in worlds.as_slice() {
                     let d = data.drink(drinks[s] as usize);
                     intrinsic_slot_delta +=
-                        w_prob * (self.preview_fam_drink_delta(d, rule_mult, gmult) as f32);
+                        w_prob * (self.preview_fam_drink_delta(d, slot_rmult, gmult) as f32);
                 }
                 out[base + SLOT_EXP_ALC_OFFSET] = (intrinsic_slot_delta / 99.0).clamp(-1.0, 1.0);
 
@@ -500,8 +500,11 @@ impl ChallengeState {
                     let mut fam_turn_raw = 0i32;
                     for &fs in fam_picks {
                         let d = data.drink(drinks[fs] as usize);
-                        fam_turn_raw +=
-                            self.preview_fam_drink_delta(d, rule_mult, self.glass_mult[fs]);
+                        fam_turn_raw += self.preview_fam_drink_delta(
+                            d,
+                            self.slot_rule_mult(fs),
+                            self.glass_mult[fs],
+                        );
                     }
                     let (next_fam, fam_turn_alc_delta, fam_busted_first) = if !fam_picks.is_empty()
                     {
@@ -517,17 +520,18 @@ impl ChallengeState {
                     };
 
                     // 2. Player always drinks second (even when Fam busted first), weighting Double-Fist halve.
-                    let mut player_turn_raw = 0i32;
+                    let mut player_turn_sum = 0i32;
                     for &ps in picks_slice {
                         let d = data.drink(drinks[ps] as usize);
-                        player_turn_raw += self.preview_fam_drink_delta_at(
+                        let raw_glass = self.preview_fam_drink_delta_at(
                             d,
-                            rule_mult,
+                            self.slot_rule_mult(ps),
                             self.glass_mult[ps],
                             next_fam,
                         );
+                        player_turn_sum += self.apply_player_per_glass_effects(d, raw_glass);
                     }
-                    let raw_player_delta = player_turn_raw + hand_alc_offset;
+                    let raw_player_delta = player_turn_sum;
 
                     for (halve, ph) in [(true, p_halve), (false, 1.0 - p_halve)] {
                         if ph <= 0.0 {

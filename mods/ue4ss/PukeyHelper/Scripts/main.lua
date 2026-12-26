@@ -1900,6 +1900,7 @@ local function build_live_snapshot()
     end
 
     local pk_status, pk_keep_checks, pending_draw_checks = inspect_player_drinker_effects(p_status)
+    local is_l4, ok_l4 = safe_call(prog_sub, "IsChallengeLevel4Battle")
 
     return {
         seq = tracker.seq,
@@ -1907,6 +1908,7 @@ local function build_live_snapshot()
         phase = effective_phase,
         board_gen = math.floor(tracker.board_gen),
         round = round,
+        challenge_level4_battle = (ok_l4 and type(is_l4) == "boolean") and is_l4 or json.null,
         turn_in_round = turn_in_round,
         player_level = math.max(1, math.min(20, math.floor(safe_get(prog_sub, "CurrentPlayerLevel") or 1))),
         total_battle_xp = math.max(0, math.floor(safe_get(prog_sub, "CurrentTotalXP") or 0)),
