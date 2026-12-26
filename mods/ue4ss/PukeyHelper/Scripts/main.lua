@@ -234,9 +234,21 @@ local function read_fam_gauge_raw(main_sub)
     return raw_val, gmax_val
 end
 
--- Returns `true` (same address), `false` (confirmed distinct or invalid), or `nil` (both valid, address read failed).
+-- Returns `true` (same address), `false` (confirmed distinct or invalid), or `nil` (validity/address check failed).
 local function uobj_identity(a, b)
-    if not is_valid_uobj(a) or not is_valid_uobj(b) then
+    if a == nil or b == nil then
+        return false
+    end
+    local ok_va, va = pcall(function()
+        return a.IsValid ~= nil and a:IsValid() == true
+    end)
+    local ok_vb, vb = pcall(function()
+        return b.IsValid ~= nil and b:IsValid() == true
+    end)
+    if not ok_va or not ok_vb then
+        return nil
+    end
+    if not va or not vb then
         return false
     end
     local ok_a, addr_a = pcall(function()
@@ -694,10 +706,13 @@ local function reconcile_pending_trick_cancel(main_sub, prog_sub)
     if hand_contains_uobj(prog_sub, tracker.pending_cancel_card) ~= true then
         return
     end
-    local cancel_item = safe_get(main_sub, "TrickCancelSkillItem")
-    local cancel_closed = (not is_valid_uobj(cancel_item))
-        or (uobj_identity(cancel_item, tracker.pending_cancel_card) == false)
-    if cancel_closed then
+    local ok_prop, cancel_item = pcall(function()
+        return main_sub.TrickCancelSkillItem
+    end)
+    if not ok_prop then
+        return
+    end
+    if uobj_identity(cancel_item, tracker.pending_cancel_card) == false then
         revert_canceled_trick(tracker.last_used_trick_id, tracker.pending_trick_prev_val)
         tracker.last_used_trick_id = nil
         tracker.pending_cancel_card = nil
@@ -1044,18 +1059,23 @@ local function install_native_hooks()
             pcall(function() main_sub = ctx:get() end)
             main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
             if is_valid_uobj(main_sub) and is_valid_uobj(used_card) then
-                local cancel_item = safe_get(main_sub, "TrickCancelSkillItem")
-                if not is_valid_uobj(cancel_item) then
-                    return
-                end
-                local eq = uobj_identity(cancel_item, used_card)
-                if eq == false then
-                    return
-                elseif eq == nil then
-                    local cancel_id = safe_get(cancel_item, "SkillItemID")
-                    local distinct_id = type(cancel_id) == "number" and math.floor(cancel_id) ~= sk_id
-                    if distinct_id or sk_id ~= 8 then
+                local ok_prop, cancel_item = pcall(function()
+                    return main_sub.TrickCancelSkillItem
+                end)
+                if not ok_prop then
+                    if sk_id ~= 8 then
                         return
+                    end
+                else
+                    local eq = uobj_identity(cancel_item, used_card)
+                    if eq == false then
+                        return
+                    elseif eq == nil then
+                        local cancel_id = safe_get(cancel_item, "SkillItemID")
+                        local distinct_id = type(cancel_id) == "number" and math.floor(cancel_id) ~= sk_id
+                        if distinct_id or sk_id ~= 8 then
+                            return
+                        end
                     end
                 end
             end
@@ -1986,6 +2006,7 @@ local function build_live_snapshot()
     local player_pick_count = 0
     local picked_slot0 = nil
     local hoh_attribution_ambiguous = tracker.hoh_cast_pending or tracker.hoh_board_unattributed
+    local board_decision_phase = (effective_phase == "TrickPhase" or effective_phase == "SelectGlass")
     for s = 1, 3 do
         local g = visual_glasses[s]
         if is_valid_uobj(g) then
@@ -1998,19 +2019,16 @@ local function build_live_snapshot()
             end
             local intact = (not is_valid_uobj(sel_by)) or is_player_pick
             local raw_opened = safe_get(g, "bIsOpenedToPlayer")
-            if effective_phase ~= "BoardReroll"
+            local overridden_unreadable = board_decision_phase
                 and intact
                 and tracker.overridden_slots[slot0]
                 and type(raw_opened) ~= "boolean"
-            then
-                return build_transient_wait_snapshot()
-            end
-            local opened = (raw_opened == true)
+            local opened = overridden_unreadable or (raw_opened == true)
             local eff = safe_get(g, "EffectToDrink")
             local mult = math.max(1, math.floor((safe_get(eff, "Multiplier") or 1.0) + 0.5))
             local known_id = json.null
             local ovr_id = json.null
-            if opened and effective_phase ~= "BoardReroll" then
+            if opened and not overridden_unreadable and effective_phase ~= "BoardReroll" then
                 local d_obj = safe_get(g, "DrinkData")
                 local raw_id = safe_get(d_obj, "DrinkID")
                 if type(raw_id) == "number" and raw_id > 0 then
@@ -2030,12 +2048,10 @@ local function build_live_snapshot()
                 overridden_drink_id = ovr_id,
             })
         else
-            if effective_phase ~= "BoardReroll" and tracker.overridden_slots[s - 1] then
-                return build_transient_wait_snapshot()
-            end
+            local overridden_missing = board_decision_phase and (tracker.overridden_slots[s - 1] == true)
             glasses[s] = json.object({
-                intact = false,
-                opened = false,
+                intact = overridden_missing,
+                opened = overridden_missing,
                 mult = 1,
                 known_drink_id = json.null,
                 overridden_drink_id = json.null,
