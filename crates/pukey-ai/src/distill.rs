@@ -3953,7 +3953,7 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         }
         let dt_act = t_act.elapsed().as_secs_f64();
 
-        let (summary, dt_ev) = {
+        {
             let _ema = EmaSwapGuard::enter(&mut actor_opt, &mut critic_opt);
             let t_ev = Instant::now();
             let (summary, _) = if let Some(ref mut srv) = gpu_eval {
@@ -3968,71 +3968,71 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
                 )
             };
             let dt_ev = t_ev.elapsed().as_secs_f64();
+            let crn_str = if n_crn_roots > 0 {
+                format!(
+                    "crn={n_crn_roots}(dG={crn_mean_abs_dg:.2} dV_err={last_dv_err:.2} dV_l={last_dv_loss:.3} t={dt_crn:.1}s)"
+                )
+            } else {
+                "crn=0".to_string()
+            };
+            println!(
+                "iter={}/{} col={:5.1}%/{:5.1}%({}ok/{}st) es={} bank_pol={} dag_new={:5} dag_pool={:6} dag_dis={:4.1}% srch={:5.1}%/{:5.1}%({}ok/{}st) bank_srch={:5.1}%/{:5.1}%({}ok/{}st) cliff=R{:2}({:5.1}%/{}ok/{}st) mc={:6} {} | pol_clr={:5.1}% pol_nd={:5.1}%({}ok/{}st) pol_lp={:.3} t/R={:.2} pol_lvl={:4.1} | ce={:.4} ent={:.3} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} elapsed={:.1}s [pol={:.1}s ref={:.1}s srch={:.1}s act={:.1}s ev={:.1}s cache={:.1}% skip={} gate_dis={}/{}]",
+                iter + 1,
+                cfg.iters,
+                pol_col_clr,
+                pol_col_nd,
+                pol_col_done,
+                pol_col_stalled,
+                explore_eps,
+                bank_pol_states.len(),
+                dagger_new,
+                dagger_pool.len(),
+                dag_dis_pct,
+                srch_clr,
+                srch_nd,
+                anch_done,
+                anch_stalled,
+                bank_srch_clr,
+                bank_srch_nd,
+                bank_srch_n,
+                bank_stalled,
+                cliff_round.unwrap_or(0),
+                cliff_clr,
+                cliff_done,
+                cliff_stalled,
+                n_mc,
+                crn_str,
+                summary.clear_rate * 100.0,
+                summary.zero_death_rate * 100.0,
+                summary.episodes,
+                summary.stalled,
+                summary.mean_lp_remaining,
+                summary.mean_turns_per_round,
+                summary.mean_final_level,
+                last_ce,
+                last_ent,
+                last_vf,
+                last_rbce,
+                last_cbce,
+                last_ndbce,
+                start.elapsed().as_secs_f64(),
+                dt_pol,
+                dt_ref,
+                dt_srch,
+                dt_act,
+                dt_ev,
+                cache_hit_pct,
+                gate_skips,
+                gate_rk_disagreed,
+                gate_rk_checked,
+            );
+            println!("{}", dag_stats.fmt_line("DAgger"));
+            println!("{}", anch_stats.fmt_line("Anchor"));
+
             net.save(&cfg.out_dir.join("latest.ot"))?;
             maybe_update_distill_best(&net, &cfg.out_dir, &summary, &mut best_summary)?;
             eval_and_record_cliff(data, &mut gpu_eval, &net, &cfg.cliff_states, &cfg.out_dir)?;
-            (summary, dt_ev)
-        };
-        let crn_str = if n_crn_roots > 0 {
-            format!(
-                "crn={n_crn_roots}(dG={crn_mean_abs_dg:.2} dV_err={last_dv_err:.2} dV_l={last_dv_loss:.3} t={dt_crn:.1}s)"
-            )
-        } else {
-            "crn=0".to_string()
-        };
-        println!(
-            "iter={}/{} col={:5.1}%/{:5.1}%({}ok/{}st) es={} bank_pol={} dag_new={:5} dag_pool={:6} dag_dis={:4.1}% srch={:5.1}%/{:5.1}%({}ok/{}st) bank_srch={:5.1}%/{:5.1}%({}ok/{}st) cliff=R{:2}({:5.1}%/{}ok/{}st) mc={:6} {} | pol_clr={:5.1}% pol_nd={:5.1}%({}ok/{}st) pol_lp={:.3} t/R={:.2} pol_lvl={:4.1} | ce={:.4} ent={:.3} vf={:.3} r_bce={:.3} c_bce={:.3} nd_bce={:.3} elapsed={:.1}s [pol={:.1}s ref={:.1}s srch={:.1}s act={:.1}s ev={:.1}s cache={:.1}% skip={} gate_dis={}/{}]",
-            iter + 1,
-            cfg.iters,
-            pol_col_clr,
-            pol_col_nd,
-            pol_col_done,
-            pol_col_stalled,
-            explore_eps,
-            bank_pol_states.len(),
-            dagger_new,
-            dagger_pool.len(),
-            dag_dis_pct,
-            srch_clr,
-            srch_nd,
-            anch_done,
-            anch_stalled,
-            bank_srch_clr,
-            bank_srch_nd,
-            bank_srch_n,
-            bank_stalled,
-            cliff_round.unwrap_or(0),
-            cliff_clr,
-            cliff_done,
-            cliff_stalled,
-            n_mc,
-            crn_str,
-            summary.clear_rate * 100.0,
-            summary.zero_death_rate * 100.0,
-            summary.episodes,
-            summary.stalled,
-            summary.mean_lp_remaining,
-            summary.mean_turns_per_round,
-            summary.mean_final_level,
-            last_ce,
-            last_ent,
-            last_vf,
-            last_rbce,
-            last_cbce,
-            last_ndbce,
-            start.elapsed().as_secs_f64(),
-            dt_pol,
-            dt_ref,
-            dt_srch,
-            dt_act,
-            dt_ev,
-            cache_hit_pct,
-            gate_skips,
-            gate_rk_disagreed,
-            gate_rk_checked,
-        );
-        println!("{}", dag_stats.fmt_line("DAgger"));
-        println!("{}", anch_stats.fmt_line("Anchor"));
+        }
 
         if !bank.is_empty() {
             bank.save_jsonl(&cfg.out_dir.join("snapshot_bank.jsonl"))?;
