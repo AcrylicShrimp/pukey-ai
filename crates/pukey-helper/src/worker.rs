@@ -294,6 +294,7 @@ fn make_status_advice(seq: u64, status: &str, message: impl Into<String>) -> Adv
         seq,
         status: status.to_string(),
         message: message.into(),
+        warning: None,
         round: 0,
         phase: String::new(),
         eval: None,
@@ -472,6 +473,7 @@ struct WorkerState {
     screen_errors: JsonErrTracker,
     screen: Option<ScreenLayout>,
     advice: Box<AdviceOutput>,
+    last_logged_warning: Option<String>,
     visible: bool,
     board: u64,
     latch: Option<(u64, Action)>,
@@ -498,6 +500,7 @@ impl WorkerState {
                 "waiting",
                 "Engine ready; waiting for live match state",
             )),
+            last_logged_warning: None,
             visible: false,
             board: 0,
             latch: None,
@@ -578,6 +581,12 @@ impl WorkerState {
             self.board = commit.board;
             if self.advice.status == "error" {
                 append_log(env.log_path, &self.advice.message)
+            }
+            if self.advice.warning != self.last_logged_warning {
+                if let Some(ref warn) = self.advice.warning {
+                    append_log(env.log_path, warn);
+                }
+                self.last_logged_warning = self.advice.warning.clone();
             }
             self.err_tracker.reset();
             self.last_raw = commit.raw;

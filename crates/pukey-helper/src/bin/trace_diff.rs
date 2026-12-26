@@ -216,28 +216,28 @@ impl TraceSnapshot {
                 {
                     continue;
                 }
-                if d.alcohol_follows_bartender {
-                    let (lo_raw, hi_raw) = if self.phase != "Resolving" && self.fam_alcohol >= 0 {
+                let (lo_base, hi_base) = if d.alcohol_follows_bartender {
+                    if self.phase != "Resolving" && self.fam_alcohol >= 0 {
                         let locked = self.fam_alcohol.clamp(0, 99);
                         (locked, locked)
                     } else {
                         (0, 99)
-                    };
-                    let lo = apply_per_glass(d.ignore_per_glass_effects, lo_raw);
-                    let hi = apply_per_glass(d.ignore_per_glass_effects, hi_raw);
-                    min = min.min(lo);
-                    max = max.max(hi);
+                    }
                 } else {
-                    let raw = d
-                        .alcohol
+                    (d.alcohol, d.alcohol)
+                };
+                let eval_glass = |base: i32| -> i32 {
+                    let raw = base
                         .saturating_mul(slot_mult)
                         .clamp(-99, 99)
                         .saturating_mul(g.mult)
                         .clamp(-99, 99);
-                    let delta = apply_per_glass(d.ignore_per_glass_effects, raw);
-                    min = min.min(delta);
-                    max = max.max(delta);
-                }
+                    apply_per_glass(d.ignore_per_glass_effects, raw)
+                };
+                let lo = eval_glass(lo_base);
+                let hi = eval_glass(hi_base);
+                min = min.min(lo.min(hi));
+                max = max.max(lo.max(hi));
             }
             if min > max {
                 return (1, data.max_search_count);
@@ -947,6 +947,50 @@ mod tests {
         .unwrap();
         // Without halve: 7 + 4 = 11 -> searches = 1 + 11/5 = 3; with halve: 7 + 2 = 9 -> 2.
         assert_eq!(buzz_df.searches(&data), (2, 3));
+
+        // Astaquila applies both `slot_mult` and `g.mult` to the locked Fam alcohol (or 0..=99 while Resolving).
+        let astaq_mult: TraceSnapshot = serde_json::from_value(json!({
+            "phase": "SelectGlass",
+            "fam_alcohol": 8,
+            "player_alcohol": 0,
+            "dealt_drink_ids": [120, 120, 120],
+            "glasses": [
+                {"intact": true, "known_drink_id": 120, "mult": 2},
+                {"intact": true, "known_drink_id": 120, "mult": 2},
+                {"intact": true, "known_drink_id": 120, "mult": 2}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(astaq_mult.searches(&data), (4, 4));
+
+        let astaq_double: TraceSnapshot = serde_json::from_value(json!({
+            "phase": "SelectGlass",
+            "fam_alcohol": 2,
+            "player_alcohol": 10,
+            "active_fam_rule_ids": [1],
+            "dealt_drink_ids": [120, 120, 120],
+            "glasses": [
+                {"intact": true, "known_drink_id": 120, "mult": 2},
+                {"intact": true, "known_drink_id": 120, "mult": 2},
+                {"intact": true, "known_drink_id": 120, "mult": 2}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(astaq_double.searches(&data), (4, 4));
+
+        let astaq_resolving: TraceSnapshot = serde_json::from_value(json!({
+            "phase": "Resolving",
+            "fam_alcohol": 4,
+            "player_alcohol": 10,
+            "dealt_drink_ids": [120, 120, 120],
+            "glasses": [
+                {"intact": true, "known_drink_id": 120, "mult": 2},
+                {"intact": true, "known_drink_id": 120, "mult": 2},
+                {"intact": true, "known_drink_id": 120, "mult": 2}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(astaq_resolving.searches(&data), (3, 4));
 
         // Bogus search decrement (2 -> 1) on a single unique-soul purchase must be flagged.
         let mut frames = fixture(&data);

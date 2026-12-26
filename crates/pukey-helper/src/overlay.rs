@@ -137,6 +137,18 @@ fn hud(advice: &AdviceOutput) -> HudPanel {
         });
     }
 
+    if let Some(warn) = &advice.warning
+        && !warn.is_empty()
+    {
+        for line in wrap_text(warn, 56, 2) {
+            lines.push(OverlayLine {
+                text: line,
+                color: CLR_RED,
+                bold: true,
+            });
+        }
+    }
+
     if advice.status == "ok"
         && let Some(best) = &advice.best_action
     {
@@ -923,6 +935,7 @@ mod tests {
             seq: 1,
             status: "ok".to_string(),
             message: "BUY Test (50c)".to_string(),
+            warning: None,
             round: 12,
             phase: "SelectGlass".to_string(),
             eval: Some(EvalSnapshot {
@@ -1516,6 +1529,7 @@ mod tests {
             seq: 10,
             status: "ok".to_string(),
             message: "HoH -> WATER Glass 1".to_string(),
+            warning: None,
             round: 12,
             phase: "TrickPhase".to_string(),
             eval: None,
@@ -1561,6 +1575,7 @@ mod tests {
                 "corrupted header bytes in model weights file"
             )
             .to_string(),
+            warning: None,
             round: 0,
             phase: String::new(),
             eval: None,
@@ -1580,6 +1595,7 @@ mod tests {
             seq: 3,
             status: "ok".to_string(),
             message: "BUY".to_string(),
+            warning: None,
             round: 50,
             phase: "SoulShop".to_string(),
             eval: None,
@@ -1634,6 +1650,7 @@ mod tests {
             seq: 4,
             status: "scanning".to_string(),
             message: "Inspect all Souls in room (2/3) [F7: advise now]".to_string(),
+            warning: None,
             round: 10,
             phase: "SoulShop".to_string(),
             eval: None,
@@ -1679,6 +1696,27 @@ mod tests {
                 .lines
                 .iter()
                 .any(|l| l.text.starts_with("[skip]"))
+        );
+
+        let mut ok_warn = shop_long;
+        ok_warn.warning = Some("WARN: END05 TripDeath unknown (assuming no overkill)".to_string());
+        let ok_warn_model = hud(&ok_warn);
+        assert!(
+            ok_warn_model
+                .lines
+                .iter()
+                .any(|l| l.color == CLR_RED && l.bold && l.text.contains("END05 TripDeath"))
+        );
+
+        let mut scan_warn = scanning_shop;
+        scan_warn.warning =
+            Some("WARN: END05 TripDeath unknown (assuming no overkill)".to_string());
+        let scan_warn_model = hud(&scan_warn);
+        assert!(
+            scan_warn_model
+                .lines
+                .iter()
+                .any(|l| l.color == CLR_RED && l.bold && l.text.contains("END05 TripDeath"))
         );
     }
 }

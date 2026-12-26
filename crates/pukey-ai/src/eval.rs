@@ -26,14 +26,26 @@ use crate::gpu_eval::{CaptureMode, EvalBackend, GpuEvalServer, MAX_GPU_BATCH};
 use crate::mcts::select_action_mcts;
 use crate::model::{PolicyValueNet, cpu_net_from_model, select_greedy_action};
 
-/// Outer rollout guard preventing stalling policies from looping forever during training or eval.
-/// The core `pukey-sim` engine stays pure Ver.1.0.2 with no forced turn limit.
+/// Outer rollout guard stopping on entering `turn_in_round >= 80` without mutating
+/// `pukey-sim`'s pure Ver.1.0.2 state or fabricating defeat outcomes.
 pub(crate) const MAX_ROLLOUT_TURNS_PER_ROUND: u16 = 80;
+
+#[inline]
+pub(crate) fn is_rollout_stalled(st: &ChallengeState) -> bool {
+    !st.is_terminal() && st.turn_in_round >= MAX_ROLLOUT_TURNS_PER_ROUND
+}
+
+#[inline]
+pub(crate) fn is_rollout_stopped(st: &ChallengeState) -> bool {
+    st.is_terminal() || st.turn_in_round >= MAX_ROLLOUT_TURNS_PER_ROUND
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EvalSummary {
     pub agent: String,
     pub episodes: usize,
+    #[serde(default)]
+    pub stalled: usize,
     pub mean_round: f64,
     pub median_round: f64,
     pub max_round: usize,
@@ -49,7 +61,14 @@ pub struct EvalSummary {
 
 /// Primary checkpoint ranking rule: maximizes 99-round clear rate with a secondary
 /// cleanliness bonus for zero-death runs, breaking ties on `mean_round` then `mean_lp`.
+/// Zero-completed (all-stalled or empty) evaluations never beat a valid checkpoint.
 pub fn is_better_eval(cand: &EvalSummary, best: &EvalSummary) -> bool {
+    if cand.episodes == 0 {
+        return false;
+    }
+    if best.episodes == 0 {
+        return true;
+    }
     let eps = 1e-9;
     let sc_c = cand.clear_rate + 0.15 * cand.zero_death_rate;
     let sc_b = best.clear_rate + 0.15 * best.zero_death_rate;
@@ -589,6 +608,12 @@ fn will_cheer(st: &ChallengeState, act: usize) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EpOutcome {
+    Completed(StepResult),
+    Stalled,
+}
+
 struct EvalEp {
     ep_idx: usize,
     st: ChallengeState,
@@ -597,7 +622,7 @@ struct EvalEp {
     mask: [bool; NUM_ACTIONS],
     turns: usize,
     steps: usize,
-    done_res: Option<pukey_sim::StepResult>,
+    outcome: Option<EpOutcome>,
 }
 
 struct EvalEpOut {
@@ -615,10 +640,14 @@ struct EvalEpOut {
 
 #[inline]
 fn fast_forward_eval_ep(data: &GameData, ep: &mut EvalEp) {
-    if ep.done_res.is_some() {
+    if ep.outcome.is_some() {
         return;
     }
     loop {
+        if is_rollout_stalled(&ep.st) {
+            ep.outcome = Some(EpOutcome::Stalled);
+            return;
+        }
         ep.st.legal_action_mask(data, &mut ep.mask);
         let mut legal_cnt = 0usize;
         let mut single_act = 0usize;
@@ -643,38 +672,43 @@ fn fast_forward_eval_ep(data: &GameData, ep: &mut EvalEp) {
         ep.tracker.observe_step(data, &ep.st, &res);
         ep.steps += 1;
         if res.done {
-            ep.done_res = Some(res);
+            ep.outcome = Some(EpOutcome::Completed(res));
+            return;
+        }
+        if is_rollout_stalled(&ep.st) {
+            ep.outcome = Some(EpOutcome::Stalled);
             return;
         }
     }
 }
 
 fn finalize_eval_outputs(
-    episodes: usize,
-    outs: Vec<EvalEpOut>,
+    mut outs: Vec<EvalEpOut>,
+    stalled: usize,
     wall_secs: f64,
 ) -> (EvalSummary, Vec<EpisodeDiag>) {
-    let mut final_coins = vec![0i32; episodes];
-    let mut final_lp = vec![0i32; episodes];
-    let mut final_levels = vec![1usize; episodes];
-    let mut total_busts = vec![0u16; episodes];
-    let mut cleared = vec![false; episodes];
-    let mut rounds = vec![1usize; episodes];
-    let mut diags: Vec<Option<EpisodeDiag>> = vec![None; episodes];
+    outs.sort_unstable_by_key(|r| r.ep_idx);
+    let n = outs.len();
+    let mut final_coins = Vec::with_capacity(n);
+    let mut final_lp = Vec::with_capacity(n);
+    let mut final_levels = Vec::with_capacity(n);
+    let mut total_busts = Vec::with_capacity(n);
+    let mut cleared = Vec::with_capacity(n);
+    let mut rounds = Vec::with_capacity(n);
+    let mut diags = Vec::with_capacity(n);
     let mut total_steps = 0usize;
     let mut total_turns = 0usize;
 
     for r in outs {
-        let idx = r.ep_idx;
         total_steps += r.steps;
         total_turns += r.turns;
-        rounds[idx] = r.round;
-        cleared[idx] = r.cleared;
-        final_coins[idx] = r.coins;
-        final_lp[idx] = r.lp;
-        final_levels[idx] = r.level;
-        total_busts[idx] = r.total_busts;
-        diags[idx] = Some(r.diag);
+        rounds.push(r.round);
+        cleared.push(r.cleared);
+        final_coins.push(r.coins);
+        final_lp.push(r.lp);
+        final_levels.push(r.level);
+        total_busts.push(r.total_busts);
+        diags.push(r.diag);
     }
 
     let summary = summarize(
@@ -685,11 +719,12 @@ fn finalize_eval_outputs(
         &final_lp,
         &final_levels,
         &total_busts,
+        stalled,
         total_turns,
         total_steps,
         wall_secs,
     );
-    (summary, diags.into_iter().flatten().collect())
+    (summary, diags)
 }
 
 /// Synchronous main-thread lockstep GPU greedy policy evaluator writing observations directly into
@@ -703,10 +738,11 @@ pub fn eval_greedy_policy_gpu(
 ) -> (EvalSummary, Vec<EpisodeDiag>) {
     let start = Instant::now();
     if episodes == 0 {
-        return finalize_eval_outputs(0, Vec::new(), start.elapsed().as_secs_f64());
+        return finalize_eval_outputs(Vec::new(), 0, start.elapsed().as_secs_f64());
     }
     if trace_from_round.is_some() {
         let mut outs = Vec::with_capacity(episodes);
+        let mut stalled = 0usize;
         for e in 0..episodes {
             let seed = base_seed + e as u64;
             let mut st = ChallengeState::new(data, seed);
@@ -723,7 +759,7 @@ pub fn eval_greedy_policy_gpu(
                 round_cleared: false,
                 player_busted: false,
             };
-            while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
+            while !is_rollout_stopped(&st) {
                 st.legal_action_mask(data, &mut mask);
                 {
                     let (o, m) = server.stage_inputs_mut(1);
@@ -755,28 +791,36 @@ pub fn eval_greedy_policy_gpu(
                 }
                 steps += 1;
             }
-            outs.push(EvalEpOut {
-                ep_idx: e,
-                round: res.round_reached,
-                cleared: res.cleared,
-                coins: st.coins,
-                lp: st.lp,
-                level: st.player_level,
-                total_busts: st.total_busts,
-                steps,
-                turns,
-                diag: tracker.into_diag(data, &st, seed, &res),
-            });
+            if st.is_terminal() {
+                outs.push(EvalEpOut {
+                    ep_idx: e,
+                    round: res.round_reached,
+                    cleared: res.cleared,
+                    coins: st.coins,
+                    lp: st.lp,
+                    level: st.player_level,
+                    total_busts: st.total_busts,
+                    steps,
+                    turns,
+                    diag: tracker.into_diag(data, &st, seed, &res),
+                });
+            } else {
+                stalled += 1;
+            }
         }
-        return finalize_eval_outputs(episodes, outs, start.elapsed().as_secs_f64());
+        return finalize_eval_outputs(outs, stalled, start.elapsed().as_secs_f64());
     }
 
     let slot_cap = episodes.min(MAX_GPU_BATCH);
     let mut active: Vec<EvalEp> = Vec::with_capacity(slot_cap);
     let mut done_out: Vec<EvalEpOut> = Vec::with_capacity(episodes);
+    let mut stalled = 0usize;
     let mut next_ep = 0usize;
 
-    let refill_and_prep = |eps: &mut Vec<EvalEp>, done: &mut Vec<EvalEpOut>, next: &mut usize| {
+    let refill_and_prep = |eps: &mut Vec<EvalEp>,
+                           done: &mut Vec<EvalEpOut>,
+                           stalled_cnt: &mut usize,
+                           next: &mut usize| {
         while eps.len() < slot_cap && *next < episodes {
             let idx = *next;
             *next += 1;
@@ -788,52 +832,65 @@ pub fn eval_greedy_policy_gpu(
                 mask: [false; NUM_ACTIONS],
                 turns: 0,
                 steps: 0,
-                done_res: None,
+                outcome: None,
             };
             fast_forward_eval_ep(data, &mut ep);
-            if let Some(res) = ep.done_res {
-                done.push(EvalEpOut {
-                    ep_idx: idx,
-                    round: res.round_reached,
-                    cleared: res.cleared,
-                    coins: ep.st.coins,
-                    lp: ep.st.lp,
-                    level: ep.st.player_level,
-                    total_busts: ep.st.total_busts,
-                    steps: ep.steps,
-                    turns: ep.turns,
-                    diag: ep
-                        .tracker
-                        .into_diag(data, &ep.st, base_seed + idx as u64, &res),
-                });
-            } else {
-                eps.push(ep);
+            match ep.outcome {
+                Some(EpOutcome::Completed(res)) => {
+                    done.push(EvalEpOut {
+                        ep_idx: idx,
+                        round: res.round_reached,
+                        cleared: res.cleared,
+                        coins: ep.st.coins,
+                        lp: ep.st.lp,
+                        level: ep.st.player_level,
+                        total_busts: ep.st.total_busts,
+                        steps: ep.steps,
+                        turns: ep.turns,
+                        diag: ep
+                            .tracker
+                            .into_diag(data, &ep.st, base_seed + idx as u64, &res),
+                    });
+                }
+                Some(EpOutcome::Stalled) => {
+                    *stalled_cnt += 1;
+                }
+                None => eps.push(ep),
             }
         }
     };
-    let sweep_done = |eps: &mut Vec<EvalEp>, done: &mut Vec<EvalEpOut>| -> bool {
+    let sweep_done = |eps: &mut Vec<EvalEp>,
+                      done: &mut Vec<EvalEpOut>,
+                      stalled_cnt: &mut usize|
+     -> bool {
         let mut any = false;
         let mut i = 0usize;
         while i < eps.len() {
-            if eps[i].done_res.is_some() {
+            if eps[i].outcome.is_some() {
                 any = true;
                 let ep = eps.swap_remove(i);
-                let res = ep.done_res.unwrap();
-                let idx = ep.ep_idx;
-                done.push(EvalEpOut {
-                    ep_idx: idx,
-                    round: res.round_reached,
-                    cleared: res.cleared,
-                    coins: ep.st.coins,
-                    lp: ep.st.lp,
-                    level: ep.st.player_level,
-                    total_busts: ep.st.total_busts,
-                    steps: ep.steps,
-                    turns: ep.turns,
-                    diag: ep
-                        .tracker
-                        .into_diag(data, &ep.st, base_seed + idx as u64, &res),
-                });
+                match ep.outcome.unwrap() {
+                    EpOutcome::Completed(res) => {
+                        let idx = ep.ep_idx;
+                        done.push(EvalEpOut {
+                            ep_idx: idx,
+                            round: res.round_reached,
+                            cleared: res.cleared,
+                            coins: ep.st.coins,
+                            lp: ep.st.lp,
+                            level: ep.st.player_level,
+                            total_busts: ep.st.total_busts,
+                            steps: ep.steps,
+                            turns: ep.turns,
+                            diag: ep
+                                .tracker
+                                .into_diag(data, &ep.st, base_seed + idx as u64, &res),
+                        });
+                    }
+                    EpOutcome::Stalled => {
+                        *stalled_cnt += 1;
+                    }
+                }
             } else {
                 i += 1;
             }
@@ -853,15 +910,15 @@ pub fn eval_greedy_policy_gpu(
             mask: [false; NUM_ACTIONS],
             turns: 0,
             steps: 0,
-            done_res: None,
+            outcome: None,
         });
     }
     active
         .par_iter_mut()
         .with_min_len(64)
         .for_each(|ep| fast_forward_eval_ep(data, ep));
-    if sweep_done(&mut active, &mut done_out) {
-        refill_and_prep(&mut active, &mut done_out, &mut next_ep);
+    if sweep_done(&mut active, &mut done_out, &mut stalled) {
+        refill_and_prep(&mut active, &mut done_out, &mut stalled, &mut next_ep);
     }
 
     // Main lockstep loop: 1 single-CCD Rayon pass per round (step + fast-forward + write_obs).
@@ -897,7 +954,9 @@ pub fn eval_greedy_policy_gpu(
             ep.tracker.observe_step(data, &ep.st, &res);
             ep.steps += 1;
             if res.done {
-                ep.done_res = Some(res);
+                ep.outcome = Some(EpOutcome::Completed(res));
+            } else if is_rollout_stalled(&ep.st) {
+                ep.outcome = Some(EpOutcome::Stalled);
             } else {
                 fast_forward_eval_ep(data, ep);
             }
@@ -913,12 +972,12 @@ pub fn eval_greedy_policy_gpu(
                 step_and_prep(ep, &lp_src[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]);
             }
         }
-        if sweep_done(&mut active, &mut done_out) {
-            refill_and_prep(&mut active, &mut done_out, &mut next_ep);
+        if sweep_done(&mut active, &mut done_out, &mut stalled) {
+            refill_and_prep(&mut active, &mut done_out, &mut stalled, &mut next_ep);
         }
     }
 
-    finalize_eval_outputs(episodes, done_out, start.elapsed().as_secs_f64())
+    finalize_eval_outputs(done_out, stalled, start.elapsed().as_secs_f64())
 }
 
 pub fn eval_greedy_policy(
@@ -936,9 +995,10 @@ pub fn eval_greedy_policy(
             .max(1);
         let slot_cap = episodes.div_ceil(n_workers).clamp(8, 32);
         let next_ep = AtomicUsize::new(0);
-        let run_worker = || -> Vec<EvalEpOut> {
+        let run_worker = || -> (Vec<EvalEpOut>, usize) {
             let mut active: Vec<EvalEp> = Vec::with_capacity(slot_cap);
             let mut done_out: Vec<EvalEpOut> = Vec::new();
+            let mut stalled_cnt = 0usize;
             let mut obs_buf = vec![0.0f32; slot_cap * OBS_DIM];
             let mut mask_buf = vec![false; slot_cap * NUM_ACTIONS];
             let mut lp_buf = vec![0.0f32; slot_cap * NUM_ACTIONS];
@@ -957,7 +1017,7 @@ pub fn eval_greedy_policy(
                         mask: [false; NUM_ACTIONS],
                         turns: 0,
                         steps: 0,
-                        done_res: None,
+                        outcome: None,
                     });
                 }
             };
@@ -965,25 +1025,34 @@ pub fn eval_greedy_policy(
                 let mut any = false;
                 let mut i = 0usize;
                 while i < eps.len() {
-                    if eps[i].done_res.is_some() {
+                    if eps[i].outcome.is_some() {
                         any = true;
                         let ep = eps.swap_remove(i);
-                        let res = ep.done_res.unwrap();
-                        let idx = ep.ep_idx;
-                        done_out.push(EvalEpOut {
-                            ep_idx: idx,
-                            round: res.round_reached,
-                            cleared: res.cleared,
-                            coins: ep.st.coins,
-                            lp: ep.st.lp,
-                            level: ep.st.player_level,
-                            total_busts: ep.st.total_busts,
-                            steps: ep.steps,
-                            turns: ep.turns,
-                            diag: ep
-                                .tracker
-                                .into_diag(data, &ep.st, base_seed + idx as u64, &res),
-                        });
+                        match ep.outcome.unwrap() {
+                            EpOutcome::Completed(res) => {
+                                let idx = ep.ep_idx;
+                                done_out.push(EvalEpOut {
+                                    ep_idx: idx,
+                                    round: res.round_reached,
+                                    cleared: res.cleared,
+                                    coins: ep.st.coins,
+                                    lp: ep.st.lp,
+                                    level: ep.st.player_level,
+                                    total_busts: ep.st.total_busts,
+                                    steps: ep.steps,
+                                    turns: ep.turns,
+                                    diag: ep.tracker.into_diag(
+                                        data,
+                                        &ep.st,
+                                        base_seed + idx as u64,
+                                        &res,
+                                    ),
+                                });
+                            }
+                            EpOutcome::Stalled => {
+                                stalled_cnt += 1;
+                            }
+                        }
                     } else {
                         i += 1;
                     }
@@ -1028,24 +1097,32 @@ pub fn eval_greedy_policy(
                     ep.tracker.observe_step(data, &ep.st, &res);
                     ep.steps += 1;
                     if res.done {
-                        ep.done_res = Some(res);
+                        ep.outcome = Some(EpOutcome::Completed(res));
+                    } else if is_rollout_stalled(&ep.st) {
+                        ep.outcome = Some(EpOutcome::Stalled);
                     }
                 }
                 if finish_done(&mut active) {
                     refill(&mut active);
                 }
             }
-            done_out
+            (done_out, stalled_cnt)
         };
 
-        let outs: Vec<EvalEpOut> = (0..n_workers)
+        let worker_res: Vec<(Vec<EvalEpOut>, usize)> = (0..n_workers)
             .into_par_iter()
-            .flat_map(|_| run_worker())
+            .map(|_| run_worker())
             .collect();
-        return finalize_eval_outputs(episodes, outs, start.elapsed().as_secs_f64());
+        let mut outs = Vec::with_capacity(episodes);
+        let mut stalled = 0usize;
+        for (mut w_outs, w_stalled) in worker_res {
+            outs.append(&mut w_outs);
+            stalled += w_stalled;
+        }
+        return finalize_eval_outputs(outs, stalled, start.elapsed().as_secs_f64());
     }
 
-    let run_one = |e: usize| {
+    let run_one = |e: usize| -> Option<_> {
         let seed = base_seed + e as u64;
         let mut st = ChallengeState::new(data, seed);
         let mut obs = [0.0f32; OBS_DIM];
@@ -1063,7 +1140,7 @@ pub fn eval_greedy_policy(
             round_cleared: false,
             player_busted: false,
         };
-        while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
+        while !is_rollout_stopped(&st) {
             st.write_obs(data, &mut obs);
             st.legal_action_mask(data, &mut mask);
             backend.infer_actor_one_tls(&obs, &mask, &mut lp);
@@ -1091,8 +1168,11 @@ pub fn eval_greedy_policy(
             }
             steps += 1;
         }
+        if !st.is_terminal() {
+            return None;
+        }
         let diag = tracker.into_diag(data, &st, seed, &res);
-        (
+        Some((
             res.round_reached,
             res.cleared,
             st.coins,
@@ -1102,14 +1182,22 @@ pub fn eval_greedy_policy(
             turns,
             steps,
             diag,
-        )
+        ))
     };
 
-    let outcomes: Vec<_> = if episodes > 1 && trace_from_round.is_none() {
+    let raw_outcomes: Vec<_> = if episodes > 1 && trace_from_round.is_none() {
         (0..episodes).into_par_iter().map(run_one).collect()
     } else {
         (0..episodes).map(run_one).collect()
     };
+    let mut stalled = 0usize;
+    let mut outcomes = Vec::with_capacity(raw_outcomes.len());
+    for item in raw_outcomes {
+        match item {
+            Some(o) => outcomes.push(o),
+            None => stalled += 1,
+        }
+    }
 
     let rounds: Vec<_> = outcomes.iter().map(|x| x.0).collect();
     let cleared: Vec<_> = outcomes.iter().map(|x| x.1).collect();
@@ -1129,6 +1217,7 @@ pub fn eval_greedy_policy(
         &final_lp,
         &final_levels,
         &total_busts,
+        stalled,
         total_turns,
         total_steps,
         start.elapsed().as_secs_f64(),
@@ -1166,13 +1255,13 @@ pub fn eval_agent(
                 }
             };
             if autopsy {
-                print_autopsy(data, &summary.agent, &diags);
+                print_autopsy(data, &summary.agent, &diags, summary.stalled);
             }
             summary
         }
         AgentMode::Random => {
             let start = Instant::now();
-            let outcomes: Vec<_> = (0..episodes)
+            let raw_outcomes: Vec<_> = (0..episodes)
                 .into_par_iter()
                 .map(|e| {
                     let mut st = ChallengeState::new(data, base_seed + e as u64);
@@ -1189,7 +1278,7 @@ pub fn eval_agent(
                         round_cleared: false,
                         player_busted: false,
                     };
-                    while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
+                    while !is_rollout_stopped(&st) {
                         st.legal_action_mask(data, &mut mask);
                         let legal: Vec<usize> = mask
                             .iter()
@@ -1203,7 +1292,7 @@ pub fn eval_agent(
                         res = st.step(data, act);
                         steps += 1;
                     }
-                    (
+                    st.is_terminal().then_some((
                         res.round_reached,
                         res.cleared,
                         st.coins,
@@ -1212,9 +1301,17 @@ pub fn eval_agent(
                         st.total_busts,
                         turns,
                         steps,
-                    )
+                    ))
                 })
                 .collect();
+            let mut stalled = 0usize;
+            let mut outcomes = Vec::with_capacity(raw_outcomes.len());
+            for item in raw_outcomes {
+                match item {
+                    Some(o) => outcomes.push(o),
+                    None => stalled += 1,
+                }
+            }
 
             let rounds: Vec<_> = outcomes.iter().map(|x| x.0).collect();
             let cleared: Vec<_> = outcomes.iter().map(|x| x.1).collect();
@@ -1232,6 +1329,7 @@ pub fn eval_agent(
                 &lps,
                 &levels,
                 &busts,
+                stalled,
                 turns,
                 steps,
                 start.elapsed().as_secs_f64(),
@@ -1254,6 +1352,7 @@ pub fn eval_agent(
                     let _wg = backend.register_worker();
                     let mut leaf_cache = LeafCache::new();
                     let mut out = Vec::new();
+                    let mut stalled_cnt = 0usize;
                     loop {
                         let e = next_ep.fetch_add(1, Ordering::Relaxed);
                         if e >= episodes {
@@ -1273,7 +1372,7 @@ pub fn eval_agent(
                         let mut tracker = EpTracker::default();
                         let mut steps = 0usize;
                         let mut turns = 0usize;
-                        while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
+                        while !is_rollout_stopped(&st) {
                             let act =
                                 select_best_action_cached(data, backend, &st, &mut leaf_cache);
                             if will_cheer(&st, act) {
@@ -1300,43 +1399,50 @@ pub fn eval_agent(
                             }
                             steps += 1;
                         }
-                        let diag = tracker.into_diag(data, &st, seed, &res);
-                        out.push((
-                            e,
-                            res.round_reached,
-                            res.cleared,
-                            st.coins,
-                            st.lp,
-                            st.player_level,
-                            st.total_busts,
-                            turns,
-                            steps,
-                            diag,
-                        ));
+                        if st.is_terminal() {
+                            let diag = tracker.into_diag(data, &st, seed, &res);
+                            out.push((
+                                e,
+                                res.round_reached,
+                                res.cleared,
+                                st.coins,
+                                st.lp,
+                                st.player_level,
+                                st.total_busts,
+                                turns,
+                                steps,
+                                diag,
+                            ));
+                        } else {
+                            stalled_cnt += 1;
+                        }
                     }
-                    out
+                    (out, stalled_cnt)
                 };
-                let mut flat: Vec<_> = if n_workers <= 1 {
-                    run_worker()
+                let parts: Vec<_> = if n_workers <= 1 {
+                    vec![run_worker()]
                 } else if backend.is_gpu() {
                     std::thread::scope(|s| {
                         let handles: Vec<_> = (0..n_workers).map(|_| s.spawn(run_worker)).collect();
-                        handles
-                            .into_iter()
-                            .flat_map(|h| h.join().unwrap())
-                            .collect()
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
                     })
                 } else {
                     (0..n_workers)
                         .into_par_iter()
-                        .flat_map(|_| run_worker())
+                        .map(|_| run_worker())
                         .collect()
                 };
+                let mut flat = Vec::with_capacity(episodes);
+                let mut stalled = 0usize;
+                for (mut w_out, w_stalled) in parts {
+                    flat.append(&mut w_out);
+                    stalled += w_stalled;
+                }
                 flat.sort_unstable_by_key(|x| x.0);
-                flat
+                (flat, stalled)
             };
 
-            let outcomes = match model.device() {
+            let (outcomes, stalled) = match model.device() {
                 Device::Cuda(dev_idx) if pukey_cuda::is_available() => {
                     let mut srv = GpuEvalServer::capture(dev_idx, model, CaptureMode::ActorCritic);
                     srv.serve_while(|client| run_search(EvalBackend::Gpu(client)))
@@ -1364,12 +1470,13 @@ pub fn eval_agent(
                 &lps,
                 &levels,
                 &busts,
+                stalled,
                 turns,
                 steps,
                 start.elapsed().as_secs_f64(),
             );
             if autopsy {
-                print_autopsy(data, &summary.agent, &diags);
+                print_autopsy(data, &summary.agent, &diags, summary.stalled);
             }
             summary
         }
@@ -1378,7 +1485,7 @@ pub fn eval_agent(
             let agent_label = format!("mcts-{sims}");
             let cpu_net = cpu_net_from_model(net.expect("mcts mode requires model"));
 
-            let run_one = |e: usize| {
+            let run_one = |e: usize| -> Option<_> {
                 let seed = base_seed + e as u64;
                 let mut st = ChallengeState::new(data, seed);
                 let mut res = pukey_sim::StepResult {
@@ -1393,7 +1500,7 @@ pub fn eval_agent(
                 let mut tracker = EpTracker::default();
                 let mut steps = 0usize;
                 let mut turns = 0usize;
-                while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
+                while !is_rollout_stopped(&st) {
                     let act = select_action_mcts(data, &cpu_net, &st, sims);
                     if will_cheer(&st, act) {
                         turns += 1;
@@ -1418,8 +1525,11 @@ pub fn eval_agent(
                     }
                     steps += 1;
                 }
+                if !st.is_terminal() {
+                    return None;
+                }
                 let diag = tracker.into_diag(data, &st, seed, &res);
-                (
+                Some((
                     res.round_reached,
                     res.cleared,
                     st.coins,
@@ -1429,14 +1539,22 @@ pub fn eval_agent(
                     turns,
                     steps,
                     diag,
-                )
+                ))
             };
 
-            let outcomes: Vec<_> = if episodes > 1 && trace_from_round.is_none() {
+            let raw_outcomes: Vec<_> = if episodes > 1 && trace_from_round.is_none() {
                 (0..episodes).into_par_iter().map(run_one).collect()
             } else {
                 (0..episodes).map(run_one).collect()
             };
+            let mut stalled = 0usize;
+            let mut outcomes = Vec::with_capacity(raw_outcomes.len());
+            for item in raw_outcomes {
+                match item {
+                    Some(o) => outcomes.push(o),
+                    None => stalled += 1,
+                }
+            }
 
             let rounds: Vec<_> = outcomes.iter().map(|x| x.0).collect();
             let cleared: Vec<_> = outcomes.iter().map(|x| x.1).collect();
@@ -1456,12 +1574,13 @@ pub fn eval_agent(
                 &lps,
                 &levels,
                 &busts,
+                stalled,
                 total_turns,
                 total_steps,
                 start.elapsed().as_secs_f64(),
             );
             if autopsy {
-                print_autopsy(data, &summary.agent, &diags);
+                print_autopsy(data, &summary.agent, &diags, summary.stalled);
             }
             summary
         }
@@ -1477,16 +1596,33 @@ fn summarize(
     lps: &[i32],
     final_levels: &[usize],
     busts: &[u16],
+    stalled: usize,
     total_turns: usize,
     total_steps: usize,
     wall_secs: f64,
 ) -> EvalSummary {
-    let n = rounds.len().max(1);
+    if rounds.is_empty() {
+        return EvalSummary {
+            agent: agent.to_string(),
+            episodes: 0,
+            stalled,
+            mean_round: 0.0,
+            median_round: 0.0,
+            max_round: 0,
+            clear_rate: 0.0,
+            zero_death_rate: 0.0,
+            mean_final_level: 0.0,
+            mean_final_coins: 0.0,
+            mean_lp_remaining: 0.0,
+            mean_turns_per_round: 0.0,
+            total_steps,
+            wall_secs,
+        };
+    }
+    let n = rounds.len();
     let mut sorted = rounds.to_vec();
     sorted.sort_unstable();
-    let median_round = if sorted.is_empty() {
-        0.0
-    } else if sorted.len().is_multiple_of(2) {
+    let median_round = if sorted.len().is_multiple_of(2) {
         (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) as f64 / 2.0
     } else {
         sorted[sorted.len() / 2] as f64
@@ -1508,6 +1644,7 @@ fn summarize(
     EvalSummary {
         agent: agent.to_string(),
         episodes: rounds.len(),
+        stalled,
         mean_round,
         median_round,
         max_round,
@@ -1536,6 +1673,8 @@ pub fn write_metrics_json(path: &Path, summary: &EvalSummary) -> Result<()> {
 pub struct CliffEvalSummary {
     pub agent: String,
     pub snapshots: usize,
+    #[serde(default)]
+    pub stalled: usize,
     pub rescue_clear_rate: f64,
     pub clean_rescue_rate: f64,
     pub round_survival_rate: f64,
@@ -1562,7 +1701,7 @@ struct CliffEp {
     obs: [f32; OBS_DIM],
     mask: [bool; NUM_ACTIONS],
     turns: usize,
-    done_res: Option<StepResult>,
+    outcome: Option<EpOutcome>,
 }
 
 struct CliffEpOut {
@@ -1589,7 +1728,7 @@ impl CliffEp {
             obs: [0.0; OBS_DIM],
             mask: [false; NUM_ACTIONS],
             turns: 0,
-            done_res: None,
+            outcome: None,
         }
     }
 
@@ -1608,35 +1747,37 @@ impl CliffEp {
         if !self.busted_in_start_round && self.st.rounds_cleared() > self.start_rc {
             self.survived_start_round = true;
         }
-        if res.done || self.st.turn_in_round >= MAX_ROLLOUT_TURNS_PER_ROUND {
-            self.done_res = Some(res);
+        if res.done {
+            self.outcome = Some(EpOutcome::Completed(res));
+        } else if is_rollout_stalled(&self.st) {
+            self.outcome = Some(EpOutcome::Stalled);
         }
         res
     }
 
-    fn into_out(self) -> CliffEpOut {
-        let res = self
-            .done_res
-            .expect("finished cliff episode missing StepResult");
-        CliffEpOut {
+    fn into_out(self) -> Option<CliffEpOut> {
+        let Some(EpOutcome::Completed(res)) = self.outcome else {
+            return None;
+        };
+        Some(CliffEpOut {
             rescue_cleared: res.cleared,
             clean_rescue: res.cleared && self.st.total_busts == self.start_busts,
             survived_start_round: self.survived_start_round,
             rounds_gained: self.st.rounds_cleared().saturating_sub(self.start_rc),
             rounds_played: res.round_reached.saturating_sub(self.start_rc).max(1),
             turns: self.turns,
-        }
+        })
     }
 }
 
 #[inline]
 fn fast_forward_cliff_ep(data: &GameData, ep: &mut CliffEp) {
-    if ep.done_res.is_some() {
+    if ep.outcome.is_some() {
         return;
     }
     loop {
-        if ep.st.is_terminal() || ep.st.turn_in_round >= MAX_ROLLOUT_TURNS_PER_ROUND {
-            ep.done_res = Some(StepResult {
+        if ep.st.is_terminal() {
+            ep.outcome = Some(EpOutcome::Completed(StepResult {
                 reward: 0.0,
                 done: true,
                 cleared: matches!(ep.st.phase, Phase::Terminal { cleared: true }),
@@ -1644,7 +1785,11 @@ fn fast_forward_cliff_ep(data: &GameData, ep: &mut CliffEp) {
                 round_advanced: false,
                 round_cleared: false,
                 player_busted: false,
-            });
+            }));
+            return;
+        }
+        if is_rollout_stalled(&ep.st) {
+            ep.outcome = Some(EpOutcome::Stalled);
             return;
         }
         ep.st.legal_action_mask(data, &mut ep.mask);
@@ -1663,8 +1808,8 @@ fn fast_forward_cliff_ep(data: &GameData, ep: &mut CliffEp) {
             ep.st.write_obs(data, &mut ep.obs);
             return;
         }
-        let res = ep.step_cliff(data, single_act);
-        if res.done {
+        ep.step_cliff(data, single_act);
+        if ep.outcome.is_some() {
             return;
         }
     }
@@ -1690,12 +1835,18 @@ where
     }
 }
 
-fn summarize_cliff(mode: AgentMode, outs: &[CliffEpOut], wall_secs: f64) -> CliffEvalSummary {
+fn summarize_cliff(
+    mode: AgentMode,
+    outs: &[CliffEpOut],
+    stalled: usize,
+    wall_secs: f64,
+) -> CliffEvalSummary {
     let n = outs.len();
     if n == 0 {
         return CliffEvalSummary {
             agent: agent_label(mode),
             snapshots: 0,
+            stalled,
             rescue_clear_rate: 0.0,
             clean_rescue_rate: 0.0,
             round_survival_rate: 0.0,
@@ -1722,6 +1873,7 @@ fn summarize_cliff(mode: AgentMode, outs: &[CliffEpOut], wall_secs: f64) -> Clif
     CliffEvalSummary {
         agent: agent_label(mode),
         snapshots: n,
+        stalled,
         rescue_clear_rate: rescue_cnt as f64 / nf,
         clean_rescue_rate: clean_cnt as f64 / nf,
         round_survival_rate: surv_cnt as f64 / nf,
@@ -1739,17 +1891,18 @@ fn eval_cliff_snapshots_inner(
     base_seed: u64,
 ) -> CliffEvalSummary {
     let start = Instant::now();
+    let pre_stalled = snapshots.iter().filter(|st| is_rollout_stalled(st)).count();
     let valid: Vec<(usize, &ChallengeState)> = snapshots
         .iter()
         .enumerate()
-        .filter(|(_, st)| !st.is_terminal())
+        .filter(|(_, st)| !is_rollout_stopped(st))
         .collect();
     let eval_n = valid.len();
     if eval_n == 0 {
-        return summarize_cliff(mode, &[], start.elapsed().as_secs_f64());
+        return summarize_cliff(mode, &[], pre_stalled, start.elapsed().as_secs_f64());
     }
 
-    let outs: Vec<CliffEpOut> = match mode {
+    let raw_outs: Vec<Option<CliffEpOut>> = match mode {
         AgentMode::Random => {
             let next_idx = AtomicUsize::new(0);
             let n_workers = if eval_n <= 1 {
@@ -1768,8 +1921,7 @@ fn eval_cliff_snapshots_inner(
                     let (idx, orig) = valid[k];
                     let mut ep = CliffEp::new(orig, idx, base_seed);
                     let mut action_rng = Rng::new(base_seed.wrapping_add((idx as u64) * 7919 + 17));
-                    while !ep.st.is_terminal() && ep.st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND
-                    {
+                    while !is_rollout_stopped(&ep.st) {
                         ep.st.legal_action_mask(data, &mut mask);
                         let legal: Vec<usize> = mask
                             .iter()
@@ -1798,7 +1950,7 @@ fn eval_cliff_snapshots_inner(
             run_workers_for_backend(Some(b), n_workers, || {
                 let _wg = b.register_worker();
                 let mut active: Vec<CliffEp> = Vec::with_capacity(slot_cap);
-                let mut done_out: Vec<CliffEpOut> = Vec::new();
+                let mut done_out: Vec<Option<CliffEpOut>> = Vec::new();
                 let mut obs_buf = vec![0.0f32; slot_cap * OBS_DIM];
                 let mut mask_buf = vec![false; slot_cap * NUM_ACTIONS];
                 let mut lp_buf = vec![0.0f32; slot_cap * NUM_ACTIONS];
@@ -1813,19 +1965,20 @@ fn eval_cliff_snapshots_inner(
                         eps.push(CliffEp::new(orig, idx, base_seed));
                     }
                 };
-                let finish_done = |eps: &mut Vec<CliffEp>, out: &mut Vec<CliffEpOut>| -> bool {
-                    let mut any = false;
-                    let mut i = 0usize;
-                    while i < eps.len() {
-                        if eps[i].done_res.is_some() {
-                            any = true;
-                            out.push(eps.swap_remove(i).into_out());
-                        } else {
-                            i += 1;
+                let finish_done =
+                    |eps: &mut Vec<CliffEp>, out: &mut Vec<Option<CliffEpOut>>| -> bool {
+                        let mut any = false;
+                        let mut i = 0usize;
+                        while i < eps.len() {
+                            if eps[i].outcome.is_some() {
+                                any = true;
+                                out.push(eps.swap_remove(i).into_out());
+                            } else {
+                                i += 1;
+                            }
                         }
-                    }
-                    any
-                };
+                        any
+                    };
 
                 refill(&mut active);
                 while !active.is_empty() {
@@ -1887,8 +2040,7 @@ fn eval_cliff_snapshots_inner(
                     }
                     let (idx, orig) = valid[k];
                     let mut ep = CliffEp::new(orig, idx, base_seed);
-                    while !ep.st.is_terminal() && ep.st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND
-                    {
+                    while !is_rollout_stopped(&ep.st) {
                         let act = select_best_action_cached(data, b, &ep.st, &mut leaf_cache);
                         ep.step_cliff(data, act);
                     }
@@ -1917,8 +2069,7 @@ fn eval_cliff_snapshots_inner(
                     }
                     let (idx, orig) = valid[k];
                     let mut ep = CliffEp::new(orig, idx, base_seed);
-                    while !ep.st.is_terminal() && ep.st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND
-                    {
+                    while !is_rollout_stopped(&ep.st) {
                         let act = select_action_mcts(data, cpu_net, &ep.st, sims);
                         ep.step_cliff(data, act);
                     }
@@ -1929,7 +2080,20 @@ fn eval_cliff_snapshots_inner(
         }
     };
 
-    summarize_cliff(mode, &outs, start.elapsed().as_secs_f64())
+    let mut outs = Vec::with_capacity(raw_outs.len());
+    let mut mid_stalled = 0usize;
+    for item in raw_outs {
+        match item {
+            Some(o) => outs.push(o),
+            None => mid_stalled += 1,
+        }
+    }
+    summarize_cliff(
+        mode,
+        &outs,
+        pre_stalled + mid_stalled,
+        start.elapsed().as_secs_f64(),
+    )
 }
 
 pub fn eval_cliff_snapshots_gpu<'a>(
@@ -1952,8 +2116,9 @@ pub fn eval_cliff_snapshots(
     if matches!(mode, AgentMode::Random) {
         return eval_cliff_snapshots_inner(data, None, snapshots, mode, base_seed);
     }
-    if !snapshots.iter().any(|st| !st.is_terminal()) {
-        return summarize_cliff(mode, &[], 0.0);
+    if !snapshots.iter().any(|st| !is_rollout_stopped(st)) {
+        let pre_stalled = snapshots.iter().filter(|st| is_rollout_stalled(st)).count();
+        return summarize_cliff(mode, &[], pre_stalled, 0.0);
     }
     let model = net.expect("non-random cliff eval mode requires model");
     match (mode, model.device()) {
@@ -1979,9 +2144,10 @@ pub fn eval_cliff_snapshots(
 
 pub fn format_cliff_summary(s: &CliffEvalSummary) -> String {
     format!(
-        "[cliff:{}] n={} cliff_clr={:.1}% cliff_clean={:.1}% cliff_surv={:.1}% cliff_gain={:.2} t/R={:.2} wall={:.2}s",
+        "[cliff:{}] n={} stalled={} cliff_clr={:.1}% cliff_clean={:.1}% cliff_surv={:.1}% cliff_gain={:.2} t/R={:.2} wall={:.2}s",
         s.agent,
         s.snapshots,
+        s.stalled,
         100.0 * s.rescue_clear_rate,
         100.0 * s.clean_rescue_rate,
         100.0 * s.round_survival_rate,
@@ -2198,6 +2364,8 @@ pub fn diagnose_model(
         let mut pc_vec = Vec::new();
         let mut pnd_vec = Vec::new();
         let mut bins: Vec<CalibAgg> = vec![CalibAgg::default(); 9];
+        let mut completed_cnt = 0usize;
+        let mut stalled_cnt = 0usize;
         let mut cleared_cnt = 0usize;
         let mut nd_cnt = 0usize;
 
@@ -2261,6 +2429,7 @@ pub fn diagnose_model(
                     cleared: res.cleared,
                 });
                 if res.done {
+                    completed_cnt += 1;
                     if res.cleared {
                         cleared_cnt += 1;
                         if states[ep_idx].total_busts == 0 {
@@ -2307,6 +2476,9 @@ pub fn diagnose_model(
                         bins[8].push(pr, yr, pc, y_clear, pnd, ynd, v, g);
                     }
                     traces[ep_idx].clear();
+                } else if is_rollout_stalled(&states[ep_idx]) {
+                    stalled_cnt += 1;
+                    traces[ep_idx].clear();
                 } else {
                     next_active.push(ep_idx);
                 }
@@ -2314,10 +2486,11 @@ pub fn diagnose_model(
             active = next_active;
         }
 
+        let denom = completed_cnt.max(1) as f64;
         println!(
-            "=== INNER/OUTER CRITIC CALIBRATION (eps={episodes}, seed={base_seed}, clr={:.1}%, nd={:.1}%) ===",
-            (cleared_cnt as f64) * 100.0 / (episodes as f64),
-            (nd_cnt as f64) * 100.0 / (episodes as f64),
+            "=== INNER/OUTER CRITIC CALIBRATION (eps={completed_cnt}/{episodes}, stalled={stalled_cnt}, seed={base_seed}, clr={:.1}%, nd={:.1}%) ===",
+            (cleared_cnt as f64) * 100.0 / denom,
+            (nd_cnt as f64) * 100.0 / denom,
         );
         let labels = [
             "R1-8", "R9*", "R10-18", "R19-50", "R51-80", "R81-99", "LP=0", "LP>=1", "ALL",
@@ -2334,7 +2507,7 @@ pub fn diagnose_model(
             let mut mat = OracleMatrix::default();
             mat.shop.ensure_len(data.souls.len());
             let mut cache = LeafCache::new();
-            while !st.is_terminal() && st.turn_in_round < MAX_ROLLOUT_TURNS_PER_ROUND {
+            while !is_rollout_stopped(&st) {
                 st.legal_action_mask(data, &mut mask);
                 let mut legal_count = 0usize;
                 let mut first_act = 0usize;
@@ -2576,11 +2749,11 @@ pub fn diagnose_model(
     }
 }
 
-fn print_autopsy(data: &GameData, agent: &str, diags: &[EpisodeDiag]) {
+fn print_autopsy(data: &GameData, agent: &str, diags: &[EpisodeDiag], stalled: usize) {
     let cleared: Vec<&EpisodeDiag> = diags.iter().filter(|d| d.failure.is_none()).collect();
     let failed: Vec<&FailureRecord> = diags.iter().filter_map(|d| d.failure.as_ref()).collect();
     println!(
-        "=== FAILURE AUTOPSY ({agent}): cleared={}, failed={} ===",
+        "=== FAILURE AUTOPSY ({agent}): cleared={}, failed={}, stalled={stalled} ===",
         cleared.len(),
         failed.len()
     );
@@ -2719,7 +2892,6 @@ fn print_autopsy(data: &GameData, agent: &str, diags: &[EpisodeDiag]) {
     }
     let nf = failed.len() as f64;
     let milestones = failed.iter().filter(|f| f.is_milestone).count();
-    let timeouts = failed.iter().filter(|f| f.turn_in_round >= 80).count();
     let end06_deaths = failed.iter().filter(|f| f.end06_self_destruct).count();
     let b1 = failed.iter().filter(|f| f.round <= 26).count();
     let b2 = failed
@@ -2741,7 +2913,7 @@ fn print_autopsy(data: &GameData, agent: &str, diags: &[EpisodeDiag]) {
         failed.iter().map(|f| f.turn_in_round as f64).sum::<f64>() / nf,
     );
     println!(
-        "  DEATH BINS: R1-26={b1}, R27-53={b2}, R54-80={b3}, R81-99={b4} | milestones={milestones}/{} | timeouts(>=80)={timeouts} | end06={end06_deaths}",
+        "  DEATH BINS: R1-26={b1}, R27-53={b2}, R54-80={b3}, R81-99={b4} | milestones={milestones}/{} | end06={end06_deaths}",
         failed.len()
     );
     let mut fam_counts = [0usize; 19];
@@ -3426,5 +3598,136 @@ mod tests {
             eval_cliff_snapshots(&data, None, &[snap_clear, snap_bust], AgentMode::Random, 77);
         assert_eq!(mixed.snapshots, 2);
         assert!((mixed.round_survival_rate - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cliff_eval_stalled_snapshots_never_panic_and_are_separated() {
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+
+        let mut st_79 = ChallengeState::new(&data, 20);
+        st_79.phase = Phase::DiscardExcess;
+        st_79.turn_in_round = 79;
+        st_79.hand_limit = 2;
+        st_79.hand = HandBuf::from_slice(
+            &[pukey_sim::state::HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            }; 3],
+        );
+        let mut st_80 = ChallengeState::new(&data, 21);
+        st_80.turn_in_round = 80;
+        let mut st_81 = ChallengeState::new(&data, 22);
+        st_81.turn_in_round = 81;
+
+        let all_stalled = [st_80.clone(), st_81.clone()];
+        for mode in [
+            AgentMode::Random,
+            AgentMode::Policy,
+            AgentMode::Search,
+            AgentMode::Mcts(4),
+        ] {
+            let s = eval_cliff_snapshots(&data, Some(&net), &all_stalled, mode, 11);
+            assert_eq!(s.snapshots, 0);
+            assert_eq!(s.stalled, 2);
+            assert_eq!(s.rescue_clear_rate, 0.0);
+        }
+
+        let mid_and_pre = [st_79, st_80, st_81];
+        for mode in [
+            AgentMode::Random,
+            AgentMode::Policy,
+            AgentMode::Search,
+            AgentMode::Mcts(4),
+        ] {
+            let s = eval_cliff_snapshots(&data, Some(&net), &mid_and_pre, mode, 11);
+            assert_eq!(s.snapshots, 0);
+            assert_eq!(s.stalled, 3);
+            assert!(format_cliff_summary(&s).contains("stalled=3"));
+        }
+
+        let valid_sum = EvalSummary {
+            agent: "policy".to_string(),
+            episodes: 1,
+            stalled: 1,
+            mean_round: 1.0,
+            median_round: 1.0,
+            max_round: 1,
+            clear_rate: 0.0,
+            zero_death_rate: 0.0,
+            mean_final_level: 1.0,
+            mean_final_coins: 0.0,
+            mean_lp_remaining: 0.0,
+            mean_turns_per_round: 1.0,
+            total_steps: 1,
+            wall_secs: 0.0,
+        };
+        let empty_sum = EvalSummary {
+            episodes: 0,
+            stalled: 2,
+            clear_rate: 1.0,
+            ..valid_sum.clone()
+        };
+        assert!(!is_better_eval(&empty_sum, &valid_sum));
+        assert!(is_better_eval(&valid_sum, &empty_sum));
+    }
+
+    #[test]
+    fn eval_greedy_policy_batched_matches_unbatched_and_traced() {
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, ModelArch::STUDENT_256);
+        let cpu_net = cpu_net_from_model(&net);
+        let (batched8, b8_diags) =
+            eval_greedy_policy(&data, EvalBackend::Cpu(&cpu_net), 8, 777, None);
+        let (unbatched7, u7_diags) =
+            eval_greedy_policy(&data, EvalBackend::Cpu(&cpu_net), 7, 777, None);
+        let (traced, _) = eval_greedy_policy(&data, EvalBackend::Cpu(&cpu_net), 1, 777, Some(999));
+        let (single0, s0_diags) =
+            eval_greedy_policy(&data, EvalBackend::Cpu(&cpu_net), 1, 777, None);
+        assert_eq!(batched8.episodes + batched8.stalled, 8);
+        assert_eq!(unbatched7.episodes + unbatched7.stalled, 7);
+        for d7 in &u7_diags {
+            let d8 = b8_diags
+                .iter()
+                .find(|d| d.seed == d7.seed)
+                .expect("matching seed in batched8");
+            assert_eq!(d8.coins, d7.coins);
+            assert_eq!(d8.lp, d7.lp);
+        }
+        assert_eq!(traced.episodes, single0.episodes);
+        assert_eq!(traced.stalled, single0.stalled);
+        assert_eq!(traced.clear_rate, single0.clear_rate);
+        assert_eq!(traced.mean_round, single0.mean_round);
+        if single0.episodes == 1 {
+            assert_eq!(b8_diags[0].coins, s0_diags[0].coins);
+            assert_eq!(b8_diags[0].lp, s0_diags[0].lp);
+        }
+
+        // Direct check: fast_forward_eval_ep stops with Stalled when forced discard enters turn 80.
+        let mut st_79 = ChallengeState::new(&data, 20);
+        st_79.phase = Phase::DiscardExcess;
+        st_79.turn_in_round = 79;
+        st_79.hand_limit = 2;
+        st_79.hand = HandBuf::from_slice(
+            &[pukey_sim::state::HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            }; 3],
+        );
+        let mut ep = EvalEp {
+            ep_idx: 0,
+            st: st_79,
+            tracker: EpTracker::default(),
+            obs: [0.0; OBS_DIM],
+            mask: [false; NUM_ACTIONS],
+            turns: 0,
+            steps: 0,
+            outcome: None,
+        };
+        fast_forward_eval_ep(&data, &mut ep);
+        assert_eq!(ep.st.turn_in_round, 80);
+        assert!(matches!(ep.outcome, Some(EpOutcome::Stalled)));
     }
 }

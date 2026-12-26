@@ -1777,9 +1777,10 @@ fn run_student_distillation_with_teacher(
         let dt_ev = t_ev.elapsed().as_secs_f64();
 
         student.save(&cfg.out_dir.join("latest.ot"))?;
-        let best_updated = best_summary
-            .as_ref()
-            .is_none_or(|b| is_better_eval(&eval_sum, b));
+        let best_updated = eval_sum.episodes > 0
+            && best_summary
+                .as_ref()
+                .is_none_or(|b| is_better_eval(&eval_sum, b));
         if best_updated {
             best_summary = Some(eval_sum.clone());
             student.save(&cfg.out_dir.join("best.ot"))?;

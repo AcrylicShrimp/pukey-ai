@@ -1101,7 +1101,7 @@ fn write_souls(
             looked_up
         };
 
-        // Verified CDO defaults from BCS_SoulDataAsset constructor (0x144d122f0).
+        // Verified CDO defaults from BCS_SoulDataAsset constructor (0x144d11fa0; Common=1 at 0x144d11fcb).
         let category = opt_enum_str(props, "Category", "Common")?;
         let appear_on = opt_enum_str(props, "AppearOn", "Win")?;
         let draw_series_id = props

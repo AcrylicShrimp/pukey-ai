@@ -2284,8 +2284,11 @@ impl ChallengeState {
             }
             Action::UseResettingShot => {
                 let lock = self
-                    .locked_trick_type
-                    .filter(|_| self.has_active_fam_rule(FAM_LIMIT));
+                    .has_active_fam_rule(FAM_LIMIT)
+                    .then(|| self.locked_trick_type.unwrap_or(TRICK_RESETTING_SHOT as u8));
+                if lock.is_some() {
+                    self.locked_trick_type = lock;
+                }
                 for i in 0..self.hand.len() {
                     if matches!(self.hand[i].kind, CardKind::Active(_)) {
                         let new_sk = self.draw_random_active_from_pool(data);
@@ -8057,9 +8060,16 @@ mod tests {
     #[test]
     fn combo_change_forces_combo_pool_in_step_and_belief() {
         let data = GameData::load_default().unwrap();
+
+        // Round 27 starts as an L4 milestone before loss retry; Round 28 uses L2 directly.
+        let mut st_r27 = ChallengeState::new(&data, 1);
+        st_r27.round = 27;
+        assert_eq!(st_r27.effective_fam_table_level(&data), 4);
+
         let mut st = ChallengeState::new(&data, 1);
-        st.round = 27; // L2 table has combos
-        st.fam_alcohol_max = data.challenge_fam_alcohol_max(27);
+        st.round = 28;
+        st.fam_alcohol_max = data.challenge_fam_alcohol_max(28);
+        assert_eq!(st.effective_fam_table_level(&data), 2);
         st.fam_alcohol = 1; // tiny p_combo normally
         st.coins = 999;
         st.phase = Phase::FamRuleSuggest;
@@ -8076,6 +8086,85 @@ mod tests {
             s.step(&data, Action::ChangeFamRule.to_index());
             assert_eq!(s.pending_fam_rules_len, 2, "seed={seed}");
         }
+
+        // Force `sample_fam_pair` to fail 32 random draws on a skewed L2 table: with a fixed
+        // combo available, `force_combo` must remove `random_pair` and pick the fixed combo.
+        let keep_combo = data.fam_tables[1]
+            .combos
+            .iter()
+            .find(|c| !c.random_pair)
+            .expect("L2 fixed combo");
+        let keep_a = keep_combo.skill_a.unwrap();
+        let keep_b = keep_combo.skill_b.unwrap();
+        let mut skewed = data.clone();
+        skewed.fam_tables[1].skills = vec![
+            crate::data::FamTableEntry {
+                skill_idx: keep_a,
+                weight: 1.0e6,
+                scaling: crate::data::WeightScaling::None,
+                change_cost: 100,
+            },
+            crate::data::FamTableEntry {
+                skill_idx: keep_b,
+                weight: 1.0e-4,
+                scaling: crate::data::WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        skewed.fam_tables[1].combos = vec![
+            crate::data::FamComboEntry {
+                skill_a: None,
+                skill_b: None,
+                random_pair: true,
+                weight: 1000.0,
+                scaling: crate::data::WeightScaling::None,
+                change_cost: 0,
+            },
+            crate::data::FamComboEntry {
+                skill_a: Some(keep_a),
+                skill_b: Some(keep_b),
+                random_pair: false,
+                weight: 1.0,
+                scaling: crate::data::WeightScaling::None,
+                change_cost: 210,
+            },
+        ];
+        let mut s_ex = st.clone();
+        s_ex.fam_alcohol = s_ex.fam_alcohol_max;
+        s_ex.set_pending_fam_rules(&[keep_a, keep_b]);
+        s_ex.rng = Rng::new(99);
+        s_ex.step(&skewed, Action::ChangeFamRule.to_index());
+        assert_eq!(s_ex.pending_fam_rules_len, 2);
+        assert!(s_ex.pending_fam_rules[..2].contains(&(keep_a as u8)));
+        assert!(s_ex.pending_fam_rules[..2].contains(&(keep_b as u8)));
+
+        // When only the failing `random_pair` exists, forced combo falls back to a single rule.
+        skewed.fam_tables[1].combos.truncate(1);
+        let mut s_single = st.clone();
+        s_single.fam_alcohol = s_single.fam_alcohol_max;
+        s_single.set_pending_fam_rules(&[keep_a, keep_b]);
+        s_single.rng = Rng::new(100);
+        s_single.step(&skewed, Action::ChangeFamRule.to_index());
+        assert_eq!(s_single.pending_fam_rules_len, 1);
+    }
+
+    #[test]
+    fn resetting_shot_under_limit_without_lock_seals_bonus_check() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 23);
+        st.phase = Phase::TrickPhase;
+        st.add_active_fam_rule(FAM_LIMIT);
+        st.locked_trick_type = None;
+        st.player_alcohol = 50;
+        st.player_alcohol_max = 80;
+        st.skill_ranks[TRICK_RESETTING_SHOT] = 3; // 100% bonus Check
+        st.hand = HandBuf::from_slice(&[active(TRICK_RESETTING_SHOT)]);
+
+        st.apply_action(&data, Action::UseResettingShot, None);
+        assert_eq!(st.locked_trick_type, Some(TRICK_RESETTING_SHOT as u8));
+        assert_eq!(st.hand.len(), 1);
+        assert_eq!(st.hand[0].kind, CardKind::Active(TRICK_CHECK as u8));
+        assert!(st.hand[0].sealed);
     }
 
     #[test]

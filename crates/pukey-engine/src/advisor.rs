@@ -121,6 +121,8 @@ pub struct LiveStateSnapshot {
     #[serde(default)]
     pub fam_rule_gauge: i32,
     #[serde(default)]
+    pub fam_rule_gauge_known: Option<bool>,
+    #[serde(default)]
     pub reroll_count: i32,
     #[serde(default)]
     pub free_changes_left: i32,
@@ -276,6 +278,8 @@ pub struct AdviceOutput {
     pub seq: u64,
     pub status: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     pub round: usize,
     pub phase: String,
     pub eval: Option<EvalSnapshot>,
@@ -325,6 +329,7 @@ impl AdvisorSession {
                 seq: snap.seq,
                 status: "error".to_string(),
                 message: format!("{err:#}"),
+                warning: None,
                 round: snap.round,
                 phase: snap.phase.clone(),
                 eval: None,
@@ -369,6 +374,7 @@ impl AdvisorSession {
                 } else {
                     "Run Ended".to_string()
                 },
+                warning: None,
                 round: snap.round,
                 phase: snap.phase.clone(),
                 eval: Some(EvalSnapshot {
@@ -421,12 +427,22 @@ impl AdvisorSession {
                 .filter(|id| !id.is_empty())
                 .count();
             if snap.shop_searches_left > 0 && scanned < total && !snap.force_shop_advise {
+                let warning = live_state_warning(snap, phase);
+                let message = if warning.is_some()
+                    && snap.shop_is_lose
+                    && snap.trip_death_pending.is_none()
+                {
+                    format!(
+                        "Inspect all Souls in room ({scanned}/{total}) [F7: advise now] | WARN: END05 TripDeath unknown"
+                    )
+                } else {
+                    format!("Inspect all Souls in room ({scanned}/{total}) [F7: advise now]")
+                };
                 return Ok(AdviceOutput {
                     seq: snap.seq,
                     status: "scanning".to_string(),
-                    message: format!(
-                        "Inspect all Souls in room ({scanned}/{total}) [F7: advise now]"
-                    ),
+                    message,
+                    warning,
                     round: snap.round,
                     phase: snap.phase.clone(),
                     eval: None,
@@ -749,6 +765,27 @@ impl AdvisorSession {
             .locked_trick_skill_id
             .and_then(|id| find_active_trick_idx(data, id))
             .map(|idx| idx as u8);
+        if st.has_active_fam_rule(pukey_sim::state::FAM_LIMIT) && st.locked_trick_type.is_none() {
+            let mut unique_unsealed: Option<u8> = None;
+            let mut multiple = false;
+            for card in st.hand.iter() {
+                if !card.sealed
+                    && let CardKind::Active(idx) = card.kind
+                {
+                    match unique_unsealed {
+                        None => unique_unsealed = Some(idx),
+                        Some(prev) if prev == idx => {}
+                        Some(_) => {
+                            multiple = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !multiple {
+                st.locked_trick_type = unique_unsealed;
+            }
+        }
         st.req_alcohol_addition = snap.req_alcohol_addition;
         st.trick_coin_cost = snap.trick_coin_cost;
 
@@ -976,11 +1013,12 @@ impl AdvisorSession {
             None
         };
 
+        let warning = live_state_warning(snap, st.phase);
         let message = if st.phase == Phase::SoulShop
             && st.shop_is_lose
             && snap.trip_death_pending.is_none()
         {
-            "END05 TripDeath status unknown (reloaded inside LoseShop)".to_string()
+            "END05 TripDeath status unknown (assuming no overkill)".to_string()
         } else {
             recs.first()
                 .map(|r| r.label.clone())
@@ -991,6 +1029,7 @@ impl AdvisorSession {
             seq: snap.seq,
             status: "ok".to_string(),
             message,
+            warning,
             round: st.round,
             phase: snap.phase.clone(),
             eval: Some(EvalSnapshot {
@@ -1016,11 +1055,22 @@ fn waiting_phase_message(phase: &str) -> Option<&'static str> {
     }
 }
 
+fn live_state_warning(snap: &LiveStateSnapshot, phase: Phase) -> Option<String> {
+    if phase == Phase::SoulShop && snap.shop_is_lose && snap.trip_death_pending.is_none() {
+        Some("WARN: END05 TripDeath unknown (assuming no overkill)".to_string())
+    } else if phase != Phase::SoulShop && snap.fam_rule_gauge_known == Some(false) {
+        Some("WARN: Fam rule gauge overflow unknown (hook unsynced)".to_string())
+    } else {
+        None
+    }
+}
+
 fn waiting_output(snap: &LiveStateSnapshot, msg: &str, start: std::time::Instant) -> AdviceOutput {
     AdviceOutput {
         seq: snap.seq,
         status: "waiting".to_string(),
         message: msg.to_string(),
+        warning: None,
         round: snap.round,
         phase: snap.phase.clone(),
         eval: None,
@@ -1360,6 +1410,7 @@ pub fn snapshot_from_challenge_state(
         coins: st.coins,
         hand_limit: Some(st.hand_limit),
         fam_rule_gauge: st.fam_rule_gauge,
+        fam_rule_gauge_known: Some(true),
         reroll_count: st.reroll_count,
         free_changes_left: st.free_changes_left,
         double_fist_remaining: st.double_fist_remaining,
@@ -1463,6 +1514,7 @@ mod tests {
             coins: 100,
             hand_limit: Some(4),
             fam_rule_gauge: 0,
+            fam_rule_gauge_known: Some(true),
             reroll_count: 0,
             free_changes_left: 0,
             double_fist_remaining: 0,
@@ -2291,5 +2343,63 @@ mod tests {
             "unexpected message: {}",
             out.message
         );
+        assert!(
+            out.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("END05 TripDeath unknown")),
+            "expected warning in ok response, got {:?}",
+            out.warning
+        );
+
+        // Scanning LoseShop with unknown END05 also surfaces `warning`.
+        let mut scan_lose = lose_snap.clone();
+        scan_lose.shop_total_offers = Some(3);
+        scan_lose.shop_scanned_soul_ids = vec![Some(data.souls[common_idx].soul_id.clone())];
+        let scan_out = sess2.process_snapshot(&data, &net, &scan_lose);
+        assert_eq!(scan_out.status, "scanning");
+        assert!(
+            scan_out
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("END05 TripDeath unknown"))
+        );
+
+        // Unsynced Fam rule gauge surfaces `warning` during combat.
+        let mut unsynced_snap = snapshot_from_challenge_state(&data, &kiss_base, 4, 1);
+        unsynced_snap.fam_rule_gauge_known = Some(false);
+        let unsynced_out = sess2.process_snapshot(&data, &net, &unsynced_snap);
+        assert!(
+            unsynced_out
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Fam rule gauge overflow unknown"))
+        );
+
+        // Limit with locked_trick_skill_id=None and sole unsealed Rank 3 Resetting Shot infers lock
+        // and seals the bonus Check generated by Resetting Shot.
+        let mut lim = ChallengeState::new(&data, 12);
+        lim.phase = Phase::TrickPhase;
+        lim.add_active_fam_rule(pukey_sim::state::FAM_LIMIT);
+        lim.locked_trick_type = None;
+        lim.player_alcohol = 50;
+        lim.player_alcohol_max = 80;
+        lim.skill_ranks[pukey_sim::state::TRICK_RESETTING_SHOT] = 3;
+        lim.hand = HandBuf::from_slice(&[pukey_sim::state::HandCard {
+            kind: CardKind::Active(pukey_sim::state::TRICK_RESETTING_SHOT as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+        let mut lim_snap = snapshot_from_challenge_state(&data, &lim, 5, 1);
+        lim_snap.locked_trick_skill_id = None;
+        let mut lim_st = session
+            .reconstruct_state(&data, &lim_snap, Phase::TrickPhase)
+            .unwrap();
+        assert_eq!(
+            lim_st.locked_trick_type,
+            Some(pukey_sim::state::TRICK_RESETTING_SHOT as u8)
+        );
+        lim_st.step(&data, Action::UseResettingShot.to_index());
+        assert_eq!(lim_st.hand.len(), 1);
+        assert!(lim_st.hand[0].sealed);
     }
 }

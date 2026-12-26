@@ -248,6 +248,12 @@ impl RolloutEnv {
                 }
             }
         }
+        if crate::eval::is_rollout_stopped(&self.st) {
+            *next_seed = next_seed.wrapping_add(1);
+            self.st = ChallengeState::new(data, *next_seed);
+            self.is_fresh_ep = true;
+            self.prefix_target_round = None;
+        }
         self.crisis_entry_snap = self.st.clone();
         self.in_win_shop = false;
         self.snap_pushed = false;
@@ -942,7 +948,9 @@ fn step_rollout_env(
         && env
             .prefix_target_round
             .is_some_and(|target| env.st.round > target);
-    if prefix_truncated {
+    let stalled_truncated =
+        !res.done && env.st.turn_in_round >= crate::eval::MAX_ROLLOUT_TURNS_PER_ROUND;
+    if prefix_truncated || stalled_truncated {
         return (res, turn_adv, true);
     }
 
@@ -1769,9 +1777,10 @@ fn run_training_inner(
             println!("  {}", format_cliff_summary(cs));
             write_cliff_metrics_json(&latest_cliff_metrics_path, cs)?;
         }
-        let better = best_summary
-            .as_ref()
-            .is_none_or(|b| is_better_eval(&summary, b));
+        let better = summary.episodes > 0
+            && best_summary
+                .as_ref()
+                .is_none_or(|b| is_better_eval(&summary, b));
         if better {
             best_summary = Some(summary.clone());
             std::fs::copy(src_ot, &best_tmp)?;
@@ -3190,5 +3199,58 @@ mod tests {
             assert_eq!(nd_ring[slot], if id % 2 == 0 { 1.0 } else { 0.0 });
             assert_eq!(round_ring[slot], (id + 1) as u8);
         }
+    }
+
+    #[test]
+    fn step_rollout_env_truncates_on_turn_80_without_flushing_mc() {
+        let data = GameData::load_default().unwrap();
+        let mut env = RolloutEnv::new(&data, 1);
+        env.st.phase = Phase::DiscardExcess;
+        env.st.turn_in_round = 79;
+        env.st.hand_limit = 2;
+        env.st.hand = pukey_sim::state::HandBuf::from_slice(
+            &[pukey_sim::state::HandCard {
+                kind: pukey_sim::action::CardKind::Active(pukey_sim::state::TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            }; 3],
+        );
+        env.prefix_target_round = None;
+        let obs = vec![0.0f32; OBS_DIM];
+        let bank = SnapshotBank::new();
+        let mut rng = Rng::new(7);
+        let mut next_seed = 10u64;
+        let mut pending_twin = None;
+        let mut ev = WorkerEvents::default();
+        let p = RolloutParams {
+            data: &data,
+            snapshot_bank: &bank,
+            snapshot_mode: SnapshotMode::Baseline,
+            cliff_target: None,
+            rollout_steps: 4,
+            gae_lambda: 0.95,
+        };
+        let act = pukey_sim::Action::DiscardCardType(pukey_sim::action::CardKind::Active(
+            pukey_sim::state::TRICK_CHECK as u8,
+        ))
+        .to_index();
+        let (res, _turn_adv, trunc) = step_rollout_env(
+            &mut env,
+            &obs,
+            act,
+            &data,
+            &mut rng,
+            &mut next_seed,
+            &mut pending_twin,
+            &p,
+            &mut ev,
+        );
+        assert!(!res.done);
+        assert!(!res.player_busted);
+        assert!(trunc);
+        assert_eq!(env.st.turn_in_round, 80);
+        assert!(ev.ep_segs.is_empty());
+        assert!(ev.rnd_segs.is_empty());
+        assert_eq!(ev.completed_mc_eps, 0);
     }
 }

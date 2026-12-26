@@ -1022,7 +1022,7 @@ fn step_pol_ep(
 
 #[inline]
 fn ep_stopped(st: &ChallengeState) -> bool {
-    st.is_terminal() || st.turn_in_round >= crate::eval::MAX_ROLLOUT_TURNS_PER_ROUND
+    crate::eval::is_rollout_stopped(st)
 }
 
 /// Fast-forwards forced (`legal_count <= 1`) steps on a policy episode until either a real choice
@@ -1075,21 +1075,37 @@ fn finalize_pol_episodes(
     indexed_eps.sort_unstable_by_key(|(idx, _)| *idx);
     let eps: Vec<PolEpState> = indexed_eps.into_iter().map(|(_, ep)| ep).collect();
 
-    let clean_cnt = eps.iter().filter(|ep| ep.origin.is_clean_fresh()).count();
+    let clean_cnt = eps
+        .iter()
+        .filter(|ep| ep.origin.is_clean_fresh() && ep.st.is_terminal())
+        .count();
     let explore_eps = eps
         .iter()
         .filter(|ep| ep.origin.is_perturbed_explore())
         .count();
     let cleared_cnt = eps
         .iter()
-        .filter(|ep| ep.origin.is_clean_fresh() && ep.cleared)
+        .filter(|ep| ep.origin.is_clean_fresh() && ep.st.is_terminal() && ep.cleared)
         .count();
     let zero_deaths = eps
         .iter()
-        .filter(|ep| ep.origin.is_clean_fresh() && ep.cleared && ep.st.total_busts == 0)
+        .filter(|ep| {
+            ep.origin.is_clean_fresh()
+                && ep.st.is_terminal()
+                && ep.cleared
+                && ep.st.total_busts == 0
+        })
         .count();
-    let pol_col_clr = (cleared_cnt as f64) * 100.0 / (clean_cnt.max(1) as f64);
-    let pol_col_nd = (zero_deaths as f64) * 100.0 / (clean_cnt.max(1) as f64);
+    let pol_col_clr = if clean_cnt == 0 {
+        0.0
+    } else {
+        (cleared_cnt as f64) * 100.0 / (clean_cnt as f64)
+    };
+    let pol_col_nd = if clean_cnt == 0 {
+        0.0
+    } else {
+        (zero_deaths as f64) * 100.0 / (clean_cnt as f64)
+    };
 
     // Compute per-episode MC labels in parallel while keeping each episode's `mc_obs` chunk
     // in place (zero 4 GB host zero-fill / double-memcpy).
@@ -2232,6 +2248,7 @@ fn collect_crn_twins_batched(
 }
 
 struct AnchorEpisodeOut {
+    completed: bool,
     survived_clear: bool,
     survived_zero_death: bool,
     stats: PhaseStats,
@@ -2357,12 +2374,15 @@ fn collect_anchor_search_episode_from(
         cleared = res.cleared;
     }
 
+    let reached_target = max_round.is_some_and(|mr| st.round > mr);
+    let completed = st.is_terminal() || reached_target;
     let survived_clear = match max_round {
-        Some(mr) => cleared || st.round > mr,
-        None => cleared,
+        Some(_) => (st.is_terminal() && cleared) || reached_target,
+        None => st.is_terminal() && cleared,
     };
     let survived_zero_death = survived_clear && st.total_busts == start_busts;
     AnchorEpisodeOut {
+        completed,
         survived_clear,
         survived_zero_death,
         stats,
@@ -3638,34 +3658,58 @@ pub fn run_distillation(data: &GameData, cfg: &DistillConfig, resume_path: &Path
         dagger_pool.trim_oldest_to(MAX_DAGGER_POOL);
         let dag_dis_pct = (dagger_dis as f64) * 100.0 / (dagger_new.max(1) as f64);
 
-        let n_anch = anchor_res.len().max(1) as f64;
-        let srch_clr =
-            (anchor_res.iter().filter(|r| r.survived_clear).count() as f64) * 100.0 / n_anch;
-        let srch_nd =
-            (anchor_res.iter().filter(|r| r.survived_zero_death).count() as f64) * 100.0 / n_anch;
-        let cliff_clr = if cliff_res.is_empty() {
-            0.0
+        let anch_done = anchor_res.iter().filter(|r| r.completed).count();
+        let (srch_clr, srch_nd) = if anch_done == 0 {
+            (0.0, 0.0)
         } else {
-            (cliff_res.iter().filter(|r| r.survived_clear).count() as f64) * 100.0
-                / (cliff_res.len() as f64)
+            let d = anch_done as f64;
+            (
+                (anchor_res
+                    .iter()
+                    .filter(|r| r.completed && r.survived_clear)
+                    .count() as f64)
+                    * 100.0
+                    / d,
+                (anchor_res
+                    .iter()
+                    .filter(|r| r.completed && r.survived_zero_death)
+                    .count() as f64)
+                    * 100.0
+                    / d,
+            )
         };
-        let bank_srch_clr = if bank_anchor_res.is_empty() {
+        let cliff_done = cliff_res.iter().filter(|r| r.completed).count();
+        let cliff_clr = if cliff_done == 0 {
             0.0
         } else {
-            (bank_anchor_res.iter().filter(|r| r.survived_clear).count() as f64) * 100.0
-                / (bank_anchor_res.len() as f64)
-        };
-        let bank_srch_nd = if bank_anchor_res.is_empty() {
-            0.0
-        } else {
-            (bank_anchor_res
+            (cliff_res
                 .iter()
-                .filter(|r| r.survived_zero_death)
+                .filter(|r| r.completed && r.survived_clear)
                 .count() as f64)
                 * 100.0
-                / (bank_anchor_res.len() as f64)
+                / (cliff_done as f64)
         };
-        let bank_srch_n = bank_anchor_res.len();
+        let bank_done = bank_anchor_res.iter().filter(|r| r.completed).count();
+        let (bank_srch_clr, bank_srch_nd) = if bank_done == 0 {
+            (0.0, 0.0)
+        } else {
+            let d = bank_done as f64;
+            (
+                (bank_anchor_res
+                    .iter()
+                    .filter(|r| r.completed && r.survived_clear)
+                    .count() as f64)
+                    * 100.0
+                    / d,
+                (bank_anchor_res
+                    .iter()
+                    .filter(|r| r.completed && r.survived_zero_death)
+                    .count() as f64)
+                    * 100.0
+                    / d,
+            )
+        };
+        let bank_srch_n = bank_done;
         let mut anch_stats = PhaseStats::default();
         let mut anchor_batch = SampleBatch::default();
         let mut gate_skips = 0usize;
