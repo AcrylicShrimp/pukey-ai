@@ -206,6 +206,18 @@ pub struct LiveStateSnapshot {
     pub next_round_draw_count: usize,
 }
 
+impl LiveStateSnapshot {
+    pub fn has_missing_opened_glass_id(&self) -> bool {
+        matches!(self.phase.as_str(), "TrickPhase" | "SelectGlass")
+            && self.glasses.iter().any(|g| {
+                g.intact
+                    && g.opened
+                    && g.known_drink_id.is_none()
+                    && g.overridden_drink_id.is_none()
+            })
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -422,14 +434,7 @@ impl AdvisorSession {
                     search_ms: start.elapsed().as_secs_f64() * 1000.0,
                 });
             }
-            if phase != Phase::BoardReroll
-                && snap.glasses.iter().any(|g| {
-                    g.intact
-                        && g.opened
-                        && g.known_drink_id.is_none()
-                        && g.overridden_drink_id.is_none()
-                })
-            {
+            if snap.has_missing_opened_glass_id() {
                 return Ok(waiting_output(
                     snap,
                     "Waiting for opened glass drink data...",

@@ -95,7 +95,6 @@ local tracker = {
     pending_trick_card = nil,
     last_used_trick_id = nil,
     pending_cancel_card = nil,
-    pending_cancel_card_absent = false,
     pending_trick_prev_val = nil,
     cancel_window_was_open = false,
     shop_is_lose = false,
@@ -235,14 +234,25 @@ local function read_fam_gauge_raw(main_sub)
     return raw_val, gmax_val
 end
 
-local function same_uobj(a, b)
+-- Returns `true` (same address), `false` (confirmed distinct or invalid), or `nil` (both valid, address read failed).
+local function uobj_identity(a, b)
     if not is_valid_uobj(a) or not is_valid_uobj(b) then
         return false
     end
-    local ok, addr_a, addr_b = pcall(function()
-        return a:GetAddress(), b:GetAddress()
+    local ok_a, addr_a = pcall(function()
+        return a:GetAddress()
     end)
-    return ok and addr_a ~= nil and addr_b ~= nil and addr_a == addr_b
+    local ok_b, addr_b = pcall(function()
+        return b:GetAddress()
+    end)
+    if not ok_a or not ok_b or addr_a == nil or addr_b == nil then
+        return nil
+    end
+    return addr_a == addr_b
+end
+
+local function same_uobj(a, b)
+    return uobj_identity(a, b) == true
 end
 
 local function find_subsystem(class_short_name)
@@ -521,7 +531,6 @@ local function clear_turn_trick_flags()
     finalize_pending_hoh(false)
     tracker.last_used_trick_id = nil
     tracker.pending_cancel_card = nil
-    tracker.pending_cancel_card_absent = false
     tracker.pending_trick_prev_val = nil
     tracker.cancel_window_was_open = false
 end
@@ -629,17 +638,32 @@ local function on_new_shop_room(is_lose, assignments_ready)
     reset_board_state(false)
 end
 
+-- Returns `true` (confirmed in hand), `false` (confirmed absent), or `nil` (indeterminate).
 local function hand_contains_uobj(prog_sub, target_card)
     if not is_valid_uobj(prog_sub) or not is_valid_uobj(target_card) then
-        return false
+        return nil
     end
     local found = false
-    foreach_tarray(safe_get(prog_sub, "CurrentSkillItems"), function(_, card)
-        if same_uobj(card, target_card) then
+    local indeterminate = false
+    local ok = foreach_tarray(safe_get(prog_sub, "CurrentSkillItems"), function(_, card)
+        if not is_valid_uobj(card) then
+            indeterminate = true
+            return
+        end
+        local eq = uobj_identity(card, target_card)
+        if eq == true then
             found = true
+        elseif eq == nil then
+            indeterminate = true
         end
     end)
-    return found
+    if found then
+        return true
+    end
+    if not ok or indeterminate then
+        return nil
+    end
+    return false
 end
 
 local function revert_canceled_trick(sk_id, prev_val)
@@ -667,16 +691,16 @@ local function reconcile_pending_trick_cancel(main_sub, prog_sub)
     then
         return
     end
-    local in_hand = hand_contains_uobj(prog_sub, tracker.pending_cancel_card)
+    if hand_contains_uobj(prog_sub, tracker.pending_cancel_card) ~= true then
+        return
+    end
     local cancel_item = safe_get(main_sub, "TrickCancelSkillItem")
-    local cancel_closed = not same_uobj(cancel_item, tracker.pending_cancel_card)
-    if not in_hand then
-        tracker.pending_cancel_card_absent = true
-    elseif tracker.pending_cancel_card_absent or cancel_closed then
+    local cancel_closed = (not is_valid_uobj(cancel_item))
+        or (uobj_identity(cancel_item, tracker.pending_cancel_card) == false)
+    if cancel_closed then
         revert_canceled_trick(tracker.last_used_trick_id, tracker.pending_trick_prev_val)
         tracker.last_used_trick_id = nil
         tracker.pending_cancel_card = nil
-        tracker.pending_cancel_card_absent = false
         tracker.pending_trick_prev_val = nil
         tracker.cancel_window_was_open = false
     end
@@ -687,7 +711,6 @@ local function clear_pending_trick_cancel(main_sub)
     reconcile_pending_trick_cancel(m, find_subsystem("BCS_PlayerProgressSubsystem"))
     tracker.last_used_trick_id = nil
     tracker.pending_cancel_card = nil
-    tracker.pending_cancel_card_absent = false
     tracker.pending_trick_prev_val = nil
     tracker.cancel_window_was_open = false
 end
@@ -1025,13 +1048,13 @@ local function install_native_hooks()
                 if not is_valid_uobj(cancel_item) then
                     return
                 end
-                if not same_uobj(cancel_item, used_card) then
-                    local ok_a, addr_a = pcall(function() return cancel_item:GetAddress() end)
-                    local ok_b, addr_b = pcall(function() return used_card:GetAddress() end)
-                    local distinct_addr = ok_a and ok_b and addr_a ~= nil and addr_b ~= nil and addr_a ~= addr_b
+                local eq = uobj_identity(cancel_item, used_card)
+                if eq == false then
+                    return
+                elseif eq == nil then
                     local cancel_id = safe_get(cancel_item, "SkillItemID")
                     local distinct_id = type(cancel_id) == "number" and math.floor(cancel_id) ~= sk_id
-                    if distinct_addr or distinct_id or sk_id ~= 8 then
+                    if distinct_id or sk_id ~= 8 then
                         return
                     end
                 end
@@ -1039,8 +1062,6 @@ local function install_native_hooks()
             record_hook_event("NotifyTrickUsed:" .. sk_id)
             tracker.last_used_trick_id = sk_id
             tracker.pending_cancel_card = used_card
-            tracker.pending_cancel_card_absent = is_valid_uobj(used_card)
-                and (not hand_contains_uobj(find_subsystem("BCS_PlayerProgressSubsystem"), used_card))
             if sk_id == 2 then
                 finalize_pending_hoh(false)
                 tracker.pending_trick_prev_val = tracker.double_fist_remaining
@@ -1113,7 +1134,6 @@ local function install_native_hooks()
             end
             tracker.last_used_trick_id = nil
             tracker.pending_cancel_card = nil
-            tracker.pending_cancel_card_absent = false
             tracker.pending_trick_prev_val = nil
         end
     )
@@ -1144,7 +1164,6 @@ local function install_native_hooks()
             end
             tracker.last_used_trick_id = nil
             tracker.pending_cancel_card = nil
-            tracker.pending_cancel_card_absent = false
             tracker.pending_trick_prev_val = nil
             tracker.cancel_window_was_open = false
         end
@@ -1424,7 +1443,6 @@ local bp_hook_specs = {
             if tracker.last_used_trick_id == 8 then
                 tracker.last_used_trick_id = nil
                 tracker.pending_cancel_card = nil
-                tracker.pending_cancel_card_absent = false
                 tracker.pending_trick_prev_val = nil
                 tracker.cancel_window_was_open = false
             end
@@ -1979,7 +1997,15 @@ local function build_live_snapshot()
                 picked_slot0 = slot0
             end
             local intact = (not is_valid_uobj(sel_by)) or is_player_pick
-            local opened = (safe_get(g, "bIsOpenedToPlayer") == true)
+            local raw_opened = safe_get(g, "bIsOpenedToPlayer")
+            if effective_phase ~= "BoardReroll"
+                and intact
+                and tracker.overridden_slots[slot0]
+                and type(raw_opened) ~= "boolean"
+            then
+                return build_transient_wait_snapshot()
+            end
+            local opened = (raw_opened == true)
             local eff = safe_get(g, "EffectToDrink")
             local mult = math.max(1, math.floor((safe_get(eff, "Multiplier") or 1.0) + 0.5))
             local known_id = json.null
@@ -2004,6 +2030,9 @@ local function build_live_snapshot()
                 overridden_drink_id = ovr_id,
             })
         else
+            if effective_phase ~= "BoardReroll" and tracker.overridden_slots[s - 1] then
+                return build_transient_wait_snapshot()
+            end
             glasses[s] = json.object({
                 intact = false,
                 opened = false,

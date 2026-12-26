@@ -707,6 +707,9 @@ pub fn build_overlay_model(visible: bool, ctx: &OverlayContext<'_>) -> OverlayMo
         }
         return m;
     }
+    if a.status != "ok" && !(phase == "SoulShop" && a.status == "scanning") {
+        return m;
+    }
     match phase {
         "BoardReroll" => {
             let p_acc = action_prob(a, AcceptBoard) * 100.;
@@ -1717,6 +1720,35 @@ mod tests {
                 .lines
                 .iter()
                 .any(|l| l.color == CLR_RED && l.bold && l.text.contains("END05 TripDeath"))
+        );
+    }
+
+    #[test]
+    fn waiting_trick_phase_omits_zero_percent_choice_boxes() {
+        let (mut advice, mut screen, _) = fixture();
+        advice.phase = "TrickPhase".to_string();
+        advice.status = "waiting".to_string();
+        advice.message = "Ambiguous Heaven or Hell slot attribution".to_string();
+        advice.warning = Some("WARN: Ambiguous Heaven or Hell slot attribution".to_string());
+        advice.best_action = None;
+        advice.recommendations.clear();
+        advice.slots.clear();
+        screen.hoh_coinflip_open = false;
+        screen.waiting_glass_select = false;
+        let model = build(&advice, &screen, None);
+        assert!(model.boxes.is_empty());
+        assert!(model.banner.is_none());
+        assert!(
+            model
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text.contains("Ambiguous Heaven or Hell"))
+        );
+        assert!(
+            model.hud.lines.iter().any(|l| l.color == CLR_RED
+                && l.bold
+                && l.text.contains("Ambiguous Heaven or Hell"))
         );
     }
 }

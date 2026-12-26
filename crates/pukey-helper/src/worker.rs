@@ -432,7 +432,8 @@ fn process_state_guarded(
         Err(err) => return StateProcessOutcome::ParseErr(err),
     };
     let hud_visible = snap.hud_visible;
-    let clear_latch = snap.hoh_board_unattributed;
+    let clear_latch = snap.hoh_board_unattributed
+        || (!snap.hoh_attribution_ambiguous && snap.has_missing_opened_glass_id());
     match catch_unwind(AssertUnwindSafe(|| {
         session.process_snapshot(data, net, &snap)
     })) {
@@ -1754,9 +1755,8 @@ fn latch_tracks_board_and_pending_selection() {
     );
     assert_eq!(l, None);
 
-    // Active HoH cast pending (`clear_latch = false`) preserves latch during flight,
-    // while `hoh_board_unattributed` (`clear_latch = true`) clears it immediately via commit_and_render
-    // and keeps the overlay empty.
+    // Active HoH cast pending preserves latch during flight, while `hoh_board_unattributed`
+    // or a post-match opened glass missing both drink IDs clears it via process_state_guarded + commit_and_render.
     let dir = std::env::temp_dir().join("pukey_helper_clear_latch_test");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -1774,8 +1774,24 @@ fn latch_tracks_board_and_pending_selection() {
     let mut ws = WorkerState::new(0, None, None);
     ws.board = 1;
     ws.latch = Some((1, hoh));
-    let mut waiting_advice = make_status_advice(10, "waiting", "Ambiguous Heaven or Hell");
-    waiting_advice.phase = "TrickPhase".to_string();
+    let mut st = pukey_sim::ChallengeState::new(&data, 123);
+    st.phase = pukey_sim::Phase::TrickPhase;
+    st.glass_intact = [true; 3];
+    st.glass_opened = [false; 3];
+    let mut snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 10, 1);
+    snap.hoh_attribution_ambiguous = true;
+    snap.hoh_board_unattributed = false;
+    snap.glasses[0].opened = true;
+    snap.glasses[0].known_drink_id = None;
+    snap.glasses[0].overridden_drink_id = None;
+    let pending_raw = serde_json::to_string(&snap).unwrap();
+    let StateProcessOutcome::Ok(pending_adv, vis1, board1, clear1) =
+        process_state_guarded(&mut ws.session, &data, &net, &pending_raw)
+    else {
+        panic!("expected Ok outcome for active HoH pending snapshot");
+    };
+    assert_eq!(pending_adv.status, "waiting");
+    assert!(!clear1);
     ws.screen = Some(ScreenLayout {
         state_seq: 10,
         waiting_glass_select: true,
@@ -1785,25 +1801,42 @@ fn latch_tracks_board_and_pending_selection() {
         &env,
         true,
         Some(PendingStateCommit {
-            raw: "pending".to_string(),
-            advice: Box::new(waiting_advice.clone()),
-            visible: true,
-            board: 1,
-            clear_latch: false,
+            raw: pending_raw,
+            advice: pending_adv,
+            visible: vis1,
+            board: board1,
+            clear_latch: clear1,
         }),
         |_, _| {},
     );
     assert_eq!(ws.latch, Some((1, hoh)));
+
+    snap.seq = 11;
+    snap.hoh_attribution_ambiguous = false;
+    snap.hoh_board_unattributed = false;
+    let missing_id_raw = serde_json::to_string(&snap).unwrap();
+    let StateProcessOutcome::Ok(missing_adv, vis2, board2, clear2) =
+        process_state_guarded(&mut ws.session, &data, &net, &missing_id_raw)
+    else {
+        panic!("expected Ok outcome for missing-ID snapshot");
+    };
+    assert_eq!(missing_adv.status, "waiting");
+    assert!(clear2);
+    ws.screen = Some(ScreenLayout {
+        state_seq: 11,
+        waiting_glass_select: true,
+        ..Default::default()
+    });
     let mut captured_model = None;
     ws.commit_and_render(
         &env,
         true,
         Some(PendingStateCommit {
-            raw: "unattributed".to_string(),
-            advice: Box::new(waiting_advice),
-            visible: true,
-            board: 1,
-            clear_latch: true,
+            raw: missing_id_raw,
+            advice: missing_adv,
+            visible: vis2,
+            board: board2,
+            clear_latch: clear2,
         }),
         |vis, ctx| {
             captured_model = Some(crate::overlay::build_overlay_model(vis, ctx));
@@ -1813,6 +1846,32 @@ fn latch_tracks_board_and_pending_selection() {
     let model = captured_model.unwrap();
     assert!(model.banner.is_none());
     assert!(model.boxes.is_empty());
+
+    // Standalone `hoh_board_unattributed = true` also clears latch immediately.
+    ws.latch = Some((1, hoh));
+    snap.seq = 12;
+    snap.glasses[0].opened = false;
+    snap.hoh_board_unattributed = true;
+    let unattr_raw = serde_json::to_string(&snap).unwrap();
+    let StateProcessOutcome::Ok(unattr_adv, vis3, board3, clear3) =
+        process_state_guarded(&mut ws.session, &data, &net, &unattr_raw)
+    else {
+        panic!("expected Ok outcome for unattributed snapshot");
+    };
+    assert!(clear3);
+    ws.commit_and_render(
+        &env,
+        true,
+        Some(PendingStateCommit {
+            raw: unattr_raw,
+            advice: unattr_adv,
+            visible: vis3,
+            board: board3,
+            clear_latch: clear3,
+        }),
+        |_, _| {},
+    );
+    assert_eq!(ws.latch, None);
     let _ = fs::remove_dir_all(&dir);
 
     l = Some((1, act));
