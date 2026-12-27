@@ -528,7 +528,7 @@ impl AdvisorSession {
         }
         if phase == Phase::DiscardExcess && st.hand.len() <= st.hand_limit as usize {
             let msg = if snap.hand.iter().any(|c| c.selected) {
-                "Ready to confirm discard"
+                "Waiting for discard confirmation..."
             } else {
                 "Hand within limit; waiting for next phase..."
             };
@@ -2722,12 +2722,12 @@ mod tests {
         assert_ne!(out.best_action.as_ref().unwrap().action, cool_off_act);
         assert!(out.recommendations.iter().all(|r| r.action != cool_off_act));
 
-        // Selecting a second card brings remaining hand down to hand_limit (2) -> ready to confirm.
+        // Selecting a second card brings remaining hand down to hand_limit (2) -> wait for confirm.
         snap.seq = 2;
         snap.hand[2].selected = true;
         let ready = session.process_snapshot(&data, &net, &snap);
         assert_eq!(ready.status, "waiting");
-        assert_eq!(ready.message, "Ready to confirm discard");
+        assert_eq!(ready.message, "Waiting for discard confirmation...");
 
         // Uncertain discard selection holds advice instead of recommending extra discards.
         snap.seq = 3;

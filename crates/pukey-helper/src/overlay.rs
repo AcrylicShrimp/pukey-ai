@@ -347,6 +347,12 @@ fn hud(
         };
         let raw_msg = if advice.message.is_empty() {
             advice.status.as_str()
+        } else if !discard_ready
+            && advice.phase == "DiscardExcess"
+            && advice.status == "waiting"
+            && advice.message == "Ready to confirm discard"
+        {
+            "Waiting for discard confirmation..."
         } else {
             advice.message.as_str()
         };
@@ -2888,6 +2894,7 @@ mod tests {
         let (mut advice, mut screen, rect) = fixture();
         advice.phase = "DiscardExcess".to_string();
         advice.status = "waiting".to_string();
+        advice.message = "Waiting for discard confirmation...".to_string();
         advice.best_action = None;
         advice.recommendations.clear();
         screen.discard_mode = true;
@@ -2897,9 +2904,41 @@ mod tests {
         assert_eq!(confirm.boxes.len(), 1);
         assert_eq!(confirm.boxes[0].badge.as_deref(), Some("BEST CONFIRM"));
         assert!(confirm.boxes[0].emphasized);
+        assert!(
+            confirm
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text == "Ready to confirm discard" && l.color == CLR_GREEN && l.bold)
+        );
 
-        // Stale discard_can_confirm with discard_mode=false must NOT show BEST CONFIRM.
+        // discard_mode=true, discard_can_confirm=false shows neutral waiting message only.
+        screen.discard_can_confirm = false;
+        let not_ready = build(&advice, &screen, None);
+        assert!(
+            not_ready
+                .boxes
+                .iter()
+                .all(|b| b.badge.as_deref() != Some("BEST CONFIRM"))
+        );
+        assert!(
+            not_ready
+                .hud
+                .lines
+                .iter()
+                .all(|l| l.text != "Ready to confirm discard")
+        );
+        assert!(
+            not_ready
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text == "Waiting for discard confirmation..." && l.color == CLR_MUTED)
+        );
+
+        // Stale discard_can_confirm with discard_mode=false must NOT show BEST CONFIRM or Ready text.
         screen.discard_mode = false;
+        screen.discard_can_confirm = true;
         let stale_confirm = build(&advice, &screen, None);
         assert!(
             stale_confirm
@@ -2907,6 +2946,44 @@ mod tests {
                 .iter()
                 .all(|b| b.badge.as_deref() != Some("BEST CONFIRM"))
         );
+        assert!(
+            stale_confirm
+                .hud
+                .lines
+                .iter()
+                .all(|l| l.text != "Ready to confirm discard")
+        );
+
+        // Unsynced screen (screen: None) hides Ready text for both neutral and legacy messages.
+        for msg in [
+            "Waiting for discard confirmation...",
+            "Ready to confirm discard",
+        ] {
+            advice.message = msg.to_string();
+            let unsynced = build_overlay_model(
+                OverlayMode::Full,
+                &OverlayContext {
+                    advice: &advice,
+                    screen: None,
+                    latched_targeted: None,
+                    latched_equiv_slots: &[],
+                    win_rate: None,
+                },
+            );
+            assert!(unsynced.boxes.is_empty());
+            assert!(
+                unsynced
+                    .hud
+                    .lines
+                    .iter()
+                    .all(|l| l.text != "Ready to confirm discard")
+            );
+            assert!(
+                unsynced.hud.lines.iter().any(
+                    |l| l.text == "Waiting for discard confirmation..." && l.color == CLR_MUTED
+                )
+            );
+        }
 
         let wr_confirm = build_overlay_model(
             OverlayMode::WinRate,

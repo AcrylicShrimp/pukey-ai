@@ -812,7 +812,8 @@ local function install_native_hooks()
                 end
                 clear_turn_trick_flags()
             elseif cur_round ~= tracker.last_dealt_round
-                or (cur_turn_known and cur_turn ~= tracker.last_dealt_turn)
+                or (cur_turn_known and tracker.last_dealt_turn >= 1 and cur_turn ~= tracker.last_dealt_turn)
+                or (tracker.last_dealt_turn == -1 and not reroll_same_round)
                 or (not cur_turn_known and not reroll_same_round)
             then
                 tracker.turn_rerolls_used = 0
@@ -826,6 +827,10 @@ local function install_native_hooks()
                 clear_turn_trick_flags()
             else
                 tracker.turn_rerolls_used = tracker.turn_rerolls_used + 1
+                if cur_turn_known and tracker.last_dealt_turn == -1 then
+                    tracker.last_turn = cur_turn
+                    tracker.last_dealt_turn = cur_turn
+                end
             end
             tracker.phase = "BoardReroll"
             reset_board_state(true)
@@ -1773,32 +1778,64 @@ local function find_active_board_ability()
     end
 end
 
-local function foreach_hand_card(prog_sub, visit)
-    local slot = 0
-    foreach_tarray(safe_get(prog_sub, "CurrentSkillItems"), function(_, card)
-        if not is_valid_uobj(card) then return end
-        local id = safe_get(card, "SkillItemID")
-        if type(id) == "number" and id > 0 then
-            visit(card, slot, math.floor(id), safe_get(card, "bIsSealed") == true)
-            slot = slot + 1
-        end
-    end)
-end
-
-local function read_discard_selection_state(prog_sub, hand_widget)
+local function read_hand_snapshot(prog_sub, hand_widget, is_discard_phase, discard_mode_opt)
     local out = {
+        cards = {},
         active = false,
         consistent = true,
-        selected_by_slot = {},
         selected_count = 0,
         required_count = 0,
         can_confirm = false,
     }
-    if not is_valid_uobj(hand_widget) or safe_get(hand_widget, "bDiscardMode") ~= true then
+    local enum_ok = true
+    if is_valid_uobj(prog_sub) then
+        local ok_arr, arr = pcall(function() return prog_sub.CurrentSkillItems end)
+        if not ok_arr or (is_discard_phase and arr == nil) then
+            enum_ok = false
+        elseif arr ~= nil then
+            local ok_enum = foreach_tarray(arr, function(_, card)
+                if not is_valid_uobj(card) then
+                    enum_ok = false
+                    return
+                end
+                local ok_id, id = pcall(function() return card.SkillItemID end)
+                if not ok_id or not finite(id) or id <= 0 then
+                    enum_ok = false
+                    return
+                end
+                local auto_rm = safe_get(card, "bAutoRemove") == true
+                local rem = auto_rm and (safe_get(card, "AutoRemoveRemainTurn") or -1) or -1
+                out.cards[#out.cards + 1] = {
+                    slot = #out.cards,
+                    uobj = card,
+                    addr = safe_call(card, "GetAddress"),
+                    skill_id = math.floor(id),
+                    remain_turns = math.floor(rem),
+                    sealed = safe_get(card, "bIsSealed") == true,
+                    selected = false,
+                }
+            end)
+            if not ok_enum then
+                enum_ok = false
+            end
+        end
+    elseif is_discard_phase then
+        enum_ok = false
+    end
+
+    local discard_mode
+    if discard_mode_opt ~= nil then
+        discard_mode = (discard_mode_opt == true)
+    else
+        discard_mode = is_valid_uobj(hand_widget) and (safe_get(hand_widget, "bDiscardMode") == true)
+    end
+    if not is_discard_phase or not discard_mode then
+        out.consistent = enum_ok
         return out
     end
+
     out.active = true
-    local sel = safe_get(hand_widget, "DiscardSelection")
+    local sel = is_valid_uobj(hand_widget) and safe_get(hand_widget, "DiscardSelection") or nil
     if not is_valid_uobj(sel) then
         out.consistent = false
         return out
@@ -1811,16 +1848,16 @@ local function read_discard_selection_state(prog_sub, hand_widget)
     out.required_count = (ok_r and finite(required) and required >= 0) and math.floor(required) or 0
     out.can_confirm = ok_c and can_confirm == true
     local observed, any_err = 0, false
-    foreach_hand_card(prog_sub, function(card, slot)
-        local is_sel, ok_sel = safe_call(sel, "IsSelected", card)
+    for i = 1, #out.cards do
+        local is_sel, ok_sel = safe_call(sel, "IsSelected", out.cards[i].uobj)
         if not ok_sel or type(is_sel) ~= "boolean" then
             any_err = true
         elseif is_sel then
-            out.selected_by_slot[slot] = true
+            out.cards[i].selected = true
             observed = observed + 1
         end
-    end)
-    out.consistent = (not any_err) and ((not count_known) or (observed == out.selected_count))
+    end
+    out.consistent = enum_ok and (not any_err) and ((not count_known) or (observed == out.selected_count))
     return out
 end
 
@@ -1862,10 +1899,12 @@ local function build_live_snapshot()
     end
 
     local effective_phase = tracker.phase
+    local hand_widget = nil
+    local discard_mode = false
     local discard_state = {
+        cards = {},
         active = false,
         consistent = true,
-        selected_by_slot = {},
         selected_count = 0,
         required_count = 0,
         can_confirm = false,
@@ -1894,17 +1933,14 @@ local function build_live_snapshot()
             end
         end
         local director = safe_get(main_sub, "MainGameDirector")
-        local hand_widget = safe_get(director, "HandCardsWidget")
-        local discard_mode = (safe_get(hand_widget, "bDiscardMode") == true)
+        hand_widget = safe_get(director, "HandCardsWidget")
+        discard_mode = (safe_get(hand_widget, "bDiscardMode") == true)
         local overflow = safe_call(prog_sub, "GetHandOverflowCount") or 0
         if (discard_mode or (effective_phase == "Resolving" and type(overflow) == "number" and overflow > 0))
             and effective_phase ~= "TerminalCleared"
             and effective_phase ~= "TerminalFailed"
         then
             clear_turn_trick_flags()
-            if discard_mode then
-                discard_state = read_discard_selection_state(prog_sub, hand_widget)
-            end
             effective_phase = "DiscardExcess"
         end
     end
@@ -1972,17 +2008,16 @@ local function build_live_snapshot()
     end
     local hand = {}
     if in_combat or is_lose then
-        foreach_hand_card(prog_sub, function(card, slot, id, sealed)
-            local auto_rm = safe_get(card, "bAutoRemove") == true
-            local rem = auto_rm and (safe_get(card, "AutoRemoveRemainTurn") or -1) or -1
-            local selected = (effective_phase == "DiscardExcess" and discard_state.selected_by_slot[slot] == true)
-            hand[slot + 1] = json.object({
-                skill_id = id,
-                remain_turns = math.floor(rem),
-                sealed = sealed,
-                selected = selected,
+        discard_state = read_hand_snapshot(prog_sub, hand_widget, effective_phase == "DiscardExcess", discard_mode)
+        for i = 1, #discard_state.cards do
+            local c = discard_state.cards[i]
+            hand[i] = json.object({
+                skill_id = c.skill_id,
+                remain_turns = c.remain_turns,
+                sealed = c.sealed,
+                selected = (effective_phase == "DiscardExcess" and c.selected == true),
             })
-        end)
+        end
     end
 
     if effective_phase == "BoardReroll" and not tracker.is_shuffled and is_valid_uobj(main_sub) then
@@ -2349,7 +2384,7 @@ local function build_live_snapshot()
         active_fam_rule_ids = active_fam,
         pending_fam_rule_ids = pending_fam,
         hand = hand,
-        discard_selection_uncertain = (effective_phase == "DiscardExcess" and discard_state.active and not discard_state.consistent),
+        discard_selection_uncertain = (effective_phase == "DiscardExcess" and not discard_state.consistent),
         dealt_drink_ids = dealt_ids,
         glasses = glasses,
         shop_is_lose = is_lose,
@@ -2740,7 +2775,7 @@ local function match_exit_role(text)
 end
 
 local function choice_button_role(button)
-    if not widget_is_visible(button) then
+    if not widget_is_attached_to_screen(button) then
         return nil, nil
     end
     local first_text = nil
@@ -2815,12 +2850,12 @@ local function append_unique_widget(out, seen_addrs, seen_objs, w)
 end
 
 local function widget_has_visible_choice_buttons(w)
-    if not widget_is_visible(w) then
+    if not widget_is_attached_to_screen(w) then
         return false
     end
     local found = false
     foreach_tarray(safe_get(w, "ChoiceButtons"), function(_, button)
-        if widget_is_visible(button) then
+        if widget_is_attached_to_screen(button) then
             found = true
         end
     end)
@@ -2913,21 +2948,21 @@ local function measure_hand(screen, widget_ptrs, main_sub, discard_state)
             widget_ptrs.right_button = widget_ptr(find_child_widget(right_root, "WidgetSwitcher_Image_Right")) or json.null
         end
     end
-    local ds = discard_state or read_discard_selection_state(find_subsystem("BCS_PlayerProgressSubsystem"), hand)
-    screen.discard_mode = ds.active
-    screen.discard_selected_count = ds.selected_count
-    screen.discard_required_count = ds.required_count
-    screen.discard_can_confirm = ds.can_confirm
+    local hs = discard_state or read_hand_snapshot(find_subsystem("BCS_PlayerProgressSubsystem"), hand, true, nil)
+    screen.discard_mode = hs.active
+    screen.discard_selected_count = hs.selected_count
+    screen.discard_required_count = hs.required_count
+    screen.discard_can_confirm = hs.can_confirm
 
     local switcher = find_child_widget(hand, "WidgetSwitcher")
     local panel = safe_call(switcher, "GetActiveWidget")
     local count = safe_call(panel, "GetChildrenCount")
     if not finite(count) or count <= 0 then return end
     local by_address = {}
-    foreach_hand_card(find_subsystem("BCS_PlayerProgressSubsystem"), function(card, slot, id, sealed)
-        local addr = safe_call(card, "GetAddress")
-        if addr then by_address[addr] = { slot = slot, skill_id = id, sealed = sealed, uobj = card } end
-    end)
+    for i = 1, #hs.cards do
+        local c = hs.cards[i]
+        if c.addr then by_address[c.addr] = c end
+    end
     for i = 0, count - 1 do
         local widget = safe_call(panel, "GetChildAt", i)
         local skill_uobj = safe_get(widget, "SkillData") or safe_get(widget, "SkillItemData")
@@ -2937,7 +2972,7 @@ local function measure_hand(screen, widget_ptrs, main_sub, discard_state)
         if ptr then
             widget_ptrs.hand_cards[#widget_ptrs.hand_cards + 1] = json.object({
                 slot = entry.slot, skill_id = entry.skill_id, sealed = entry.sealed,
-                selected = ds.selected_by_slot[entry.slot] == true,
+                selected = (entry.selected == true),
                 addr = ptr,
             })
         end
@@ -3453,7 +3488,7 @@ pcall(function()
                 for _, w in ipairs(collect_wb_choise_simple_roots({ act_w or false, sub_w or false })) do
                     if widget_is_attached_to_screen(w) then
                         foreach_tarray(safe_get(w, "ChoiceButtons"), function(_, button)
-                            if widget_is_visible(button) then
+                            if widget_is_attached_to_screen(button) then
                                 local role, text = choice_button_role(button)
                                 choice_texts[#choice_texts + 1] = string.format("%s(%s)", text or "?", role or "none")
                             end
