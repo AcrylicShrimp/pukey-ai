@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use crate::screen::{ScreenLayout, ScreenRect};
-use pukey_engine::advisor::AdviceOutput;
+use pukey_engine::advisor::{AdviceOutput, EvalSnapshot, OverlayMode};
 use pukey_sim::{Action, action::CardKind, state::*};
 
 /// Win32 `COLORREF` colors (`0x00BBGGRR`).
@@ -14,11 +14,59 @@ pub const CLR_GOLD: u32 = 0x0040_D1FF;
 pub const CLR_RED: u32 = 0x005C_5CFF;
 pub const CLR_CYAN: u32 = 0x00FF_E059;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WinRateSnapshot {
+    pub round_win: f32,
+    pub clear: f32,
+    pub delta_round_win: Option<f32>,
+    pub delta_clear: Option<f32>,
+}
+
+impl WinRateSnapshot {
+    pub fn from_eval(ev: &EvalSnapshot) -> Option<Self> {
+        if !ev.v_round.is_finite() || !ev.p_clear.is_finite() {
+            return None;
+        }
+        Some(Self {
+            round_win: ev.v_round.clamp(0.0, 1.0),
+            clear: ev.p_clear.clamp(0.0, 1.0),
+            delta_round_win: None,
+            delta_clear: None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayLine {
     pub text: String,
     pub color: u32,
     pub bold: bool,
+    pub suffix: Option<(String, u32)>,
+}
+
+impl OverlayLine {
+    fn new(text: impl Into<String>, color: u32, bold: bool) -> Self {
+        Self {
+            text: text.into(),
+            color,
+            bold,
+            suffix: None,
+        }
+    }
+
+    fn with_suffix(
+        text: impl Into<String>,
+        color: u32,
+        bold: bool,
+        suffix: Option<(String, u32)>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            color,
+            bold,
+            suffix,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,7 +102,7 @@ impl OverlayMetrics {
         let pad_y = sc(6);
         let cell_w = ((font_px as f32) * 0.56).ceil() as i32;
         Self {
-            width: 64 * cell_w + 2 * pad_x + 2 * border,
+            width: 38 * cell_w + 2 * pad_x + 2 * border,
             font_px,
             border,
             pad_x,
@@ -103,27 +151,36 @@ impl HudPanel {
     }
 }
 
-fn hud(advice: &AdviceOutput) -> HudPanel {
-    let title = format!(
-        "PUKEY AI | R{} {} ({:.1}ms)",
-        advice.round, advice.phase, advice.search_ms
-    );
+fn format_delta(delta: Option<f32>) -> Option<(String, u32)> {
+    let pct = delta? * 100.0;
+    if !pct.is_finite() || pct.abs() < 0.05 {
+        return None;
+    }
+    if pct > 0.0 {
+        Some((format!("+{pct:.1}%"), CLR_GREEN))
+    } else {
+        Some((format!("{pct:.1}%"), CLR_RED))
+    }
+}
+
+fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapshot>) -> HudPanel {
+    let title = if advice.round == 0 {
+        "PUKEY AI".to_string()
+    } else if advice.phase == "TerminalCleared" {
+        "PUKEY AI | Round 99 Cleared!".to_string()
+    } else if advice.phase == "TerminalFailed" {
+        format!("PUKEY AI | Round {} - Game Over", advice.round)
+    } else if mode == OverlayMode::Full && advice.phase == "SoulShop" {
+        format!("PUKEY AI | Round {} - Soul Shop", advice.round)
+    } else {
+        format!("PUKEY AI | Round {}", advice.round)
+    };
+    let wr = win_rate.or_else(|| advice.eval.as_ref().and_then(WinRateSnapshot::from_eval));
     let mut lines = Vec::new();
     let mut bar = None;
 
-    if let Some(ev) = &advice.eval {
-        lines.push(OverlayLine {
-            text: format!(
-                "Rnd {:5.1}%  Rem {:4.1}R  R99 {:5.1}%  ND {:5.1}%",
-                ev.v_round * 100.0,
-                ev.v_rounds,
-                ev.p_clear * 100.0,
-                ev.p_nd * 100.0
-            ),
-            color: CLR_WHITE,
-            bold: false,
-        });
-        let fill = ev.p_clear.clamp(0.0, 1.0);
+    if let Some(wr) = wr {
+        let fill = wr.clear.clamp(0.0, 1.0);
         let bar_color = if fill >= 0.70 {
             CLR_GREEN
         } else if fill >= 0.35 {
@@ -135,73 +192,102 @@ fn hud(advice: &AdviceOutput) -> HudPanel {
             fill,
             color: bar_color,
         });
+        lines.push(OverlayLine::with_suffix(
+            format!("Round Win  {:5.1}%", wr.round_win * 100.0),
+            CLR_WHITE,
+            true,
+            format_delta(wr.delta_round_win),
+        ));
+        lines.push(OverlayLine::with_suffix(
+            format!("Clear      {:5.1}%", wr.clear * 100.0),
+            CLR_WHITE,
+            true,
+            format_delta(wr.delta_clear),
+        ));
+    }
+
+    if mode == OverlayMode::WinRate {
+        if advice.status == "error" {
+            for line in wrap_text(&advice.message, 38, 3) {
+                lines.push(OverlayLine::new(line, CLR_RED, true));
+            }
+        } else if wr.is_none() {
+            lines.push(OverlayLine::new(
+                "Waiting for match state...",
+                CLR_MUTED,
+                false,
+            ));
+        }
+        return HudPanel {
+            title,
+            bar,
+            lines,
+            footer: "[F8] Win Rate Only".to_string(),
+        };
     }
 
     if let Some(warn) = &advice.warning
         && !warn.is_empty()
     {
-        for line in wrap_text(warn, 56, 2) {
-            lines.push(OverlayLine {
-                text: line,
-                color: CLR_RED,
-                bold: true,
-            });
+        for line in wrap_text(warn, 38, 2) {
+            lines.push(OverlayLine::new(line, CLR_RED, true));
         }
     }
 
-    if advice.status == "ok"
-        && let Some(best) = &advice.best_action
+    if advice.status == "ok" {
+        let recs: &[pukey_engine::advisor::ActionRecommendation] =
+            if advice.recommendations.is_empty() {
+                advice.best_action.as_slice()
+            } else {
+                &advice.recommendations[..advice.recommendations.len().min(3)]
+            };
+        for (i, r) in recs.iter().enumerate() {
+            let lbl = compact_action_label(&r.label, 28);
+            let (color, bold) = if i == 0 {
+                (CLR_GREEN, true)
+            } else {
+                (CLR_MUTED, false)
+            };
+            lines.push(OverlayLine::new(
+                format!("{}) {:<28} {:3.0}%", i + 1, lbl, r.prob * 100.0),
+                color,
+                bold,
+            ));
+        }
+    } else if advice.status == "scanning"
+        && let Some(shop) = &advice.shop
     {
-        lines.push(OverlayLine {
-            text: format!(">> {} ({:.0}%)", best.label, best.prob * 100.0),
-            color: CLR_GOLD,
-            bold: true,
-        });
-        for (i, r) in advice.recommendations.iter().take(3).enumerate() {
-            let short_lbl = compact_action_label(&r.label, 19);
-            lines.push(OverlayLine {
-                text: format!(
-                    "{}) {:<19} {:3.0}% | Rnd {:5.1}% R99 {:5.1}% ND {:4.1}%",
-                    i + 1,
-                    short_lbl,
-                    r.prob * 100.0,
-                    r.v_round * 100.0,
-                    r.p_clear * 100.0,
-                    r.p_nd * 100.0
-                ),
-                color: if i == 0 { CLR_GREEN } else { CLR_MUTED },
-                bold: false,
-            });
+        lines.push(OverlayLine::new(
+            format!("Inspect Souls ({}/{})", shop.scanned, shop.total),
+            CLR_GOLD,
+            true,
+        ));
+    } else if advice.status == "terminal" {
+        let color = if advice.phase == "TerminalCleared" {
+            CLR_GREEN
+        } else {
+            CLR_RED
+        };
+        for line in wrap_text(&advice.message, 38, 2) {
+            lines.push(OverlayLine::new(line, color, true));
         }
     } else {
-        let color = if advice.status == "error" {
-            CLR_RED
+        let (color, bold) = if advice.status == "error" {
+            (CLR_RED, true)
         } else {
-            CLR_GOLD
+            (CLR_MUTED, false)
         };
         let raw_msg = if advice.message.is_empty() {
             advice.status.as_str()
         } else {
             advice.message.as_str()
         };
-        for line in wrap_text(raw_msg, 56, 3) {
-            lines.push(OverlayLine {
-                text: line,
-                color,
-                bold: true,
-            });
+        for line in wrap_text(raw_msg, 38, 3) {
+            lines.push(OverlayLine::new(line, color, bold));
         }
     }
 
     if let Some(shop) = &advice.shop {
-        let shop_hdr = format!("Shop ({}/{}): {}", shop.scanned, shop.total, shop.headline);
-        for line in wrap_text(&shop_hdr, 56, 3) {
-            lines.push(OverlayLine {
-                text: line,
-                color: CLR_GOLD,
-                bold: true,
-            });
-        }
         let is_scanning = advice.status == "scanning";
         for off in &shop.offers {
             let (mark, color) = if is_scanning {
@@ -211,33 +297,50 @@ fn hud(advice: &AdviceOutput) -> HudPanel {
             } else {
                 ("[skip]", CLR_MUTED)
             };
-            let short_name: String = off.name.chars().take(28).collect();
-            lines.push(OverlayLine {
-                text: format!("{mark} {short_name} ({}c)", off.cost),
+            lines.push(OverlayLine::new(
+                format!("{mark} {} ({}c)", truncate_chars(&off.name, 26), off.cost),
                 color,
-                bold: false,
-            });
+                false,
+            ));
         }
     }
+
+    let footer = if advice.phase == "SoulShop" && advice.status == "scanning" {
+        "[F8] Hints: On   [F7] Evaluate Now"
+    } else {
+        "[F8] Hints: On"
+    }
+    .to_string();
 
     HudPanel {
         title,
         bar,
         lines,
-        footer: "[F8] HUD   [F7] Force Shop   [F9] Diag".to_string(),
+        footer,
     }
 }
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return chars[..max_chars].iter().collect();
+    }
+    let mut s: String = chars[..max_chars - 3].iter().collect();
+    while s.ends_with(char::is_whitespace) {
+        s.pop();
+    }
+    s.push_str("...");
+    s
+}
+
 fn compact_action_label(label: &str, max_chars: usize) -> String {
-    if !label.starts_with("BUY ") && label.chars().count() <= max_chars {
+    if !label.starts_with("Buy ") && label.chars().count() <= max_chars {
         return label.to_string();
     }
-    let shortened = label
-        .replace(" Soul", "")
-        .replace(" (Breakthrough)", "")
-        .replace(" -> Select Glass", " -> Glass")
-        .replace("Demon's Liver ", "Liver ")
-        .replace(" Glass ", " G");
+    let shortened = label.replace(" Soul", "");
     let chars: Vec<char> = shortened.chars().collect();
     if chars.len() <= max_chars {
         return shortened;
@@ -365,6 +468,7 @@ pub struct OverlayContext<'a> {
     pub advice: &'a AdviceOutput,
     pub screen: Option<&'a ScreenLayout>,
     pub latched_targeted: Option<Action>,
+    pub win_rate: Option<WinRateSnapshot>,
 }
 pub(crate) fn target(action: Action) -> Option<(&'static str, usize, Option<bool>)> {
     use Action::*;
@@ -722,20 +826,23 @@ impl OverlayModel {
     }
 }
 
-pub fn build_overlay_model(visible: bool, ctx: &OverlayContext<'_>) -> OverlayModel {
+pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> OverlayModel {
     use Action::*;
     let a = ctx.advice;
     let empty = ScreenLayout::default();
     let s = ctx.screen.unwrap_or(&empty);
     let mut m = OverlayModel {
-        visible,
+        visible: mode != OverlayMode::Off,
         viewport_w: s.viewport_w,
         viewport_h: s.viewport_h,
-        hud: hud(a),
+        hud: hud(mode, a, ctx.win_rate),
         boxes: vec![],
         pills: vec![],
         banner: None,
     };
+    if mode != OverlayMode::Full {
+        return m;
+    }
     let rec = a.best_action.as_ref();
     let best = rec.and_then(|r| Action::from_index(r.action));
     let phase = a.phase.as_str();
@@ -1022,7 +1129,7 @@ mod tests {
             }),
             best_action: Some(ActionRecommendation {
                 action: 25,
-                label: "DRINK Glass 2".to_string(),
+                label: "Drink Glass 2".to_string(),
                 slot: Some(1),
                 prob: 0.9,
                 utility: 12.0,
@@ -1034,7 +1141,7 @@ mod tests {
             }),
             recommendations: vec![ActionRecommendation {
                 action: 25,
-                label: "DRINK Glass 2".to_string(),
+                label: "Drink Glass 2".to_string(),
                 slot: Some(1),
                 prob: 0.9,
                 utility: 12.0,
@@ -1126,12 +1233,19 @@ mod tests {
         let model = build(&advice, &screen, None);
         assert!(model.visible);
         assert_eq!(model.hud.bar.unwrap().color, CLR_GREEN);
+        assert_eq!(model.hud.title, "PUKEY AI | Round 12");
+        assert_eq!(model.hud.footer, "[F8] Hints: On");
         for text in [
-            ">> DRINK Glass 2 (90%)",
-            "1) DRINK Glass 2",
+            "Round Win   91.0%",
+            "Clear       85.0%",
+            "1) Drink Glass 2",
             "[BUY]  Blessed Soul (50c)",
         ] {
-            assert!(model.hud.lines.iter().any(|l| l.text.contains(text)))
+            assert!(
+                model.hud.lines.iter().any(|l| l.text.contains(text)),
+                "missing `{text}` in {:?}",
+                model.hud.lines
+            );
         }
         assert!(model.pills.is_empty());
         assert_eq!(model.boxes.len(), 2);
@@ -1144,17 +1258,17 @@ mod tests {
         let other_box = model.boxes.iter().find(|b| !b.emphasized).unwrap();
         assert_eq!(other_box.color, CLR_MUTED);
         assert_eq!(other_box.badge.as_deref(), Some("0% | BUST 0%"));
-        assert!(
-            !build_overlay_model(
-                false,
-                &OverlayContext {
-                    advice: &advice,
-                    screen: None,
-                    latched_targeted: None
-                }
-            )
-            .visible
+        let off = build_overlay_model(
+            OverlayMode::Off,
+            &OverlayContext {
+                advice: &advice,
+                screen: Some(&screen),
+                latched_targeted: None,
+                win_rate: None,
+            },
         );
+        assert!(!off.visible);
+        assert!(off.boxes.is_empty() && off.pills.is_empty() && off.banner.is_none());
     }
 
     #[test]
@@ -1530,7 +1644,7 @@ mod tests {
         // 2. Ready + LeaveSoulShop -> BEST NEXT ROUND on confirm button, CONTINUE on continue button.
         let leave_rec = ActionRecommendation {
             action: Action::LeaveSoulShop.to_index(),
-            label: "LEAVE Shop".into(),
+            label: "Leave Shop".into(),
             slot: None,
             prob: 0.69,
             utility: 1.0,
@@ -1542,7 +1656,7 @@ mod tests {
         };
         let buy_rec = ActionRecommendation {
             action: Action::BuySoulOffer(0).to_index(),
-            label: "BUY Offer Zero (50c)".into(),
+            label: "Buy Offer Zero (50c)".into(),
             slot: Some(0),
             prob: 0.31,
             utility: 0.8,
@@ -1617,11 +1731,12 @@ mod tests {
         latched_targeted: Option<Action>,
     ) -> OverlayModel {
         build_overlay_model(
-            true,
+            OverlayMode::Full,
             &OverlayContext {
                 advice,
                 screen: Some(screen),
                 latched_targeted,
+                win_rate: None,
             },
         )
     }
@@ -1648,7 +1763,7 @@ mod tests {
         }
         let m4k = OverlayMetrics::for_client_height(2160);
         assert_eq!(m4k.font_px, 23);
-        assert_eq!(m4k.width, 874);
+        assert_eq!(m4k.width, 536);
         assert_eq!(m4k.line_h, 34);
         assert_eq!(m4k.footer_h, 35);
     }
@@ -1660,30 +1775,36 @@ mod tests {
         assert_eq!(data.active_tricks.len(), 10);
         let mut seen = std::collections::HashSet::new();
         let mut check = |label: String| {
-            let short = compact_action_label(&label, 19);
-            assert!(short.chars().count() <= 19, "{short}");
+            let short = compact_action_label(&label, 28);
+            assert!(short.chars().count() <= 28, "{short}");
             assert!(seen.insert(short.clone()), "{label} collided at {short}");
         };
         for soul in &data.souls {
-            check(format!("BUY {} ({}c)", soul.name, soul.required_coin));
+            check(format!("Buy {} ({}c)", soul.name, soul.required_coin));
         }
         for trick in &data.active_tricks {
-            check(format!("DISCARD {}", trick.name));
+            check(format!("Discard {}", trick.name));
         }
         for tier in 1..=4 {
-            check(format!("DISCARD Demon's Liver Lv.{tier}"));
+            check(format!("Discard Demon's Liver Lv.{tier}"));
         }
         for slot in 1..=3 {
-            for verb in ["HoH -> WATER", "HoH -> HELL", "BLESS", "CHECK", "DRINK"] {
-                check(format!("{verb} Glass {slot}"));
+            for verb in [
+                "Heaven or Hell -> Water",
+                "Heaven or Hell -> Hell",
+                "Bless Glass",
+                "Check Glass",
+                "Drink Glass",
+                "Breakthrough Glass",
+            ] {
+                check(format!("{verb} {slot}"));
             }
-            check(format!("SMASH Glass {slot} (Breakthrough)"));
         }
         for label in [
-            "DISCARD Bad Buzz",
-            "ACCEPT Board",
-            "REROLL Board (Free)",
-            "REROLL Board (50c)",
+            "Discard Bad Buzz",
+            "Keep Drinks",
+            "Reroll Drinks (Free)",
+            "Reroll Drinks (50c)",
         ] {
             check(label.into());
         }
@@ -1692,34 +1813,31 @@ mod tests {
 
     #[test]
     fn overlay_compact_action_labels_preserve_slot_and_tier_identity() {
-        let hoh_g1 = compact_action_label("HoH -> WATER Glass 1", 19);
-        let hoh_g2 = compact_action_label("HoH -> WATER Glass 2", 19);
-        let hoh_g3 = compact_action_label("HoH -> WATER Glass 3", 19);
-        assert_eq!(hoh_g1, "HoH -> WATER G1");
-        assert_eq!(hoh_g2, "HoH -> WATER G2");
-        assert_eq!(hoh_g3, "HoH -> WATER G3");
-        assert_ne!(hoh_g1, hoh_g2);
-        assert_ne!(hoh_g2, hoh_g3);
+        let hoh_g1 = compact_action_label("Heaven or Hell -> Water 1", 28);
+        let hoh_g2 = compact_action_label("Heaven or Hell -> Water 2", 28);
+        let hoh_g3 = compact_action_label("Heaven or Hell -> Water 3", 28);
+        assert_eq!(hoh_g1, "Heaven or Hell -> Water 1");
+        assert_eq!(hoh_g2, "Heaven or Hell -> Water 2");
+        assert_eq!(hoh_g3, "Heaven or Hell -> Water 3");
 
-        let lv1 = compact_action_label("DISCARD Demon's Liver Lv.1", 19);
-        let lv4 = compact_action_label("DISCARD Demon's Liver Lv.4", 19);
-        assert!(lv1.chars().count() <= 19 && lv1.contains("Lv.1"));
-        assert!(lv4.chars().count() <= 19 && lv4.contains("Lv.4"));
-        assert_ne!(lv1, lv4);
+        let lv1 = compact_action_label("Discard Demon's Liver Lv.1", 28);
+        let lv4 = compact_action_label("Discard Demon's Liver Lv.4", 28);
+        assert_eq!(lv1, "Discard Demon's Liver Lv.1");
+        assert_eq!(lv4, "Discard Demon's Liver Lv.4");
 
-        let smash1 = compact_action_label("SMASH Glass 1 (Breakthrough)", 19);
-        let smash2 = compact_action_label("SMASH Glass 2 (Breakthrough)", 19);
-        assert!(smash1.chars().count() <= 19 && smash1.contains("G1"));
-        assert!(smash2.chars().count() <= 19 && smash2.contains("G2"));
-        assert_ne!(smash1, smash2);
+        let smash1 = compact_action_label("Breakthrough Glass 1", 28);
+        let smash2 = compact_action_label("Breakthrough Glass 2", 28);
+        assert_eq!(smash1, "Breakthrough Glass 1");
+        assert_eq!(smash2, "Breakthrough Glass 2");
 
+        assert_eq!(compact_action_label("Drink a Glass", 28), "Drink a Glass");
         assert_eq!(
-            compact_action_label("END Tricks -> Select Glass", 19),
-            "END Tricks -> Glass"
+            compact_action_label("Discard Bell of Confusion", 28),
+            "Discard Bell of Confusion"
         );
-        let bell = compact_action_label("DISCARD Bell of Confusion", 19);
-        assert!(bell.chars().count() <= 19);
-        assert!(bell.contains("...") && bell.ends_with("onfusion"));
+        let long_buy = compact_action_label("Buy Soul of Endless Fermented Despair IV (250c)", 28);
+        assert!(long_buy.chars().count() <= 28);
+        assert!(long_buy.ends_with("IV (250c)"));
 
         let rec = |label: &str, slot: usize, prob: f32| ActionRecommendation {
             action: slot,
@@ -1736,44 +1854,44 @@ mod tests {
         let advice = AdviceOutput {
             seq: 10,
             status: "ok".to_string(),
-            message: "HoH -> WATER Glass 1".to_string(),
+            message: "Heaven or Hell -> Water 1".to_string(),
             warning: None,
             round: 12,
             phase: "TrickPhase".to_string(),
             eval: None,
-            best_action: Some(rec("HoH -> WATER Glass 1", 0, 0.5)),
+            best_action: Some(rec("Heaven or Hell -> Water 1", 0, 0.5)),
             recommendations: vec![
-                rec("HoH -> WATER Glass 1", 0, 0.5),
-                rec("HoH -> WATER Glass 2", 1, 0.3),
-                rec("HoH -> WATER Glass 3", 2, 0.2),
+                rec("Heaven or Hell -> Water 1", 0, 0.5),
+                rec("Heaven or Hell -> Water 2", 1, 0.3),
+                rec("Heaven or Hell -> Water 3", 2, 0.2),
             ],
             slots: Vec::new(),
             shop: None,
             search_ms: 1.0,
         };
-        let model = hud(&advice);
+        let model = hud(OverlayMode::Full, &advice, None);
         assert!(
             model
                 .lines
                 .iter()
-                .any(|l| l.text.contains("HoH -> WATER G1"))
+                .any(|l| l.text.contains("Heaven or Hell -> Water 1"))
         );
         assert!(
             model
                 .lines
                 .iter()
-                .any(|l| l.text.contains("HoH -> WATER G2"))
+                .any(|l| l.text.contains("Heaven or Hell -> Water 2"))
         );
         assert!(
             model
                 .lines
                 .iter()
-                .any(|l| l.text.contains("HoH -> WATER G3"))
+                .any(|l| l.text.contains("Heaven or Hell -> Water 3"))
         );
     }
 
     #[test]
-    fn overlay_wraps_long_error_messages_and_shop_headlines() {
+    fn overlay_wraps_long_error_messages_and_shop_states() {
         let long_path_err = AdviceOutput {
             seq: 2,
             status: "error".to_string(),
@@ -1793,23 +1911,26 @@ mod tests {
             shop: None,
             search_ms: 0.0,
         };
-        let err_model = hud(&long_path_err);
-        assert!((2..=3).contains(&err_model.lines.len()));
+        let err_model = hud(OverlayMode::Full, &long_path_err, None);
+        assert_eq!(err_model.title, "PUKEY AI");
+        assert_eq!(err_model.lines.len(), 3);
         for line in &err_model.lines {
-            assert!(line.text.chars().count() <= 56);
+            assert!(line.text.chars().count() <= 38);
+            assert_eq!(line.color, CLR_RED);
+            assert!(line.bold);
         }
 
         let shop_long = AdviceOutput {
             seq: 3,
             status: "ok".to_string(),
-            message: "BUY".to_string(),
+            message: "Buy".to_string(),
             warning: None,
             round: 50,
             phase: "SoulShop".to_string(),
             eval: None,
             best_action: Some(ActionRecommendation {
                 action: 0,
-                label: "BUY".to_string(),
+                label: "Buy A Very Long Named Soul (50c)".to_string(),
                 slot: None,
                 prob: 1.0,
                 utility: 1.0,
@@ -1825,22 +1946,33 @@ mod tests {
                 scanned: 3,
                 total: 3,
                 searches_left: 0,
-                headline: "BUY Blessed Soul (50c) + Drunkard's Soul (50c) (+4.25% Clear)"
-                    .to_string(),
-                offers: Vec::new(),
+                headline: "BUY".to_string(),
+                offers: vec![ShopOfferSummary {
+                    slot: 0,
+                    soul_id: "SOULS_COMMON_TEST".to_string(),
+                    name: "An Extraordinarily Long Soul Offer Name".to_string(),
+                    category: "Common".to_string(),
+                    cost: 50,
+                    buy_recommended: true,
+                }],
             }),
             search_ms: 0.5,
         };
-        let shop_model = hud(&shop_long);
-        let gold_shop_lines: Vec<_> = shop_model
-            .lines
-            .iter()
-            .filter(|l| l.color == CLR_GOLD && l.bold && !l.text.starts_with(">>"))
-            .collect();
-        assert_eq!(gold_shop_lines.len(), 2);
-        for l in &gold_shop_lines {
-            assert!(l.text.chars().count() <= 56);
-        }
+        let shop_model = hud(OverlayMode::Full, &shop_long, None);
+        assert_eq!(shop_model.title, "PUKEY AI | Round 50 - Soul Shop");
+        assert_eq!(shop_model.footer, "[F8] Hints: On");
+        assert!(
+            shop_model
+                .lines
+                .iter()
+                .any(|l| l.text.starts_with("1) ") && l.color == CLR_GREEN && l.bold)
+        );
+        assert!(
+            shop_model
+                .lines
+                .iter()
+                .any(|l| l.text.starts_with("[BUY]  ") && l.text.contains("... (50c)"))
+        );
 
         let sample = "\u{AC00}\u{B098}\u{B2E4} \u{1F377} ".repeat(8);
         let utf8_wrapped = wrap_text(sample.trim(), 20, 3);
@@ -1891,7 +2023,14 @@ mod tests {
             }),
             search_ms: 0.1,
         };
-        let scan_model = hud(&scanning_shop);
+        let scan_model = hud(OverlayMode::Full, &scanning_shop, None);
+        assert_eq!(scan_model.footer, "[F8] Hints: On   [F7] Evaluate Now");
+        assert!(
+            scan_model
+                .lines
+                .iter()
+                .any(|l| l.text == "Inspect Souls (2/3)" && l.color == CLR_GOLD && l.bold)
+        );
         let seen_lines: Vec<_> = scan_model
             .lines
             .iter()
@@ -1908,7 +2047,7 @@ mod tests {
 
         let mut ok_warn = shop_long;
         ok_warn.warning = Some("WARN: END05 TripDeath unknown (assuming no overkill)".to_string());
-        let ok_warn_model = hud(&ok_warn);
+        let ok_warn_model = hud(OverlayMode::Full, &ok_warn, None);
         assert!(
             ok_warn_model
                 .lines
@@ -1919,13 +2058,92 @@ mod tests {
         let mut scan_warn = scanning_shop;
         scan_warn.warning =
             Some("WARN: END05 TripDeath unknown (assuming no overkill)".to_string());
-        let scan_warn_model = hud(&scan_warn);
+        let scan_warn_model = hud(OverlayMode::Full, &scan_warn, None);
         assert!(
             scan_warn_model
                 .lines
                 .iter()
                 .any(|l| l.color == CLR_RED && l.bold && l.text.contains("END05 TripDeath"))
         );
+    }
+
+    #[test]
+    fn hud_modes_and_win_rate_deltas_are_clean_and_spoiler_free() {
+        let (advice, screen, _) = fixture();
+        let wr = WinRateSnapshot {
+            round_win: 0.912,
+            clear: 0.854,
+            delta_round_win: Some(0.042),
+            delta_clear: Some(-0.015),
+        };
+        let full = build_overlay_model(
+            OverlayMode::Full,
+            &OverlayContext {
+                advice: &advice,
+                screen: Some(&screen),
+                latched_targeted: None,
+                win_rate: Some(wr),
+            },
+        );
+        assert!(full.visible);
+        assert!(!full.hud.title.contains("ms"));
+        assert!(!full.hud.title.contains("SelectGlass"));
+        assert!(!full.hud.footer.contains("[F9]"));
+        assert!(!full.hud.footer.contains("[F7]"));
+        assert!(full.hud.lines.iter().all(|l| {
+            !l.text.contains("Rnd ")
+                && !l.text.contains("R99 ")
+                && !l.text.contains("ND ")
+                && !l.text.contains("Rem ")
+                && !l.text.starts_with(">> ")
+        }));
+        assert_eq!(full.hud.lines[0].text, "Round Win   91.2%");
+        assert_eq!(
+            full.hud.lines[0].suffix,
+            Some(("+4.2%".to_string(), CLR_GREEN))
+        );
+        assert_eq!(full.hud.lines[1].text, "Clear       85.4%");
+        assert_eq!(
+            full.hud.lines[1].suffix,
+            Some(("-1.5%".to_string(), CLR_RED))
+        );
+
+        let wr_only = build_overlay_model(
+            OverlayMode::WinRate,
+            &OverlayContext {
+                advice: &advice,
+                screen: Some(&screen),
+                latched_targeted: None,
+                win_rate: Some(wr),
+            },
+        );
+        assert!(wr_only.visible);
+        assert!(wr_only.boxes.is_empty());
+        assert!(wr_only.pills.is_empty());
+        assert!(wr_only.banner.is_none());
+        assert_eq!(wr_only.hud.lines.len(), 2);
+        assert_eq!(wr_only.hud.footer, "[F8] Win Rate Only");
+
+        let tiny_delta = WinRateSnapshot {
+            round_win: 0.5,
+            clear: 0.5,
+            delta_round_win: Some(0.0004),
+            delta_clear: Some(-0.0004),
+        };
+        let tiny_hud = hud(OverlayMode::WinRate, &advice, Some(tiny_delta));
+        assert_eq!(tiny_hud.lines[0].suffix, None);
+        assert_eq!(tiny_hud.lines[1].suffix, None);
+
+        let mut waiting = advice;
+        waiting.status = "waiting".to_string();
+        waiting.eval = None;
+        waiting.round = 0;
+        let waiting_wr = hud(OverlayMode::WinRate, &waiting, None);
+        assert_eq!(waiting_wr.title, "PUKEY AI");
+        assert_eq!(waiting_wr.lines.len(), 1);
+        assert_eq!(waiting_wr.lines[0].text, "Waiting for match state...");
+        assert_eq!(waiting_wr.lines[0].color, CLR_MUTED);
+        assert!(!waiting_wr.lines[0].bold);
     }
 
     #[test]

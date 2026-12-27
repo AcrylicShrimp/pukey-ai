@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 use crate::{
-    overlay::{OverlayContext, target},
+    overlay::{OverlayContext, WinRateSnapshot, target},
     screen::ScreenLayout,
 };
 use anyhow::{Context, Result};
-use pukey_engine::advisor::{AdviceOutput, AdvisorSession, LiveStateSnapshot};
+use pukey_engine::advisor::{AdviceOutput, AdvisorSession, LiveStateSnapshot, OverlayMode};
 use pukey_engine::cpu_infer::CpuNet;
 use pukey_sim::Action;
 use pukey_sim::GameData;
@@ -171,11 +171,12 @@ pub fn reset_worker_session(runtime_dir: &Path) {
         let waiting =
             make_status_advice(0, "waiting", "Engine ready; waiting for live match state");
         render(
-            false,
+            OverlayMode::Off,
             &OverlayContext {
                 advice: &waiting,
                 screen: None,
                 latched_targeted: None,
+                win_rate: None,
             },
         );
     });
@@ -318,11 +319,12 @@ fn resolve_model_path(mod_root: &Path, configured_model: &str) -> PathBuf {
 fn show_startup_error(message: &str) {
     let advice = make_status_advice(0, "error", message);
     render(
-        true,
+        OverlayMode::Full,
         &OverlayContext {
             advice: &advice,
             screen: None,
             latched_targeted: None,
+            win_rate: None,
         },
     );
 }
@@ -331,11 +333,11 @@ fn synced_screen(screen: Option<&ScreenLayout>, advice_seq: u64) -> Option<&Scre
     screen.filter(|s| s.state_seq == advice_seq)
 }
 
-fn render(visible: bool, ctx: &OverlayContext<'_>) {
+fn render(mode: OverlayMode, ctx: &OverlayContext<'_>) {
     #[cfg(target_os = "windows")]
-    crate::win_entry::update_overlay(&crate::overlay::build_overlay_model(visible, ctx));
+    crate::win_entry::update_overlay(&crate::overlay::build_overlay_model(mode, ctx));
     #[cfg(not(target_os = "windows"))]
-    let _ = (visible, ctx);
+    let _ = (mode, ctx);
 }
 
 fn update_latch(
@@ -415,8 +417,76 @@ impl JsonErrTracker {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct WinRateTracker {
+    current: Option<WinRateSnapshot>,
+    last_eval_seq: u64,
+    last_round: usize,
+    last_in_shop: bool,
+}
+
+impl WinRateTracker {
+    fn current(&self) -> Option<WinRateSnapshot> {
+        self.current
+    }
+
+    fn observe(&mut self, advice: &AdviceOutput) {
+        let reset = advice.phase == "Idle"
+            || (self.current.is_some()
+                && ((advice.seq > 0 && advice.seq < self.last_eval_seq)
+                    || (advice.round > 0 && advice.round < self.last_round)));
+        if reset {
+            *self = Self::default();
+            if advice.phase == "Idle" {
+                return;
+            }
+        }
+        let Some(ev) = &advice.eval else {
+            return;
+        };
+        let Some(fresh) = WinRateSnapshot::from_eval(ev) else {
+            return;
+        };
+        let in_shop = advice.phase == "SoulShop";
+        let (delta_round_win, delta_clear) = if let Some(prev) = self.current {
+            let same_round_ctx = advice.round == self.last_round && in_shop == self.last_in_shop;
+            (
+                same_round_ctx.then_some(fresh.round_win - prev.round_win),
+                Some(fresh.clear - prev.clear),
+            )
+        } else {
+            (None, None)
+        };
+        self.current = Some(WinRateSnapshot {
+            round_win: fresh.round_win,
+            clear: fresh.clear,
+            delta_round_win,
+            delta_clear,
+        });
+        self.last_eval_seq = advice.seq;
+        self.last_round = advice.round;
+        self.last_in_shop = in_shop;
+    }
+}
+
+fn strip_non_gameplay_fields(snap: &LiveStateSnapshot) -> LiveStateSnapshot {
+    let mut key = snap.clone();
+    key.seq = 0;
+    key.overlay_mode = OverlayMode::Full;
+    key.hook_events.clear();
+    key
+}
+
+struct ProcessedState {
+    advice: Box<AdviceOutput>,
+    overlay_mode: OverlayMode,
+    board: u64,
+    clear_latch: bool,
+    game_key: Box<LiveStateSnapshot>,
+}
+
 enum StateProcessOutcome {
-    Ok(Box<AdviceOutput>, bool, u64, bool),
+    Ok(ProcessedState),
     ParseErr(serde_json::Error),
     Panic(String),
 }
@@ -431,13 +501,20 @@ fn process_state_guarded(
         Ok(s) => s,
         Err(err) => return StateProcessOutcome::ParseErr(err),
     };
-    let hud_visible = snap.hud_visible;
+    let overlay_mode = snap.overlay_mode;
     let clear_latch = snap.hoh_board_unattributed
         || (!snap.hoh_attribution_ambiguous && snap.has_missing_opened_glass_id());
+    let game_key = Box::new(strip_non_gameplay_fields(&snap));
     match catch_unwind(AssertUnwindSafe(|| {
         session.process_snapshot(data, net, &snap)
     })) {
-        Ok(out) => StateProcessOutcome::Ok(Box::new(out), hud_visible, snap.board_gen, clear_latch),
+        Ok(out) => StateProcessOutcome::Ok(ProcessedState {
+            advice: Box::new(out),
+            overlay_mode,
+            board: snap.board_gen,
+            clear_latch,
+            game_key,
+        }),
         Err(payload) => {
             let msg = if let Some(s) = payload.downcast_ref::<&str>() {
                 (*s).to_string()
@@ -463,9 +540,10 @@ struct WorkerEnv<'a> {
 struct PendingStateCommit {
     raw: String,
     advice: Box<AdviceOutput>,
-    visible: bool,
+    overlay_mode: OverlayMode,
     board: u64,
     clear_latch: bool,
+    game_key: Option<Box<LiveStateSnapshot>>,
 }
 
 struct WorkerState {
@@ -477,7 +555,9 @@ struct WorkerState {
     screen: Option<ScreenLayout>,
     advice: Box<AdviceOutput>,
     last_logged_warning: Option<String>,
-    visible: bool,
+    overlay_mode: OverlayMode,
+    win_rate: WinRateTracker,
+    last_game_snap: Option<LiveStateSnapshot>,
     board: u64,
     clear_latch: bool,
     latch: Option<(u64, Action)>,
@@ -505,7 +585,9 @@ impl WorkerState {
                 "Engine ready; waiting for live match state",
             )),
             last_logged_warning: None,
-            visible: false,
+            overlay_mode: OverlayMode::Off,
+            win_rate: WinRateTracker::default(),
+            last_game_snap: None,
             board: 0,
             clear_latch: false,
             latch: None,
@@ -571,7 +653,7 @@ impl WorkerState {
         mut on_render: FRender,
     ) -> bool
     where
-        FRender: FnMut(bool, &OverlayContext<'_>),
+        FRender: FnMut(OverlayMode, &OverlayContext<'_>),
     {
         if !dirty {
             return false;
@@ -582,9 +664,22 @@ impl WorkerState {
         }
         if let Some(commit) = pending_commit {
             self.advice = commit.advice;
-            self.visible = commit.visible;
+            self.overlay_mode = commit.overlay_mode;
             self.board = commit.board;
             self.clear_latch = commit.clear_latch;
+            let game_changed = match commit.game_key {
+                Some(new_key) => {
+                    let seq_reset =
+                        self.advice.seq > 0 && self.advice.seq < self.win_rate.last_eval_seq;
+                    let changed = self.last_game_snap.as_ref() != Some(&*new_key) || seq_reset;
+                    self.last_game_snap = Some(*new_key);
+                    changed
+                }
+                None => false,
+            };
+            if game_changed {
+                self.win_rate.observe(&self.advice);
+            }
             if self.advice.status == "error" {
                 append_log(env.log_path, &self.advice.message)
             }
@@ -620,11 +715,12 @@ impl WorkerState {
             );
         }
         on_render(
-            self.visible,
+            self.overlay_mode,
             &OverlayContext {
                 advice: &self.advice,
                 screen: active_screen,
                 latched_targeted: self.latch.map(|(_, act)| act),
+                win_rate: self.win_rate.current(),
             },
         );
         false
@@ -638,7 +734,7 @@ impl WorkerState {
     ) -> bool
     where
         FReadState: FnOnce() -> std::io::Result<FileRead>,
-        FRender: FnMut(bool, &OverlayContext<'_>),
+        FRender: FnMut(OverlayMode, &OverlayContext<'_>),
     {
         let mut dirty = false;
         if env.reload.current_gen() != self.seen_reload {
@@ -669,9 +765,13 @@ impl WorkerState {
                             env.net,
                             &read.raw,
                         ) {
-                            StateProcessOutcome::Ok(advice, visible, board, clear_latch) => {
-                                Some((advice, visible, board, clear_latch))
-                            }
+                            StateProcessOutcome::Ok(processed) => Some((
+                                processed.advice,
+                                processed.overlay_mode,
+                                processed.board,
+                                processed.clear_latch,
+                                Some(processed.game_key),
+                            )),
                             StateProcessOutcome::ParseErr(err)
                                 if self.err_tracker.record_error(&read.raw) =>
                             {
@@ -681,9 +781,10 @@ impl WorkerState {
                                         "error",
                                         format!("Malformed state.json: {err}"),
                                     )),
-                                    true,
+                                    OverlayMode::Full,
                                     self.board,
                                     true,
+                                    None,
                                 ))
                             }
                             StateProcessOutcome::ParseErr(_) => None,
@@ -693,21 +794,23 @@ impl WorkerState {
                                     "error",
                                     format!("Internal advisor panic: {msg}"),
                                 )),
-                                true,
+                                OverlayMode::Full,
                                 self.board,
                                 true,
+                                None,
                             )),
                         };
                         if env.reload.current_gen() != self.seen_reload {
                             return true;
                         }
-                        if let Some((advice, visible, board, clear_latch)) = result {
+                        if let Some((advice, overlay_mode, board, clear_latch, game_key)) = result {
                             pending_commit = Some(PendingStateCommit {
                                 raw: read.raw,
                                 advice,
-                                visible,
+                                overlay_mode,
                                 board,
                                 clear_latch,
+                                game_key,
                             });
                             dirty = true;
                         }
@@ -846,14 +949,14 @@ mod tests {
         write_json_atomic(&state_path, &snap).unwrap();
         let raw = fs::read_to_string(&state_path).unwrap();
 
-        let (out, hud_visible) = match process_state_guarded(&mut session, &data, &net, &raw) {
-            StateProcessOutcome::Ok(out, vis, _, _) => (*out, vis),
+        let (out, overlay_mode) = match process_state_guarded(&mut session, &data, &net, &raw) {
+            StateProcessOutcome::Ok(p) => (*p.advice, p.overlay_mode),
             StateProcessOutcome::ParseErr(err) => panic!("unexpected parse error: {err}"),
             StateProcessOutcome::Panic(msg) => panic!("unexpected panic: {msg}"),
         };
         assert_eq!(out.status, "ok");
         assert!(out.best_action.is_some());
-        assert!(hud_visible);
+        assert_eq!(overlay_mode, OverlayMode::Full);
         assert!(matches!(
             process_state_guarded(&mut session, &data, &net, "{invalid"),
             StateProcessOutcome::ParseErr(_)
@@ -1092,15 +1195,15 @@ mod tests {
             reload: &reload,
         };
         let mut ws = WorkerState::new(0, None, None);
-        let mut renders: Vec<(bool, u64, Option<i32>)> = Vec::new();
+        let mut renders: Vec<(OverlayMode, u64, Option<i32>)> = Vec::new();
 
         assert!(!ws.poll_once(
             &env,
             || read_file_with_stamp(&state_path),
-            |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+            |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
         ));
         assert!(advice_path.exists());
-        assert_eq!(renders, vec![(true, 1, Some(1920))]);
+        assert_eq!(renders, vec![(OverlayMode::Full, 1, Some(1920))]);
 
         renders.clear();
         fs::write(&advice_tmp, "{}").unwrap();
@@ -1124,26 +1227,29 @@ mod tests {
             assert!(!ws.poll_once(
                 &env,
                 || read_file_with_stamp(&state_path),
-                |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+                |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
             ));
         }
         assert_eq!(ws.seen_reload, 1);
-        assert!(!ws.visible);
+        assert_eq!(ws.overlay_mode, OverlayMode::Off);
         assert_eq!(ws.advice.seq, 0);
         assert_eq!(ws.advice.status, "waiting");
         assert!(ws.screen.is_none());
         assert!(!advice_path.exists());
-        assert_eq!(renders, vec![(false, 0, None)]);
+        assert_eq!(renders, vec![(OverlayMode::Off, 0, None)]);
 
         // Publishing fresh state.json (even with repeated seq=1) activates the new session.
         fs::write(&state_path, &state_raw).unwrap();
         assert!(!ws.poll_once(
             &env,
             || read_file_with_stamp(&state_path),
-            |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+            |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
         ));
         assert!(advice_path.exists());
-        assert_eq!(renders, vec![(false, 0, None), (true, 1, None)]);
+        assert_eq!(
+            renders,
+            vec![(OverlayMode::Off, 0, None), (OverlayMode::Full, 1, None)]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1197,14 +1303,14 @@ mod tests {
             reload: &reload,
         };
         let mut ws = WorkerState::new(reload.current_gen(), stale_state, stale_screen);
-        let mut renders: Vec<(bool, u64, Option<i32>)> = Vec::new();
+        let mut renders: Vec<(OverlayMode, u64, Option<i32>)> = Vec::new();
 
         assert!(!ws.poll_once(
             &env,
             || read_file_with_stamp(&state_path),
-            |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+            |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
         ));
-        assert!(!ws.visible);
+        assert_eq!(ws.overlay_mode, OverlayMode::Off);
         assert_eq!(ws.advice.seq, 0);
         assert!(ws.screen.is_none());
         assert!(!advice_path.exists());
@@ -1220,14 +1326,14 @@ mod tests {
         assert!(!ws.poll_once(
             &env,
             || read_file_with_stamp(&state_path),
-            |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+            |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
         ));
-        assert!(ws.visible);
+        assert_eq!(ws.overlay_mode, OverlayMode::Full);
         assert_eq!(ws.advice.seq, 1);
         assert!(ws.stale_state.is_none());
         assert!(ws.stale_screen.is_none());
         assert!(advice_path.exists());
-        assert_eq!(renders, vec![(true, 1, Some(3840))]);
+        assert_eq!(renders, vec![(OverlayMode::Full, 1, Some(3840))]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1322,13 +1428,13 @@ mod tests {
             reload: &reload,
         };
         let mut ws = WorkerState::new(0, None, None);
-        let mut renders: Vec<(bool, u64, Option<i32>)> = Vec::new();
+        let mut renders: Vec<(OverlayMode, u64, Option<i32>)> = Vec::new();
         assert!(!ws.poll_once(
             &env,
             || read_file_with_stamp(&state_path),
-            |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+            |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
         ));
-        assert_eq!(renders, vec![(true, 1, Some(1920))]);
+        assert_eq!(renders, vec![(OverlayMode::Full, 1, Some(1920))]);
         fs::remove_file(&advice_path).unwrap();
         renders.clear();
 
@@ -1345,13 +1451,13 @@ mod tests {
             assert!(!ws.poll_once(
                 &env,
                 || read_file_with_stamp(&state_path),
-                |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+                |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
             ));
-            assert!(!ws.visible);
+            assert_eq!(ws.overlay_mode, OverlayMode::Off);
             assert_eq!(ws.advice.seq, 0);
             assert!(ws.screen.is_none());
             assert!(!advice_path.exists());
-            assert_eq!(renders, vec![(false, 0, None)]);
+            assert_eq!(renders, vec![(OverlayMode::Off, 0, None)]);
         }
 
         std::thread::sleep(Duration::from_millis(20));
@@ -1364,12 +1470,12 @@ mod tests {
         assert!(!ws.poll_once(
             &env,
             || read_file_with_stamp(&state_path),
-            |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+            |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
         ));
-        assert!(ws.visible);
+        assert_eq!(ws.overlay_mode, OverlayMode::Full);
         assert_eq!(ws.advice.seq, 1);
         assert!(advice_path.exists());
-        assert_eq!(*renders.last().unwrap(), (true, 1, Some(3840)));
+        assert_eq!(*renders.last().unwrap(), (OverlayMode::Full, 1, Some(3840)));
     }
 
     #[test]
@@ -1412,7 +1518,7 @@ mod tests {
             reload: &reload,
         };
         let mut ws = WorkerState::new(0, Some(stale_state), None);
-        let mut renders: Vec<(bool, u64, Option<i32>)> = Vec::new();
+        let mut renders: Vec<(OverlayMode, u64, Option<i32>)> = Vec::new();
 
         // Worker opens and reads old file A, then Lua replaces state.json on disk with B before
         // poll_once evaluates staleness on read_a. Same-handle stamp must still suppress A.
@@ -1423,9 +1529,9 @@ mod tests {
                 fs::write(&state_path, &new_state_raw)?;
                 Ok(read_a)
             },
-            |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+            |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
         ));
-        assert!(!ws.visible);
+        assert_eq!(ws.overlay_mode, OverlayMode::Off);
         assert_eq!(ws.advice.seq, 0);
         assert!(!advice_path.exists());
         assert!(renders.is_empty());
@@ -1434,12 +1540,12 @@ mod tests {
         assert!(!ws.poll_once(
             &env,
             || read_file_with_stamp(&state_path),
-            |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+            |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
         ));
-        assert!(ws.visible);
+        assert_eq!(ws.overlay_mode, OverlayMode::Full);
         assert_eq!(ws.advice.seq, 1);
         assert!(advice_path.exists());
-        assert_eq!(renders, vec![(true, 1, None)]);
+        assert_eq!(renders, vec![(OverlayMode::Full, 1, None)]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1461,17 +1567,18 @@ mod tests {
         let state_raw = serde_json::to_string(&snap).unwrap();
 
         let mut ws = WorkerState::new(0, None, None);
-        let StateProcessOutcome::Ok(advice, visible, board, clear_latch) =
+        let StateProcessOutcome::Ok(p) =
             process_state_guarded(&mut ws.session, &data, &net, &state_raw)
         else {
             panic!("expected valid processed state");
         };
         let commit = PendingStateCommit {
             raw: state_raw,
-            advice,
-            visible,
-            board,
-            clear_latch,
+            advice: p.advice,
+            overlay_mode: p.overlay_mode,
+            board: p.board,
+            clear_latch: p.clear_latch,
+            game_key: Some(p.game_key),
         };
         let env = WorkerEnv {
             data: &data,
@@ -1630,14 +1737,14 @@ mod tests {
             reload: &reload,
         };
         let mut ws = WorkerState::new(0, None, None);
-        let mut renders: Vec<(bool, u64, Option<i32>)> = Vec::new();
+        let mut renders: Vec<(OverlayMode, u64, Option<i32>)> = Vec::new();
 
         assert!(!ws.poll_once(
             &env,
             || read_file_with_stamp(&state_path),
-            |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+            |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
         ));
-        assert_eq!(renders, vec![(true, 1, Some(1920))]);
+        assert_eq!(renders, vec![(OverlayMode::Full, 1, Some(1920))]);
         fs::remove_file(&advice_path).unwrap();
         renders.clear();
 
@@ -1652,14 +1759,14 @@ mod tests {
             assert!(!ws.poll_once(
                 &env,
                 || read_file_with_stamp(&state_path),
-                |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+                |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
             ));
-            assert!(!ws.visible);
+            assert_eq!(ws.overlay_mode, OverlayMode::Off);
             assert_eq!(ws.advice.seq, 0);
             assert_eq!(ws.advice.status, "waiting");
             assert!(ws.screen.is_none());
             assert!(!advice_path.exists());
-            assert_eq!(renders, vec![(false, 0, None)]);
+            assert_eq!(renders, vec![(OverlayMode::Off, 0, None)]);
         }
 
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1679,12 +1786,12 @@ mod tests {
         assert!(!ws.poll_once(
             &env,
             || read_file_with_stamp(&state_path),
-            |vis, ctx| renders.push((vis, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
+            |mode, ctx| renders.push((mode, ctx.advice.seq, ctx.screen.map(|s| s.viewport_w))),
         ));
         assert!(advice_path.exists());
-        assert!(ws.visible);
+        assert_eq!(ws.overlay_mode, OverlayMode::Full);
         assert_eq!(ws.advice.seq, 1);
-        assert_eq!(*renders.last().unwrap(), (true, 1, Some(3840)));
+        assert_eq!(*renders.last().unwrap(), (OverlayMode::Full, 1, Some(3840)));
     }
 }
 
@@ -1785,13 +1892,13 @@ fn latch_tracks_board_and_pending_selection() {
     snap.glasses[0].known_drink_id = None;
     snap.glasses[0].overridden_drink_id = None;
     let pending_raw = serde_json::to_string(&snap).unwrap();
-    let StateProcessOutcome::Ok(pending_adv, vis1, board1, clear1) =
+    let StateProcessOutcome::Ok(p1) =
         process_state_guarded(&mut ws.session, &data, &net, &pending_raw)
     else {
         panic!("expected Ok outcome for active HoH pending snapshot");
     };
-    assert_eq!(pending_adv.status, "waiting");
-    assert!(!clear1);
+    assert_eq!(p1.advice.status, "waiting");
+    assert!(!p1.clear_latch);
     ws.screen = Some(ScreenLayout {
         state_seq: 10,
         waiting_glass_select: true,
@@ -1802,10 +1909,11 @@ fn latch_tracks_board_and_pending_selection() {
         true,
         Some(PendingStateCommit {
             raw: pending_raw,
-            advice: pending_adv,
-            visible: vis1,
-            board: board1,
-            clear_latch: clear1,
+            advice: p1.advice,
+            overlay_mode: p1.overlay_mode,
+            board: p1.board,
+            clear_latch: p1.clear_latch,
+            game_key: Some(p1.game_key),
         }),
         |_, _| {},
     );
@@ -1815,13 +1923,13 @@ fn latch_tracks_board_and_pending_selection() {
     snap.hoh_attribution_ambiguous = false;
     snap.hoh_board_unattributed = false;
     let missing_id_raw = serde_json::to_string(&snap).unwrap();
-    let StateProcessOutcome::Ok(missing_adv, vis2, board2, clear2) =
+    let StateProcessOutcome::Ok(p2) =
         process_state_guarded(&mut ws.session, &data, &net, &missing_id_raw)
     else {
         panic!("expected Ok outcome for missing-ID snapshot");
     };
-    assert_eq!(missing_adv.status, "waiting");
-    assert!(clear2);
+    assert_eq!(p2.advice.status, "waiting");
+    assert!(p2.clear_latch);
     ws.screen = Some(ScreenLayout {
         state_seq: 11,
         waiting_glass_select: true,
@@ -1833,13 +1941,14 @@ fn latch_tracks_board_and_pending_selection() {
         true,
         Some(PendingStateCommit {
             raw: missing_id_raw,
-            advice: missing_adv,
-            visible: vis2,
-            board: board2,
-            clear_latch: clear2,
+            advice: p2.advice,
+            overlay_mode: p2.overlay_mode,
+            board: p2.board,
+            clear_latch: p2.clear_latch,
+            game_key: Some(p2.game_key),
         }),
-        |vis, ctx| {
-            captured_model = Some(crate::overlay::build_overlay_model(vis, ctx));
+        |mode, ctx| {
+            captured_model = Some(crate::overlay::build_overlay_model(mode, ctx));
         },
     );
     assert_eq!(ws.latch, None);
@@ -1853,21 +1962,22 @@ fn latch_tracks_board_and_pending_selection() {
     snap.glasses[0].opened = false;
     snap.hoh_board_unattributed = true;
     let unattr_raw = serde_json::to_string(&snap).unwrap();
-    let StateProcessOutcome::Ok(unattr_adv, vis3, board3, clear3) =
+    let StateProcessOutcome::Ok(p3) =
         process_state_guarded(&mut ws.session, &data, &net, &unattr_raw)
     else {
         panic!("expected Ok outcome for unattributed snapshot");
     };
-    assert!(clear3);
+    assert!(p3.clear_latch);
     ws.commit_and_render(
         &env,
         true,
         Some(PendingStateCommit {
             raw: unattr_raw,
-            advice: unattr_adv,
-            visible: vis3,
-            board: board3,
-            clear_latch: clear3,
+            advice: p3.advice,
+            overlay_mode: p3.overlay_mode,
+            board: p3.board,
+            clear_latch: p3.clear_latch,
+            game_key: Some(p3.game_key),
         }),
         |_, _| {},
     );
@@ -1989,7 +2099,16 @@ fn reload_and_missing_screen_drop_stale_geometry_at_repeated_seq() {
     ws.last_screen = r#"{"state_seq":1}"#.into();
     ws.last_raw = r#"{"seq":1}"#.into();
     ws.latch = Some((1, Action::UseCheck(0)));
-    ws.visible = true;
+    ws.overlay_mode = OverlayMode::Full;
+    ws.win_rate.observe(&AdviceOutput {
+        eval: Some(pukey_engine::advisor::EvalSnapshot {
+            p_clear: 0.9,
+            p_nd: 0.6,
+            v_round: 0.95,
+            v_rounds: 90.0,
+        }),
+        ..make_status_advice(1, "ok", "active")
+    });
     ws.board = 9;
     *ws.advice = make_status_advice(1, "ok", "active");
     ws.reset_for_reload(1, None, None);
@@ -1999,9 +2118,216 @@ fn reload_and_missing_screen_drop_stale_geometry_at_repeated_seq() {
     assert!(ws.last_raw.is_empty());
     assert!(ws.latch.is_none());
     assert_eq!(ws.advice.seq, 0);
-    assert!(!ws.visible);
+    assert_eq!(ws.overlay_mode, OverlayMode::Off);
+    assert!(ws.win_rate.current().is_none());
+    assert!(ws.last_game_snap.is_none());
     assert_eq!(ws.board, 0);
     assert!(synced_screen(ws.screen.as_ref(), 1).is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn win_rate_tracker_tracks_deltas_persists_waits_and_resets() {
+    use pukey_engine::advisor::EvalSnapshot;
+
+    let make_adv = |seq: u64, round: usize, phase: &str, eval: Option<(f32, f32)>| AdviceOutput {
+        seq,
+        status: if eval.is_some() { "ok" } else { "waiting" }.to_string(),
+        message: String::new(),
+        warning: None,
+        round,
+        phase: phase.to_string(),
+        eval: eval.map(|(v_round, p_clear)| EvalSnapshot {
+            v_round,
+            p_clear,
+            p_nd: 0.5,
+            v_rounds: 50.0,
+        }),
+        best_action: None,
+        recommendations: Vec::new(),
+        slots: Vec::new(),
+        shop: None,
+        search_ms: 0.0,
+    };
+
+    let mut tr = WinRateTracker::default();
+    assert!(tr.current().is_none());
+
+    // Initial baseline has no deltas.
+    tr.observe(&make_adv(1, 3, "TrickPhase", Some((0.80, 0.90))));
+    assert_eq!(
+        tr.current(),
+        Some(WinRateSnapshot {
+            round_win: 0.80,
+            clear: 0.90,
+            delta_round_win: None,
+            delta_clear: None,
+        })
+    );
+
+    // Same-round decision sets both deltas.
+    tr.observe(&make_adv(2, 3, "SelectGlass", Some((0.65, 0.86))));
+    let after_move = tr.current().unwrap();
+    assert!((after_move.delta_round_win.unwrap() - (-0.15)).abs() < 1e-5);
+    assert!((after_move.delta_clear.unwrap() - (-0.04)).abs() < 1e-5);
+
+    // Resolving / waiting frames preserve values and deltas.
+    tr.observe(&make_adv(3, 3, "Resolving", None));
+    assert_eq!(tr.current(), Some(after_move));
+
+    // Non-finite eval is ignored without wiping last valid snapshot.
+    tr.observe(&make_adv(4, 3, "TrickPhase", Some((f32::NAN, 0.5))));
+    assert_eq!(tr.current(), Some(after_move));
+
+    // Entering SoulShop keeps delta_clear and clears delta_round_win.
+    tr.observe(&make_adv(5, 3, "SoulShop", Some((0.92, 0.89))));
+    let in_shop = tr.current().unwrap();
+    assert!(in_shop.delta_round_win.is_none());
+    assert!((in_shop.delta_clear.unwrap() - 0.03).abs() < 1e-5);
+
+    // Another eval inside the same SoulShop restores both deltas.
+    tr.observe(&make_adv(6, 3, "SoulShop", Some((0.95, 0.91))));
+    let shop_after = tr.current().unwrap();
+    assert!((shop_after.delta_round_win.unwrap() - 0.03).abs() < 1e-5);
+    assert!((shop_after.delta_clear.unwrap() - 0.02).abs() < 1e-5);
+
+    // Advancing to next round keeps delta_clear and clears delta_round_win.
+    tr.observe(&make_adv(7, 4, "BoardReroll", Some((0.70, 0.93))));
+    let next_round = tr.current().unwrap();
+    assert!(next_round.delta_round_win.is_none());
+    assert!((next_round.delta_clear.unwrap() - 0.02).abs() < 1e-5);
+
+    // Round regression resets tracker cleanly (new baseline with no deltas).
+    tr.observe(&make_adv(8, 1, "BoardReroll", Some((0.96, 0.97))));
+    assert_eq!(
+        tr.current(),
+        Some(WinRateSnapshot {
+            round_win: 0.96,
+            clear: 0.97,
+            delta_round_win: None,
+            delta_clear: None,
+        })
+    );
+
+    // Seq regression also resets tracker cleanly.
+    tr.observe(&make_adv(2, 1, "TrickPhase", Some((0.88, 0.94))));
+    assert_eq!(
+        tr.current(),
+        Some(WinRateSnapshot {
+            round_win: 0.88,
+            clear: 0.94,
+            delta_round_win: None,
+            delta_clear: None,
+        })
+    );
+
+    // Idle clears snapshot entirely.
+    tr.observe(&make_adv(3, 1, "Idle", None));
+    assert!(tr.current().is_none());
+}
+
+#[test]
+fn mode_only_toggle_preserves_win_rate_and_deltas() {
+    let dir = std::env::temp_dir().join("pukey_helper_mode_toggle_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let data = GameData::load_embedded().unwrap();
+    let net = CpuNet::new_deterministic_for_test();
+    let reload = ReloadTracker::new();
+    let env = WorkerEnv {
+        data: &data,
+        net: &net,
+        screen_path: &dir.join("screen.json"),
+        advice_path: &dir.join("advice.json"),
+        log_path: &dir.join("engine.log"),
+        reload: &reload,
+    };
+    let mut ws = WorkerState::new(0, None, None);
+
+    let mut st = pukey_sim::ChallengeState::new(&data, 123);
+    let mut snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 1, 1);
+    let raw1 = serde_json::to_string(&snap).unwrap();
+    let StateProcessOutcome::Ok(p1) = process_state_guarded(&mut ws.session, &data, &net, &raw1)
+    else {
+        panic!("expected Ok");
+    };
+    ws.commit_and_render(
+        &env,
+        true,
+        Some(PendingStateCommit {
+            raw: raw1,
+            advice: p1.advice,
+            overlay_mode: p1.overlay_mode,
+            board: p1.board,
+            clear_latch: p1.clear_latch,
+            game_key: Some(p1.game_key),
+        }),
+        |_, _| {},
+    );
+
+    // Real gameplay change (player alcohol changes) populates deltas.
+    st.player_alcohol = 3;
+    snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 2, 1);
+    let raw2 = serde_json::to_string(&snap).unwrap();
+    let StateProcessOutcome::Ok(p2) = process_state_guarded(&mut ws.session, &data, &net, &raw2)
+    else {
+        panic!("expected Ok");
+    };
+    ws.commit_and_render(
+        &env,
+        true,
+        Some(PendingStateCommit {
+            raw: raw2,
+            advice: p2.advice,
+            overlay_mode: p2.overlay_mode,
+            board: p2.board,
+            clear_latch: p2.clear_latch,
+            game_key: Some(p2.game_key),
+        }),
+        |_, _| {},
+    );
+    let expected_wr = ws.win_rate.current().unwrap();
+    assert!(expected_wr.delta_round_win.is_some());
+    assert!(expected_wr.delta_clear.is_some());
+
+    // Cycling F8 on the exact same game state with bumped seq preserves win_rate & deltas.
+    for (seq, mode) in [
+        (3, OverlayMode::WinRate),
+        (4, OverlayMode::Off),
+        (5, OverlayMode::Full),
+    ] {
+        snap.seq = seq;
+        snap.overlay_mode = mode;
+        let raw = serde_json::to_string(&snap).unwrap();
+        let StateProcessOutcome::Ok(p) = process_state_guarded(&mut ws.session, &data, &net, &raw)
+        else {
+            panic!("expected Ok");
+        };
+        let mut rendered = None;
+        ws.commit_and_render(
+            &env,
+            true,
+            Some(PendingStateCommit {
+                raw,
+                advice: p.advice,
+                overlay_mode: p.overlay_mode,
+                board: p.board,
+                clear_latch: p.clear_latch,
+                game_key: Some(p.game_key),
+            }),
+            |m, ctx| {
+                rendered = Some(crate::overlay::build_overlay_model(m, ctx));
+            },
+        );
+        let model = rendered.unwrap();
+        assert_eq!(ws.win_rate.current(), Some(expected_wr));
+        assert_eq!(model.visible, mode != OverlayMode::Off);
+        if mode == OverlayMode::WinRate {
+            assert!(model.boxes.is_empty() && model.pills.is_empty() && model.banner.is_none());
+            assert_eq!(model.hud.footer, "[F8] Win Rate Only");
+        }
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

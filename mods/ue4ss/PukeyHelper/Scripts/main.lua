@@ -62,7 +62,7 @@ end
 
 -- Runtime state tracked strictly from player-observable events.
 local tracker = {
-    enabled_hud = true,
+    overlay_mode = "full",
     dll_ok = false,
     dll_err = nil,
     seq = 0,
@@ -1642,7 +1642,7 @@ end
 local function build_idle_snapshot()
     return {
         seq = tracker.seq,
-        hud_visible = false,
+        overlay_mode = "off",
         phase = "Idle",
         board_gen = math.floor(tracker.board_gen),
         round = 1,
@@ -1660,7 +1660,7 @@ end
 local function build_transient_wait_snapshot()
     return {
         seq = tracker.seq,
-        hud_visible = tracker.enabled_hud,
+        overlay_mode = tracker.overlay_mode,
         phase = "Resolving",
         board_gen = math.floor(tracker.board_gen),
         round = math.max(1, math.min(99, math.floor(tracker.last_round > 0 and tracker.last_round or 1))),
@@ -2208,7 +2208,7 @@ local function build_live_snapshot()
 
     return {
         seq = tracker.seq,
-        hud_visible = tracker.enabled_hud,
+        overlay_mode = tracker.overlay_mode,
         phase = effective_phase,
         board_gen = math.floor(tracker.board_gen),
         round = round,
@@ -2999,17 +2999,23 @@ elseif LoopAsync and ExecuteInGameThread then
     end)
 end
 
--- Hotkeys: F8 toggle HUD, F7 force SoulShop advise, F9 write reflection diagnostics.
+-- Hotkeys: F8 cycle overlay mode (full -> win_rate -> off), F7 force SoulShop advise, F9 write reflection diagnostics.
 pcall(function()
     if not RegisterKeyBind or not Key or not ExecuteInGameThread then
         return
     end
     RegisterKeyBind(Key.F8, function()
         ExecuteInGameThread(function()
-            tracker.enabled_hud = not tracker.enabled_hud
+            if tracker.overlay_mode == "full" then
+                tracker.overlay_mode = "win_rate"
+            elseif tracker.overlay_mode == "win_rate" then
+                tracker.overlay_mode = "off"
+            else
+                tracker.overlay_mode = "full"
+            end
             tracker.last_state_json = nil
             write_state_if_changed()
-            print("[PukeyHelper] HUD " .. (tracker.enabled_hud and "ON" or "OFF"))
+            print("[PukeyHelper] Overlay mode: " .. tracker.overlay_mode)
         end)
     end)
 

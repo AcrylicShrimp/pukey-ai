@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use crate::search::{LeafCache, SearchAdvice, SearchBackend, advise_cached};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct LiveHandCard {
     pub skill_id: i32,
     #[serde(default = "default_remain_turns")]
@@ -32,7 +32,7 @@ fn default_remain_turns() -> i8 {
     -1
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct LiveGlass {
     pub intact: bool,
     pub opened: bool,
@@ -50,7 +50,7 @@ fn default_one_i32() -> i32 {
     1
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct LiveRoundModifiers {
     #[serde(default)]
     pub alcohol_max_bonus: i32,
@@ -83,11 +83,20 @@ fn default_one_f32() -> f32 {
     1.0
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayMode {
+    #[default]
+    Full,
+    WinRate,
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct LiveStateSnapshot {
     pub seq: u64,
-    #[serde(default = "default_true")]
-    pub hud_visible: bool,
+    #[serde(default)]
+    pub overlay_mode: OverlayMode,
     pub phase: String,
     pub board_gen: u64,
     pub round: usize,
@@ -216,10 +225,6 @@ impl LiveStateSnapshot {
                     && g.overridden_drink_id.is_none()
             })
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_one_usize() -> usize {
@@ -1253,33 +1258,33 @@ fn action_target_slot(act: Option<Action>) -> Option<usize> {
 
 fn format_action_label(data: &GameData, st: &ChallengeState, act: Option<Action>) -> String {
     match act {
-        Some(Action::AcceptBoard) => "ACCEPT Board".to_string(),
+        Some(Action::AcceptBoard) => "Keep Drinks".to_string(),
         Some(Action::RerollBoard) => {
             let cost = st.current_board_reroll_cost(data);
             if cost == 0 {
-                "REROLL Board (FREE)".to_string()
+                "Reroll Drinks (Free)".to_string()
             } else {
-                format!("REROLL Board ({cost}c)")
+                format!("Reroll Drinks ({cost}c)")
             }
         }
-        Some(Action::EndTrickPhase) => "END Tricks -> Select Glass".to_string(),
-        Some(Action::UseDoubleFist) => "USE Double-Fist".to_string(),
-        Some(Action::UseCoolOff) => "USE Cool Off".to_string(),
-        Some(Action::UseBellOfConfusion) => "USE Bell of Confusion".to_string(),
-        Some(Action::UseDoping) => "USE Doping".to_string(),
-        Some(Action::UsePukeyKiss) => "USE Pukey Kiss".to_string(),
-        Some(Action::UseResettingShot) => "USE Resetting Shot".to_string(),
-        Some(Action::UseCheck(s)) => format!("CHECK Glass {}", s + 1),
-        Some(Action::UseDemonsBlessing(s)) => format!("BLESS Glass {}", s + 1),
-        Some(Action::UseBreakthrough(s)) => format!("SMASH Glass {} (Breakthrough)", s + 1),
+        Some(Action::EndTrickPhase) => "Drink a Glass".to_string(),
+        Some(Action::UseDoubleFist) => "Use Double-Fist".to_string(),
+        Some(Action::UseCoolOff) => "Use Cool Off".to_string(),
+        Some(Action::UseBellOfConfusion) => "Use Bell of Confusion".to_string(),
+        Some(Action::UseDoping) => "Use Doping".to_string(),
+        Some(Action::UsePukeyKiss) => "Use Pukey Kiss".to_string(),
+        Some(Action::UseResettingShot) => "Use Resetting Shot".to_string(),
+        Some(Action::UseCheck(s)) => format!("Check Glass {}", s + 1),
+        Some(Action::UseDemonsBlessing(s)) => format!("Bless Glass {}", s + 1),
+        Some(Action::UseBreakthrough(s)) => format!("Breakthrough Glass {}", s + 1),
         Some(Action::UseHeavenOrHell { slot, want_hell }) => {
             if want_hell {
-                format!("HoH -> HELL Glass {}", slot + 1)
+                format!("Heaven or Hell -> Hell {}", slot + 1)
             } else {
-                format!("HoH -> WATER Glass {}", slot + 1)
+                format!("Heaven or Hell -> Water {}", slot + 1)
             }
         }
-        Some(Action::SelectGlass(s)) => format!("DRINK Glass {}", s + 1),
+        Some(Action::SelectGlass(s)) => format!("Drink Glass {}", s + 1),
         Some(Action::DiscardCardType(kind)) => {
             let name = match kind {
                 CardKind::Active(idx) => data.active_tricks[idx as usize].name.as_str(),
@@ -1289,21 +1294,21 @@ fn format_action_label(data: &GameData, st: &ChallengeState, act: Option<Action>
                 CardKind::DemonsLiver(_) => "Demon's Liver Lv.4",
                 CardKind::BadBuzz => "Bad Buzz",
             };
-            format!("DISCARD {name}")
+            format!("Discard {name}")
         }
-        Some(Action::AcceptFamRule) => "ACCEPT Fam Rule".to_string(),
+        Some(Action::AcceptFamRule) => "Accept Fam Rule".to_string(),
         Some(Action::ChangeFamRule) => {
-            format!("REROLL Fam Rule ({}c)", st.current_fam_change_cost())
+            format!("Change Fam Rule ({}c)", st.current_fam_change_cost())
         }
         Some(Action::BuySoulOffer(k)) => {
             if let Some(Some(s_idx)) = st.shop_offers.get(k) {
                 let s = &data.souls[*s_idx];
-                format!("BUY {} ({}c)", s.name, s.required_coin)
+                format!("Buy {} ({}c)", s.name, s.required_coin)
             } else {
-                format!("BUY Offer {}", k + 1)
+                format!("Buy Offer {}", k + 1)
             }
         }
-        Some(Action::LeaveSoulShop) => "LEAVE Shop".to_string(),
+        Some(Action::LeaveSoulShop) => "Leave Shop".to_string(),
         None => "Unknown".to_string(),
     }
 }
@@ -1430,7 +1435,7 @@ pub fn snapshot_from_challenge_state(
 
     LiveStateSnapshot {
         seq,
-        hud_visible: true,
+        overlay_mode: OverlayMode::Full,
         phase,
         board_gen,
         round: st.round,
@@ -1536,7 +1541,7 @@ mod tests {
         // Start a board with pre-shuffle [10 (Hellmouth), 20 (Hellquila), 40 (Hellspirytus)] hidden on slots.
         let mut snap = LiveStateSnapshot {
             seq: 1,
-            hud_visible: true,
+            overlay_mode: OverlayMode::Full,
             phase: "TrickPhase".to_string(),
             board_gen: 1,
             round: 10,
@@ -2519,5 +2524,33 @@ mod tests {
                 .as_deref()
                 .is_some_and(|w| w.contains("Ambiguous Heaven or Hell"))
         );
+    }
+
+    #[test]
+    fn overlay_mode_serde_roundtrip_and_default() {
+        for (mode, expected) in [
+            (OverlayMode::Full, "\"full\""),
+            (OverlayMode::WinRate, "\"win_rate\""),
+            (OverlayMode::Off, "\"off\""),
+        ] {
+            let encoded = serde_json::to_string(&mode).unwrap();
+            assert_eq!(encoded, expected);
+            let decoded: OverlayMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+        }
+
+        let minimal = r#"{
+            "seq": 1,
+            "phase": "TrickPhase",
+            "board_gen": 1,
+            "round": 1,
+            "player_alcohol": 0,
+            "player_alcohol_max": 15,
+            "fam_alcohol": 0,
+            "lp": 5,
+            "coins": 0
+        }"#;
+        let snap: LiveStateSnapshot = serde_json::from_str(minimal).unwrap();
+        assert_eq!(snap.overlay_mode, OverlayMode::Full);
     }
 }

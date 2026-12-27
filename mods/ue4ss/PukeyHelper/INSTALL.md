@@ -6,7 +6,7 @@ Real-time **Belief Expectimax Search** advisor for **PUKEY GODDESS SHOT TRICK** 
 
 - **Zero separate server**: drop one mod folder into RE-UE4SS and launch the game normally via Steam.
 - **Zero system DLL proxying**: loads its pure-Rust LibTorch-free engine (`pukey_helper.dll`) cleanly inside the RE-UE4SS mod directory via standard Lua `package.loadlib` without calling unstable Lua C API symbols.
-- **Transparent Win32 HUD overlay**: displays the 4-Head evaluation bar (`P(round)`, `E[rem]`, `P(R99 Clear)`, `P(Zero-Death)`), Best Action + Top-3 comparisons, per-glass Bayesian belief probabilities, and Soul Shop bundle optimization.
+- **Transparent Win32 HUD overlay**: displays plain-English `Round Win` and `Clear` win rates with live `±%` decision deltas, Top-3 recommended actions, per-glass probabilities, and Soul Shop bundle recommendations.
 - **Strict Fair-Play**:
   - Never reads hidden post-shuffle glass identities (`DrinkData` is only read pre-shuffle as an unordered multiset, or post-shuffle after `bIsOpenedToPlayer` is true).
   - Never spoils uninspected Soul Shop spots (`0/3` -> `3/3` scan gating until you walk up to each inspectable spot, with optional `F7` partial override).
@@ -24,7 +24,7 @@ Real-time **Belief Expectimax Search** advisor for **PUKEY GODDESS SHOT TRICK** 
 
 ## Hotkeys & Configuration
 
-- **`F8`**: Toggle HUD overlay on/off
+- **`F8`**: Cycle overlay mode (`Full` -> `Win Rate Only` -> `Off`)
 - **`F7`**: Force Shop recommendation from currently inspected Souls (`< 3/3`)
 - **`F9`**: Write live reflection diagnostics to `runtime/lua_diag.log`
 - **`config.json`**:

@@ -974,6 +974,11 @@ impl Painter<'_> {
         })
     }
 
+    fn measure_width(&mut self, text: &str, bold: bool, px: i32) -> i32 {
+        self.measure(text, bold, px)
+            .map_or(0, |run| (run.bounds.right - run.bounds.left).max(0))
+    }
+
     fn label(&mut self, text: &str, area: Bounds, ink: u32, bold: bool, center: bool, px: i32) {
         if let Some(run) = self.measure(text, bold, px) {
             self.draw_text(run, area, ink, center)
@@ -1154,13 +1159,18 @@ impl Painter<'_> {
         }
         let hud = &m.hud;
         let (_, y, mut pw, ph) = hud.hud_rect(w, h);
-        let max_text_w = std::iter::once((hud.title.as_str(), true))
-            .chain(hud.lines.iter().map(|l| (l.text.as_str(), l.bold)))
-            .chain(std::iter::once((hud.footer.as_str(), false)))
-            .filter_map(|(s, bold)| self.measure(s, bold, px))
-            .map(|run| (run.bounds.right - run.bounds.left).max(0))
-            .max()
-            .unwrap_or(0);
+        let mut max_text_w = self
+            .measure_width(&hud.title, true, px)
+            .max(self.measure_width(&hud.footer, false, px));
+        for line in &hud.lines {
+            let mut lw = self.measure_width(&line.text, line.bold, px);
+            if let Some((suf, _)) = &line.suffix {
+                lw = lw
+                    .saturating_add(px)
+                    .saturating_add(self.measure_width(suf, line.bold, px));
+            }
+            max_text_w = max_text_w.max(lw);
+        }
         let gap = metrics.margin_x.min(w.min(h).max(0) / 3);
         let needed_pw = max_text_w + 2 * (metrics.pad_x + metrics.border);
         pw = pw.max(needed_pw).min((w - 2 * gap).max(1));
@@ -1210,14 +1220,23 @@ impl Painter<'_> {
             if row + metrics.line_h > footer_top - metrics.pad_y {
                 break;
             }
-            self.label(
-                &line.text,
-                [l, row, r, row + metrics.line_h],
-                line.color,
-                line.bold,
-                false,
-                px,
-            );
+            let area = [l, row, r, row + metrics.line_h];
+            if let Some(run) = self.measure(&line.text, line.bold, px) {
+                let base_w = (run.bounds.right - run.bounds.left).max(0);
+                self.draw_text(run, area, line.color, false);
+                if let Some((suf, suf_color)) = &line.suffix
+                    && l.saturating_add(base_w).saturating_add(px) < r
+                {
+                    self.label(
+                        suf,
+                        [l + base_w + px, row, r, row + metrics.line_h],
+                        *suf_color,
+                        line.bold,
+                        false,
+                        px,
+                    );
+                }
+            }
             row += metrics.line_h;
         }
         self.label(
@@ -1230,14 +1249,11 @@ impl Painter<'_> {
         );
         if let Some(banner) = &m.banner {
             let size = if banner.prominent { px * 4 / 3 } else { px };
-            let head_w = self
-                .measure(&banner.headline, true, size)
-                .map_or(0, |run| (run.bounds.right - run.bounds.left).max(0));
+            let head_w = self.measure_width(&banner.headline, true, size);
             let sub_w = banner
                 .subline
                 .as_deref()
-                .and_then(|sub| self.measure(sub, true, px))
-                .map_or(0, |run| (run.bounds.right - run.bounds.left).max(0));
+                .map_or(0, |sub| self.measure_width(sub, true, px));
             let bw = (size * 30)
                 .max(head_w.max(sub_w) + 2 * (metrics.pad_x + metrics.border))
                 .min((w - 2 * y).max(1));
