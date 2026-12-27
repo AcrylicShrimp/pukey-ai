@@ -426,10 +426,15 @@ end
 
 -- Read UE5's 0-based CurrentTurn as 1-indexed turn_in_round matching pukey-sim.
 local function read_turn_in_round(main_sub)
+    local fallback = (tracker.last_turn >= 1) and tracker.last_turn or 1
     if not is_valid_uobj(main_sub) then
-        return 1
+        return fallback, false
     end
-    return math.max(0, math.floor(safe_get(main_sub, "CurrentTurn") or 0)) + 1
+    local raw = safe_get(main_sub, "CurrentTurn")
+    if not finite(raw) then
+        return fallback, false
+    end
+    return math.max(0, math.floor(raw)) + 1, true
 end
 
 -- Read the 3 face-up dealt bottle IDs shown during BoardReroll; only called pre-pour / pre-shuffle.
@@ -1799,6 +1804,7 @@ local function build_live_snapshot()
     end
 
     local effective_phase = tracker.phase
+    local discard_sel = nil
     if search_active then
         if tracker.phase ~= "SoulShop" then
             on_new_shop_room(resolve_shop_is_lose(search_sub), false)
@@ -1831,6 +1837,9 @@ local function build_live_snapshot()
             and effective_phase ~= "TerminalFailed"
         then
             clear_turn_trick_flags()
+            if discard_mode then
+                discard_sel = safe_get(hand_widget, "DiscardSelection")
+            end
             effective_phase = "DiscardExcess"
         end
     end
@@ -1846,7 +1855,10 @@ local function build_live_snapshot()
     local round = (effective_phase == "SoulShop" and not is_lose)
         and math.max(1, math.min(99, win_count))
         or math.max(1, math.min(99, win_count + 1))
-    local turn_in_round = in_combat and read_turn_in_round(main_sub) or 0
+    local turn_in_round, turn_known = 0, false
+    if in_combat then
+        turn_in_round, turn_known = read_turn_in_round(main_sub)
+    end
     if round ~= tracker.last_round then
         tracker.last_round = round
         tracker.fam_change_count = 0
@@ -1861,7 +1873,7 @@ local function build_live_snapshot()
             tracker.board_ability = nil
             tracker.board_ability_turn = -1
         end
-    elseif in_combat and tracker.last_turn >= 1 and turn_in_round < tracker.last_turn then
+    elseif in_combat and turn_known and tracker.last_turn >= 1 and turn_in_round < tracker.last_turn then
         tracker.turn_rerolls_used = 0
         tracker.last_dealt_round = 0
         tracker.last_dealt_turn = -1
@@ -1898,10 +1910,14 @@ local function build_live_snapshot()
         foreach_hand_card(prog_sub, function(card, slot, id, sealed)
             local auto_rm = safe_get(card, "bAutoRemove") == true
             local rem = auto_rm and (safe_get(card, "AutoRemoveRemainTurn") or -1) or -1
+            local selected = (effective_phase == "DiscardExcess"
+                and is_valid_uobj(discard_sel)
+                and safe_call(discard_sel, "IsSelected", card) == true)
             hand[slot + 1] = json.object({
                 skill_id = id,
                 remain_turns = math.floor(rem),
                 sealed = sealed,
+                selected = selected,
             })
         end)
     end
@@ -1916,7 +1932,9 @@ local function build_live_snapshot()
                 tracker.phase = "BoardReroll"
             end
             if tracker.last_dealt_round ~= round or tracker.last_dealt_turn ~= turn_in_round then
-                tracker.last_turn = turn_in_round
+                if turn_known or tracker.last_turn < 1 then
+                    tracker.last_turn = turn_in_round
+                end
                 tracker.last_dealt_round = round
                 tracker.last_dealt_turn = turn_in_round
             end
@@ -2618,7 +2636,21 @@ local function safe_ftext_str(ftext)
     return nil
 end
 
-local function choice_button_text(button)
+local function match_exit_role(text)
+    if EXIT_CONFIRM_TEXTS[text] then
+        return "confirm"
+    end
+    if EXIT_CONTINUE_TEXTS[text] then
+        return "continue"
+    end
+    return nil
+end
+
+local function choice_button_role(button)
+    if not widget_is_visible(button) then
+        return nil, nil
+    end
+    local first_text = nil
     local candidates = {
         safe_get(button, "NavText"),
         safe_get(button, "NavRichText"),
@@ -2627,10 +2659,14 @@ local function choice_button_text(button)
     }
     for i = 1, 4 do
         local w = candidates[i]
-        if is_valid_uobj(w) then
+        if widget_is_visible(w) then
             local text = safe_ftext_str(safe_call(w, "GetText"))
             if text then
-                return text
+                first_text = first_text or text
+                local role = match_exit_role(text)
+                if role then
+                    return role, text
+                end
             end
         end
     end
@@ -2638,46 +2674,79 @@ local function choice_button_text(button)
     while head <= #queue and visited < 64 do
         local cur = queue[head]
         head = head + 1
-        if is_valid_uobj(cur) then
+        if is_valid_uobj(cur) and (cur == button or widget_is_visible(cur)) then
             visited = visited + 1
-            if cur ~= button and widget_is_visible(cur) then
+            if cur ~= button then
                 local text = safe_ftext_str(safe_call(cur, "GetText"))
                 if text then
-                    return text
+                    first_text = first_text or text
+                    local role = match_exit_role(text)
+                    if role then
+                        return role, text
+                    end
                 end
             end
             local count = safe_call(cur, "GetChildrenCount")
             if finite(count) and count > 0 then
                 for i = 0, math.min(31, math.floor(count) - 1) do
                     local child = safe_call(cur, "GetChildAt", i)
-                    if is_valid_uobj(child) then
+                    if is_valid_uobj(child) and widget_is_visible(child) then
                         queue[#queue + 1] = child
                     end
                 end
             end
         end
     end
-    return nil
+    return nil, first_text
 end
 
-local function choice_button_role(button)
-    local text = choice_button_text(button)
-    if not text then
-        return nil, nil
+local function append_unique_widget(out, seen_addrs, seen_objs, w)
+    if not is_valid_uobj(w) then
+        return false
     end
-    if EXIT_CONFIRM_TEXTS[text] then
-        return "confirm", text
+    local addr = safe_call(w, "GetAddress")
+    if valid_ptr_addr(addr) then
+        addr = (math.type and math.type(addr) == "integer") and addr or math.floor(addr)
+        if seen_addrs[addr] then
+            return false
+        end
+        seen_addrs[addr] = true
+    else
+        for i = 1, #seen_objs do
+            if same_uobj(seen_objs[i], w) then
+                return false
+            end
+        end
+        seen_objs[#seen_objs + 1] = w
     end
-    if EXIT_CONTINUE_TEXTS[text] then
-        return "continue", text
+    out[#out + 1] = w
+    return true
+end
+
+local function widget_has_visible_choice_buttons(w)
+    if not widget_is_visible(w) then
+        return false
     end
-    return nil, text
+    local found = false
+    foreach_tarray(safe_get(w, "ChoiceButtons"), function(_, button)
+        if widget_is_visible(button) then
+            found = true
+        end
+    end)
+    return found
 end
 
 local function collect_wb_choise_simple_roots(primary)
-    local roots = {}
+    local roots, seen_addrs, seen_objs = {}, {}, {}
+    local primary_has_choice_menu = false
     for i = 1, #primary do
-        roots[#roots + 1] = primary[i]
+        local w = primary[i]
+        if append_unique_widget(roots, seen_addrs, seen_objs, w) and widget_has_visible_choice_buttons(w) then
+            primary_has_choice_menu = true
+        end
+    end
+    if primary_has_choice_menu then
+        return roots
     end
     if FindAllOf then
         local ok, list = pcall(FindAllOf, "WB_ChoiseSimple_C")
@@ -2685,8 +2754,11 @@ local function collect_wb_choise_simple_roots(primary)
             for _, cand in ipairs(list) do
                 if is_valid_uobj(cand) then
                     local nm = safe_call(cand, "GetFullName")
-                    if type(nm) ~= "string" or not nm:find("Default__", 1, true) then
-                        roots[#roots + 1] = cand
+                    if (type(nm) ~= "string" or not nm:find("Default__", 1, true))
+                        and widget_is_visible(cand)
+                        and safe_call(cand, "IsInViewport") ~= false
+                    then
+                        append_unique_widget(roots, seen_addrs, seen_objs, cand)
                     end
                 end
             end
@@ -2696,9 +2768,9 @@ local function collect_wb_choise_simple_roots(primary)
 end
 
 local function collect_wb_choise_roots(primary)
-    local roots = {}
+    local roots, seen_addrs, seen_objs = {}, {}, {}
     for i = 1, #primary do
-        roots[#roots + 1] = primary[i]
+        append_unique_widget(roots, seen_addrs, seen_objs, primary[i])
     end
     if FindAllOf then
         local ok, list = pcall(FindAllOf, "WB_Choise_C")
@@ -2706,8 +2778,11 @@ local function collect_wb_choise_roots(primary)
             for _, cand in ipairs(list) do
                 if is_valid_uobj(cand) then
                     local nm = safe_call(cand, "GetFullName")
-                    if type(nm) ~= "string" or not nm:find("Default__", 1, true) then
-                        roots[#roots + 1] = cand
+                    if (type(nm) ~= "string" or not nm:find("Default__", 1, true))
+                        and widget_is_visible(cand)
+                        and safe_call(cand, "IsInViewport") ~= false
+                    then
+                        append_unique_widget(roots, seen_addrs, seen_objs, cand)
                     end
                 end
             end
@@ -2746,7 +2821,7 @@ local function measure_hand(screen, widget_ptrs, main_sub)
     end
     screen.discard_mode = safe_get(hand, "bDiscardMode") == true
     local sel = safe_get(hand, "DiscardSelection")
-    if is_valid_uobj(sel) then
+    if screen.discard_mode and is_valid_uobj(sel) then
         local selected = safe_call(sel, "GetSelectedCount")
         local required = safe_call(sel, "GetRequiredCount")
         if finite(selected) and selected >= 0 then screen.discard_selected_count = math.floor(selected) end
@@ -2827,13 +2902,7 @@ local function shop_actor_bounds_rect(obj, outline, project, vp_w, vp_h)
     return actor_bounds_rect(obj, project, vp_w, vp_h)
 end
 
-local function measure_shop(screen, pc, main_sub, search, current, project, vp_w, vp_h, shop_is_lose)
-    local soul = find_subsystem("BCS_SoulSubsystem")
-    local active = {}
-    -- Only point IDs are public. Never unwrap assignment values for geometry.
-    foreach_tmap(safe_get(soul, "SearchAssignments"), function(k)
-        active[k] = true
-    end, function() return false end)
+local function measure_shop(screen, pc, main_sub, search, current, active, project, vp_w, vp_h, shop_is_lose)
 
     if not shop_is_lose then
         local bartender = is_valid_uobj(main_sub) and safe_get(main_sub, "Bartender") or nil
@@ -2931,7 +3000,14 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
         shop_exit_confirm = json.null, shop_exit_continue = json.null, hand_cards = {},
     })
     local search_sub, current
+    local active_soul_points = {}
+    local cur_is_soul_spot = false
     if effective_phase == "SoulShop" then
+        local soul = find_subsystem("BCS_SoulSubsystem")
+        -- Only point IDs are public. Never unwrap assignment values for geometry.
+        foreach_tmap(safe_get(soul, "SearchAssignments"), function(k)
+            active_soul_points[k] = true
+        end, function() return false end)
         search_sub = find_subsystem("BCS_SearchModeSubsystem")
         current = is_valid_uobj(search_sub) and safe_get(search_sub, "CurrentInteractingObject") or nil
         if is_valid_uobj(current) then
@@ -2939,24 +3015,25 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
             if finite(cur_pid) then
                 cur_pid = math.floor(cur_pid)
                 screen.shop_interacting_point_id = cur_pid
+                cur_is_soul_spot = active_soul_points[cur_pid] == true
             else
                 cur_pid = nil
             end
-            local cur_sid = (cur_pid and tracker.shop_scanned_by_point[cur_pid])
-                or safe_fname_str(safe_get(safe_get(current, "Soul DataAsset"), "SoulID"))
-            if type(cur_sid) == "string" and cur_sid ~= "" then
-                screen.shop_interacting_soul_id = cur_sid
-            end
-            local cur_wb = safe_get(current, "WB Choise")
-            local cur_dlg = safe_get(current, "WB Dialoge")
-            local cur_confirm = safe_get(current, "WB Confirm")
-            local left_ptr, right_ptr, any_hand = extract_hand_choice_ptrs(cur_wb)
-            if any_hand or widget_is_visible(cur_wb)
-                or (cur_pid ~= 13 and cur_pid ~= 15 and (widget_is_visible(cur_dlg) or widget_is_visible(cur_confirm)))
-            then
-                screen.shop_popup_open = true
-                widget_ptrs.shop_confirm_no = left_ptr or json.null
-                widget_ptrs.shop_confirm_yes = right_ptr or json.null
+            if cur_is_soul_spot then
+                local cur_sid = tracker.shop_scanned_by_point[cur_pid]
+                    or safe_fname_str(safe_get(safe_get(current, "Soul DataAsset"), "SoulID"))
+                if type(cur_sid) == "string" and cur_sid ~= "" then
+                    screen.shop_interacting_soul_id = cur_sid
+                end
+                local cur_wb = safe_get(current, "WB Choise")
+                local cur_dlg = safe_get(current, "WB Dialoge")
+                local cur_confirm = safe_get(current, "WB Confirm")
+                local left_ptr, right_ptr, any_hand = extract_hand_choice_ptrs(cur_wb)
+                if any_hand or widget_is_visible(cur_wb) or widget_is_visible(cur_dlg) or widget_is_visible(cur_confirm) then
+                    screen.shop_popup_open = true
+                    widget_ptrs.shop_confirm_no = left_ptr or json.null
+                    widget_ptrs.shop_confirm_yes = right_ptr or json.null
+                end
             end
         end
     end
@@ -2993,11 +3070,17 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
             end
         end
     elseif effective_phase == "SoulShop" then
-        if not screen.shop_popup_open
+        local popup_candidates = nil
+        if cur_is_soul_spot then
+            popup_candidates = collect_wb_choise_roots({ active or false, sub or false })
+        elseif not is_valid_uobj(current) then
+            popup_candidates = { active or false, sub or false }
+        end
+        if popup_candidates and (not screen.shop_popup_open
             or widget_ptrs.shop_confirm_no == json.null
-            or widget_ptrs.shop_confirm_yes == json.null
+            or widget_ptrs.shop_confirm_yes == json.null)
         then
-            for _, widget in ipairs(collect_wb_choise_roots({ active or false, sub or false })) do
+            for _, widget in ipairs(popup_candidates) do
                 local left_ptr, right_ptr, any_hand = extract_hand_choice_ptrs(widget)
                 if any_hand then
                     screen.shop_popup_open = true
@@ -3044,14 +3127,16 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
         end
     end
     if not screen.hoh_coinflip_open
-        and (effective_phase == "TrickPhase" or effective_phase == "Resolving")
+        and (effective_phase == "TrickPhase"
+            or effective_phase == "Resolving"
+            or (effective_phase == "SelectGlass" and tracker.hoh_cast_pending))
     then
         screen.hoh_coinflip_open = has_visible_coinflip()
     end
     local main = find_subsystem("BCS_MainGameSubsystem")
     if effective_phase == "SoulShop" then
         if not screen.shop_popup_open and not screen.shop_exit_menu_open then
-            measure_shop(screen, pc, main, search_sub, current, project, w, h, shop_is_lose == true)
+            measure_shop(screen, pc, main, search_sub, current, active_soul_points, project, w, h, shop_is_lose == true)
         end
     elseif effective_phase ~= "Idle" then
         if effective_phase == "TrickPhase" or effective_phase == "DiscardExcess" then
@@ -3059,10 +3144,17 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
         end
         local player = safe_get(main, "Player")
         local glasses = read_visual_glasses(main)
+        local sel_sub = find_subsystem("BCS_ActorSelectionSubsystem")
+        local sel_enabled, ok_sel = safe_call(sel_sub, "IsSelectionEnabled")
+        local allow_trick_glass_wait = (effective_phase == "TrickPhase")
+            and ((ok_sel and sel_enabled == true)
+                or (not ok_sel and widget_ptrs.right_button == json.null and #widget_ptrs.hand_cards == 0))
         for i = 1, 3 do
             local glass = glasses[i]
             if glass then
-                if safe_get(glass, "WaitSelectForSkill") == true then screen.waiting_glass_select = true end
+                if allow_trick_glass_wait and safe_get(glass, "WaitSelectForSkill") == true then
+                    screen.waiting_glass_select = true
+                end
                 local owner = safe_get(glass, "SelectedBy")
                 if not is_valid_uobj(owner) or same_uobj(owner, player) then
                     screen.glasses[i] = measure_glass(glass, project, w, h) or json.null
@@ -3271,8 +3363,10 @@ pcall(function()
                 for _, w in ipairs(collect_wb_choise_simple_roots({ act_w or false, sub_w or false })) do
                     if widget_is_visible(w) then
                         foreach_tarray(safe_get(w, "ChoiceButtons"), function(_, button)
-                            local role, text = choice_button_role(button)
-                            choice_texts[#choice_texts + 1] = string.format("%s(%s)", text or "?", role or "none")
+                            if widget_is_visible(button) then
+                                local role, text = choice_button_role(button)
+                                choice_texts[#choice_texts + 1] = string.format("%s(%s)", text or "?", role or "none")
+                            end
                         end)
                     end
                 end

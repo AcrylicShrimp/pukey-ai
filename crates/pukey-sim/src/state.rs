@@ -2059,7 +2059,7 @@ impl ChallengeState {
         }
     }
 
-    fn scaled_coin_gain(&self, base: i32) -> i32 {
+    pub fn scaled_coin_gain(&self, base: i32) -> i32 {
         let mult = self.round_coin_multiplier as f64 * self.coin_cost_rule_mult() as f64;
         (base.max(0) as f64 * mult).floor() as i32
     }

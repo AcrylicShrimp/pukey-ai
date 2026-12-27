@@ -573,20 +573,32 @@ pub fn advise_cached<B: SearchBackend>(
             p_nd: r_pnd[0],
         };
         let u = fallback_ev.utility(w_bust);
+        let mut seen = [false; NUM_ACTIONS];
         for (act, &ok) in mask.iter().enumerate() {
-            if ok {
-                trace.candidates.push(ActionScore {
-                    action: act,
-                    utility: u,
-                    prob: decision.pi[act],
-                    bust: fallback_ev.bust,
-                    v_round: fallback_ev.v_round,
-                    v_rounds: fallback_ev.v_rounds,
-                    p_clear: fallback_ev.p_clear,
-                    p_nd: fallback_ev.p_nd,
-                    equiv_mask: slot_equiv_mask(&symmetric_equiv_actions(state, &mask, act)),
-                });
+            if !ok || seen[act] {
+                continue;
             }
+            let equiv = symmetric_equiv_actions(state, &mask, act);
+            for &a2 in &equiv {
+                seen[a2] = true;
+            }
+            let rep = if equiv.contains(&decision.action) {
+                decision.action
+            } else {
+                act
+            };
+            let prob: f32 = equiv.iter().map(|&a2| decision.pi[a2]).sum();
+            trace.candidates.push(ActionScore {
+                action: rep,
+                utility: u,
+                prob,
+                bust: fallback_ev.bust,
+                v_round: fallback_ev.v_round,
+                v_rounds: fallback_ev.v_rounds,
+                p_clear: fallback_ev.p_clear,
+                p_nd: fallback_ev.p_nd,
+                equiv_mask: slot_equiv_mask(&equiv),
+            });
         }
     }
 
@@ -2343,7 +2355,35 @@ fn build_search_policy_traced(
         weight_sum += w;
     }
     if weight_sum <= 0.0 || !weight_sum.is_finite() {
-        return (best_act, one_hot_action(best_act));
+        let mut pi = [0.0f32; NUM_ACTIONS];
+        let best_equiv = classes
+            .iter()
+            .find(|(a, ..)| *a == best_act)
+            .map(|(_, _, eq, _)| eq.as_slice());
+        if let Some(equiv) = best_equiv {
+            let share = 1.0 / (equiv.len().max(1) as f32);
+            for &a2 in equiv {
+                pi[a2] += share;
+            }
+        } else {
+            pi[best_act] = 1.0;
+        }
+        if let Some(tr) = trace {
+            for (act, ev, equiv, _) in classes {
+                tr.candidates.push(ActionScore {
+                    action: act,
+                    utility: ev.utility(w_bust),
+                    prob: if act == best_act { 1.0 } else { 0.0 },
+                    bust: ev.bust,
+                    v_round: ev.v_round,
+                    v_rounds: ev.v_rounds,
+                    p_clear: ev.p_clear,
+                    p_nd: ev.p_nd,
+                    equiv_mask: slot_equiv_mask(&equiv),
+                });
+            }
+        }
+        return (best_act, pi);
     }
 
     let mut pi = [0.0f32; NUM_ACTIONS];
@@ -3462,5 +3502,61 @@ mod tests {
             .find(|c| matches!(Action::from_index(c.action), Some(Action::UseCheck(0 | 2))))
             .expect("unrevealed UseCheck candidate present");
         assert_eq!(partial_check.equiv_mask, 0b101);
+    }
+
+    #[test]
+    fn advise_cached_deduplicates_symmetric_group_on_nan_backend() {
+        #[derive(Clone, Copy)]
+        struct NanBackend;
+        impl SearchBackend for NanBackend {
+            fn infer_actor_one_tls(self, _obs: &[f32], _mask: &[bool], out_lp: &mut [f32]) {
+                out_lp.fill(f32::NAN);
+            }
+            fn infer_batch_actor_seq(
+                self,
+                _obs_flat: &[f32],
+                _mask_flat: &[bool],
+                _batch: usize,
+                out_lp: &mut [f32],
+            ) {
+                out_lp.fill(f32::NAN);
+            }
+            fn infer_batch_critic_seq(
+                self,
+                _obs_flat: &[f32],
+                _batch: usize,
+                out_v: &mut [f32],
+                out_pr: &mut [f32],
+                out_pc: &mut [f32],
+                out_pnd: &mut [f32],
+            ) {
+                out_v.fill(f32::NAN);
+                out_pr.fill(f32::NAN);
+                out_pc.fill(f32::NAN);
+                out_pnd.fill(f32::NAN);
+            }
+        }
+
+        let data = GameData::load_default().unwrap();
+        let mut cache = LeafCache::new();
+        let mut st = ChallengeState::new(&data, 7);
+        let d0 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d1 = data.find_drink_index_by_id(20).unwrap() as u8;
+        st.glass_drinks = [d0, d1, d1];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [false; 3];
+        st.glass_mult = [1; 3];
+        st.belief = pukey_sim::belief::BoardBelief::from_dealt([d0, d1, d1]);
+        st.phase = Phase::SelectGlass;
+
+        let adv = advise_cached(&data, NanBackend, &st, &mut cache);
+        assert_eq!(adv.candidates.len(), 1);
+        assert_eq!(adv.candidates[0].equiv_mask, 0b111);
+        assert!((adv.candidates[0].prob - 1.0).abs() < 1e-5);
+        let sum: f32 = adv.decision.pi[24..=26].iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+        for &p in &adv.decision.pi[24..=26] {
+            assert!((p - 1.0 / 3.0).abs() < 1e-5);
+        }
     }
 }

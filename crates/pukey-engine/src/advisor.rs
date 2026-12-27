@@ -26,6 +26,8 @@ pub struct LiveHandCard {
     pub remain_turns: i8,
     #[serde(default)]
     pub sealed: bool,
+    #[serde(default)]
+    pub selected: bool,
 }
 
 fn default_remain_turns() -> i8 {
@@ -515,11 +517,12 @@ impl AdvisorSession {
             ));
         }
         if phase == Phase::DiscardExcess && st.hand.len() <= st.hand_limit as usize {
-            return Ok(waiting_output(
-                snap,
-                "Hand within limit; waiting for next phase...",
-                start,
-            ));
+            let msg = if snap.hand.iter().any(|c| c.selected) {
+                "Ready to confirm discard"
+            } else {
+                "Hand within limit; waiting for next phase..."
+            };
+            return Ok(waiting_output(snap, msg, start));
         }
         if phase == Phase::FamRuleSuggest && st.pending_fam_rules_len == 0 {
             return Ok(waiting_output(
@@ -800,6 +803,11 @@ impl AdvisorSession {
         if phase != Phase::SoulShop {
             for hc in &snap.hand {
                 if let Some(kind) = card_kind_from_skill_id(data, hc.skill_id) {
+                    if phase == Phase::DiscardExcess && hc.selected {
+                        let gain = st.scaled_coin_gain(data.hand_discard_coin_per_card);
+                        st.coins = (st.coins + gain).clamp(0, data.max_coins);
+                        continue;
+                    }
                     st.hand.push(HandCard {
                         kind,
                         remain_turns: hc.remain_turns,
@@ -1265,7 +1273,7 @@ fn action_target_slot(act: Option<Action>) -> Option<usize> {
 fn format_glass_target(slot: usize, equiv_slots: &[usize]) -> String {
     match equiv_slots {
         [_, _, _] => "Any Glass".to_string(),
-        [a, b] => format!("Glass {}/{}", a + 1, b + 1),
+        [a, b] => format!("Glass {} or {}", a + 1, b + 1),
         _ => format!("Glass {}", slot + 1),
     }
 }
@@ -1273,7 +1281,7 @@ fn format_glass_target(slot: usize, equiv_slots: &[usize]) -> String {
 fn format_hoh_target(slot: usize, equiv_slots: &[usize]) -> String {
     match equiv_slots {
         [_, _, _] => "Any".to_string(),
-        [a, b] => format!("{}/{}", a + 1, b + 1),
+        [a, b] => format!("{} or {}", a + 1, b + 1),
         _ => format!("{}", slot + 1),
     }
 }
@@ -1410,6 +1418,7 @@ pub fn snapshot_from_challenge_state(
             },
             remain_turns: c.remain_turns,
             sealed: c.sealed,
+            selected: false,
         })
         .collect();
 
@@ -1629,11 +1638,13 @@ mod tests {
                     skill_id: 1,
                     remain_turns: -1,
                     sealed: false,
+                    selected: false,
                 },
                 LiveHandCard {
                     skill_id: 8,
                     remain_turns: -1,
                     sealed: false,
+                    selected: false,
                 },
             ],
             dealt_drink_ids: [Some(10), Some(20), Some(40)],
@@ -1875,6 +1886,7 @@ mod tests {
             skill_id: 1,
             remain_turns: -1,
             sealed: false,
+            selected: false,
         }];
         base.hand_limit = Some(2);
         assert_eq!(
@@ -2118,6 +2130,7 @@ mod tests {
             skill_id: 1,
             remain_turns: -1,
             sealed: false,
+            selected: false,
         }];
         shop_snap.shop_is_lose = false;
         let win_shop = session
@@ -2609,7 +2622,7 @@ mod tests {
         );
         assert_eq!(
             format_action_label(&data, &st, Some(Action::UseCheck(0)), &[0, 2]),
-            "Check Glass 1/3"
+            "Check Glass 1 or 3"
         );
         assert_eq!(
             format_action_label(
@@ -2635,5 +2648,73 @@ mod tests {
             ),
             "Heaven or Hell -> Hell 3"
         );
+    }
+
+    #[test]
+    fn discard_excess_excludes_selected_cards_credits_coins_and_waits_when_ready() {
+        let data = GameData::load_default().unwrap();
+        let net = crate::cpu_infer::CpuNet::new_deterministic_for_test();
+        let mut session = AdvisorSession::new();
+        let st_base = ChallengeState::new(&data, 7);
+        let mut snap = snapshot_from_challenge_state(&data, &st_base, 1, 1);
+        snap.phase = "DiscardExcess".to_string();
+        snap.hand_limit = Some(2);
+        snap.coins = 100;
+        snap.round_mods.coin_multiplier = 2.0;
+        // Demon's Blessing (4), Cool Off (3, selected), Breakthrough (6), Check (1)
+        snap.hand = vec![
+            LiveHandCard {
+                skill_id: 4,
+                remain_turns: -1,
+                sealed: false,
+                selected: false,
+            },
+            LiveHandCard {
+                skill_id: 3,
+                remain_turns: -1,
+                sealed: false,
+                selected: true,
+            },
+            LiveHandCard {
+                skill_id: 6,
+                remain_turns: -1,
+                sealed: false,
+                selected: false,
+            },
+            LiveHandCard {
+                skill_id: 1,
+                remain_turns: -1,
+                sealed: false,
+                selected: false,
+            },
+        ];
+
+        let rec = session
+            .reconstruct_state(&data, &snap, Phase::DiscardExcess)
+            .unwrap();
+        assert_eq!(rec.hand.len(), 3);
+        assert!(
+            rec.hand
+                .iter()
+                .all(|c| c.kind != CardKind::Active(pukey_sim::state::TRICK_COOL_OFF as u8))
+        );
+        let expected_gain = rec.scaled_coin_gain(data.hand_discard_coin_per_card);
+        assert!(expected_gain > data.hand_discard_coin_per_card);
+        assert_eq!(rec.coins, (100 + expected_gain).clamp(0, data.max_coins));
+
+        let out = session.process_snapshot(&data, &net, &snap);
+        assert_eq!(out.status, "ok");
+        let cool_off_act =
+            Action::DiscardCardType(CardKind::Active(pukey_sim::state::TRICK_COOL_OFF as u8))
+                .to_index();
+        assert_ne!(out.best_action.as_ref().unwrap().action, cool_off_act);
+        assert!(out.recommendations.iter().all(|r| r.action != cool_off_act));
+
+        // Selecting a second card brings remaining hand down to hand_limit (2) -> ready to confirm.
+        snap.seq = 2;
+        snap.hand[2].selected = true;
+        let ready = session.process_snapshot(&data, &net, &snap);
+        assert_eq!(ready.status, "waiting");
+        assert_eq!(ready.message, "Ready to confirm discard");
     }
 }

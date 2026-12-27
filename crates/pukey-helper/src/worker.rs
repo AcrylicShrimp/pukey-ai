@@ -342,6 +342,7 @@ fn render(mode: OverlayMode, ctx: &OverlayContext<'_>) {
     let _ = (mode, ctx);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_latch(
     latch: &mut Option<(u64, Action, Vec<usize>)>,
     board: u64,
@@ -350,12 +351,19 @@ fn update_latch(
     best: Option<(Action, &[usize])>,
     flight: bool,
     screen_synced: bool,
+    preserve_hoh_latch: bool,
 ) {
     if latch
         .as_ref()
         .is_some_and(|(gen_id, _, _)| *gen_id != board)
     {
         *latch = None
+    }
+    if phase == "SelectGlass" && preserve_hoh_latch {
+        if !matches!(latch, Some((_, Action::UseHeavenOrHell { .. }, _))) {
+            *latch = None;
+        }
+        return;
     }
     if !matches!(phase, "TrickPhase" | "Resolving") {
         *latch = None;
@@ -458,7 +466,13 @@ impl WinRateTracker {
             self.last_real_seq = advice.seq;
         }
         let in_shop = advice.phase == "SoulShop";
-        if self.current.is_some() && in_shop != self.last_in_shop {
+        let is_real_combat = matches!(
+            advice.phase.as_str(),
+            "BoardReroll" | "TrickPhase" | "SelectGlass" | "DiscardExcess" | "FamRuleSuggest"
+        );
+        if self.current.is_some()
+            && ((in_shop && !self.last_in_shop) || (is_real_combat && self.last_in_shop))
+        {
             self.crossed_shop_boundary = true;
         }
         let Some(ev) = &advice.eval else {
@@ -507,6 +521,11 @@ fn normalize_eval_key(snap: &LiveStateSnapshot) -> LiveStateSnapshot {
     if key.phase == "BoardReroll" {
         key.glasses = Default::default();
     }
+    if key.phase != "DiscardExcess" {
+        for hc in &mut key.hand {
+            hc.selected = false;
+        }
+    }
     key.unlocked_drink_ids.sort_unstable();
     key.owned_unique_soul_ids.sort();
     key.active_fam_rule_ids.sort_unstable();
@@ -519,6 +538,7 @@ struct ProcessedState {
     overlay_mode: OverlayMode,
     board: u64,
     clear_latch: bool,
+    preserve_hoh_latch: bool,
     game_key: Box<LiveStateSnapshot>,
 }
 
@@ -541,6 +561,9 @@ fn process_state_guarded(
     let overlay_mode = snap.overlay_mode;
     let clear_latch = snap.hoh_board_unattributed
         || (!snap.hoh_attribution_ambiguous && snap.has_missing_opened_glass_id());
+    let preserve_hoh_latch = snap.phase == "SelectGlass"
+        && snap.hoh_attribution_ambiguous
+        && !snap.hoh_board_unattributed;
     let game_key = Box::new(normalize_eval_key(&snap));
     match catch_unwind(AssertUnwindSafe(|| {
         session.process_snapshot(data, net, &snap)
@@ -550,6 +573,7 @@ fn process_state_guarded(
             overlay_mode,
             board: snap.board_gen,
             clear_latch,
+            preserve_hoh_latch,
             game_key,
         }),
         Err(payload) => {
@@ -580,6 +604,7 @@ struct PendingStateCommit {
     overlay_mode: OverlayMode,
     board: u64,
     clear_latch: bool,
+    preserve_hoh_latch: bool,
     game_key: Option<Box<LiveStateSnapshot>>,
 }
 
@@ -596,6 +621,7 @@ struct WorkerState {
     win_rate: WinRateTracker,
     board: u64,
     clear_latch: bool,
+    preserve_hoh_latch: bool,
     latch: Option<(u64, Action, Vec<usize>)>,
     seen_reload: u64,
     stale_state: Option<StaleFile>,
@@ -625,6 +651,7 @@ impl WorkerState {
             win_rate: WinRateTracker::default(),
             board: 0,
             clear_latch: false,
+            preserve_hoh_latch: false,
             latch: None,
             seen_reload,
             stale_state,
@@ -702,6 +729,7 @@ impl WorkerState {
             self.overlay_mode = commit.overlay_mode;
             self.board = commit.board;
             self.clear_latch = commit.clear_latch;
+            self.preserve_hoh_latch = commit.preserve_hoh_latch;
             if let Some(eval_key) = commit.game_key {
                 self.win_rate.observe(&self.advice, &eval_key);
             }
@@ -739,6 +767,7 @@ impl WorkerState {
                 best_target,
                 flight,
                 screen_synced,
+                self.preserve_hoh_latch,
             );
         }
         on_render(
@@ -798,6 +827,7 @@ impl WorkerState {
                                 processed.overlay_mode,
                                 processed.board,
                                 processed.clear_latch,
+                                processed.preserve_hoh_latch,
                                 Some(processed.game_key),
                             )),
                             StateProcessOutcome::ParseErr(err)
@@ -812,6 +842,7 @@ impl WorkerState {
                                     self.overlay_mode,
                                     self.board,
                                     true,
+                                    false,
                                     None,
                                 ))
                             }
@@ -825,19 +856,29 @@ impl WorkerState {
                                 mode,
                                 self.board,
                                 true,
+                                false,
                                 None,
                             )),
                         };
                         if env.reload.current_gen() != self.seen_reload {
                             return true;
                         }
-                        if let Some((advice, overlay_mode, board, clear_latch, game_key)) = result {
+                        if let Some((
+                            advice,
+                            overlay_mode,
+                            board,
+                            clear_latch,
+                            preserve_hoh_latch,
+                            game_key,
+                        )) = result
+                        {
                             pending_commit = Some(PendingStateCommit {
                                 raw: read.raw,
                                 advice,
                                 overlay_mode,
                                 board,
                                 clear_latch,
+                                preserve_hoh_latch,
                                 game_key,
                             });
                             dirty = true;
@@ -1606,6 +1647,7 @@ mod tests {
             overlay_mode: p.overlay_mode,
             board: p.board,
             clear_latch: p.clear_latch,
+            preserve_hoh_latch: p.preserve_hoh_latch,
             game_key: Some(p.game_key),
         };
         let env = WorkerEnv {
@@ -1839,8 +1881,9 @@ fn latch_tracks_board_and_pending_selection() {
         Some((act, &[1])),
         false,
         true,
+        false,
     );
-    update_latch(&mut l, 1, "Resolving", false, None, true, true);
+    update_latch(&mut l, 1, "Resolving", false, None, true, true, false);
     update_latch(
         &mut l,
         1,
@@ -1849,6 +1892,7 @@ fn latch_tracks_board_and_pending_selection() {
         Some((Action::EndTrickPhase, &[])),
         true,
         true,
+        false,
     );
     assert_eq!(l, Some((1, act, vec![1])));
     update_latch(
@@ -1859,6 +1903,7 @@ fn latch_tracks_board_and_pending_selection() {
         Some((Action::EndTrickPhase, &[])),
         false,
         true,
+        false,
     );
     assert_eq!(l, None);
 
@@ -1873,6 +1918,7 @@ fn latch_tracks_board_and_pending_selection() {
         Some((Action::EndTrickPhase, &[])),
         false,
         false,
+        false,
     );
     assert_eq!(l, Some((1, hoh, vec![0, 2])));
     update_latch(
@@ -1883,6 +1929,7 @@ fn latch_tracks_board_and_pending_selection() {
         Some((act, &[1])),
         false,
         false,
+        false,
     );
     assert_eq!(l, Some((1, hoh, vec![0, 2])));
     update_latch(
@@ -1893,6 +1940,7 @@ fn latch_tracks_board_and_pending_selection() {
         Some((Action::EndTrickPhase, &[])),
         true,
         true,
+        false,
     );
     assert_eq!(l, Some((1, hoh, vec![0, 2])));
     update_latch(
@@ -1903,6 +1951,7 @@ fn latch_tracks_board_and_pending_selection() {
         Some((Action::EndTrickPhase, &[])),
         false,
         true,
+        false,
     );
     assert_eq!(l, None);
 
@@ -1957,6 +2006,7 @@ fn latch_tracks_board_and_pending_selection() {
             overlay_mode: p1.overlay_mode,
             board: p1.board,
             clear_latch: p1.clear_latch,
+            preserve_hoh_latch: p1.preserve_hoh_latch,
             game_key: Some(p1.game_key),
         }),
         |_, _| {},
@@ -1989,6 +2039,7 @@ fn latch_tracks_board_and_pending_selection() {
             overlay_mode: p2.overlay_mode,
             board: p2.board,
             clear_latch: p2.clear_latch,
+            preserve_hoh_latch: p2.preserve_hoh_latch,
             game_key: Some(p2.game_key),
         }),
         |mode, ctx| {
@@ -2021,18 +2072,96 @@ fn latch_tracks_board_and_pending_selection() {
             overlay_mode: p3.overlay_mode,
             board: p3.board,
             clear_latch: p3.clear_latch,
+            preserve_hoh_latch: p3.preserve_hoh_latch,
             game_key: Some(p3.game_key),
         }),
         |_, _| {},
     );
     assert_eq!(ws.latch, None);
+
+    // Last-card HoH entering SelectGlass with hoh_attribution_ambiguous=true keeps the HoH latch
+    // and renders STOP ON HEAVEN + GLASS 1 OR 3 (L/R) on the coinflip banner, then clears once
+    // attribution resolves or fails or the board changes.
+    ws.latch = Some((1, hoh, vec![0, 2]));
+    snap.seq = 13;
+    snap.phase = "SelectGlass".to_string();
+    snap.hoh_attribution_ambiguous = true;
+    snap.hoh_board_unattributed = false;
+    let sel_hoh_raw = serde_json::to_string(&snap).unwrap();
+    let StateProcessOutcome::Ok(p4) =
+        process_state_guarded(&mut ws.session, &data, &net, &sel_hoh_raw)
+    else {
+        panic!("expected Ok outcome for ambiguous SelectGlass HoH snapshot");
+    };
+    assert!(p4.preserve_hoh_latch);
+    assert!(!p4.clear_latch);
+    ws.screen = Some(ScreenLayout {
+        state_seq: 13,
+        hoh_coinflip_open: true,
+        ..Default::default()
+    });
+    let mut hoh_model = None;
+    ws.commit_and_render(
+        &env,
+        true,
+        Some(PendingStateCommit {
+            raw: sel_hoh_raw,
+            advice: p4.advice,
+            overlay_mode: p4.overlay_mode,
+            board: p4.board,
+            clear_latch: p4.clear_latch,
+            preserve_hoh_latch: p4.preserve_hoh_latch,
+            game_key: Some(p4.game_key),
+        }),
+        |mode, ctx| {
+            hoh_model = Some(crate::overlay::build_overlay_model(mode, ctx));
+        },
+    );
+    assert_eq!(ws.latch, Some((1, hoh, vec![0, 2])));
+    let banner = hoh_model.unwrap().banner.unwrap();
+    assert_eq!(banner.headline, "STOP ON HEAVEN  (WATER -3)");
+    assert_eq!(
+        banner.subline.as_deref(),
+        Some("Target: GLASS 1 OR 3 (L/R)")
+    );
+
+    // Attribution resolved (`ambiguous=false`) clears the HoH latch.
+    snap.seq = 14;
+    snap.hoh_attribution_ambiguous = false;
+    let resolved_raw = serde_json::to_string(&snap).unwrap();
+    let StateProcessOutcome::Ok(p5) =
+        process_state_guarded(&mut ws.session, &data, &net, &resolved_raw)
+    else {
+        panic!("expected Ok outcome for resolved SelectGlass snapshot");
+    };
+    assert!(!p5.preserve_hoh_latch);
+    ws.commit_and_render(
+        &env,
+        true,
+        Some(PendingStateCommit {
+            raw: resolved_raw,
+            advice: p5.advice,
+            overlay_mode: p5.overlay_mode,
+            board: p5.board,
+            clear_latch: p5.clear_latch,
+            preserve_hoh_latch: p5.preserve_hoh_latch,
+            game_key: Some(p5.game_key),
+        }),
+        |_, _| {},
+    );
+    assert_eq!(ws.latch, None);
+
+    // Non-HoH latch is NOT preserved under preserve_hoh_latch=true.
+    l = Some((1, act, vec![1]));
+    update_latch(&mut l, 1, "SelectGlass", true, None, true, true, true);
+    assert_eq!(l, None);
     let _ = fs::remove_dir_all(&dir);
 
     l = Some((1, act, vec![1]));
-    update_latch(&mut l, 2, "Resolving", false, None, true, false);
+    update_latch(&mut l, 2, "Resolving", false, None, true, false, false);
     assert_eq!(l, None);
     l = Some((1, act, vec![1]));
-    update_latch(&mut l, 1, "SelectGlass", true, None, false, false);
+    update_latch(&mut l, 1, "SelectGlass", true, None, false, false, false);
     assert_eq!(l, None);
 }
 
@@ -2293,8 +2422,42 @@ fn win_rate_tracker_handles_waits_non_eval_fields_shop_retry_and_terminal_reset(
         &key_s10,
     );
     let after_seq_reg = tr.current().unwrap();
+    assert_eq!(after_seq_reg.round_win, 0.88);
+    assert_eq!(after_seq_reg.clear, 0.85);
     assert!(after_seq_reg.delta_round_win.is_none());
     assert!(after_seq_reg.delta_clear.is_none());
+
+    // Transient Resolving inside SoulShop does NOT clear Round Score delta on recovery or next eval.
+    let key_shop_b = make_key(9, "SoulShop", 10);
+    let key_shop_c = make_key(9, "SoulShop", 20);
+    let key_shop_wait = make_key(9, "Resolving", 10);
+    tr.observe(
+        &make_adv(20, 9, "SoulShop", Some((0.60, 0.80))),
+        &key_shop_b,
+    );
+    tr.observe(&make_adv(21, 9, "Resolving", None), &key_shop_wait);
+    tr.observe(
+        &make_adv(22, 9, "SoulShop", Some((0.60, 0.80))),
+        &key_shop_b,
+    );
+    tr.observe(
+        &make_adv(23, 9, "SoulShop", Some((0.72, 0.85))),
+        &key_shop_c,
+    );
+    let after_shop_c = tr.current().unwrap();
+    assert!((after_shop_c.delta_round_win.unwrap() - 0.12).abs() < 1e-5);
+    assert!((after_shop_c.delta_clear.unwrap() - 0.05).abs() < 1e-5);
+
+    // Direct SoulShop B -> Resolving -> SoulShop C (without intermediate B) also preserves delta.
+    let key_shop_d = make_key(9, "SoulShop", 30);
+    tr.observe(&make_adv(24, 9, "Resolving", None), &key_shop_wait);
+    tr.observe(
+        &make_adv(25, 9, "SoulShop", Some((0.66, 0.83))),
+        &key_shop_d,
+    );
+    let after_shop_d = tr.current().unwrap();
+    assert!((after_shop_d.delta_round_win.unwrap() - (-0.06)).abs() < 1e-5);
+    assert!((after_shop_d.delta_clear.unwrap() - (-0.02)).abs() < 1e-5);
 
     // TerminalFailed -> F8 keeps 0%; TerminalFailed -> Resolving -> BoardReroll resets without Idle.
     let key_term = make_key(1, "TerminalFailed", 15);
@@ -2380,7 +2543,7 @@ fn mode_and_non_eval_updates_preserve_nonzero_deltas_and_error_modes() {
         snap.overlay_mode = mode;
         match mutate {
             0 => snap.force_shop_advise = true,
-            1 => snap.ui_reroll_cost = Some(0),
+            1 => snap.ui_reroll_cost = Some(50),
             2 => {
                 snap.fam_rule_gauge_known = Some(false);
                 snap.glasses[0].opened = true;
@@ -2403,6 +2566,7 @@ fn mode_and_non_eval_updates_preserve_nonzero_deltas_and_error_modes() {
                 overlay_mode: p.overlay_mode,
                 board: p.board,
                 clear_latch: p.clear_latch,
+                preserve_hoh_latch: p.preserve_hoh_latch,
                 game_key: Some(p.game_key),
             }),
             |m, ctx| {

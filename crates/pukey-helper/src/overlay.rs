@@ -104,7 +104,7 @@ impl OverlayMetrics {
         let pad_y = sc(6);
         let cell_w = ((font_px as f32) * 0.56).ceil() as i32;
         Self {
-            width: 38 * cell_w + 2 * pad_x + 2 * border,
+            width: 41 * cell_w + 2 * pad_x + 2 * border,
             font_px,
             border,
             pad_x,
@@ -201,12 +201,11 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
     } else {
         format!("PUKEY AI | Round {}", advice.round)
     };
-    let wr = win_rate.or_else(|| {
-        advice
-            .eval
-            .as_ref()
-            .and_then(|ev| WinRateSnapshot::from_eval(ev, advice.round))
-    });
+    let fresh_wr = advice
+        .eval
+        .as_ref()
+        .and_then(|ev| WinRateSnapshot::from_eval(ev, advice.round));
+    let wr = win_rate.or(fresh_wr);
     let mut lines = Vec::new();
     let mut bar = None;
 
@@ -245,7 +244,7 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
                 true,
             ));
         } else if let Some(wr) = wr {
-            if advice.eval.is_none() {
+            if fresh_wr.is_none() {
                 let stale = if wr.round > 0 && advice.round > 0 && wr.round != advice.round {
                     format!("Last estimate (Round {})", wr.round)
                 } else {
@@ -271,7 +270,7 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
     if let Some(warn) = &advice.warning
         && !warn.is_empty()
     {
-        for line in wrap_text(humanize_warning(warn), 38, 2) {
+        for line in wrap_text(humanize_warning(warn), 41, 2) {
             lines.push(OverlayLine::new(line, CLR_RED, true));
         }
     }
@@ -284,14 +283,14 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
                 &advice.recommendations[..advice.recommendations.len().min(3)]
             };
         for (i, r) in recs.iter().enumerate() {
-            let lbl = compact_action_label(&r.label, 28);
+            let lbl = compact_action_label(&r.label, 31);
             let (color, bold) = if i == 0 {
                 (CLR_GREEN, true)
             } else {
                 (CLR_MUTED, false)
             };
             lines.push(OverlayLine::new(
-                format!("{}) {:<28} {:3.0}%", i + 1, lbl, r.prob * 100.0),
+                format!("{}) {:<31} {:3.0}%", i + 1, lbl, r.prob * 100.0),
                 color,
                 bold,
             ));
@@ -310,7 +309,7 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
         } else {
             CLR_RED
         };
-        for line in wrap_text(&advice.message, 38, 2) {
+        for line in wrap_text(&advice.message, 41, 2) {
             lines.push(OverlayLine::new(line, color, true));
         }
     } else if advice.status == "waiting"
@@ -335,7 +334,7 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
         } else {
             advice.message.as_str()
         };
-        for line in wrap_text(raw_msg, 38, 3) {
+        for line in wrap_text(raw_msg, 41, 3) {
             lines.push(OverlayLine::new(line, color, bold));
         }
     }
@@ -539,33 +538,45 @@ fn slot_pos(slot: usize) -> &'static str {
     ["L", "C", "R"].get(slot).copied().unwrap_or("?")
 }
 
-fn rec_slots(r: &pukey_engine::advisor::ActionRecommendation) -> Vec<usize> {
-    if !r.equiv_slots.is_empty() {
-        r.equiv_slots.clone()
-    } else {
-        r.slot.into_iter().collect()
+fn normalize_slots(fallback_slot: Option<usize>, equiv_slots: &[usize]) -> Vec<usize> {
+    let mut slots: Vec<usize> = equiv_slots.iter().copied().filter(|&s| s < 3).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    if slots.is_empty()
+        && let Some(s) = fallback_slot.filter(|&s| s < 3)
+    {
+        slots.push(s);
     }
+    slots
+}
+
+fn rec_slots(r: &pukey_engine::advisor::ActionRecommendation) -> Vec<usize> {
+    normalize_slots(r.slot, &r.equiv_slots)
 }
 
 fn format_target_banner(slot: usize, equiv_slots: &[usize]) -> String {
-    match equiv_slots {
+    match normalize_slots(Some(slot), equiv_slots).as_slice() {
         [_, _, _] => "ANY GLASS".to_string(),
         [a, b] => format!(
-            "GLASS {}/{} ({}/{})",
+            "GLASS {} OR {} ({}/{})",
             a + 1,
             b + 1,
             slot_pos(*a),
             slot_pos(*b)
         ),
-        _ => format!("GLASS {} ({})", slot + 1, slot_pos(slot)),
+        [s] => format!("GLASS {} ({})", s + 1, slot_pos(*s)),
+        [] => "GLASS".to_string(),
+        _ => unreachable!("normalize_slots returns at most 3 unique slots"),
     }
 }
 
 fn format_target_short(slot: usize, equiv_slots: &[usize]) -> String {
-    match equiv_slots {
+    match normalize_slots(Some(slot), equiv_slots).as_slice() {
         [_, _, _] => "Any Glass".to_string(),
-        [a, b] => format!("Glass {}/{}", a + 1, b + 1),
-        _ => format!("Glass {}", slot + 1),
+        [a, b] => format!("Glass {} or {}", a + 1, b + 1),
+        [s] => format!("Glass {}", s + 1),
+        [] => "Glass".to_string(),
+        _ => unreachable!("normalize_slots returns at most 3 unique slots"),
     }
 }
 pub(crate) fn target(action: Action) -> Option<(&'static str, usize, Option<bool>)> {
@@ -668,14 +679,7 @@ impl OverlayModel {
         let Some((name, slot, hell)) = target(action) else {
             return;
         };
-        if slot >= 3 {
-            return;
-        }
-        let slots: Vec<usize> = if equiv_slots.is_empty() {
-            vec![slot]
-        } else {
-            equiv_slots.iter().copied().filter(|&s| s < 3).collect()
-        };
+        let slots = normalize_slots(Some(slot), equiv_slots);
         if slots.is_empty() {
             return;
         }
@@ -690,7 +694,7 @@ impl OverlayModel {
                 self.highlight(screen.glasses[s].map(|g| g.rect), CLR_CYAN, badge.into());
             }
         }
-        let target_desc = format_target_banner(slot, &slots);
+        let target_desc = format_target_banner(slots[0], &slots);
         if stop && let Some(want_hell) = hell {
             self.banner = Some(OverlayBanner {
                 headline: if want_hell {
@@ -795,7 +799,18 @@ impl OverlayModel {
                         CLR_MUTED,
                         format!("CANCEL {p_cancel:.0}%"),
                     );
-                    self.announce(format!("BUY {} ({p_this:.0}%)", o.name), CLR_GREEN, true);
+                    if partial {
+                        self.announce(
+                            format!(
+                                "PARTIAL ({}/{}) -> BUY {} ({p_this:.0}%)",
+                                shop.scanned, shop.total, o.name
+                            ),
+                            CLR_GOLD,
+                            true,
+                        );
+                    } else {
+                        self.announce(format!("BUY {} ({p_this:.0}%)", o.name), CLR_GREEN, true);
+                    }
                 } else {
                     self.push_choice_box(
                         s.shop_confirm_no,
@@ -815,6 +830,13 @@ impl OverlayModel {
                                 "PARTIAL ({}/{}) -> CANCEL & INSPECT",
                                 shop.scanned, shop.total
                             )
+                        } else if partial && leave {
+                            format!(
+                                "PARTIAL ({}/{}) -> CANCEL & INSPECT OR EXIT",
+                                shop.scanned, shop.total
+                            )
+                        } else if partial {
+                            format!("PARTIAL ({}/{}) -> SKIP OFFER", shop.scanned, shop.total)
                         } else if leave {
                             "SHOP DONE -> CANCEL & EXIT".into()
                         } else {
@@ -856,7 +878,78 @@ impl OverlayModel {
             } else {
                 let p_leave = action_prob(a, Action::LeaveSoulShop) * 100.0;
                 let p_stay = (100.0_f32 - p_leave).clamp(0.0, 100.0);
-                if leave {
+                if partial && shop.scanned == 0 {
+                    self.push_choice_box(
+                        s.shop_exit_continue,
+                        true,
+                        CLR_GREEN,
+                        "BEST CONTINUE".into(),
+                    );
+                    self.push_choice_box(
+                        s.shop_exit_confirm,
+                        false,
+                        CLR_MUTED,
+                        "INSPECT FIRST".into(),
+                    );
+                    self.announce(
+                        format!("PARTIAL (0/{}) -> INSPECT SPOTS FIRST", shop.total),
+                        CLR_GOLD,
+                        true,
+                    );
+                } else if partial && leave {
+                    self.push_choice_box(
+                        s.shop_exit_continue,
+                        false,
+                        CLR_GOLD,
+                        format!("CONTINUE ({}/{})", shop.scanned, shop.total),
+                    );
+                    self.push_choice_box(
+                        s.shop_exit_confirm,
+                        false,
+                        CLR_GOLD,
+                        format!("EXIT (PARTIAL) {p_leave:.0}%"),
+                    );
+                    self.announce(
+                        format!(
+                            "PARTIAL ({}/{}) -> INSPECT OR EXIT",
+                            shop.scanned, shop.total
+                        ),
+                        CLR_GOLD,
+                        true,
+                    );
+                } else if partial {
+                    self.push_choice_box(
+                        s.shop_exit_continue,
+                        true,
+                        CLR_GREEN,
+                        format!("BEST CONTINUE {p_stay:.0}%"),
+                    );
+                    self.push_choice_box(
+                        s.shop_exit_confirm,
+                        false,
+                        CLR_MUTED,
+                        format!("NEXT ROUND {p_leave:.0}%"),
+                    );
+                    if let Some(o) = best_offer {
+                        self.announce(
+                            format!(
+                                "PARTIAL ({}/{}) -> BUY {} (CONTINUE)",
+                                shop.scanned, shop.total, o.name
+                            ),
+                            CLR_GOLD,
+                            true,
+                        );
+                    } else {
+                        self.announce(
+                            format!(
+                                "PARTIAL ({}/{}) -> CONTINUE EXPLORING",
+                                shop.scanned, shop.total
+                            ),
+                            CLR_GOLD,
+                            true,
+                        );
+                    }
+                } else if leave {
                     self.push_choice_box(
                         s.shop_exit_confirm,
                         true,
@@ -901,7 +994,13 @@ impl OverlayModel {
             return;
         }
 
-        if a.status == "ok" && partial && leave {
+        if a.status == "ok" && partial && shop.scanned == 0 {
+            self.announce(
+                format!("PARTIAL (0/{}) -> INSPECT SPOTS FIRST", shop.total),
+                CLR_GOLD,
+                true,
+            );
+        } else if a.status == "ok" && partial && leave {
             self.announce(
                 format!(
                     "PARTIAL ({}/{}) -> INSPECT OR EXIT",
@@ -938,12 +1037,28 @@ impl OverlayModel {
 
         if a.status == "ok" && s.shop_exit.is_some() {
             let p_leave = action_prob(a, Action::LeaveSoulShop) * 100.0;
-            let badge = if leave {
-                format!("BEST LEAVE {p_leave:.0}%")
+            if partial && shop.scanned == 0 {
+                self.push_choice_box(
+                    s.shop_exit,
+                    false,
+                    CLR_MUTED,
+                    format!("EXIT (0/{})", shop.total),
+                );
+            } else if partial && leave {
+                self.push_choice_box(
+                    s.shop_exit,
+                    false,
+                    CLR_GOLD,
+                    format!("EXIT (PARTIAL) {p_leave:.0}%"),
+                );
             } else {
-                format!("LEAVE {p_leave:.0}%")
-            };
-            self.push_choice_box(s.shop_exit, leave, CLR_GREEN, badge);
+                let badge = if leave {
+                    format!("BEST LEAVE {p_leave:.0}%")
+                } else {
+                    format!("LEAVE {p_leave:.0}%")
+                };
+                self.push_choice_box(s.shop_exit, leave, CLR_GREEN, badge);
+            }
         }
 
         for spot in &s.shop_spots {
@@ -1036,6 +1151,16 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
         } else if let Some(action) = best {
             let best_equiv = rec.map(|r| r.equiv_slots.as_slice()).unwrap_or(&[]);
             m.show_target(s, action, best_equiv)
+        }
+        return m;
+    }
+    if phase == "DiscardExcess"
+        && s.discard_mode
+        && s.discard_can_confirm
+        && matches!(a.status.as_str(), "ok" | "waiting")
+    {
+        if !m.push_choice_box(s.right_button, true, CLR_GREEN, "BEST CONFIRM".into()) {
+            m.announce("CONFIRM DISCARD".into(), CLR_GREEN, false);
         }
         return m;
     }
@@ -1177,8 +1302,7 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
             let best_rec =
                 rec.filter(|r| matches!(Action::from_index(r.action), Some(SelectGlass(_))));
             let best_slots = best_rec.map(rec_slots).unwrap_or_default();
-            let best_prob =
-                best_rec.map_or(0.0, |r| r.prob / (best_slots.len().max(1) as f32) * 100.);
+            let best_prob = best_rec.map_or(0.0, |r| r.prob * 100.);
             let mut any_best_drawn = false;
             for sl in &a.slots {
                 if !sl.intact {
@@ -1228,11 +1352,6 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
                 );
             }
         }
-        "DiscardExcess" if s.discard_can_confirm => {
-            if !m.push_choice_box(s.right_button, true, CLR_GREEN, "BEST CONFIRM".into()) {
-                m.announce("CONFIRM DISCARD".into(), CLR_GREEN, false);
-            }
-        }
         "DiscardExcess" => {
             let best_kind = a
                 .best_action
@@ -1249,7 +1368,7 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
                 }
                 let kind = hand_card_kind(c.skill_id);
                 let p = kind.map_or(0.0, |k| action_prob(a, DiscardCardType(k)) * 100.);
-                let is_best = !marked_best && kind.is_some() && kind == best_kind;
+                let is_best = kind.is_some() && kind == best_kind;
                 if is_best {
                     marked_best = true;
                 }
@@ -1529,6 +1648,7 @@ mod tests {
                 .unwrap()
                 .starts_with("BEST DISCARD")
         );
+        screen.discard_mode = true;
         screen.discard_can_confirm = true;
         assert_eq!(
             build(&advice, &screen, None).boxes[0].badge.as_deref(),
@@ -1941,7 +2061,7 @@ mod tests {
         }
         let m4k = OverlayMetrics::for_client_height(2160);
         assert_eq!(m4k.font_px, 23);
-        assert_eq!(m4k.width, 536);
+        assert_eq!(m4k.width, 575);
         assert_eq!(m4k.line_h, 34);
         assert_eq!(m4k.footer_h, 35);
     }
@@ -1953,8 +2073,8 @@ mod tests {
         assert_eq!(data.active_tricks.len(), 10);
         let mut seen = std::collections::HashSet::new();
         let mut check = |label: String| {
-            let short = compact_action_label(&label, 28);
-            assert!(short.chars().count() <= 28, "{short}");
+            let short = compact_action_label(&label, 31);
+            assert!(short.chars().count() <= 31, "{short}");
             assert!(seen.insert(short.clone()), "{label} collided at {short}");
         };
         for soul in &data.souls {
@@ -1987,7 +2107,7 @@ mod tests {
             "Drink Any Glass",
             "Check Any Glass",
             "Heaven or Hell -> Heaven Any",
-            "Heaven or Hell -> Heaven 1/3",
+            "Heaven or Hell -> Heaven 1 or 3",
         ] {
             check(label.into());
         }
@@ -2100,7 +2220,7 @@ mod tests {
         assert_eq!(err_model.footer, "See runtime/engine.log");
         assert_eq!(err_model.lines.len(), 3);
         for line in &err_model.lines {
-            assert!(line.text.chars().count() <= 38);
+            assert!(line.text.chars().count() <= 41);
             assert_eq!(line.color, CLR_RED);
             assert!(line.bold);
         }
@@ -2401,15 +2521,15 @@ mod tests {
                 .all(|b| b.badge.as_deref().unwrap().starts_with("BEST 33%"))
         );
         let fallback3 = build(&advice, &ScreenLayout::default(), None);
-        assert_eq!(fallback3.banner.unwrap().headline, "BEST ANY GLASS (33%)");
+        assert_eq!(fallback3.banner.unwrap().headline, "BEST ANY GLASS (100%)");
 
         // 2. 2-way symmetric SelectGlass highlights slots 0 and 2 with 50% each.
         let sym2 = ActionRecommendation {
             action: Action::SelectGlass(0).to_index(),
-            label: "Drink Glass 1/3".to_string(),
+            label: "Drink Glass 1 or 3".to_string(),
             slot: Some(0),
             equiv_slots: vec![0, 2],
-            prob: 1.0,
+            prob: 0.6,
             utility: 1.0,
             delta_p_clear: 0.0,
             p_clear: 0.9,
@@ -2426,7 +2546,12 @@ mod tests {
                 .badge
                 .as_deref()
                 .unwrap()
-                .starts_with("BEST 50%"))
+                .starts_with("BEST 30%"))
+        );
+        let fallback2 = build(&advice, &ScreenLayout::default(), None);
+        assert_eq!(
+            fallback2.banner.unwrap().headline,
+            "BEST GLASS 1 OR 3 (L/R) (60%)"
         );
 
         // 3. Symmetric Check highlights all 3 glasses and labels card "Any Glass".
@@ -2486,7 +2611,7 @@ mod tests {
         );
         assert_eq!(
             pre_hoh.banner.as_ref().unwrap().headline,
-            "HEAVEN OR HELL -> CLICK GLASS 1/3 (L/R)"
+            "HEAVEN OR HELL -> CLICK GLASS 1 OR 3 (L/R)"
         );
         assert_eq!(
             pre_hoh.banner.as_ref().unwrap().subline.as_deref(),
@@ -2568,9 +2693,210 @@ mod tests {
         );
         assert_eq!(
             partial_shop.banner.unwrap().headline,
-            "PARTIAL (0/3) -> INSPECT OR EXIT"
+            "PARTIAL (0/3) -> INSPECT SPOTS FIRST"
         );
         assert_eq!(partial_shop.boxes[0].badge.as_deref(), Some("INSPECT"));
+
+        // 3D exit box during 0/3 partial F7 never says BEST LEAVE 100%.
+        screen.shop_exit = Some(rect);
+        let partial_with_exit = build(&advice, &screen, None);
+        assert!(
+            partial_with_exit
+                .boxes
+                .iter()
+                .any(|b| !b.emphasized && b.badge.as_deref() == Some("EXIT (0/3)"))
+        );
+
+        // Exit menu during 0/3 partial F7 tells player to continue & inspect first.
+        screen.shop_exit_menu_open = true;
+        screen.shop_exit_confirm = Some(rect);
+        screen.shop_exit_continue = Some(rect);
+        let partial_exit_0 = build(&advice, &screen, None);
+        assert_eq!(
+            partial_exit_0.banner.unwrap().headline,
+            "PARTIAL (0/3) -> INSPECT SPOTS FIRST"
+        );
+        assert!(
+            partial_exit_0
+                .boxes
+                .iter()
+                .any(|b| b.emphasized && b.badge.as_deref() == Some("BEST CONTINUE"))
+        );
+        assert!(
+            partial_exit_0
+                .boxes
+                .iter()
+                .any(|b| !b.emphasized && b.badge.as_deref() == Some("INSPECT FIRST"))
+        );
+
+        // Exit menu and popup during 1/3 partial F7 never claim SHOP DONE or BEST NEXT ROUND.
+        advice.shop.as_mut().unwrap().scanned = 1;
+        advice.shop.as_mut().unwrap().offers = vec![ShopOfferSummary {
+            slot: 0,
+            soul_id: "SOULS_UNIQUE_GREED01".to_string(),
+            name: "Greed".to_string(),
+            cost: 100,
+            category: "Unique".to_string(),
+            buy_recommended: false,
+        }];
+        let partial_exit_1 = build(&advice, &screen, None);
+        assert_eq!(
+            partial_exit_1.banner.unwrap().headline,
+            "PARTIAL (1/3) -> INSPECT OR EXIT"
+        );
+        assert!(partial_exit_1.boxes.iter().all(
+            |b| !b.emphasized && !b.badge.as_deref().unwrap_or("").contains("BEST NEXT ROUND")
+        ));
+
+        screen.shop_exit_menu_open = false;
+        screen.shop_exit_confirm = None;
+        screen.shop_exit_continue = None;
+        screen.shop_popup_open = true;
+        screen.shop_interacting_soul_id = Some("SOULS_UNIQUE_GREED01".to_string());
+        screen.shop_confirm_yes = Some(rect);
+        screen.shop_confirm_no = Some(rect);
+        let partial_popup = build(&advice, &screen, None);
+        assert_eq!(
+            partial_popup.banner.as_ref().unwrap().headline,
+            "PARTIAL (1/3) -> CANCEL & INSPECT OR EXIT"
+        );
+        assert!(
+            !partial_popup
+                .banner
+                .as_ref()
+                .unwrap()
+                .headline
+                .contains("SHOP DONE")
+        );
+    }
+
+    #[test]
+    fn win_rate_marks_non_finite_eval_as_stale_estimate() {
+        let (mut advice, _, _) = fixture();
+        let prev = WinRateSnapshot {
+            round_win: 0.80,
+            clear: 0.70,
+            delta_round_win: Some(0.05),
+            delta_clear: Some(-0.02),
+            round: 12,
+        };
+        advice.round = 13;
+        advice.eval = Some(EvalSnapshot {
+            p_clear: f32::NAN,
+            p_nd: 0.5,
+            v_round: 0.8,
+            v_rounds: 80.0,
+        });
+        let panel = hud(OverlayMode::WinRate, &advice, Some(prev));
+        assert_eq!(panel.title, "PUKEY AI | Round 13");
+        assert!(
+            panel
+                .lines
+                .iter()
+                .any(|l| l.text == "Last estimate (Round 12)" && l.color == CLR_MUTED)
+        );
+    }
+
+    #[test]
+    fn invalid_and_duplicate_equiv_slots_do_not_panic_or_distort_labels() {
+        let (mut advice, _, _) = fixture();
+        advice.phase = "SelectGlass".to_string();
+        let bad = ActionRecommendation {
+            action: Action::SelectGlass(0).to_index(),
+            label: "Drink Glass 1".to_string(),
+            slot: Some(0),
+            equiv_slots: vec![0, usize::MAX, 0, 2],
+            prob: 0.6,
+            utility: 1.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.9,
+            p_nd: 0.6,
+            v_round: 0.9,
+            bust: 0.0,
+        };
+        advice.best_action = Some(bad.clone());
+        advice.recommendations = vec![bad];
+        let model = build(&advice, &ScreenLayout::default(), None);
+        assert_eq!(
+            model.banner.unwrap().headline,
+            "BEST GLASS 1 OR 3 (L/R) (60%)"
+        );
+        assert_eq!(format_target_short(0, &[]), "Glass 1");
+        assert_eq!(format_target_short(usize::MAX, &[]), "Glass");
+        assert_eq!(format_target_banner(usize::MAX, &[]), "GLASS");
+    }
+
+    #[test]
+    fn discard_excess_confirms_while_waiting_and_highlights_duplicate_best_cards() {
+        let (mut advice, mut screen, rect) = fixture();
+        advice.phase = "DiscardExcess".to_string();
+        advice.status = "waiting".to_string();
+        advice.best_action = None;
+        advice.recommendations.clear();
+        screen.discard_mode = true;
+        screen.discard_can_confirm = true;
+        screen.right_button = Some(rect);
+        let confirm = build(&advice, &screen, None);
+        assert_eq!(confirm.boxes.len(), 1);
+        assert_eq!(confirm.boxes[0].badge.as_deref(), Some("BEST CONFIRM"));
+        assert!(confirm.boxes[0].emphasized);
+
+        // Stale discard_can_confirm with discard_mode=false must NOT show BEST CONFIRM.
+        screen.discard_mode = false;
+        let stale_confirm = build(&advice, &screen, None);
+        assert!(
+            stale_confirm
+                .boxes
+                .iter()
+                .all(|b| b.badge.as_deref() != Some("BEST CONFIRM"))
+        );
+
+        let wr_confirm = build_overlay_model(
+            OverlayMode::WinRate,
+            &OverlayContext {
+                advice: &advice,
+                screen: Some(&screen),
+                latched_targeted: None,
+                latched_equiv_slots: &[],
+                win_rate: None,
+            },
+        );
+        assert!(wr_confirm.boxes.is_empty());
+        assert!(wr_confirm.banner.is_none());
+
+        advice.status = "ok".to_string();
+        let disc_check = ActionRecommendation {
+            action: Action::DiscardCardType(CardKind::Active(TRICK_CHECK as u8)).to_index(),
+            label: "Discard Check".to_string(),
+            slot: None,
+            equiv_slots: vec![],
+            prob: 0.8,
+            utility: 1.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.9,
+            p_nd: 0.6,
+            v_round: 0.9,
+            bust: 0.0,
+        };
+        advice.best_action = Some(disc_check.clone());
+        advice.recommendations = vec![disc_check];
+        screen.discard_can_confirm = false;
+        screen.hand_cards = serde_json::from_str(
+            r#"[
+                {"slot":0,"skill_id":1,"selected":false,"rect":{"x0":1,"y0":2,"x1":10,"y1":20}},
+                {"slot":1,"skill_id":1,"selected":false,"rect":{"x0":11,"y0":2,"x1":20,"y1":20}},
+                {"slot":2,"skill_id":3,"selected":true,"rect":{"x0":21,"y0":2,"x1":30,"y1":20}}
+            ]"#,
+        )
+        .unwrap();
+        let dup = build(&advice, &screen, None);
+        assert_eq!(dup.boxes.len(), 2);
+        assert!(dup.boxes.iter().all(|b| b.emphasized));
+        assert!(
+            dup.boxes
+                .iter()
+                .all(|b| b.badge.as_deref() == Some("BEST DISCARD 80%"))
+        );
     }
 
     #[test]
