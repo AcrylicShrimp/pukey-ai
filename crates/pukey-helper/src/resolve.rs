@@ -1,9 +1,13 @@
 use crate::screen::{ScreenHandCard, ScreenLayout, ScreenRect, ScreenRequest};
 use serde::Serialize;
 
-// UWidget/SWidget/FGeometry offsets verified against Ver.1.0.1 & Ver.1.0.2 Shipping.exe.
+// UWidget/SWidget/FGeometry offsets verified against Ver.1.0.1 & Ver.1.0.2 Shipping.exe
+// (`UWidget::GetCachedWidget` @ 0x143d84bd0 checks `MyGCWidget` (+0x118/+0x120, UUserWidget)
+// and falls back to `MyWidget` (+0xF8/+0x100, non-UserWidget UWidgets such as UOverlay/UImage/UWidgetSwitcher)).
 pub const MIN_USER_ADDR: u64 = 0x1_0000;
 pub const PTR_ALIGN: u64 = 8;
+pub const UWIDGET_MY_WIDGET_OFFSET: u64 = 0xF8;
+pub const UWIDGET_MY_SHARED_CTRL_OFFSET: u64 = 0x100;
 pub const UWIDGET_CACHED_WIDGET_OFFSET: u64 = 0x118;
 pub const UWIDGET_SHARED_CTRL_OFFSET: u64 = 0x120;
 pub const SHARED_CTRL_STRONG_COUNT_OFFSET: u64 = 0x08;
@@ -139,26 +143,20 @@ where
     Some(out)
 }
 
-/// Resolves a live `UWidget*` to its quantized client-space rectangle, or returns the exact
-/// failing guard and raw field values inspected up to the failure point.
-pub fn resolve_uwidget_rect<F>(
+fn resolve_weak_swidget<F>(
     uwidget_addr: u64,
-    client_rc: ClientBounds,
-    vp_w: i32,
-    vp_h: i32,
+    sw_off: u64,
+    ref_off: u64,
     read_bytes: &F,
-) -> Result<ScreenRect, Box<ResolveFailure>>
+) -> Result<u64, Box<ResolveFailure>>
 where
     F: Fn(u64, &mut [u8]) -> bool,
 {
-    if !is_aligned_user_ptr(uwidget_addr) {
-        return Err(Box::new(ResolveFailure::guard("uw_bad_addr")));
-    }
     let sw_addr = uwidget_addr
-        .checked_add(UWIDGET_CACHED_WIDGET_OFFSET)
+        .checked_add(sw_off)
         .ok_or_else(|| Box::new(ResolveFailure::guard("uw_bad_addr")))?;
     let ref_addr = uwidget_addr
-        .checked_add(UWIDGET_SHARED_CTRL_OFFSET)
+        .checked_add(ref_off)
         .ok_or_else(|| Box::new(ResolveFailure::guard("uw_bad_addr")))?;
     let Some(sw) = read_u64(sw_addr, read_bytes) else {
         return Err(Box::new(ResolveFailure::guard("uw_unreadable")));
@@ -180,7 +178,6 @@ where
         f.ref_ctrl = Some(ref_ctrl);
         return Err(Box::new(f));
     }
-
     let strong_addr = ref_ctrl
         .checked_add(SHARED_CTRL_STRONG_COUNT_OFFSET)
         .ok_or_else(|| Box::new(ResolveFailure::guard("ref_unreadable")))?;
@@ -197,6 +194,55 @@ where
         f.strong_count = Some(strong_count);
         return Err(Box::new(f));
     }
+    Ok(sw)
+}
+
+/// Resolves a live `UWidget*` to its quantized client-space rectangle, or returns the exact
+/// failing guard and raw field values inspected up to the failure point.
+pub fn resolve_uwidget_rect<F>(
+    uwidget_addr: u64,
+    client_rc: ClientBounds,
+    vp_w: i32,
+    vp_h: i32,
+    read_bytes: &F,
+) -> Result<ScreenRect, Box<ResolveFailure>>
+where
+    F: Fn(u64, &mut [u8]) -> bool,
+{
+    if !is_aligned_user_ptr(uwidget_addr) {
+        return Err(Box::new(ResolveFailure::guard("uw_bad_addr")));
+    }
+    let sw = match resolve_weak_swidget(
+        uwidget_addr,
+        UWIDGET_CACHED_WIDGET_OFFSET,
+        UWIDGET_SHARED_CTRL_OFFSET,
+        read_bytes,
+    ) {
+        Ok(sw) => sw,
+        Err(gc_err) => {
+            if matches!(gc_err.guard, "uw_bad_addr" | "uw_unreadable") {
+                return Err(gc_err);
+            }
+            match resolve_weak_swidget(
+                uwidget_addr,
+                UWIDGET_MY_WIDGET_OFFSET,
+                UWIDGET_MY_SHARED_CTRL_OFFSET,
+                read_bytes,
+            ) {
+                Ok(sw) => sw,
+                Err(my_err) => {
+                    if my_err.guard == "sw_null"
+                        && my_err.sw == Some(0)
+                        && my_err.ref_ctrl == Some(0)
+                        && gc_err.guard != "sw_null"
+                    {
+                        return Err(gc_err);
+                    }
+                    return Err(my_err);
+                }
+            }
+        }
+    };
 
     let flags_addr = sw
         .checked_add(SWIDGET_FLAGS_OFFSET)
@@ -1131,5 +1177,118 @@ mod tests {
         ));
         assert_eq!(writes.len(), 5);
         assert!(writes[4].contains(r#""req_seq":5"#));
+    }
+
+    fn plant_swidget(mem: &mut FakeMem, sw: u64, ref_ctrl: u64, size: [f32; 2], xf: [f32; 6]) {
+        mem.write_i32(ref_ctrl + SHARED_CTRL_STRONG_COUNT_OFFSET, 1);
+        mem.write_u8(sw + SWIDGET_FLAGS_OFFSET, 0x01);
+        mem.write_f32(sw + SWIDGET_OPACITY_OFFSET, 1.0);
+        for (i, &v) in size.iter().enumerate() {
+            mem.write_f32(sw + SWIDGET_GEOMETRY_OFFSET + (i as u64) * 4, v);
+        }
+        for (i, &v) in xf.iter().enumerate() {
+            mem.write_f32(
+                sw + SWIDGET_GEOMETRY_OFFSET + FGEOM_TRANSFORM_OFFSET + (i as u64) * 4,
+                v,
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_uwidget_rect_resolves_non_user_widget_via_my_widget_offset() {
+        let mut mem = FakeMem::new();
+        let uw = 0x2000_0000;
+        let sw = 0x3000_0000;
+        let ref_ctrl = 0x4000_0000;
+        mem.write_u64(uw + UWIDGET_CACHED_WIDGET_OFFSET, 0);
+        mem.write_u64(uw + UWIDGET_SHARED_CTRL_OFFSET, 0);
+        mem.write_u64(uw + UWIDGET_MY_WIDGET_OFFSET, sw);
+        mem.write_u64(uw + UWIDGET_MY_SHARED_CTRL_OFFSET, ref_ctrl);
+        plant_swidget(
+            &mut mem,
+            sw,
+            ref_ctrl,
+            [400.0, 120.0],
+            [1.0, 0.0, 0.0, 1.0, 100.0, 800.0],
+        );
+        let bounds = ClientBounds {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let rect = resolve_uwidget_rect(uw, bounds, 3840, 2160, &|a, b| mem.read(a, b))
+            .expect("non-UserWidget UWidget must resolve via MyWidget (+0xF8/+0x100)");
+        assert_eq!(
+            rect,
+            ScreenRect {
+                x0: 100.0,
+                y0: 800.0,
+                x1: 500.0,
+                y1: 920.0,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_uwidget_rect_falls_back_from_expired_gc_widget_to_live_my_widget() {
+        let mut mem = FakeMem::new();
+        let uw = 0x2000_0000;
+        let dead_sw = 0x3000_1000;
+        let dead_ref = 0x4000_1000;
+        let live_sw = 0x3000_2000;
+        let live_ref = 0x4000_2000;
+        mem.write_u64(uw + UWIDGET_CACHED_WIDGET_OFFSET, dead_sw);
+        mem.write_u64(uw + UWIDGET_SHARED_CTRL_OFFSET, dead_ref);
+        mem.write_i32(dead_ref + SHARED_CTRL_STRONG_COUNT_OFFSET, 0);
+        mem.write_u64(uw + UWIDGET_MY_WIDGET_OFFSET, live_sw);
+        mem.write_u64(uw + UWIDGET_MY_SHARED_CTRL_OFFSET, live_ref);
+        plant_swidget(
+            &mut mem,
+            live_sw,
+            live_ref,
+            [300.0, 90.0],
+            [1.0, 0.0, 0.0, 1.0, 200.0, 700.0],
+        );
+        let bounds = ClientBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let rect = resolve_uwidget_rect(uw, bounds, 1920, 1080, &|a, b| mem.read(a, b))
+            .expect("expired MyGCWidget must fall back to live MyWidget");
+        assert_eq!(
+            rect,
+            ScreenRect {
+                x0: 200.0,
+                y0: 700.0,
+                x1: 500.0,
+                y1: 790.0,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_uwidget_rect_reports_my_widget_ref_zero_when_gc_widget_is_null() {
+        let mut mem = FakeMem::new();
+        let uw = 0x2000_0000;
+        let my_sw = 0x3000_0000;
+        let my_ref = 0x4000_0000;
+        mem.write_u64(uw + UWIDGET_CACHED_WIDGET_OFFSET, 0);
+        mem.write_u64(uw + UWIDGET_SHARED_CTRL_OFFSET, 0);
+        mem.write_u64(uw + UWIDGET_MY_WIDGET_OFFSET, my_sw);
+        mem.write_u64(uw + UWIDGET_MY_SHARED_CTRL_OFFSET, my_ref);
+        mem.write_i32(my_ref + SHARED_CTRL_STRONG_COUNT_OFFSET, 0);
+        let bounds = ClientBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let err = resolve_uwidget_rect(uw, bounds, 1920, 1080, &|a, b| mem.read(a, b)).unwrap_err();
+        assert_eq!(err.guard, "ref_zero");
+        assert_eq!(err.sw, Some(my_sw));
+        assert_eq!(err.strong_count, Some(0));
     }
 }
