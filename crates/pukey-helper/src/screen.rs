@@ -64,6 +64,9 @@ pub struct ScreenLayout {
     pub shop_popup_open: bool,
     pub shop_confirm_yes: Option<ScreenRect>,
     pub shop_confirm_no: Option<ScreenRect>,
+    pub shop_exit_menu_open: bool,
+    pub shop_exit_confirm: Option<ScreenRect>,
+    pub shop_exit_continue: Option<ScreenRect>,
     pub shop_interacting_point_id: Option<i32>,
     pub shop_interacting_soul_id: Option<String>,
 }
@@ -87,8 +90,23 @@ pub struct WidgetPtrs {
     pub right_button: Option<u64>,
     pub shop_confirm_yes: Option<u64>,
     pub shop_confirm_no: Option<u64>,
+    pub shop_exit_confirm: Option<u64>,
+    pub shop_exit_continue: Option<u64>,
     #[serde(default)]
     pub hand_cards: Vec<WidgetCardPtr>,
+}
+
+impl WidgetPtrs {
+    pub fn has_any(&self) -> bool {
+        self.choice_left.is_some()
+            || self.choice_right.is_some()
+            || self.right_button.is_some()
+            || self.shop_confirm_yes.is_some()
+            || self.shop_confirm_no.is_some()
+            || self.shop_exit_confirm.is_some()
+            || self.shop_exit_continue.is_some()
+            || !self.hand_cards.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -135,11 +153,12 @@ fn defaults_and_scaling() {
     assert_eq!(empty, ScreenLayout::default());
     assert_eq!(empty.state_seq, 0);
     let with_seq = serde_json::from_str::<ScreenLayout>(
-        r#"{"state_seq":7,"shop_exit":{"x0":10,"y0":20,"x1":50,"y1":80},"shop_popup_open":true,"shop_interacting_point_id":8,"shop_interacting_soul_id":"SOULS_UNIQUE_GREED01"}"#,
+        r#"{"state_seq":7,"shop_exit":{"x0":10,"y0":20,"x1":50,"y1":80},"shop_popup_open":true,"shop_exit_menu_open":true,"shop_exit_confirm":{"x0":1,"y0":2,"x1":30,"y1":40},"shop_exit_continue":{"x0":1,"y0":50,"x1":30,"y1":90},"shop_interacting_point_id":8,"shop_interacting_soul_id":"SOULS_UNIQUE_GREED01"}"#,
     )
     .unwrap();
     assert_eq!(with_seq.state_seq, 7);
     assert!(with_seq.shop_popup_open);
+    assert!(with_seq.shop_exit_menu_open);
     assert_eq!(
         with_seq.shop_exit,
         Some(ScreenRect {
@@ -149,17 +168,48 @@ fn defaults_and_scaling() {
             y1: 80.
         })
     );
+    assert_eq!(
+        with_seq.shop_exit_confirm,
+        Some(ScreenRect {
+            x0: 1.,
+            y0: 2.,
+            x1: 30.,
+            y1: 40.
+        })
+    );
+    assert_eq!(
+        with_seq.shop_exit_continue,
+        Some(ScreenRect {
+            x0: 1.,
+            y0: 50.,
+            x1: 30.,
+            y1: 90.
+        })
+    );
     assert_eq!(with_seq.shop_interacting_point_id, Some(8));
     assert_eq!(
         with_seq.shop_interacting_soul_id.as_deref(),
         Some("SOULS_UNIQUE_GREED01")
     );
+    assert!(!WidgetPtrs::default().has_any());
+    let exit_ptrs = WidgetPtrs {
+        shop_exit_confirm: Some(42),
+        ..WidgetPtrs::default()
+    };
+    assert!(exit_ptrs.has_any());
+    let cont_ptrs = WidgetPtrs {
+        shop_exit_continue: Some(43),
+        ..WidgetPtrs::default()
+    };
+    assert!(cont_ptrs.has_any());
     let req = serde_json::from_str::<ScreenRequest>(
-        r#"{"req_seq":4,"layout":{"state_seq":7},"widget_ptrs":{"choice_left":12345,"hand_cards":[{"slot":0,"skill_id":2,"addr":67890}]}}"#,
+        r#"{"req_seq":4,"layout":{"state_seq":7},"widget_ptrs":{"choice_left":12345,"shop_exit_confirm":54321,"hand_cards":[{"slot":0,"skill_id":2,"addr":67890}]}}"#,
     )
     .unwrap();
     assert_eq!(req.req_seq, 4);
     assert_eq!(req.widget_ptrs.choice_left, Some(12345));
+    assert_eq!(req.widget_ptrs.shop_exit_confirm, Some(54321));
+    assert!(req.widget_ptrs.has_any());
     assert_eq!(req.widget_ptrs.hand_cards.len(), 1);
     let scale = ClientScale::new((100, 0), (200, 300));
     assert_eq!(scale.point(3., 4.), Some((6., 4.)));

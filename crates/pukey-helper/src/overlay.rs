@@ -600,6 +600,79 @@ impl OverlayModel {
             return;
         }
 
+        let exit_menu_open = s.shop_exit_menu_open
+            || s.shop_exit_confirm.is_some_and(ScreenRect::is_valid)
+            || s.shop_exit_continue.is_some_and(ScreenRect::is_valid);
+        if exit_menu_open {
+            if a.status != "ok" {
+                self.push_choice_box(
+                    s.shop_exit_continue,
+                    true,
+                    CLR_GREEN,
+                    "BEST CONTINUE 100%".into(),
+                );
+                self.push_choice_box(
+                    s.shop_exit_confirm,
+                    false,
+                    CLR_MUTED,
+                    "SCAN FIRST 0%".into(),
+                );
+                self.announce(
+                    format!(
+                        "SCAN ({}/{}) -> CONTINUE EXPLORING",
+                        shop.scanned, shop.total
+                    ),
+                    CLR_GOLD,
+                    true,
+                );
+            } else {
+                let p_leave = action_prob(a, Action::LeaveSoulShop) * 100.0;
+                let p_stay = (100.0_f32 - p_leave).clamp(0.0, 100.0);
+                if leave {
+                    self.push_choice_box(
+                        s.shop_exit_confirm,
+                        true,
+                        CLR_GREEN,
+                        format!("BEST NEXT ROUND {p_leave:.0}%"),
+                    );
+                    self.push_choice_box(
+                        s.shop_exit_continue,
+                        false,
+                        CLR_MUTED,
+                        format!("CONTINUE {p_stay:.0}%"),
+                    );
+                    self.announce(
+                        format!("SHOP DONE -> NEXT ROUND ({p_leave:.0}%)"),
+                        CLR_GREEN,
+                        true,
+                    );
+                } else {
+                    self.push_choice_box(
+                        s.shop_exit_continue,
+                        true,
+                        CLR_GREEN,
+                        format!("BEST CONTINUE {p_stay:.0}%"),
+                    );
+                    self.push_choice_box(
+                        s.shop_exit_confirm,
+                        false,
+                        CLR_MUTED,
+                        format!("NEXT ROUND {p_leave:.0}%"),
+                    );
+                    if let Some(o) = best_offer {
+                        self.announce(
+                            format!("BUY {} -> CONTINUE EXPLORING", o.name),
+                            CLR_GOLD,
+                            true,
+                        );
+                    } else {
+                        self.announce("KEEP EXPLORING -> CONTINUE".into(), CLR_GOLD, true);
+                    }
+                }
+            }
+            return;
+        }
+
         if a.status == "ok" && leave {
             self.announce("SHOP DONE -> EXIT TO BAR".into(), CLR_GREEN, true);
         } else if a.status == "ok"
@@ -1404,6 +1477,138 @@ mod tests {
             "SHOP DONE -> CANCEL & EXIT"
         );
         assert!(unknown_id_popup.boxes.is_empty());
+    }
+
+    #[test]
+    fn shop_exit_menu_highlights_next_round_or_continue_and_suppresses_world_boxes() {
+        let (mut advice, mut screen, rect) = fixture();
+        advice.phase = "SoulShop".into();
+        screen.shop_spots = serde_json::from_str(
+            r#"[
+                {"point_id":7,"rect":{"x0":10,"y0":20,"x1":50,"y1":80},"soul_id":"SOULS_COMMON_BLESSED01","inspected":true,"is_interacting":false},
+                {"point_id":8,"rect":{"x0":60,"y0":20,"x1":100,"y1":80},"soul_id":null,"inspected":false,"is_interacting":false}
+            ]"#,
+        )
+        .unwrap();
+        screen.shop_exit = Some(ScreenRect {
+            x0: 200.,
+            y0: 20.,
+            x1: 260.,
+            y1: 120.,
+        });
+        let confirm_rect = rect;
+        let continue_rect = ScreenRect {
+            y0: rect.y0 + 120.,
+            y1: rect.y1 + 120.,
+            ..rect
+        };
+        screen.shop_exit_menu_open = true;
+        screen.shop_exit_confirm = Some(confirm_rect);
+        screen.shop_exit_continue = Some(continue_rect);
+
+        // 1. Scanning -> BEST CONTINUE 100% on continue button, SCAN FIRST 0% on next round, no 3D boxes.
+        advice.status = "scanning".into();
+        let scan_menu = build(&advice, &screen, None);
+        assert_eq!(scan_menu.boxes.len(), 2);
+        assert_eq!(scan_menu.boxes[0].rect, continue_rect);
+        assert!(scan_menu.boxes[0].emphasized);
+        assert_eq!(
+            scan_menu.boxes[0].badge.as_deref(),
+            Some("BEST CONTINUE 100%")
+        );
+        assert_eq!(scan_menu.boxes[1].rect, confirm_rect);
+        assert!(!scan_menu.boxes[1].emphasized);
+        assert_eq!(scan_menu.boxes[1].badge.as_deref(), Some("SCAN FIRST 0%"));
+        assert!(
+            scan_menu
+                .banner
+                .unwrap()
+                .headline
+                .contains("CONTINUE EXPLORING")
+        );
+
+        // 2. Ready + LeaveSoulShop -> BEST NEXT ROUND on confirm button, CONTINUE on continue button.
+        let leave_rec = ActionRecommendation {
+            action: Action::LeaveSoulShop.to_index(),
+            label: "LEAVE Shop".into(),
+            slot: None,
+            prob: 0.69,
+            utility: 1.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.9,
+            p_nd: 0.7,
+            v_round: 0.95,
+            bust: 0.0,
+        };
+        let buy_rec = ActionRecommendation {
+            action: Action::BuySoulOffer(0).to_index(),
+            label: "BUY Offer Zero (50c)".into(),
+            slot: Some(0),
+            prob: 0.31,
+            utility: 0.8,
+            delta_p_clear: 0.0,
+            p_clear: 0.89,
+            p_nd: 0.69,
+            v_round: 0.94,
+            bust: 0.0,
+        };
+        advice.status = "ok".into();
+        advice.best_action = Some(leave_rec.clone());
+        advice.recommendations = vec![leave_rec.clone(), buy_rec.clone()];
+        let leave_menu = build(&advice, &screen, None);
+        assert_eq!(leave_menu.boxes.len(), 2);
+        assert_eq!(leave_menu.boxes[0].rect, confirm_rect);
+        assert!(leave_menu.boxes[0].emphasized);
+        assert_eq!(
+            leave_menu.boxes[0].badge.as_deref(),
+            Some("BEST NEXT ROUND 69%")
+        );
+        assert_eq!(leave_menu.boxes[1].rect, continue_rect);
+        assert!(!leave_menu.boxes[1].emphasized);
+        assert_eq!(leave_menu.boxes[1].badge.as_deref(), Some("CONTINUE 31%"));
+        assert_eq!(
+            leave_menu.banner.unwrap().headline,
+            "SHOP DONE -> NEXT ROUND (69%)"
+        );
+
+        // 3. Ready + BuySoulOffer -> BEST CONTINUE on continue button, NEXT ROUND on confirm button.
+        let mut buy_top = buy_rec.clone();
+        buy_top.prob = 0.80;
+        let mut leave_alt = leave_rec;
+        leave_alt.prob = 0.20;
+        advice.best_action = Some(buy_top.clone());
+        advice.recommendations = vec![buy_top, leave_alt];
+        let buy_menu = build(&advice, &screen, None);
+        assert_eq!(buy_menu.boxes.len(), 2);
+        assert_eq!(buy_menu.boxes[0].rect, continue_rect);
+        assert!(buy_menu.boxes[0].emphasized);
+        assert_eq!(
+            buy_menu.boxes[0].badge.as_deref(),
+            Some("BEST CONTINUE 80%")
+        );
+        assert_eq!(buy_menu.boxes[1].rect, confirm_rect);
+        assert!(!buy_menu.boxes[1].emphasized);
+        assert_eq!(buy_menu.boxes[1].badge.as_deref(), Some("NEXT ROUND 20%"));
+        assert_eq!(
+            buy_menu.banner.unwrap().headline,
+            format!(
+                "BUY {} -> CONTINUE EXPLORING",
+                advice.shop.as_ref().unwrap().offers[0].name
+            )
+        );
+
+        // 4. Explicit shop_exit_menu_open with missing rects keeps banner and suppresses 3D boxes.
+        screen.shop_exit_confirm = None;
+        screen.shop_exit_continue = None;
+        let missing_rects = build(&advice, &screen, None);
+        assert!(missing_rects.boxes.is_empty());
+        assert!(
+            missing_rects
+                .banner
+                .unwrap()
+                .headline
+                .contains("CONTINUE EXPLORING")
+        );
     }
 
     fn build(

@@ -2437,6 +2437,15 @@ local function get_kismet_sys()
     return kismet_sys
 end
 
+local kismet_text
+local function get_kismet_text()
+    if not is_valid_uobj(kismet_text) and StaticFindObject then
+        local ok, obj = pcall(StaticFindObject, "/Script/Engine.Default__KismetTextLibrary")
+        if ok then kismet_text = obj end
+    end
+    return kismet_text
+end
+
 local function component_bounds_rect(comp, project, vp_w, vp_h)
     local sys = get_kismet_sys()
     if not is_valid_uobj(sys) or not is_valid_uobj(comp) then return end
@@ -2524,13 +2533,81 @@ local function find_child_widget(widget, name)
     end
 end
 
+local function choice_button_string_table_key(button)
+    local nav_text = safe_get(button, "NavText") or find_child_widget(button, "NavText")
+    if not is_valid_uobj(nav_text) then
+        return nil
+    end
+    local ftext = safe_call(nav_text, "GetText")
+    if ftext == nil then
+        return nil
+    end
+    local lib = get_kismet_text()
+    if not is_valid_uobj(lib) then
+        return nil
+    end
+    local out_table, out_key = {}, {}
+    local ok, found, _, r_key = pcall(function()
+        return lib:StringTableIdAndKeyFromText(ftext, out_table, out_key)
+    end)
+    if not ok or found ~= true then
+        return nil
+    end
+    local raw_key = out_key.OutKey or out_key[1] or r_key
+    local key = safe_fname_str(raw_key)
+    if type(key) == "string" and key ~= "" then
+        return key
+    end
+    return nil
+end
+
+local function collect_wb_choise_roots(primary)
+    local roots = {}
+    for i = 1, #primary do
+        roots[#roots + 1] = primary[i]
+    end
+    if FindAllOf then
+        local ok, list = pcall(FindAllOf, "WB_Choise_C")
+        if ok and type(list) == "table" then
+            for _, cand in ipairs(list) do
+                if is_valid_uobj(cand) then
+                    local nm = safe_call(cand, "GetFullName")
+                    if type(nm) ~= "string" or not nm:find("Default__", 1, true) then
+                        roots[#roots + 1] = cand
+                    end
+                end
+            end
+        end
+    end
+    return roots
+end
+
+local function extract_hand_choice_ptrs(widget)
+    if not widget_is_visible(widget) then
+        return nil, nil, false
+    end
+    local left_ptr, right_ptr = nil, nil
+    local left_vis, right_vis = false, false
+    local left_root = safe_get(widget, "Root_Hand_Left")
+    if widget_is_visible(left_root) then
+        left_vis = true
+        left_ptr = widget_ptr(find_child_widget(left_root, "Root_Hand_Left_text"))
+    end
+    local right_root = safe_get(widget, "Root_Hand_Right")
+    if widget_is_visible(right_root) then
+        right_vis = true
+        right_ptr = widget_ptr(find_child_widget(right_root, "Root_Hand_text_Right"))
+    end
+    return left_ptr, right_ptr, (left_vis or right_vis)
+end
+
 local function measure_hand(screen, widget_ptrs, main_sub)
     local hand = safe_get(safe_get(main_sub, "MainGameDirector"), "HandCardsWidget")
     local right = find_child_widget(hand, "WB_ChoiseHandItem_Right")
     if widget_is_visible(right) then
         local right_root = safe_get(right, "Root_Hand_Right")
         if widget_is_visible(right_root) then
-            widget_ptrs.right_button = widget_ptr(find_child_widget(right, "WidgetSwitcher_Image_Right")) or json.null
+            widget_ptrs.right_button = widget_ptr(find_child_widget(right_root, "WidgetSwitcher_Image_Right")) or json.null
         end
     end
     screen.discard_mode = safe_get(hand, "bDiscardMode") == true
@@ -2711,11 +2788,13 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
         glasses = { json.null, json.null, json.null }, waiting_glass_select = false,
         hoh_coinflip_open = false, shop_spots = {}, shop_exit = json.null,
         shop_popup_open = false, shop_confirm_yes = json.null, shop_confirm_no = json.null,
+        shop_exit_menu_open = false, shop_exit_confirm = json.null, shop_exit_continue = json.null,
         shop_interacting_point_id = json.null, shop_interacting_soul_id = json.null,
     })
     local widget_ptrs = json.object({
         choice_left = json.null, choice_right = json.null, right_button = json.null,
-        shop_confirm_yes = json.null, shop_confirm_no = json.null, hand_cards = {},
+        shop_confirm_yes = json.null, shop_confirm_no = json.null,
+        shop_exit_confirm = json.null, shop_exit_continue = json.null, hand_cards = {},
     })
     local search_sub, current
     if effective_phase == "SoulShop" then
@@ -2735,14 +2814,11 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
                 screen.shop_interacting_soul_id = cur_sid
             end
             local cur_wb = safe_get(current, "WB Choise")
-            if widget_is_visible(cur_wb) then
-                local btn_cnt = 0
-                foreach_tarray(safe_get(cur_wb, "ChoiceButtons"), function()
-                    btn_cnt = btn_cnt + 1
-                end)
-                if btn_cnt >= 2 then
-                    screen.shop_popup_open = true
-                end
+            local left_ptr, right_ptr, any_hand = extract_hand_choice_ptrs(cur_wb)
+            if any_hand then
+                screen.shop_popup_open = true
+                widget_ptrs.shop_confirm_no = left_ptr or json.null
+                widget_ptrs.shop_confirm_yes = right_ptr or json.null
             end
         end
     end
@@ -2764,68 +2840,66 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
         end
     end
     if effective_phase == "BoardReroll" or effective_phase == "FamRuleSuggest" then
-        local roots = { active or false, sub or false }
-        if is_valid_uobj(tracker.board_ability) then
-            local wb_a = safe_get(tracker.board_ability, "WB Choise")
-            local wb_b = safe_get(tracker.board_ability, "WB_Choise")
-            if is_valid_uobj(wb_a) then roots[#roots + 1] = wb_a end
-            if is_valid_uobj(wb_b) then roots[#roots + 1] = wb_b end
-        end
-        if FindAllOf then
-            local ok, list = pcall(FindAllOf, "WB_Choise_C")
-            if ok and type(list) == "table" then
-                for _, cand in ipairs(list) do
-                    if is_valid_uobj(cand) then
-                        local nm = safe_call(cand, "GetFullName")
-                        if type(nm) ~= "string" or not nm:find("Default__", 1, true) then
-                            roots[#roots + 1] = cand
-                        end
-                    end
-                end
+        local wb_a = is_valid_uobj(tracker.board_ability) and safe_get(tracker.board_ability, "WB Choise") or nil
+        local wb_b = is_valid_uobj(tracker.board_ability) and safe_get(tracker.board_ability, "WB_Choise") or nil
+        for _, widget in ipairs(collect_wb_choise_roots({ active or false, sub or false, wb_a or false, wb_b or false })) do
+            local left_ptr, right_ptr = extract_hand_choice_ptrs(widget)
+            if widget_ptrs.choice_left == json.null and left_ptr then
+                widget_ptrs.choice_left = left_ptr
             end
-        end
-        for _, widget in ipairs(roots) do
-            if widget_is_visible(widget) then
-                if widget_ptrs.choice_left == json.null then
-                    local left_root = safe_get(widget, "Root_Hand_Left")
-                    if widget_is_visible(left_root) then
-                        widget_ptrs.choice_left = widget_ptr(find_child_widget(widget, "Root_Hand_Left_text")) or json.null
-                    end
-                end
-                if widget_ptrs.choice_right == json.null then
-                    local right_root = safe_get(widget, "Root_Hand_Right")
-                    if widget_is_visible(right_root) then
-                        widget_ptrs.choice_right = widget_ptr(find_child_widget(widget, "Root_Hand_text_Right")) or json.null
-                    end
-                end
+            if widget_ptrs.choice_right == json.null and right_ptr then
+                widget_ptrs.choice_right = right_ptr
+            end
+            if widget_ptrs.choice_left ~= json.null and widget_ptrs.choice_right ~= json.null then
+                break
             end
         end
     elseif effective_phase == "SoulShop" then
-        local roots = { active or false, sub or false }
-        if is_valid_uobj(current) then
-            local cur_wb = safe_get(current, "WB Choise")
-            if is_valid_uobj(cur_wb) then
-                roots[#roots + 1] = cur_wb
-            end
-        end
-        for _, widget in ipairs(roots) do
-            if widget_is_visible(widget) then
-                local buttons = {}
-                foreach_tarray(safe_get(widget, "ChoiceButtons"), function(_, button)
-                    buttons[#buttons + 1] = button
-                end)
-                if #buttons >= 2 then
+        if not screen.shop_popup_open
+            or widget_ptrs.shop_confirm_no == json.null
+            or widget_ptrs.shop_confirm_yes == json.null
+        then
+            for _, widget in ipairs(collect_wb_choise_roots({ active or false, sub or false })) do
+                local left_ptr, right_ptr, any_hand = extract_hand_choice_ptrs(widget)
+                if any_hand then
                     screen.shop_popup_open = true
-                    if widget_ptrs.shop_confirm_yes == json.null then
-                        widget_ptrs.shop_confirm_yes = widget_ptr(buttons[1]) or json.null
+                    if widget_ptrs.shop_confirm_no == json.null and left_ptr then
+                        widget_ptrs.shop_confirm_no = left_ptr
                     end
-                    if widget_ptrs.shop_confirm_no == json.null then
-                        widget_ptrs.shop_confirm_no = widget_ptr(buttons[2]) or json.null
+                    if widget_ptrs.shop_confirm_yes == json.null and right_ptr then
+                        widget_ptrs.shop_confirm_yes = right_ptr
                     end
-                    if widget_ptrs.shop_confirm_yes ~= json.null
-                        and widget_ptrs.shop_confirm_no ~= json.null
+                    if widget_ptrs.shop_confirm_no ~= json.null
+                        and widget_ptrs.shop_confirm_yes ~= json.null
                     then
                         break
+                    end
+                end
+            end
+        end
+        if not screen.shop_popup_open then
+            for _, widget in ipairs({ active or false, sub or false }) do
+                if widget_is_visible(widget) then
+                    local buttons = {}
+                    foreach_tarray(safe_get(widget, "ChoiceButtons"), function(_, button)
+                        buttons[#buttons + 1] = button
+                    end)
+                    if #buttons >= 2 then
+                        local confirm_btn, continue_btn = nil, nil
+                        for _, button in ipairs(buttons) do
+                            local key = choice_button_string_table_key(button)
+                            if key == "SYS_DIALOGUE_99inHELL_CHOICE01" or key == "SYS_05BTN_CHO_000" then
+                                confirm_btn = button
+                            elseif key == "SYS_05BTN_CHO_010" then
+                                continue_btn = button
+                            end
+                        end
+                        if confirm_btn and continue_btn then
+                            screen.shop_exit_menu_open = true
+                            widget_ptrs.shop_exit_confirm = widget_ptr(confirm_btn) or json.null
+                            widget_ptrs.shop_exit_continue = widget_ptr(continue_btn) or json.null
+                            break
+                        end
                     end
                 end
             end
@@ -2865,6 +2939,8 @@ local function has_any_widget_ptr(ptrs)
         or ptrs.right_button ~= json.null
         or ptrs.shop_confirm_yes ~= json.null
         or ptrs.shop_confirm_no ~= json.null
+        or ptrs.shop_exit_confirm ~= json.null
+        or ptrs.shop_exit_continue ~= json.null
         or #ptrs.hand_cards > 0
 end
 
@@ -3042,11 +3118,21 @@ pcall(function()
             if snap.phase == "SoulShop" then
                 local bartender = is_valid_uobj(main_sub) and safe_get(main_sub, "Bartender") or nil
                 local cur_obj = is_valid_uobj(search_sub) and safe_get(search_sub, "CurrentInteractingObject") or nil
+                local choice_keys = {}
+                for _, w in ipairs({ act_w or false, sub_w or false }) do
+                    if widget_is_visible(w) then
+                        foreach_tarray(safe_get(w, "ChoiceButtons"), function(_, button)
+                            choice_keys[#choice_keys + 1] = choice_button_string_table_key(button) or "?"
+                        end)
+                    end
+                end
                 diag_extra = diag_extra .. string.format(
-                    " bartender=%s cur_pid=%s cur_wb=%s",
+                    " bartender=%s cur_pid=%s cur_wb=%s exit_menu=%s choice_keys=%s",
                     tostring(is_valid_uobj(bartender)),
                     tostring(is_valid_uobj(cur_obj) and safe_get(cur_obj, "InteractPointID") or nil),
-                    tostring(is_valid_uobj(cur_obj) and is_valid_uobj(safe_get(cur_obj, "WB Choise")) or false)
+                    tostring(is_valid_uobj(cur_obj) and is_valid_uobj(safe_get(cur_obj, "WB Choise")) or false),
+                    tostring(diag_screen.shop_exit_menu_open),
+                    #choice_keys > 0 and table.concat(choice_keys, ",") or "none"
                 )
             end
             log_diag(diag_extra)

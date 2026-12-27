@@ -342,18 +342,15 @@ where
     F: Fn(u64, &mut [u8]) -> bool,
 {
     let ptrs = &req.widget_ptrs;
-    let has_ptrs = ptrs.choice_left.is_some()
-        || ptrs.choice_right.is_some()
-        || ptrs.right_button.is_some()
-        || ptrs.shop_confirm_yes.is_some()
-        || ptrs.shop_confirm_no.is_some()
-        || !ptrs.hand_cards.is_empty();
+    let has_ptrs = ptrs.has_any();
     let mut layout = req.layout.clone();
     layout.choice_left = None;
     layout.choice_right = None;
     layout.right_button = None;
     layout.shop_confirm_yes = None;
     layout.shop_confirm_no = None;
+    layout.shop_exit_confirm = None;
+    layout.shop_exit_continue = None;
     layout.hand_cards.clear();
     let mut failures = Vec::new();
 
@@ -389,6 +386,16 @@ where
         "shop_confirm_no",
         ptrs.shop_confirm_no,
         &mut layout.shop_confirm_no,
+    );
+    resolve_slot(
+        "shop_exit_confirm",
+        ptrs.shop_exit_confirm,
+        &mut layout.shop_exit_confirm,
+    );
+    resolve_slot(
+        "shop_exit_continue",
+        ptrs.shop_exit_continue,
+        &mut layout.shop_exit_continue,
     );
 
     for card in &ptrs.hand_cards {
@@ -689,6 +696,8 @@ mod tests {
                 right_button: None,
                 shop_confirm_yes: None,
                 shop_confirm_no: None,
+                shop_exit_confirm: None,
+                shop_exit_continue: None,
                 hand_cards: vec![WidgetCardPtr {
                     slot: 2,
                     skill_id: 11,
@@ -750,6 +759,8 @@ mod tests {
                 right_button: Some(stale),
                 shop_confirm_yes: Some(stale),
                 shop_confirm_no: Some(stale),
+                shop_exit_confirm: Some(stale),
+                shop_exit_continue: Some(stale),
                 hand_cards: vec![ScreenHandCard {
                     slot: 0,
                     skill_id: 5,
@@ -765,6 +776,8 @@ mod tests {
                 right_button: Some(0x2000_9000), // unreadable
                 shop_confirm_yes: None,
                 shop_confirm_no: None,
+                shop_exit_confirm: None,
+                shop_exit_continue: None,
                 hand_cards: vec![],
             },
         };
@@ -775,6 +788,8 @@ mod tests {
         assert!(layout_mixed.right_button.is_none());
         assert!(layout_mixed.shop_confirm_yes.is_none());
         assert!(layout_mixed.shop_confirm_no.is_none());
+        assert!(layout_mixed.shop_exit_confirm.is_none());
+        assert!(layout_mixed.shop_exit_continue.is_none());
         assert!(layout_mixed.hand_cards.is_empty());
         assert_eq!(failures_mixed.len(), 2);
         assert_eq!(failures_mixed[0].field, "choice_left");
@@ -782,7 +797,7 @@ mod tests {
         assert_eq!(failures_mixed[1].field, "right_button");
         assert_eq!(failures_mixed[1].detail.guard, "uw_unreadable");
 
-        // Case 2: All widget_ptrs missing (!has_ptrs early-return path) still clears all 6 fields.
+        // Case 2: All widget_ptrs missing (!has_ptrs early-return path) still clears all 8 fields.
         let req_empty_ptrs = ScreenRequest {
             req_seq: 11,
             layout: req_mixed.layout.clone(),
@@ -795,8 +810,95 @@ mod tests {
         assert!(layout_empty.right_button.is_none());
         assert!(layout_empty.shop_confirm_yes.is_none());
         assert!(layout_empty.shop_confirm_no.is_none());
+        assert!(layout_empty.shop_exit_confirm.is_none());
+        assert!(layout_empty.shop_exit_continue.is_none());
         assert!(layout_empty.hand_cards.is_empty());
         assert!(failures_empty.is_empty());
+    }
+
+    #[test]
+    fn resolve_screen_request_resolves_and_clears_shop_exit_menu_buttons() {
+        let mut mem = FakeMem::new();
+        mem.plant_valid_widget(
+            0x2000_4000,
+            0x3000_4000,
+            0x4000_4000,
+            [360.0, 72.0],
+            [1.0, 0.0, 0.0, 1.0, 700.0, 220.0],
+        );
+        mem.plant_valid_widget(
+            0x2000_5000,
+            0x3000_5000,
+            0x4000_5000,
+            [360.0, 72.0],
+            [1.0, 0.0, 0.0, 1.0, 700.0, 420.0],
+        );
+        let stale = ScreenRect {
+            x0: 1.0,
+            y0: 2.0,
+            x1: 30.0,
+            y1: 40.0,
+        };
+        let req = ScreenRequest {
+            req_seq: 12,
+            layout: ScreenLayout {
+                state_seq: 12,
+                viewport_w: 1920,
+                viewport_h: 1080,
+                shop_exit_menu_open: true,
+                shop_exit_confirm: Some(stale),
+                shop_exit_continue: Some(stale),
+                ..ScreenLayout::default()
+            },
+            widget_ptrs: WidgetPtrs {
+                shop_exit_confirm: Some(0x2000_4000),
+                shop_exit_continue: Some(0x2000_5000),
+                ..WidgetPtrs::default()
+            },
+        };
+        let bounds = ClientBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let (layout, failures) = resolve_screen_request(&req, bounds, &|a, b| mem.read(a, b));
+        assert!(failures.is_empty());
+        assert_eq!(
+            layout.shop_exit_confirm,
+            Some(ScreenRect {
+                x0: 700.0,
+                y0: 220.0,
+                x1: 1060.0,
+                y1: 292.0,
+            })
+        );
+        assert_eq!(
+            layout.shop_exit_continue,
+            Some(ScreenRect {
+                x0: 700.0,
+                y0: 420.0,
+                x1: 1060.0,
+                y1: 492.0,
+            })
+        );
+
+        let req_fail = ScreenRequest {
+            req_seq: 13,
+            layout: layout.clone(),
+            widget_ptrs: WidgetPtrs {
+                shop_exit_confirm: Some(0x2000_9000),
+                shop_exit_continue: None,
+                ..WidgetPtrs::default()
+            },
+        };
+        let (layout_fail, failures_fail) =
+            resolve_screen_request(&req_fail, bounds, &|a, b| mem.read(a, b));
+        assert!(layout_fail.shop_exit_confirm.is_none());
+        assert!(layout_fail.shop_exit_continue.is_none());
+        assert_eq!(failures_fail.len(), 1);
+        assert_eq!(failures_fail[0].field, "shop_exit_confirm");
+        assert_eq!(failures_fail[0].detail.guard, "uw_unreadable");
     }
 
     #[test]

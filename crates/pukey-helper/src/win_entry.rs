@@ -736,14 +736,7 @@ pub extern "C" fn pukey_resolve_widgets(_lua_state: *mut c_void) -> i32 {
         let Some(req) = cache.req.as_ref() else {
             return;
         };
-        let ptrs = &req.widget_ptrs;
-        let has_ptrs = ptrs.choice_left.is_some()
-            || ptrs.choice_right.is_some()
-            || ptrs.right_button.is_some()
-            || ptrs.shop_confirm_yes.is_some()
-            || ptrs.shop_confirm_no.is_some()
-            || !ptrs.hand_cards.is_empty();
-        let bounds = if has_ptrs {
+        let bounds = if req.widget_ptrs.has_any() {
             let overlay_hwnd =
                 without_provenance_mut::<c_void>(OVERLAY_HWND.load(Ordering::Acquire));
             find_game_window_rect(overlay_hwnd)
@@ -1136,7 +1129,7 @@ impl Painter<'_> {
             );
             if let Some(badge) = &highlight.badge
                 && let Some(rect) = self.tag(
-                    l.midpoint(right),
+                    l.max(0).midpoint(right.min(w)),
                     t,
                     badge,
                     highlight.badge_color,
