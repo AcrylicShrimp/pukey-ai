@@ -266,6 +266,8 @@ pub struct ActionRecommendation {
     pub action: usize,
     pub label: String,
     pub slot: Option<usize>,
+    #[serde(default)]
+    pub equiv_slots: Vec<usize>,
     pub prob: f32,
     pub utility: f32,
     pub delta_p_clear: f32,
@@ -940,10 +942,14 @@ impl AdvisorSession {
             .iter()
             .map(|c| {
                 let act_enum = Action::from_index(c.action);
+                let equiv_slots: Vec<usize> = (0..3)
+                    .filter(|&s| (c.equiv_mask & (1u8 << s)) != 0)
+                    .collect();
                 ActionRecommendation {
                     action: c.action,
-                    label: format_action_label(data, st, act_enum),
+                    label: format_action_label(data, st, act_enum, &equiv_slots),
                     slot: action_target_slot(act_enum),
+                    equiv_slots,
                     prob: c.prob,
                     utility: c.utility,
                     delta_p_clear: c.p_clear - baseline_pc,
@@ -1256,35 +1262,66 @@ fn action_target_slot(act: Option<Action>) -> Option<usize> {
     }
 }
 
-fn format_action_label(data: &GameData, st: &ChallengeState, act: Option<Action>) -> String {
+fn format_glass_target(slot: usize, equiv_slots: &[usize]) -> String {
+    match equiv_slots {
+        [_, _, _] => "Any Glass".to_string(),
+        [a, b] => format!("Glass {}/{}", a + 1, b + 1),
+        _ => format!("Glass {}", slot + 1),
+    }
+}
+
+fn format_hoh_target(slot: usize, equiv_slots: &[usize]) -> String {
+    match equiv_slots {
+        [_, _, _] => "Any".to_string(),
+        [a, b] => format!("{}/{}", a + 1, b + 1),
+        _ => format!("{}", slot + 1),
+    }
+}
+
+fn format_action_label(
+    data: &GameData,
+    st: &ChallengeState,
+    act: Option<Action>,
+    equiv_slots: &[usize],
+) -> String {
     match act {
-        Some(Action::AcceptBoard) => "Keep Drinks".to_string(),
+        Some(Action::AcceptBoard) => "Accept Board".to_string(),
         Some(Action::RerollBoard) => {
             let cost = st.current_board_reroll_cost(data);
             if cost == 0 {
-                "Reroll Drinks (Free)".to_string()
+                "Reroll Board (Free)".to_string()
             } else {
-                format!("Reroll Drinks ({cost}c)")
+                format!("Reroll Board ({cost}c)")
             }
         }
-        Some(Action::EndTrickPhase) => "Drink a Glass".to_string(),
+        Some(Action::EndTrickPhase) => "Pass to Drink".to_string(),
         Some(Action::UseDoubleFist) => "Use Double-Fist".to_string(),
         Some(Action::UseCoolOff) => "Use Cool Off".to_string(),
         Some(Action::UseBellOfConfusion) => "Use Bell of Confusion".to_string(),
         Some(Action::UseDoping) => "Use Doping".to_string(),
         Some(Action::UsePukeyKiss) => "Use Pukey Kiss".to_string(),
         Some(Action::UseResettingShot) => "Use Resetting Shot".to_string(),
-        Some(Action::UseCheck(s)) => format!("Check Glass {}", s + 1),
-        Some(Action::UseDemonsBlessing(s)) => format!("Bless Glass {}", s + 1),
-        Some(Action::UseBreakthrough(s)) => format!("Breakthrough Glass {}", s + 1),
+        Some(Action::UseCheck(s)) => format!("Check {}", format_glass_target(s, equiv_slots)),
+        Some(Action::UseDemonsBlessing(s)) => {
+            format!("Bless {}", format_glass_target(s, equiv_slots))
+        }
+        Some(Action::UseBreakthrough(s)) => {
+            format!("Breakthrough {}", format_glass_target(s, equiv_slots))
+        }
         Some(Action::UseHeavenOrHell { slot, want_hell }) => {
             if want_hell {
-                format!("Heaven or Hell -> Hell {}", slot + 1)
+                format!(
+                    "Heaven or Hell -> Hell {}",
+                    format_hoh_target(slot, equiv_slots)
+                )
             } else {
-                format!("Heaven or Hell -> Water {}", slot + 1)
+                format!(
+                    "Heaven or Hell -> Heaven {}",
+                    format_hoh_target(slot, equiv_slots)
+                )
             }
         }
-        Some(Action::SelectGlass(s)) => format!("Drink Glass {}", s + 1),
+        Some(Action::SelectGlass(s)) => format!("Drink {}", format_glass_target(s, equiv_slots)),
         Some(Action::DiscardCardType(kind)) => {
             let name = match kind {
                 CardKind::Active(idx) => data.active_tricks[idx as usize].name.as_str(),
@@ -2552,5 +2589,51 @@ mod tests {
         }"#;
         let snap: LiveStateSnapshot = serde_json::from_str(minimal).unwrap();
         assert_eq!(snap.overlay_mode, OverlayMode::Full);
+    }
+
+    #[test]
+    fn symmetric_and_hoh_labels_use_plain_english() {
+        let data = GameData::load_default().unwrap();
+        let st = ChallengeState::new(&data, 7);
+        assert_eq!(
+            format_action_label(&data, &st, Some(Action::AcceptBoard), &[]),
+            "Accept Board"
+        );
+        assert_eq!(
+            format_action_label(&data, &st, Some(Action::EndTrickPhase), &[]),
+            "Pass to Drink"
+        );
+        assert_eq!(
+            format_action_label(&data, &st, Some(Action::SelectGlass(0)), &[0, 1, 2]),
+            "Drink Any Glass"
+        );
+        assert_eq!(
+            format_action_label(&data, &st, Some(Action::UseCheck(0)), &[0, 2]),
+            "Check Glass 1/3"
+        );
+        assert_eq!(
+            format_action_label(
+                &data,
+                &st,
+                Some(Action::UseHeavenOrHell {
+                    slot: 1,
+                    want_hell: false,
+                }),
+                &[0, 1, 2]
+            ),
+            "Heaven or Hell -> Heaven Any"
+        );
+        assert_eq!(
+            format_action_label(
+                &data,
+                &st,
+                Some(Action::UseHeavenOrHell {
+                    slot: 2,
+                    want_hell: true,
+                }),
+                &[2]
+            ),
+            "Heaven or Hell -> Hell 3"
+        );
     }
 }

@@ -1348,7 +1348,10 @@ local bp_hook_specs = {
         cb = function()
             record_hook_event("BP:SelectGlassPlayer")
             clear_pending_trick_cancel()
-            finalize_pending_hoh(false)
+            -- In UE5 Ver.1.0.2, casting Heaven or Hell as the last card in hand activates
+            -- SelectGlassPlayer before Change Drink fires. Keep hoh_cast_pending=true here so
+            -- advice stays safely blocked via hoh_attribution_ambiguous if Change Drink never
+            -- arrives; BP:SelectGlassBartender -> enter_resolving_phase() finalizes missed casts.
             tracker.board_pouring = true
             tracker.is_shuffled = true
             tracker.phase = tracker.skip_player_pick and "Resolving" or "SelectGlass"
@@ -2533,32 +2536,163 @@ local function find_child_widget(widget, name)
     end
 end
 
-local function choice_button_string_table_key(button)
-    local nav_text = safe_get(button, "NavText") or find_child_widget(button, "NavText")
-    if not is_valid_uobj(nav_text) then
-        return nil
-    end
-    local ftext = safe_call(nav_text, "GetText")
+local EXIT_CONFIRM_TEXTS = {
+    ["次のラウンドに挑む"] = true,
+    ["Challenge the Next Round"] = true,
+    ["挑战下一轮"] = true,
+    ["挑戰下一局"] = true,
+    ["다음 라운드에 도전한다"] = true,
+    ["Tenter la manche suivante"] = true,
+    ["Die nächste Runde angehen"] = true,
+    ["Podejmij wyzwanie następnej rundy"] = true,
+    ["Начать следующий раунд"] = true,
+    ["Avançar para a próxima rodada"] = true,
+    ["Desafiarla en la siguiente ronda"] = true,
+    ["Desafiar la siguiente ronda"] = true,
+    ["Affronta il prossimo round"] = true,
+    ["Sonraki raunta meydan oku"] = true,
+    ["ท้าประลองรอบถัดไป"] = true,
+    ["ファムと勝負"] = true,
+    ["Challenge Femme"] = true,
+    ["和梵一决胜负"] = true,
+    ["挑戰法姆"] = true,
+    ["팜과 내기"] = true,
+    ["Affronter Femme"] = true,
+    ["Gegen Femme antreten"] = true,
+    ["Zmierz się z Femme"] = true,
+    ["Сыграть с Фамм"] = true,
+    ["Jogar contra Femme"] = true,
+    ["Competir contra Femme."] = true,
+    ["Desafiar a Femme"] = true,
+    ["Sfida Femme"] = true,
+    ["Femme ile Kapış"] = true,
+    ["ประลองกับ Femme"] = true,
+}
+
+local EXIT_CONTINUE_TEXTS = {
+    ["探索を続ける"] = true,
+    ["Continue Exploring"] = true,
+    ["继续探索"] = true,
+    ["繼續探索"] = true,
+    ["계속 탐색"] = true,
+    ["Poursuivre vos recherches"] = true,
+    ["Weiter erkunden"] = true,
+    ["Kontynuuj eksplorację"] = true,
+    ["Продолжить исследование"] = true,
+    ["Continuar explorando"] = true,
+    ["Seguir con la búsqueda."] = true,
+    ["Seguir explorando"] = true,
+    ["Continua ad esplorare"] = true,
+    ["Keşfetmeye Devam Et"] = true,
+    ["สำรวจต่อ"] = true,
+}
+
+local function safe_ftext_str(ftext)
     if ftext == nil then
         return nil
     end
-    local lib = get_kismet_text()
-    if not is_valid_uobj(lib) then
-        return nil
-    end
-    local out_table, out_key = {}, {}
-    local ok, found, _, r_key = pcall(function()
-        return lib:StringTableIdAndKeyFromText(ftext, out_table, out_key)
+    local s = nil
+    pcall(function()
+        if type(ftext) == "string" then
+            s = ftext
+        elseif ftext.ToString then
+            s = ftext:ToString()
+        end
     end)
-    if not ok or found ~= true then
+    if type(s) ~= "string" or s == "" then
+        local lib = get_kismet_text()
+        if is_valid_uobj(lib) then
+            pcall(function()
+                s = lib:Conv_TextToString(ftext)
+            end)
+        end
+    end
+    if type(s) ~= "string" then
         return nil
     end
-    local raw_key = out_key.OutKey or out_key[1] or r_key
-    local key = safe_fname_str(raw_key)
-    if type(key) == "string" and key ~= "" then
-        return key
+    s = s:gsub("<[^>]*>", "")
+    s = s:match("^%s*(.-)%s*$")
+    if s ~= "" then
+        return s
     end
     return nil
+end
+
+local function choice_button_text(button)
+    local candidates = {
+        safe_get(button, "NavText"),
+        safe_get(button, "NavRichText"),
+        find_child_widget(button, "NavText"),
+        find_child_widget(button, "NavRichText"),
+    }
+    for i = 1, 4 do
+        local w = candidates[i]
+        if is_valid_uobj(w) then
+            local text = safe_ftext_str(safe_call(w, "GetText"))
+            if text then
+                return text
+            end
+        end
+    end
+    local queue, head, visited = { button }, 1, 0
+    while head <= #queue and visited < 64 do
+        local cur = queue[head]
+        head = head + 1
+        if is_valid_uobj(cur) then
+            visited = visited + 1
+            if cur ~= button and widget_is_visible(cur) then
+                local text = safe_ftext_str(safe_call(cur, "GetText"))
+                if text then
+                    return text
+                end
+            end
+            local count = safe_call(cur, "GetChildrenCount")
+            if finite(count) and count > 0 then
+                for i = 0, math.min(31, math.floor(count) - 1) do
+                    local child = safe_call(cur, "GetChildAt", i)
+                    if is_valid_uobj(child) then
+                        queue[#queue + 1] = child
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function choice_button_role(button)
+    local text = choice_button_text(button)
+    if not text then
+        return nil, nil
+    end
+    if EXIT_CONFIRM_TEXTS[text] then
+        return "confirm", text
+    end
+    if EXIT_CONTINUE_TEXTS[text] then
+        return "continue", text
+    end
+    return nil, text
+end
+
+local function collect_wb_choise_simple_roots(primary)
+    local roots = {}
+    for i = 1, #primary do
+        roots[#roots + 1] = primary[i]
+    end
+    if FindAllOf then
+        local ok, list = pcall(FindAllOf, "WB_ChoiseSimple_C")
+        if ok and type(list) == "table" then
+            for _, cand in ipairs(list) do
+                if is_valid_uobj(cand) then
+                    local nm = safe_call(cand, "GetFullName")
+                    if type(nm) ~= "string" or not nm:find("Default__", 1, true) then
+                        roots[#roots + 1] = cand
+                    end
+                end
+            end
+        end
+    end
+    return roots
 end
 
 local function collect_wb_choise_roots(primary)
@@ -2814,8 +2948,12 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
                 screen.shop_interacting_soul_id = cur_sid
             end
             local cur_wb = safe_get(current, "WB Choise")
+            local cur_dlg = safe_get(current, "WB Dialoge")
+            local cur_confirm = safe_get(current, "WB Confirm")
             local left_ptr, right_ptr, any_hand = extract_hand_choice_ptrs(cur_wb)
-            if any_hand then
+            if any_hand or widget_is_visible(cur_wb)
+                or (cur_pid ~= 13 and cur_pid ~= 15 and (widget_is_visible(cur_dlg) or widget_is_visible(cur_confirm)))
+            then
                 screen.shop_popup_open = true
                 widget_ptrs.shop_confirm_no = left_ptr or json.null
                 widget_ptrs.shop_confirm_yes = right_ptr or json.null
@@ -2878,7 +3016,7 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
             end
         end
         if not screen.shop_popup_open then
-            for _, widget in ipairs({ active or false, sub or false }) do
+            for _, widget in ipairs(collect_wb_choise_simple_roots({ active or false, sub or false })) do
                 if widget_is_visible(widget) then
                     local buttons = {}
                     foreach_tarray(safe_get(widget, "ChoiceButtons"), function(_, button)
@@ -2887,10 +3025,10 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
                     if #buttons >= 2 then
                         local confirm_btn, continue_btn = nil, nil
                         for _, button in ipairs(buttons) do
-                            local key = choice_button_string_table_key(button)
-                            if key == "SYS_DIALOGUE_99inHELL_CHOICE01" or key == "SYS_05BTN_CHO_000" then
+                            local role = choice_button_role(button)
+                            if role == "confirm" then
                                 confirm_btn = button
-                            elseif key == "SYS_05BTN_CHO_010" then
+                            elseif role == "continue" then
                                 continue_btn = button
                             end
                         end
@@ -2912,7 +3050,9 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
     end
     local main = find_subsystem("BCS_MainGameSubsystem")
     if effective_phase == "SoulShop" then
-        measure_shop(screen, pc, main, search_sub, current, project, w, h, shop_is_lose == true)
+        if not screen.shop_popup_open and not screen.shop_exit_menu_open then
+            measure_shop(screen, pc, main, search_sub, current, project, w, h, shop_is_lose == true)
+        end
     elseif effective_phase ~= "Idle" then
         if effective_phase == "TrickPhase" or effective_phase == "DiscardExcess" then
             measure_hand(screen, widget_ptrs, main)
@@ -3015,12 +3155,15 @@ pcall(function()
             end
             tracker.last_state_json = nil
             write_state_if_changed()
-            print("[PukeyHelper] Overlay mode: " .. tracker.overlay_mode)
+            print("[PukeyHelper] Selected overlay mode: " .. tracker.overlay_mode)
         end)
     end)
 
     RegisterKeyBind(Key.F7, function()
         ExecuteInGameThread(function()
+            if tracker.phase ~= "SoulShop" then
+                return
+            end
             tracker.shop_force_advise = true
             tracker.last_state_json = nil
             write_state_if_changed()
@@ -3124,21 +3267,22 @@ pcall(function()
             if snap.phase == "SoulShop" then
                 local bartender = is_valid_uobj(main_sub) and safe_get(main_sub, "Bartender") or nil
                 local cur_obj = is_valid_uobj(search_sub) and safe_get(search_sub, "CurrentInteractingObject") or nil
-                local choice_keys = {}
-                for _, w in ipairs({ act_w or false, sub_w or false }) do
+                local choice_texts = {}
+                for _, w in ipairs(collect_wb_choise_simple_roots({ act_w or false, sub_w or false })) do
                     if widget_is_visible(w) then
                         foreach_tarray(safe_get(w, "ChoiceButtons"), function(_, button)
-                            choice_keys[#choice_keys + 1] = choice_button_string_table_key(button) or "?"
+                            local role, text = choice_button_role(button)
+                            choice_texts[#choice_texts + 1] = string.format("%s(%s)", text or "?", role or "none")
                         end)
                     end
                 end
                 diag_extra = diag_extra .. string.format(
-                    " bartender=%s cur_pid=%s cur_wb=%s exit_menu=%s choice_keys=%s",
+                    " bartender=%s cur_pid=%s cur_wb=%s exit_menu=%s choice_texts=%s",
                     tostring(is_valid_uobj(bartender)),
                     tostring(is_valid_uobj(cur_obj) and safe_get(cur_obj, "InteractPointID") or nil),
                     tostring(is_valid_uobj(cur_obj) and is_valid_uobj(safe_get(cur_obj, "WB Choise")) or false),
                     tostring(diag_screen.shop_exit_menu_open),
-                    #choice_keys > 0 and table.concat(choice_keys, ",") or "none"
+                    #choice_texts > 0 and table.concat(choice_texts, ",") or "none"
                 )
             end
             log_diag(diag_extra)

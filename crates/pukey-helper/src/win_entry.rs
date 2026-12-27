@@ -1322,7 +1322,18 @@ fn sync_overlay_window(hwnd: Hwnd, update: bool) {
         y: rc.top,
     };
     if changed || old.is_none_or(|r| r.right - r.left != w || r.bottom - r.top != h) {
-        let Some(model) = OVERLAY_MODEL.lock().ok().and_then(|g| g.clone()) else {
+        let (cur_rev, model) = match OVERLAY_MODEL.lock() {
+            Ok(g) => (OVERLAY_REV.load(Ordering::Acquire), g.clone()),
+            Err(_) => return,
+        };
+        let Some(model) = model.filter(|m| m.visible) else {
+            if old.is_some() {
+                unsafe {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                LAST_POS.with(|p| p.set(None));
+            }
+            LAST_RENDERED_REV.with(|r| r.set(cur_rev));
             return;
         };
         let committed = SURFACE.with_borrow_mut(|surface| {
@@ -1372,7 +1383,7 @@ fn sync_overlay_window(hwnd: Hwnd, update: bool) {
         if committed.is_none() {
             return;
         }
-        LAST_RENDERED_REV.with(|r| r.set(rev));
+        LAST_RENDERED_REV.with(|r| r.set(cur_rev));
     }
     if old != Some(rc) || periodic {
         unsafe {

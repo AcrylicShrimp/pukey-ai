@@ -137,6 +137,7 @@ pub struct ActionScore {
     pub v_rounds: f32,
     pub p_clear: f32,
     pub p_nd: f32,
+    pub equiv_mask: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -429,6 +430,18 @@ pub fn obs_hash128(obs: &[f32]) -> u128 {
     ((hi as u128) << 64) | (lo as u128)
 }
 
+fn slot_equiv_mask(equiv: &[usize]) -> u8 {
+    let mut m = 0u8;
+    for &a in equiv {
+        if (9..=23).contains(&a) {
+            m |= 1u8 << ((a - 9) % 3);
+        } else if (24..=26).contains(&a) {
+            m |= 1u8 << (a - 24);
+        }
+    }
+    m
+}
+
 /// Symmetry-class total probability of `action` under policy log-probs `lp`.
 pub fn symmetric_class_prob(
     state: &ChallengeState,
@@ -571,6 +584,7 @@ pub fn advise_cached<B: SearchBackend>(
                     v_rounds: fallback_ev.v_rounds,
                     p_clear: fallback_ev.p_clear,
                     p_nd: fallback_ev.p_nd,
+                    equiv_mask: slot_equiv_mask(&symmetric_equiv_actions(state, &mask, act)),
                 });
             }
         }
@@ -1889,6 +1903,7 @@ fn search_discard_excess<B: SearchBackend>(
                     v_rounds: ev.v_rounds,
                     p_clear: ev.p_clear,
                     p_nd: ev.p_nd,
+                    equiv_mask: 0,
                 });
             }
         }
@@ -2335,6 +2350,7 @@ fn build_search_policy_traced(
     let mut trace = trace;
     for ((act, ev, equiv, _), w) in classes.into_iter().zip(weights) {
         let prob = w / weight_sum;
+        let equiv_mask = slot_equiv_mask(&equiv);
         let share = prob / (equiv.len().max(1) as f32);
         for a2 in equiv {
             pi[a2] += share;
@@ -2349,6 +2365,7 @@ fn build_search_policy_traced(
                 v_rounds: ev.v_rounds,
                 p_clear: ev.p_clear,
                 p_nd: ev.p_nd,
+                equiv_mask,
             });
         }
     }
@@ -3399,5 +3416,51 @@ mod tests {
         let mask = [true; NUM_ACTIONS];
         let eq = symmetric_equiv_actions(&st, &mask, Action::SelectGlass(1).to_index());
         assert_eq!(eq, vec![Action::SelectGlass(1).to_index()]);
+    }
+
+    #[test]
+    fn advise_cached_sets_equiv_mask_for_symmetric_unrevealed_glasses() {
+        let data = GameData::load_default().unwrap();
+        let net = crate::cpu_infer::CpuNet::new_deterministic_for_test();
+        let mut cache = LeafCache::new();
+        let mut st = ChallengeState::new(&data, 7);
+        let d0 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d1 = data.find_drink_index_by_id(20).unwrap() as u8;
+        st.glass_drinks = [d0, d1, d1];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [false; 3];
+        st.glass_mult = [1; 3];
+        st.belief = pukey_sim::belief::BoardBelief::from_dealt([d0, d1, d1]);
+
+        st.phase = Phase::SelectGlass;
+        let sel_adv = advise_cached(&data, &net, &st, &mut cache);
+        assert_eq!(sel_adv.candidates.len(), 1);
+        assert_eq!(sel_adv.candidates[0].equiv_mask, 0b111);
+
+        st.phase = Phase::TrickPhase;
+        st.player_alcohol = 2;
+        st.hand.push(pukey_sim::state::HandCard {
+            kind: CardKind::Active(pukey_sim::state::TRICK_CHECK as u8),
+            remain_turns: -1,
+            sealed: false,
+        });
+        let check_adv = advise_cached(&data, &net, &st, &mut cache);
+        let check_cand = check_adv
+            .candidates
+            .iter()
+            .find(|c| matches!(Action::from_index(c.action), Some(Action::UseCheck(_))))
+            .expect("UseCheck candidate present");
+        assert_eq!(check_cand.equiv_mask, 0b111);
+
+        // Revealing slot 1 leaves slots 0 and 2 symmetric (`0b101`).
+        st.glass_opened[1] = true;
+        st.belief.observe_original_slot(1, d1);
+        let partial_adv = advise_cached(&data, &net, &st, &mut cache);
+        let partial_check = partial_adv
+            .candidates
+            .iter()
+            .find(|c| matches!(Action::from_index(c.action), Some(Action::UseCheck(0 | 2))))
+            .expect("unrevealed UseCheck candidate present");
+        assert_eq!(partial_check.equiv_mask, 0b101);
     }
 }

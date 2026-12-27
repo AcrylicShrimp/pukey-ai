@@ -176,6 +176,7 @@ pub fn reset_worker_session(runtime_dir: &Path) {
                 advice: &waiting,
                 screen: None,
                 latched_targeted: None,
+                latched_equiv_slots: &[],
                 win_rate: None,
             },
         );
@@ -324,6 +325,7 @@ fn show_startup_error(message: &str) {
             advice: &advice,
             screen: None,
             latched_targeted: None,
+            latched_equiv_slots: &[],
             win_rate: None,
         },
     );
@@ -341,15 +343,18 @@ fn render(mode: OverlayMode, ctx: &OverlayContext<'_>) {
 }
 
 fn update_latch(
-    latch: &mut Option<(u64, Action)>,
+    latch: &mut Option<(u64, Action, Vec<usize>)>,
     board: u64,
     phase: &str,
     ok: bool,
-    best: Option<Action>,
+    best: Option<(Action, &[usize])>,
     flight: bool,
     screen_synced: bool,
 ) {
-    if latch.is_some_and(|(gen_id, _)| gen_id != board) {
+    if latch
+        .as_ref()
+        .is_some_and(|(gen_id, _, _)| *gen_id != board)
+    {
         *latch = None
     }
     if !matches!(phase, "TrickPhase" | "Resolving") {
@@ -360,8 +365,8 @@ fn update_latch(
     if !ok || (latch.is_some() && (flight || !screen_synced)) {
         return;
     }
-    if let Some(act) = best.filter(|&act| target(act).is_some()) {
-        *latch = Some((board, act))
+    if let Some((act, equiv)) = best.filter(|&(act, _)| target(act).is_some()) {
+        *latch = Some((board, act, equiv.to_vec()))
     } else if phase == "TrickPhase" {
         *latch = None
     }
@@ -420,9 +425,12 @@ impl JsonErrTracker {
 #[derive(Debug, Clone, Default)]
 struct WinRateTracker {
     current: Option<WinRateSnapshot>,
-    last_eval_seq: u64,
+    last_real_seq: u64,
     last_round: usize,
     last_in_shop: bool,
+    crossed_shop_boundary: bool,
+    last_was_terminal: bool,
+    last_eval_key: Option<LiveStateSnapshot>,
 }
 
 impl WinRateTracker {
@@ -430,26 +438,42 @@ impl WinRateTracker {
         self.current
     }
 
-    fn observe(&mut self, advice: &AdviceOutput) {
-        let reset = advice.phase == "Idle"
-            || (self.current.is_some()
-                && ((advice.seq > 0 && advice.seq < self.last_eval_seq)
-                    || (advice.round > 0 && advice.round < self.last_round)));
-        if reset {
+    fn observe(&mut self, advice: &AdviceOutput, eval_key: &LiveStateSnapshot) {
+        let is_terminal = advice.status == "terminal";
+        let seq_regressed =
+            advice.seq > 0 && self.last_real_seq > 0 && advice.seq < self.last_real_seq;
+        let left_terminal = self.last_was_terminal && !is_terminal && advice.phase != "Idle";
+        let round_regressed =
+            self.current.is_some() && advice.round > 0 && advice.round < self.last_round;
+        if advice.phase == "Idle" || seq_regressed || left_terminal || round_regressed {
             *self = Self::default();
             if advice.phase == "Idle" {
+                if advice.seq > 0 {
+                    self.last_real_seq = advice.seq;
+                }
                 return;
             }
+        }
+        if advice.seq > 0 {
+            self.last_real_seq = advice.seq;
+        }
+        let in_shop = advice.phase == "SoulShop";
+        if self.current.is_some() && in_shop != self.last_in_shop {
+            self.crossed_shop_boundary = true;
         }
         let Some(ev) = &advice.eval else {
             return;
         };
-        let Some(fresh) = WinRateSnapshot::from_eval(ev) else {
+        let Some(fresh) = WinRateSnapshot::from_eval(ev, advice.round) else {
             return;
         };
-        let in_shop = advice.phase == "SoulShop";
+        if self.last_eval_key.as_ref() == Some(eval_key) {
+            return;
+        }
         let (delta_round_win, delta_clear) = if let Some(prev) = self.current {
-            let same_round_ctx = advice.round == self.last_round && in_shop == self.last_in_shop;
+            let same_round_ctx = advice.round == self.last_round
+                && in_shop == self.last_in_shop
+                && !self.crossed_shop_boundary;
             (
                 same_round_ctx.then_some(fresh.round_win - prev.round_win),
                 Some(fresh.clear - prev.clear),
@@ -462,18 +486,31 @@ impl WinRateTracker {
             clear: fresh.clear,
             delta_round_win,
             delta_clear,
+            round: advice.round,
         });
-        self.last_eval_seq = advice.seq;
         self.last_round = advice.round;
         self.last_in_shop = in_shop;
+        self.crossed_shop_boundary = false;
+        self.last_was_terminal = is_terminal;
+        self.last_eval_key = Some(eval_key.clone());
     }
 }
 
-fn strip_non_gameplay_fields(snap: &LiveStateSnapshot) -> LiveStateSnapshot {
+fn normalize_eval_key(snap: &LiveStateSnapshot) -> LiveStateSnapshot {
     let mut key = snap.clone();
     key.seq = 0;
     key.overlay_mode = OverlayMode::Full;
     key.hook_events.clear();
+    key.force_shop_advise = false;
+    key.ui_reroll_cost = None;
+    key.fam_rule_gauge_known = None;
+    if key.phase == "BoardReroll" {
+        key.glasses = Default::default();
+    }
+    key.unlocked_drink_ids.sort_unstable();
+    key.owned_unique_soul_ids.sort();
+    key.active_fam_rule_ids.sort_unstable();
+    key.pending_next_round_soul_ids.sort();
     key
 }
 
@@ -488,7 +525,7 @@ struct ProcessedState {
 enum StateProcessOutcome {
     Ok(ProcessedState),
     ParseErr(serde_json::Error),
-    Panic(String),
+    Panic(OverlayMode, String),
 }
 
 fn process_state_guarded(
@@ -504,7 +541,7 @@ fn process_state_guarded(
     let overlay_mode = snap.overlay_mode;
     let clear_latch = snap.hoh_board_unattributed
         || (!snap.hoh_attribution_ambiguous && snap.has_missing_opened_glass_id());
-    let game_key = Box::new(strip_non_gameplay_fields(&snap));
+    let game_key = Box::new(normalize_eval_key(&snap));
     match catch_unwind(AssertUnwindSafe(|| {
         session.process_snapshot(data, net, &snap)
     })) {
@@ -523,7 +560,7 @@ fn process_state_guarded(
             } else {
                 "unknown panic".to_string()
             };
-            StateProcessOutcome::Panic(msg)
+            StateProcessOutcome::Panic(overlay_mode, msg)
         }
     }
 }
@@ -557,10 +594,9 @@ struct WorkerState {
     last_logged_warning: Option<String>,
     overlay_mode: OverlayMode,
     win_rate: WinRateTracker,
-    last_game_snap: Option<LiveStateSnapshot>,
     board: u64,
     clear_latch: bool,
-    latch: Option<(u64, Action)>,
+    latch: Option<(u64, Action, Vec<usize>)>,
     seen_reload: u64,
     stale_state: Option<StaleFile>,
     stale_screen: Option<StaleFile>,
@@ -587,7 +623,6 @@ impl WorkerState {
             last_logged_warning: None,
             overlay_mode: OverlayMode::Off,
             win_rate: WinRateTracker::default(),
-            last_game_snap: None,
             board: 0,
             clear_latch: false,
             latch: None,
@@ -667,18 +702,8 @@ impl WorkerState {
             self.overlay_mode = commit.overlay_mode;
             self.board = commit.board;
             self.clear_latch = commit.clear_latch;
-            let game_changed = match commit.game_key {
-                Some(new_key) => {
-                    let seq_reset =
-                        self.advice.seq > 0 && self.advice.seq < self.win_rate.last_eval_seq;
-                    let changed = self.last_game_snap.as_ref() != Some(&*new_key) || seq_reset;
-                    self.last_game_snap = Some(*new_key);
-                    changed
-                }
-                None => false,
-            };
-            if game_changed {
-                self.win_rate.observe(&self.advice);
+            if let Some(eval_key) = commit.game_key {
+                self.win_rate.observe(&self.advice, &eval_key);
             }
             if self.advice.status == "error" {
                 append_log(env.log_path, &self.advice.message)
@@ -701,15 +726,17 @@ impl WorkerState {
         if self.clear_latch {
             self.latch = None;
         } else {
+            let best_target = self
+                .advice
+                .best_action
+                .as_ref()
+                .and_then(|r| Some((Action::from_index(r.action)?, r.equiv_slots.as_slice())));
             update_latch(
                 &mut self.latch,
                 self.board,
                 &self.advice.phase,
                 self.advice.status == "ok",
-                self.advice
-                    .best_action
-                    .as_ref()
-                    .and_then(|r| Action::from_index(r.action)),
+                best_target,
                 flight,
                 screen_synced,
             );
@@ -719,7 +746,8 @@ impl WorkerState {
             &OverlayContext {
                 advice: &self.advice,
                 screen: active_screen,
-                latched_targeted: self.latch.map(|(_, act)| act),
+                latched_targeted: self.latch.as_ref().map(|(_, act, _)| *act),
+                latched_equiv_slots: self.latch.as_ref().map_or(&[], |(_, _, eq)| eq.as_slice()),
                 win_rate: self.win_rate.current(),
             },
         );
@@ -781,20 +809,20 @@ impl WorkerState {
                                         "error",
                                         format!("Malformed state.json: {err}"),
                                     )),
-                                    OverlayMode::Full,
+                                    self.overlay_mode,
                                     self.board,
                                     true,
                                     None,
                                 ))
                             }
                             StateProcessOutcome::ParseErr(_) => None,
-                            StateProcessOutcome::Panic(msg) => Some((
+                            StateProcessOutcome::Panic(mode, msg) => Some((
                                 Box::new(make_status_advice(
                                     0,
                                     "error",
                                     format!("Internal advisor panic: {msg}"),
                                 )),
-                                OverlayMode::Full,
+                                mode,
                                 self.board,
                                 true,
                                 None,
@@ -876,26 +904,26 @@ pub fn run_worker_loop(mod_root: PathBuf) {
                     break n;
                 }
                 Err(err) => {
-                    let msg = format!(
-                        "Failed to load {}: {err:#}. Place a valid v12 .pukey model file there or update `model` in config.json.",
+                    let log_msg = format!(
+                        "Failed to load {}: {err:#}. Place a valid v13 .pukey model file there or update `model` in config.json.",
                         model_path.display()
                     );
-                    if last_model_err.as_deref() != Some(msg.as_str()) {
-                        append_log(&log_path, &msg);
-                        show_startup_error(&msg);
-                        last_model_err = Some(msg);
+                    if last_model_err.as_deref() != Some(log_msg.as_str()) {
+                        append_log(&log_path, &log_msg);
+                        show_startup_error("Failed to load v13 model (see engine.log)");
+                        last_model_err = Some(log_msg);
                     }
                 }
             }
         } else {
-            let msg = format!(
-                "Missing model weights: place a v12 .pukey file at {} (or set `model` in config.json)",
+            let log_msg = format!(
+                "Missing model weights: place a v13 .pukey file at {} (or set `model` in config.json)",
                 model_path.display()
             );
-            if last_model_err.as_deref() != Some(msg.as_str()) {
-                append_log(&log_path, &msg);
-                show_startup_error(&msg);
-                last_model_err = Some(msg);
+            if last_model_err.as_deref() != Some(log_msg.as_str()) {
+                append_log(&log_path, &log_msg);
+                show_startup_error("Missing v13 model.pukey (see engine.log)");
+                last_model_err = Some(log_msg);
             }
         }
         std::thread::sleep(Duration::from_secs(2));
@@ -952,7 +980,7 @@ mod tests {
         let (out, overlay_mode) = match process_state_guarded(&mut session, &data, &net, &raw) {
             StateProcessOutcome::Ok(p) => (*p.advice, p.overlay_mode),
             StateProcessOutcome::ParseErr(err) => panic!("unexpected parse error: {err}"),
-            StateProcessOutcome::Panic(msg) => panic!("unexpected panic: {msg}"),
+            StateProcessOutcome::Panic(_, msg) => panic!("unexpected panic: {msg}"),
         };
         assert_eq!(out.status, "ok");
         assert!(out.best_action.is_some());
@@ -1803,24 +1831,32 @@ fn latch_tracks_board_and_pending_selection() {
         want_hell: false,
     };
     let mut l = None;
-    update_latch(&mut l, 1, "TrickPhase", true, Some(act), false, true);
+    update_latch(
+        &mut l,
+        1,
+        "TrickPhase",
+        true,
+        Some((act, &[1])),
+        false,
+        true,
+    );
     update_latch(&mut l, 1, "Resolving", false, None, true, true);
     update_latch(
         &mut l,
         1,
         "TrickPhase",
         true,
-        Some(Action::EndTrickPhase),
+        Some((Action::EndTrickPhase, &[])),
         true,
         true,
     );
-    assert_eq!(l, Some((1, act)));
+    assert_eq!(l, Some((1, act, vec![1])));
     update_latch(
         &mut l,
         1,
         "TrickPhase",
         true,
-        Some(Action::EndTrickPhase),
+        Some((Action::EndTrickPhase, &[])),
         false,
         true,
     );
@@ -1828,35 +1864,43 @@ fn latch_tracks_board_and_pending_selection() {
 
     // State-first and screen-first poll order must both keep a latched HoH until `screen_synced`
     // matches `advice.seq` and clears flight.
-    l = Some((1, hoh));
+    l = Some((1, hoh, vec![0, 2]));
     update_latch(
         &mut l,
         1,
         "TrickPhase",
         true,
-        Some(Action::EndTrickPhase),
+        Some((Action::EndTrickPhase, &[])),
         false,
         false,
     );
-    assert_eq!(l, Some((1, hoh)));
-    update_latch(&mut l, 1, "TrickPhase", true, Some(act), false, false);
-    assert_eq!(l, Some((1, hoh)));
+    assert_eq!(l, Some((1, hoh, vec![0, 2])));
     update_latch(
         &mut l,
         1,
         "TrickPhase",
         true,
-        Some(Action::EndTrickPhase),
+        Some((act, &[1])),
+        false,
+        false,
+    );
+    assert_eq!(l, Some((1, hoh, vec![0, 2])));
+    update_latch(
+        &mut l,
+        1,
+        "TrickPhase",
+        true,
+        Some((Action::EndTrickPhase, &[])),
         true,
         true,
     );
-    assert_eq!(l, Some((1, hoh)));
+    assert_eq!(l, Some((1, hoh, vec![0, 2])));
     update_latch(
         &mut l,
         1,
         "TrickPhase",
         true,
-        Some(Action::EndTrickPhase),
+        Some((Action::EndTrickPhase, &[])),
         false,
         true,
     );
@@ -1880,7 +1924,7 @@ fn latch_tracks_board_and_pending_selection() {
     };
     let mut ws = WorkerState::new(0, None, None);
     ws.board = 1;
-    ws.latch = Some((1, hoh));
+    ws.latch = Some((1, hoh, vec![0]));
     let mut st = pukey_sim::ChallengeState::new(&data, 123);
     st.phase = pukey_sim::Phase::TrickPhase;
     st.glass_intact = [true; 3];
@@ -1917,7 +1961,7 @@ fn latch_tracks_board_and_pending_selection() {
         }),
         |_, _| {},
     );
-    assert_eq!(ws.latch, Some((1, hoh)));
+    assert_eq!(ws.latch, Some((1, hoh, vec![0])));
 
     snap.seq = 11;
     snap.hoh_attribution_ambiguous = false;
@@ -1957,7 +2001,7 @@ fn latch_tracks_board_and_pending_selection() {
     assert!(model.boxes.is_empty());
 
     // Standalone `hoh_board_unattributed = true` also clears latch immediately.
-    ws.latch = Some((1, hoh));
+    ws.latch = Some((1, hoh, vec![0]));
     snap.seq = 12;
     snap.glasses[0].opened = false;
     snap.hoh_board_unattributed = true;
@@ -1984,10 +2028,10 @@ fn latch_tracks_board_and_pending_selection() {
     assert_eq!(ws.latch, None);
     let _ = fs::remove_dir_all(&dir);
 
-    l = Some((1, act));
+    l = Some((1, act, vec![1]));
     update_latch(&mut l, 2, "Resolving", false, None, true, false);
     assert_eq!(l, None);
-    l = Some((1, act));
+    l = Some((1, act, vec![1]));
     update_latch(&mut l, 1, "SelectGlass", true, None, false, false);
     assert_eq!(l, None);
 }
@@ -2098,17 +2142,25 @@ fn reload_and_missing_screen_drop_stale_geometry_at_repeated_seq() {
     });
     ws.last_screen = r#"{"state_seq":1}"#.into();
     ws.last_raw = r#"{"seq":1}"#.into();
-    ws.latch = Some((1, Action::UseCheck(0)));
+    ws.latch = Some((1, Action::UseCheck(0), vec![0]));
     ws.overlay_mode = OverlayMode::Full;
-    ws.win_rate.observe(&AdviceOutput {
-        eval: Some(pukey_engine::advisor::EvalSnapshot {
-            p_clear: 0.9,
-            p_nd: 0.6,
-            v_round: 0.95,
-            v_rounds: 90.0,
-        }),
-        ..make_status_advice(1, "ok", "active")
-    });
+    let data = GameData::load_embedded().unwrap();
+    let st = pukey_sim::ChallengeState::new(&data, 1);
+    let key = normalize_eval_key(&pukey_engine::advisor::snapshot_from_challenge_state(
+        &data, &st, 1, 1,
+    ));
+    ws.win_rate.observe(
+        &AdviceOutput {
+            eval: Some(pukey_engine::advisor::EvalSnapshot {
+                p_clear: 0.9,
+                p_nd: 0.6,
+                v_round: 0.95,
+                v_rounds: 90.0,
+            }),
+            ..make_status_advice(1, "ok", "active")
+        },
+        &key,
+    );
     ws.board = 9;
     *ws.advice = make_status_advice(1, "ok", "active");
     ws.reset_for_reload(1, None, None);
@@ -2120,7 +2172,7 @@ fn reload_and_missing_screen_drop_stale_geometry_at_repeated_seq() {
     assert_eq!(ws.advice.seq, 0);
     assert_eq!(ws.overlay_mode, OverlayMode::Off);
     assert!(ws.win_rate.current().is_none());
-    assert!(ws.last_game_snap.is_none());
+    assert!(ws.win_rate.last_eval_key.is_none());
     assert_eq!(ws.board, 0);
     assert!(synced_screen(ws.screen.as_ref(), 1).is_none());
 
@@ -2128,12 +2180,28 @@ fn reload_and_missing_screen_drop_stale_geometry_at_repeated_seq() {
 }
 
 #[test]
-fn win_rate_tracker_tracks_deltas_persists_waits_and_resets() {
+fn win_rate_tracker_handles_waits_non_eval_fields_shop_retry_and_terminal_reset() {
     use pukey_engine::advisor::EvalSnapshot;
 
+    let data = GameData::load_embedded().unwrap();
+    let make_key = |round: usize, phase: &str, alc: i32| {
+        let mut st = pukey_sim::ChallengeState::new(&data, 123);
+        st.round = round;
+        st.player_alcohol = alc;
+        let mut snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 1, 1);
+        snap.phase = phase.to_string();
+        normalize_eval_key(&snap)
+    };
     let make_adv = |seq: u64, round: usize, phase: &str, eval: Option<(f32, f32)>| AdviceOutput {
         seq,
-        status: if eval.is_some() { "ok" } else { "waiting" }.to_string(),
+        status: if phase == "TerminalCleared" || phase == "TerminalFailed" {
+            "terminal"
+        } else if eval.is_some() {
+            "ok"
+        } else {
+            "waiting"
+        }
+        .to_string(),
         message: String::new(),
         warning: None,
         round,
@@ -2154,8 +2222,13 @@ fn win_rate_tracker_tracks_deltas_persists_waits_and_resets() {
     let mut tr = WinRateTracker::default();
     assert!(tr.current().is_none());
 
-    // Initial baseline has no deltas.
-    tr.observe(&make_adv(1, 3, "TrickPhase", Some((0.80, 0.90))));
+    let key_a = make_key(3, "TrickPhase", 0);
+    let key_b = make_key(3, "SelectGlass", 2);
+    let key_c = make_key(3, "TrickPhase", 4);
+    let key_wait = make_key(3, "Resolving", 2);
+
+    // Baseline -> B creates non-zero deltas.
+    tr.observe(&make_adv(1, 3, "TrickPhase", Some((0.80, 0.90))), &key_a);
     assert_eq!(
         tr.current(),
         Some(WinRateSnapshot {
@@ -2163,72 +2236,98 @@ fn win_rate_tracker_tracks_deltas_persists_waits_and_resets() {
             clear: 0.90,
             delta_round_win: None,
             delta_clear: None,
+            round: 3,
         })
     );
+    tr.observe(&make_adv(2, 3, "SelectGlass", Some((0.65, 0.86))), &key_b);
+    let after_b = tr.current().unwrap();
+    assert!((after_b.delta_round_win.unwrap() - (-0.15)).abs() < 1e-5);
+    assert!((after_b.delta_clear.unwrap() - (-0.04)).abs() < 1e-5);
 
-    // Same-round decision sets both deltas.
-    tr.observe(&make_adv(2, 3, "SelectGlass", Some((0.65, 0.86))));
-    let after_move = tr.current().unwrap();
-    assert!((after_move.delta_round_win.unwrap() - (-0.15)).abs() < 1e-5);
-    assert!((after_move.delta_clear.unwrap() - (-0.04)).abs() < 1e-5);
+    // A -> B -> Resolving -> B preserves B's deltas (not zeroed).
+    tr.observe(&make_adv(3, 3, "Resolving", None), &key_wait);
+    assert_eq!(tr.current(), Some(after_b));
+    tr.observe(&make_adv(4, 3, "SelectGlass", Some((0.65, 0.86))), &key_b);
+    assert_eq!(tr.current(), Some(after_b));
 
-    // Resolving / waiting frames preserve values and deltas.
-    tr.observe(&make_adv(3, 3, "Resolving", None));
-    assert_eq!(tr.current(), Some(after_move));
-
-    // Non-finite eval is ignored without wiping last valid snapshot.
-    tr.observe(&make_adv(4, 3, "TrickPhase", Some((f32::NAN, 0.5))));
-    assert_eq!(tr.current(), Some(after_move));
-
-    // Entering SoulShop keeps delta_clear and clears delta_round_win.
-    tr.observe(&make_adv(5, 3, "SoulShop", Some((0.92, 0.89))));
-    let in_shop = tr.current().unwrap();
-    assert!(in_shop.delta_round_win.is_none());
-    assert!((in_shop.delta_clear.unwrap() - 0.03).abs() < 1e-5);
-
-    // Another eval inside the same SoulShop restores both deltas.
-    tr.observe(&make_adv(6, 3, "SoulShop", Some((0.95, 0.91))));
-    let shop_after = tr.current().unwrap();
-    assert!((shop_after.delta_round_win.unwrap() - 0.03).abs() < 1e-5);
-    assert!((shop_after.delta_clear.unwrap() - 0.02).abs() < 1e-5);
-
-    // Advancing to next round keeps delta_clear and clears delta_round_win.
-    tr.observe(&make_adv(7, 4, "BoardReroll", Some((0.70, 0.93))));
-    let next_round = tr.current().unwrap();
-    assert!(next_round.delta_round_win.is_none());
-    assert!((next_round.delta_clear.unwrap() - 0.02).abs() < 1e-5);
-
-    // Round regression resets tracker cleanly (new baseline with no deltas).
-    tr.observe(&make_adv(8, 1, "BoardReroll", Some((0.96, 0.97))));
-    assert_eq!(
-        tr.current(),
-        Some(WinRateSnapshot {
-            round_win: 0.96,
-            clear: 0.97,
-            delta_round_win: None,
-            delta_clear: None,
-        })
+    // Non-finite eval does not replace last valid snapshot or eval key.
+    tr.observe(
+        &make_adv(5, 3, "SelectGlass", Some((f32::NAN, 0.5))),
+        &key_c,
     );
+    assert_eq!(tr.current(), Some(after_b));
 
-    // Seq regression also resets tracker cleanly.
-    tr.observe(&make_adv(2, 1, "TrickPhase", Some((0.88, 0.94))));
-    assert_eq!(
-        tr.current(),
-        Some(WinRateSnapshot {
-            round_win: 0.88,
-            clear: 0.94,
-            delta_round_win: None,
-            delta_clear: None,
-        })
+    // A -> B -> Resolving -> C computes C - B.
+    tr.observe(&make_adv(6, 3, "TrickPhase", Some((0.75, 0.88))), &key_c);
+    let after_c = tr.current().unwrap();
+    assert!((after_c.delta_round_win.unwrap() - 0.10).abs() < 1e-5);
+    assert!((after_c.delta_clear.unwrap() - 0.02).abs() < 1e-5);
+
+    // R9 combat -> LoseShop scanning (no eval) -> R9 combat retry clears delta_round_win, keeps delta_clear.
+    let key_r9_a = make_key(9, "TrickPhase", 1);
+    let key_r9_shop = make_key(9, "SoulShop", 1);
+    let key_r9_retry = make_key(9, "BoardReroll", 0);
+    tr.observe(
+        &make_adv(10, 9, "TrickPhase", Some((0.50, 0.80))),
+        &key_r9_a,
     );
+    tr.observe(&make_adv(11, 9, "SoulShop", None), &key_r9_shop);
+    assert_eq!(tr.current().unwrap().round, 9);
+    tr.observe(
+        &make_adv(12, 9, "BoardReroll", Some((0.70, 0.72))),
+        &key_r9_retry,
+    );
+    let after_retry = tr.current().unwrap();
+    assert!(after_retry.delta_round_win.is_none());
+    assert!((after_retry.delta_clear.unwrap() - (-0.08)).abs() < 1e-5);
 
-    // Idle clears snapshot entirely.
-    tr.observe(&make_adv(3, 1, "Idle", None));
+    // Seq regression 10 (eval) -> 12 (mode toggle / wait) -> 11 (same key) resets tracker cleanly.
+    let key_s10 = make_key(10, "BoardReroll", 0);
+    tr.observe(
+        &make_adv(10, 10, "BoardReroll", Some((0.90, 0.90))),
+        &key_s10,
+    );
+    tr.observe(&make_adv(12, 10, "BoardReroll", None), &key_s10);
+    tr.observe(
+        &make_adv(11, 10, "BoardReroll", Some((0.88, 0.85))),
+        &key_s10,
+    );
+    let after_seq_reg = tr.current().unwrap();
+    assert!(after_seq_reg.delta_round_win.is_none());
+    assert!(after_seq_reg.delta_clear.is_none());
+
+    // TerminalFailed -> F8 keeps 0%; TerminalFailed -> Resolving -> BoardReroll resets without Idle.
+    let key_term = make_key(1, "TerminalFailed", 15);
+    tr.observe(
+        &make_adv(40, 1, "TerminalFailed", Some((0.0, 0.0))),
+        &key_term,
+    );
+    assert_eq!(tr.current().unwrap().clear, 0.0);
+    tr.observe(
+        &make_adv(41, 1, "TerminalFailed", Some((0.0, 0.0))),
+        &key_term,
+    );
+    assert_eq!(tr.current().unwrap().clear, 0.0);
+    let key_new_wait = make_key(1, "Resolving", 0);
+    let key_new_board = make_key(1, "BoardReroll", 0);
+    tr.observe(&make_adv(42, 1, "Resolving", None), &key_new_wait);
+    assert!(tr.current().is_none());
+    tr.observe(
+        &make_adv(43, 1, "BoardReroll", Some((0.96, 0.97))),
+        &key_new_board,
+    );
+    let new_run = tr.current().unwrap();
+    assert_eq!(new_run.round_win, 0.96);
+    assert!(new_run.delta_round_win.is_none());
+    assert!(new_run.delta_clear.is_none());
+
+    // Idle clears snapshot completely.
+    tr.observe(&make_adv(44, 1, "Idle", None), &make_key(1, "Idle", 0));
     assert!(tr.current().is_none());
 }
 
 #[test]
-fn mode_only_toggle_preserves_win_rate_and_deltas() {
+fn mode_and_non_eval_updates_preserve_nonzero_deltas_and_error_modes() {
     let dir = std::env::temp_dir().join("pukey_helper_mode_toggle_test");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -2245,60 +2344,50 @@ fn mode_only_toggle_preserves_win_rate_and_deltas() {
     };
     let mut ws = WorkerState::new(0, None, None);
 
-    let mut st = pukey_sim::ChallengeState::new(&data, 123);
-    let mut snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 1, 1);
-    let raw1 = serde_json::to_string(&snap).unwrap();
-    let StateProcessOutcome::Ok(p1) = process_state_guarded(&mut ws.session, &data, &net, &raw1)
-    else {
-        panic!("expected Ok");
+    // Seed non-zero deltas directly in tracker, paired with the normalized key of `snap`.
+    let st = pukey_sim::ChallengeState::new(&data, 123);
+    let mut snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 2, 1);
+    let seeded_key = normalize_eval_key(&snap);
+    let expected_wr = WinRateSnapshot {
+        round_win: 0.72,
+        clear: 0.84,
+        delta_round_win: Some(-0.18),
+        delta_clear: Some(-0.06),
+        round: snap.round,
     };
-    ws.commit_and_render(
-        &env,
-        true,
-        Some(PendingStateCommit {
-            raw: raw1,
-            advice: p1.advice,
-            overlay_mode: p1.overlay_mode,
-            board: p1.board,
-            clear_latch: p1.clear_latch,
-            game_key: Some(p1.game_key),
-        }),
-        |_, _| {},
-    );
+    ws.win_rate.current = Some(expected_wr);
+    ws.win_rate.last_real_seq = 2;
+    ws.win_rate.last_round = snap.round;
+    ws.win_rate.last_eval_key = Some(seeded_key);
 
-    // Real gameplay change (player alcohol changes) populates deltas.
-    st.player_alcohol = 3;
-    snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 2, 1);
-    let raw2 = serde_json::to_string(&snap).unwrap();
-    let StateProcessOutcome::Ok(p2) = process_state_guarded(&mut ws.session, &data, &net, &raw2)
-    else {
-        panic!("expected Ok");
-    };
-    ws.commit_and_render(
-        &env,
-        true,
-        Some(PendingStateCommit {
-            raw: raw2,
-            advice: p2.advice,
-            overlay_mode: p2.overlay_mode,
-            board: p2.board,
-            clear_latch: p2.clear_latch,
-            game_key: Some(p2.game_key),
-        }),
-        |_, _| {},
-    );
-    let expected_wr = ws.win_rate.current().unwrap();
-    assert!(expected_wr.delta_round_win.is_some());
-    assert!(expected_wr.delta_clear.is_some());
+    // Cycling F8 + combat F7 + ui_reroll_cost + fam_rule_gauge_known + BoardReroll glasses +
+    // hook_events + reordered owned_unique_soul_ids must ALL preserve the non-zero deltas.
+    snap.owned_unique_soul_ids = vec![
+        "SOULS_UNIQUE_WRATH01".to_string(),
+        "SOULS_UNIQUE_PRIDE01".to_string(),
+    ];
+    let mut ws_key = normalize_eval_key(&snap);
+    ws_key.owned_unique_soul_ids.sort();
+    ws.win_rate.last_eval_key = Some(ws_key);
 
-    // Cycling F8 on the exact same game state with bumped seq preserves win_rate & deltas.
-    for (seq, mode) in [
-        (3, OverlayMode::WinRate),
-        (4, OverlayMode::Off),
-        (5, OverlayMode::Full),
+    for (seq, mode, mutate) in [
+        (3u64, OverlayMode::WinRate, 0),
+        (4, OverlayMode::Off, 1),
+        (5, OverlayMode::Full, 2),
+        (6, OverlayMode::Full, 3),
     ] {
         snap.seq = seq;
         snap.overlay_mode = mode;
+        match mutate {
+            0 => snap.force_shop_advise = true,
+            1 => snap.ui_reroll_cost = Some(0),
+            2 => {
+                snap.fam_rule_gauge_known = Some(false);
+                snap.glasses[0].opened = true;
+                snap.hook_events = vec!["BP:PlayDrinkToBoard:Activate".to_string()];
+            }
+            _ => snap.owned_unique_soul_ids.reverse(),
+        }
         let raw = serde_json::to_string(&snap).unwrap();
         let StateProcessOutcome::Ok(p) = process_state_guarded(&mut ws.session, &data, &net, &raw)
         else {
@@ -2325,9 +2414,27 @@ fn mode_only_toggle_preserves_win_rate_and_deltas() {
         assert_eq!(model.visible, mode != OverlayMode::Off);
         if mode == OverlayMode::WinRate {
             assert!(model.boxes.is_empty() && model.pills.is_empty() && model.banner.is_none());
-            assert_eq!(model.hud.footer, "[F8] Win Rate Only");
+            assert_eq!(model.hud.footer, "Win Rate Only  |  [F8] Cycle");
         }
     }
+
+    // Parse error repeated 3 times while in OverlayMode::Off keeps overlay hidden.
+    ws.overlay_mode = OverlayMode::Off;
+    ws.last_raw.clear();
+    let bad = "{invalid";
+    for _ in 0..3 {
+        let _ = ws.poll_once(
+            &env,
+            || {
+                Ok(FileRead {
+                    raw: bad.to_string(),
+                    stamp: None,
+                })
+            },
+            |_, _| {},
+        );
+    }
+    assert_eq!(ws.overlay_mode, OverlayMode::Off);
 
     let _ = fs::remove_dir_all(&dir);
 }

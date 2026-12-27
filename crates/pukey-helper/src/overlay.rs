@@ -20,10 +20,11 @@ pub struct WinRateSnapshot {
     pub clear: f32,
     pub delta_round_win: Option<f32>,
     pub delta_clear: Option<f32>,
+    pub round: usize,
 }
 
 impl WinRateSnapshot {
-    pub fn from_eval(ev: &EvalSnapshot) -> Option<Self> {
+    pub fn from_eval(ev: &EvalSnapshot, round: usize) -> Option<Self> {
         if !ev.v_round.is_finite() || !ev.p_clear.is_finite() {
             return None;
         }
@@ -32,6 +33,7 @@ impl WinRateSnapshot {
             clear: ev.p_clear.clamp(0.0, 1.0),
             delta_round_win: None,
             delta_clear: None,
+            round,
         })
     }
 }
@@ -163,7 +165,31 @@ fn format_delta(delta: Option<f32>) -> Option<(String, u32)> {
     }
 }
 
+fn is_partial_shop_eval(advice: &AdviceOutput, shop: &pukey_engine::advisor::ShopSummary) -> bool {
+    advice.status == "ok" && shop.searches_left > 0 && shop.scanned < shop.total
+}
+
+fn humanize_warning(warn: &str) -> &str {
+    if warn.contains("END05 TripDeath") {
+        "Overkill risk unknown"
+    } else if warn.contains("FamRuleGauge") || warn.contains("hook unsynced") {
+        "Fam gauge may be inaccurate"
+    } else if warn.contains("Ambiguous Heaven or Hell") {
+        "Heaven or Hell target unclear"
+    } else {
+        warn.strip_prefix("WARN: ").unwrap_or(warn)
+    }
+}
+
 fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapshot>) -> HudPanel {
+    if mode == OverlayMode::Off {
+        return HudPanel {
+            title: String::new(),
+            bar: None,
+            lines: Vec::new(),
+            footer: String::new(),
+        };
+    }
     let title = if advice.round == 0 {
         "PUKEY AI".to_string()
     } else if advice.phase == "TerminalCleared" {
@@ -175,7 +201,12 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
     } else {
         format!("PUKEY AI | Round {}", advice.round)
     };
-    let wr = win_rate.or_else(|| advice.eval.as_ref().and_then(WinRateSnapshot::from_eval));
+    let wr = win_rate.or_else(|| {
+        advice
+            .eval
+            .as_ref()
+            .and_then(|ev| WinRateSnapshot::from_eval(ev, advice.round))
+    });
     let mut lines = Vec::new();
     let mut bar = None;
 
@@ -193,13 +224,13 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
             color: bar_color,
         });
         lines.push(OverlayLine::with_suffix(
-            format!("Round Win  {:5.1}%", wr.round_win * 100.0),
+            format!("Round Score {:5.1}%", wr.round_win * 100.0),
             CLR_WHITE,
             true,
             format_delta(wr.delta_round_win),
         ));
         lines.push(OverlayLine::with_suffix(
-            format!("Clear      {:5.1}%", wr.clear * 100.0),
+            format!("Run Clear   {:5.1}%", wr.clear * 100.0),
             CLR_WHITE,
             true,
             format_delta(wr.delta_clear),
@@ -208,10 +239,21 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
 
     if mode == OverlayMode::WinRate {
         if advice.status == "error" {
-            for line in wrap_text(&advice.message, 38, 3) {
-                lines.push(OverlayLine::new(line, CLR_RED, true));
+            lines.push(OverlayLine::new(
+                "Advisor error (see engine.log)",
+                CLR_RED,
+                true,
+            ));
+        } else if let Some(wr) = wr {
+            if advice.eval.is_none() {
+                let stale = if wr.round > 0 && advice.round > 0 && wr.round != advice.round {
+                    format!("Last estimate (Round {})", wr.round)
+                } else {
+                    "Last estimate (updating...)".to_string()
+                };
+                lines.push(OverlayLine::new(stale, CLR_MUTED, false));
             }
-        } else if wr.is_none() {
+        } else {
             lines.push(OverlayLine::new(
                 "Waiting for match state...",
                 CLR_MUTED,
@@ -222,14 +264,14 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
             title,
             bar,
             lines,
-            footer: "[F8] Win Rate Only".to_string(),
+            footer: "Win Rate Only  |  [F8] Cycle".to_string(),
         };
     }
 
     if let Some(warn) = &advice.warning
         && !warn.is_empty()
     {
-        for line in wrap_text(warn, 38, 2) {
+        for line in wrap_text(humanize_warning(warn), 38, 2) {
             lines.push(OverlayLine::new(line, CLR_RED, true));
         }
     }
@@ -271,6 +313,17 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
         for line in wrap_text(&advice.message, 38, 2) {
             lines.push(OverlayLine::new(line, color, true));
         }
+    } else if advice.status == "waiting"
+        && advice
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("Ambiguous Heaven or Hell"))
+    {
+        lines.push(OverlayLine::new(
+            "Holding advice for this board",
+            CLR_MUTED,
+            false,
+        ));
     } else {
         let (color, bold) = if advice.status == "error" {
             (CLR_RED, true)
@@ -288,6 +341,14 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
     }
 
     if let Some(shop) = &advice.shop {
+        if is_partial_shop_eval(advice, shop) {
+            let note = if shop.scanned == 0 {
+                format!("0/{} souls inspected (inspect first)", shop.total)
+            } else {
+                format!("Partial ({}/{} souls inspected)", shop.scanned, shop.total)
+            };
+            lines.push(OverlayLine::new(note, CLR_GOLD, true));
+        }
         let is_scanning = advice.status == "scanning";
         for off in &shop.offers {
             let (mark, color) = if is_scanning {
@@ -305,10 +366,12 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
         }
     }
 
-    let footer = if advice.phase == "SoulShop" && advice.status == "scanning" {
-        "[F8] Hints: On   [F7] Evaluate Now"
+    let footer = if advice.round == 0 && advice.status == "error" {
+        "See runtime/engine.log"
+    } else if advice.phase == "SoulShop" && advice.status == "scanning" {
+        "Full  |  [F8] Cycle   [F7] Eval"
     } else {
-        "[F8] Hints: On"
+        "Full  |  [F8] Cycle"
     }
     .to_string();
 
@@ -468,7 +531,42 @@ pub struct OverlayContext<'a> {
     pub advice: &'a AdviceOutput,
     pub screen: Option<&'a ScreenLayout>,
     pub latched_targeted: Option<Action>,
+    pub latched_equiv_slots: &'a [usize],
     pub win_rate: Option<WinRateSnapshot>,
+}
+
+fn slot_pos(slot: usize) -> &'static str {
+    ["L", "C", "R"].get(slot).copied().unwrap_or("?")
+}
+
+fn rec_slots(r: &pukey_engine::advisor::ActionRecommendation) -> Vec<usize> {
+    if !r.equiv_slots.is_empty() {
+        r.equiv_slots.clone()
+    } else {
+        r.slot.into_iter().collect()
+    }
+}
+
+fn format_target_banner(slot: usize, equiv_slots: &[usize]) -> String {
+    match equiv_slots {
+        [_, _, _] => "ANY GLASS".to_string(),
+        [a, b] => format!(
+            "GLASS {}/{} ({}/{})",
+            a + 1,
+            b + 1,
+            slot_pos(*a),
+            slot_pos(*b)
+        ),
+        _ => format!("GLASS {} ({})", slot + 1, slot_pos(slot)),
+    }
+}
+
+fn format_target_short(slot: usize, equiv_slots: &[usize]) -> String {
+    match equiv_slots {
+        [_, _, _] => "Any Glass".to_string(),
+        [a, b] => format!("Glass {}/{}", a + 1, b + 1),
+        _ => format!("Glass {}", slot + 1),
+    }
 }
 pub(crate) fn target(action: Action) -> Option<(&'static str, usize, Option<bool>)> {
     use Action::*;
@@ -566,40 +664,60 @@ impl OverlayModel {
         true
     }
 
-    fn show_target(&mut self, screen: &ScreenLayout, action: Action) {
+    fn show_target(&mut self, screen: &ScreenLayout, action: Action, equiv_slots: &[usize]) {
         let Some((name, slot, hell)) = target(action) else {
             return;
         };
-        let Some(pos) = ["L", "C", "R"].get(slot) else {
+        if slot >= 3 {
             return;
+        }
+        let slots: Vec<usize> = if equiv_slots.is_empty() {
+            vec![slot]
+        } else {
+            equiv_slots.iter().copied().filter(|&s| s < 3).collect()
         };
+        if slots.is_empty() {
+            return;
+        }
         let stop = screen.hoh_coinflip_open;
         if !stop {
-            self.highlight(
-                screen.glasses[slot].map(|g| g.rect),
-                CLR_CYAN,
-                if screen.waiting_glass_select {
-                    "BEST TARGET".into()
+            let badge = if screen.waiting_glass_select {
+                "BEST TARGET"
+            } else {
+                "TARGET"
+            };
+            for &s in &slots {
+                self.highlight(screen.glasses[s].map(|g| g.rect), CLR_CYAN, badge.into());
+            }
+        }
+        let target_desc = format_target_banner(slot, &slots);
+        if stop && let Some(want_hell) = hell {
+            self.banner = Some(OverlayBanner {
+                headline: if want_hell {
+                    "STOP ON HELL  (HELLSPIRYTUS +9)".into()
                 } else {
-                    "TARGET".into()
+                    "STOP ON HEAVEN  (WATER -3)".into()
                 },
-            )
+                subline: Some(format!("Target: {target_desc}")),
+                accent_color: if want_hell { CLR_RED } else { CLR_CYAN },
+                prominent: true,
+            });
+            return;
         }
         let click = if !stop && screen.waiting_glass_select {
             "CLICK "
         } else {
             ""
         };
-        let verb = if stop { "STOP ON" } else { "PICK" };
-        let subline = hell.map(|back| {
-            if back {
-                format!("{verb} BACK (HELLSPIRYTUS +9)")
+        let subline = hell.map(|want_hell| {
+            if want_hell {
+                "CHOOSE HELL (HELLSPIRYTUS +9)".to_string()
             } else {
-                format!("{verb} FRONT (WATER -3)")
+                "CHOOSE HEAVEN (WATER -3)".to_string()
             }
         });
         self.banner = Some(OverlayBanner {
-            headline: format!("{name} -> {click}GLASS {} ({pos})", slot + 1),
+            headline: format!("{name} -> {click}{target_desc}"),
             subline,
             accent_color: if hell == Some(true) {
                 CLR_RED
@@ -612,6 +730,7 @@ impl OverlayModel {
 
     fn shop(&mut self, a: &AdviceOutput, s: &ScreenLayout, best: Option<Action>) {
         let Some(shop) = &a.shop else { return };
+        let partial = is_partial_shop_eval(a, shop);
         let leave = best == Some(Action::LeaveSoulShop);
         let best_slot = match best {
             Some(Action::BuySoulOffer(slot)) => Some(slot),
@@ -691,7 +810,12 @@ impl OverlayModel {
                         format!("BUY {p_this:.0}%"),
                     );
                     self.announce(
-                        if leave {
+                        if partial && offer.is_none() {
+                            format!(
+                                "PARTIAL ({}/{}) -> CANCEL & INSPECT",
+                                shop.scanned, shop.total
+                            )
+                        } else if leave {
                             "SHOP DONE -> CANCEL & EXIT".into()
                         } else {
                             "SKIP OFFER -> CANCEL".into()
@@ -777,13 +901,33 @@ impl OverlayModel {
             return;
         }
 
-        if a.status == "ok" && leave {
+        if a.status == "ok" && partial && leave {
+            self.announce(
+                format!(
+                    "PARTIAL ({}/{}) -> INSPECT OR EXIT",
+                    shop.scanned, shop.total
+                ),
+                CLR_GOLD,
+                true,
+            );
+        } else if a.status == "ok" && leave {
             self.announce("SHOP DONE -> EXIT TO BAR".into(), CLR_GREEN, true);
         } else if a.status == "ok"
             && let Some(o) = best_offer
         {
             let p_buy = action_prob(a, Action::BuySoulOffer(o.slot)) * 100.0;
-            self.announce(format!("BUY {} ({p_buy:.0}%)", o.name), CLR_GREEN, true);
+            if partial {
+                self.announce(
+                    format!(
+                        "PARTIAL ({}/{}) -> BUY {} ({p_buy:.0}%)",
+                        shop.scanned, shop.total, o.name
+                    ),
+                    CLR_GOLD,
+                    true,
+                );
+            } else {
+                self.announce(format!("BUY {} ({p_buy:.0}%)", o.name), CLR_GREEN, true);
+            }
         } else {
             self.announce(
                 format!("INSPECT SPOTS ({}/{})", shop.scanned, shop.total),
@@ -803,7 +947,7 @@ impl OverlayModel {
         }
 
         for spot in &s.shop_spots {
-            if a.status != "ok" {
+            if a.status != "ok" || (partial && !spot.inspected) {
                 let (is_best, color, badge) = if !spot.inspected {
                     (true, CLR_GOLD, "INSPECT".to_string())
                 } else {
@@ -847,16 +991,21 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
     let best = rec.and_then(|r| Action::from_index(r.action));
     let phase = a.phase.as_str();
     if s.hoh_coinflip_open {
-        if let Some(action) = [ctx.latched_targeted, best]
-            .into_iter()
-            .flatten()
-            .find(|act| matches!(act, UseHeavenOrHell { .. }))
-        {
-            m.show_target(s, action)
+        let best_equiv = rec.map(|r| r.equiv_slots.as_slice()).unwrap_or(&[]);
+        if let Some((action, equiv)) = [
+            (ctx.latched_targeted, ctx.latched_equiv_slots),
+            (best, best_equiv),
+        ]
+        .into_iter()
+        .find_map(|(act, eq)| {
+            let act = act?;
+            matches!(act, UseHeavenOrHell { .. }).then_some((act, eq))
+        }) {
+            m.show_target(s, action, equiv)
         } else {
             m.banner = Some(OverlayBanner {
                 headline: "HEAVEN OR HELL".into(),
-                subline: Some("FRONT = WATER (-3)  |  BACK = HELLSPIRYTUS (+9)".into()),
+                subline: Some("HEAVEN = WATER (-3)  |  HELL = HELLSPIRYTUS (+9)".into()),
                 accent_color: CLR_GOLD,
                 prominent: true,
             })
@@ -882,8 +1031,11 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
         }
     }
     if s.waiting_glass_select {
-        if let Some(action) = ctx.latched_targeted.or(best) {
-            m.show_target(s, action)
+        if let Some(action) = ctx.latched_targeted {
+            m.show_target(s, action, ctx.latched_equiv_slots)
+        } else if let Some(action) = best {
+            let best_equiv = rec.map(|r| r.equiv_slots.as_slice()).unwrap_or(&[]);
+            m.show_target(s, action, best_equiv)
         }
         return m;
     }
@@ -969,6 +1121,7 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
                 sum.clamp(0.0, 1.0)
             };
             let best_skill_id = best.and_then(skill);
+            let best_slots = rec.map(rec_slots).unwrap_or_default();
             let best_is_pass = best == Some(EndTrickPhase);
             let mut marked_best_card = false;
             for c in &s.hand_cards {
@@ -982,7 +1135,10 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
                 }
                 let badge = if is_best_card {
                     if let Some((_, tslot, _)) = best.and_then(target) {
-                        format!("BEST USE {p_card:.0}% -> G{}", tslot + 1)
+                        format!(
+                            "BEST USE {p_card:.0}% -> {}",
+                            format_target_short(tslot, &best_slots)
+                        )
                     } else {
                         format!("BEST USE {p_card:.0}%")
                     }
@@ -1009,26 +1165,35 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
                 },
             );
             if best_is_pass && !pass_drawn {
-                m.announce(format!("PASS / DRINK {p_pass:.0}%"), CLR_GREEN, false);
+                m.announce(format!("PASS TO DRINK {p_pass:.0}%"), CLR_GREEN, false);
             }
             if let Some(act) = best
                 && target(act).is_some()
             {
-                m.show_target(s, act);
+                m.show_target(s, act, &best_slots);
             }
         }
         "SelectGlass" => {
-            let best_slot = match best {
-                Some(SelectGlass(i)) => Some(i),
-                _ => None,
-            };
-            let mut best_drawn = false;
+            let best_rec =
+                rec.filter(|r| matches!(Action::from_index(r.action), Some(SelectGlass(_))));
+            let best_slots = best_rec.map(rec_slots).unwrap_or_default();
+            let best_prob =
+                best_rec.map_or(0.0, |r| r.prob / (best_slots.len().max(1) as f32) * 100.);
+            let mut any_best_drawn = false;
             for sl in &a.slots {
                 if !sl.intact {
                     continue;
                 }
-                let is_best = best_slot == Some(sl.slot);
-                let prob = action_prob(a, SelectGlass(sl.slot)) * 100.;
+                let is_best = best_slots.contains(&sl.slot);
+                let prob = a
+                    .best_action
+                    .iter()
+                    .chain(&a.recommendations)
+                    .find(|r| {
+                        matches!(Action::from_index(r.action), Some(SelectGlass(_)))
+                            && rec_slots(r).contains(&sl.slot)
+                    })
+                    .map_or(0.0, |r| r.prob / (rec_slots(r).len().max(1) as f32) * 100.);
                 let mut badge = if is_best {
                     format!("BEST {prob:.0}% | BUST {:.0}%", sl.p_player_bust * 100.)
                 } else {
@@ -1049,14 +1214,18 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
                     badge,
                 );
                 if is_best {
-                    best_drawn = drawn;
+                    any_best_drawn |= drawn;
                 }
             }
-            if let Some(i) = best_slot
-                && !best_drawn
-            {
-                let p = action_prob(a, SelectGlass(i)) * 100.;
-                m.announce(format!("BEST GLASS {} ({p:.0}%)", i + 1), CLR_GOLD, false);
+            if !best_slots.is_empty() && !any_best_drawn {
+                m.announce(
+                    format!(
+                        "BEST {} ({best_prob:.0}%)",
+                        format_target_banner(best_slots[0], &best_slots)
+                    ),
+                    CLR_GOLD,
+                    false,
+                );
             }
         }
         "DiscardExcess" if s.discard_can_confirm => {
@@ -1131,6 +1300,7 @@ mod tests {
                 action: 25,
                 label: "Drink Glass 2".to_string(),
                 slot: Some(1),
+                equiv_slots: vec![],
                 prob: 0.9,
                 utility: 12.0,
                 delta_p_clear: 0.0,
@@ -1143,6 +1313,7 @@ mod tests {
                 action: 25,
                 label: "Drink Glass 2".to_string(),
                 slot: Some(1),
+                equiv_slots: vec![],
                 prob: 0.9,
                 utility: 12.0,
                 delta_p_clear: 0.0,
@@ -1234,10 +1405,10 @@ mod tests {
         assert!(model.visible);
         assert_eq!(model.hud.bar.unwrap().color, CLR_GREEN);
         assert_eq!(model.hud.title, "PUKEY AI | Round 12");
-        assert_eq!(model.hud.footer, "[F8] Hints: On");
+        assert_eq!(model.hud.footer, "Full  |  [F8] Cycle");
         for text in [
-            "Round Win   91.0%",
-            "Clear       85.0%",
+            "Round Score  91.0%",
+            "Run Clear    85.0%",
             "1) Drink Glass 2",
             "[BUY]  Blessed Soul (50c)",
         ] {
@@ -1264,10 +1435,13 @@ mod tests {
                 advice: &advice,
                 screen: Some(&screen),
                 latched_targeted: None,
+                latched_equiv_slots: &[],
                 win_rate: None,
             },
         );
         assert!(!off.visible);
+        assert!(off.hud.title.is_empty() && off.hud.lines.is_empty() && off.hud.footer.is_empty());
+        assert!(off.hud.bar.is_none());
         assert!(off.boxes.is_empty() && off.pills.is_empty() && off.banner.is_none());
     }
 
@@ -1279,7 +1453,7 @@ mod tests {
             ("BoardReroll", 1, "REROLL"),
             ("FamRuleSuggest", 42, "ACCEPT"),
             ("FamRuleSuggest", 43, "CHANGE"),
-            ("TrickPhase", 2, "PASS / DRINK"),
+            ("TrickPhase", 2, "PASS TO DRINK"),
         ] {
             advice.phase = phase.into();
             advice.best_action.as_mut().unwrap().action = action;
@@ -1291,7 +1465,7 @@ mod tests {
                     .starts_with(badge)
             );
             let model = build(&advice, &screen, None);
-            let best_badge_prefix = if badge == "PASS / DRINK" {
+            let best_badge_prefix = if badge == "PASS TO DRINK" {
                 "BEST PASS"
             } else {
                 match badge {
@@ -1334,10 +1508,10 @@ mod tests {
         screen.hoh_coinflip_open = true;
         let model = build(&advice, &screen, Action::from_index(23));
         assert!(model.boxes.is_empty() && model.pills.is_empty());
-        assert_eq!(
-            model.banner.unwrap().subline.unwrap(),
-            "STOP ON BACK (HELLSPIRYTUS +9)"
-        );
+        let banner = model.banner.unwrap();
+        assert_eq!(banner.headline, "STOP ON HELL  (HELLSPIRYTUS +9)");
+        assert_eq!(banner.subline.as_deref(), Some("Target: GLASS 3 (R)"));
+        assert_eq!(banner.accent_color, CLR_RED);
     }
 
     #[test]
@@ -1453,8 +1627,9 @@ mod tests {
         let mut bundle_advice = advice.clone();
         let make_rec = |slot: usize, name: &str, prob: f32| ActionRecommendation {
             action: Action::BuySoulOffer(slot).to_index(),
-            label: format!("BUY {name} (50c)"),
+            label: format!("Buy {name} (50c)"),
             slot: Some(slot),
+            equiv_slots: vec![],
             prob,
             utility: 1.0,
             delta_p_clear: 0.0,
@@ -1646,6 +1821,7 @@ mod tests {
             action: Action::LeaveSoulShop.to_index(),
             label: "Leave Shop".into(),
             slot: None,
+            equiv_slots: vec![],
             prob: 0.69,
             utility: 1.0,
             delta_p_clear: 0.0,
@@ -1658,6 +1834,7 @@ mod tests {
             action: Action::BuySoulOffer(0).to_index(),
             label: "Buy Offer Zero (50c)".into(),
             slot: Some(0),
+            equiv_slots: vec![],
             prob: 0.31,
             utility: 0.8,
             delta_p_clear: 0.0,
@@ -1736,6 +1913,7 @@ mod tests {
                 advice,
                 screen: Some(screen),
                 latched_targeted,
+                latched_equiv_slots: &[],
                 win_rate: None,
             },
         )
@@ -1790,7 +1968,7 @@ mod tests {
         }
         for slot in 1..=3 {
             for verb in [
-                "Heaven or Hell -> Water",
+                "Heaven or Hell -> Heaven",
                 "Heaven or Hell -> Hell",
                 "Bless Glass",
                 "Check Glass",
@@ -1802,23 +1980,28 @@ mod tests {
         }
         for label in [
             "Discard Bad Buzz",
-            "Keep Drinks",
-            "Reroll Drinks (Free)",
-            "Reroll Drinks (50c)",
+            "Accept Board",
+            "Reroll Board (Free)",
+            "Reroll Board (50c)",
+            "Pass to Drink",
+            "Drink Any Glass",
+            "Check Any Glass",
+            "Heaven or Hell -> Heaven Any",
+            "Heaven or Hell -> Heaven 1/3",
         ] {
             check(label.into());
         }
-        assert_eq!(seen.len(), data.souls.len() + 10 + 4 + 18 + 4);
+        assert_eq!(seen.len(), data.souls.len() + 10 + 4 + 18 + 9);
     }
 
     #[test]
     fn overlay_compact_action_labels_preserve_slot_and_tier_identity() {
-        let hoh_g1 = compact_action_label("Heaven or Hell -> Water 1", 28);
-        let hoh_g2 = compact_action_label("Heaven or Hell -> Water 2", 28);
-        let hoh_g3 = compact_action_label("Heaven or Hell -> Water 3", 28);
-        assert_eq!(hoh_g1, "Heaven or Hell -> Water 1");
-        assert_eq!(hoh_g2, "Heaven or Hell -> Water 2");
-        assert_eq!(hoh_g3, "Heaven or Hell -> Water 3");
+        let hoh_g1 = compact_action_label("Heaven or Hell -> Heaven 1", 28);
+        let hoh_g2 = compact_action_label("Heaven or Hell -> Heaven 2", 28);
+        let hoh_g3 = compact_action_label("Heaven or Hell -> Heaven 3", 28);
+        assert_eq!(hoh_g1, "Heaven or Hell -> Heaven 1");
+        assert_eq!(hoh_g2, "Heaven or Hell -> Heaven 2");
+        assert_eq!(hoh_g3, "Heaven or Hell -> Heaven 3");
 
         let lv1 = compact_action_label("Discard Demon's Liver Lv.1", 28);
         let lv4 = compact_action_label("Discard Demon's Liver Lv.4", 28);
@@ -1830,7 +2013,7 @@ mod tests {
         assert_eq!(smash1, "Breakthrough Glass 1");
         assert_eq!(smash2, "Breakthrough Glass 2");
 
-        assert_eq!(compact_action_label("Drink a Glass", 28), "Drink a Glass");
+        assert_eq!(compact_action_label("Pass to Drink", 28), "Pass to Drink");
         assert_eq!(
             compact_action_label("Discard Bell of Confusion", 28),
             "Discard Bell of Confusion"
@@ -1843,6 +2026,7 @@ mod tests {
             action: slot,
             label: label.to_string(),
             slot: Some(slot),
+            equiv_slots: vec![],
             prob,
             utility: 1.0,
             delta_p_clear: 0.0,
@@ -1854,16 +2038,16 @@ mod tests {
         let advice = AdviceOutput {
             seq: 10,
             status: "ok".to_string(),
-            message: "Heaven or Hell -> Water 1".to_string(),
+            message: "Heaven or Hell -> Heaven 1".to_string(),
             warning: None,
             round: 12,
             phase: "TrickPhase".to_string(),
             eval: None,
-            best_action: Some(rec("Heaven or Hell -> Water 1", 0, 0.5)),
+            best_action: Some(rec("Heaven or Hell -> Heaven 1", 0, 0.5)),
             recommendations: vec![
-                rec("Heaven or Hell -> Water 1", 0, 0.5),
-                rec("Heaven or Hell -> Water 2", 1, 0.3),
-                rec("Heaven or Hell -> Water 3", 2, 0.2),
+                rec("Heaven or Hell -> Heaven 1", 0, 0.5),
+                rec("Heaven or Hell -> Heaven 2", 1, 0.3),
+                rec("Heaven or Hell -> Heaven 3", 2, 0.2),
             ],
             slots: Vec::new(),
             shop: None,
@@ -1874,19 +2058,19 @@ mod tests {
             model
                 .lines
                 .iter()
-                .any(|l| l.text.contains("Heaven or Hell -> Water 1"))
+                .any(|l| l.text.contains("Heaven or Hell -> Heaven 1"))
         );
         assert!(
             model
                 .lines
                 .iter()
-                .any(|l| l.text.contains("Heaven or Hell -> Water 2"))
+                .any(|l| l.text.contains("Heaven or Hell -> Heaven 2"))
         );
         assert!(
             model
                 .lines
                 .iter()
-                .any(|l| l.text.contains("Heaven or Hell -> Water 3"))
+                .any(|l| l.text.contains("Heaven or Hell -> Heaven 3"))
         );
     }
 
@@ -1913,6 +2097,7 @@ mod tests {
         };
         let err_model = hud(OverlayMode::Full, &long_path_err, None);
         assert_eq!(err_model.title, "PUKEY AI");
+        assert_eq!(err_model.footer, "See runtime/engine.log");
         assert_eq!(err_model.lines.len(), 3);
         for line in &err_model.lines {
             assert!(line.text.chars().count() <= 38);
@@ -1932,6 +2117,7 @@ mod tests {
                 action: 0,
                 label: "Buy A Very Long Named Soul (50c)".to_string(),
                 slot: None,
+                equiv_slots: vec![],
                 prob: 1.0,
                 utility: 1.0,
                 delta_p_clear: 0.0,
@@ -1960,7 +2146,7 @@ mod tests {
         };
         let shop_model = hud(OverlayMode::Full, &shop_long, None);
         assert_eq!(shop_model.title, "PUKEY AI | Round 50 - Soul Shop");
-        assert_eq!(shop_model.footer, "[F8] Hints: On");
+        assert_eq!(shop_model.footer, "Full  |  [F8] Cycle");
         assert!(
             shop_model
                 .lines
@@ -2024,7 +2210,7 @@ mod tests {
             search_ms: 0.1,
         };
         let scan_model = hud(OverlayMode::Full, &scanning_shop, None);
-        assert_eq!(scan_model.footer, "[F8] Hints: On   [F7] Evaluate Now");
+        assert_eq!(scan_model.footer, "Full  |  [F8] Cycle   [F7] Eval");
         assert!(
             scan_model
                 .lines
@@ -2052,7 +2238,7 @@ mod tests {
             ok_warn_model
                 .lines
                 .iter()
-                .any(|l| l.color == CLR_RED && l.bold && l.text.contains("END05 TripDeath"))
+                .any(|l| l.color == CLR_RED && l.bold && l.text == "Overkill risk unknown")
         );
 
         let mut scan_warn = scanning_shop;
@@ -2063,7 +2249,7 @@ mod tests {
             scan_warn_model
                 .lines
                 .iter()
-                .any(|l| l.color == CLR_RED && l.bold && l.text.contains("END05 TripDeath"))
+                .any(|l| l.color == CLR_RED && l.bold && l.text == "Overkill risk unknown")
         );
     }
 
@@ -2075,6 +2261,7 @@ mod tests {
             clear: 0.854,
             delta_round_win: Some(0.042),
             delta_clear: Some(-0.015),
+            round: 12,
         };
         let full = build_overlay_model(
             OverlayMode::Full,
@@ -2082,6 +2269,7 @@ mod tests {
                 advice: &advice,
                 screen: Some(&screen),
                 latched_targeted: None,
+                latched_equiv_slots: &[],
                 win_rate: Some(wr),
             },
         );
@@ -2097,12 +2285,12 @@ mod tests {
                 && !l.text.contains("Rem ")
                 && !l.text.starts_with(">> ")
         }));
-        assert_eq!(full.hud.lines[0].text, "Round Win   91.2%");
+        assert_eq!(full.hud.lines[0].text, "Round Score  91.2%");
         assert_eq!(
             full.hud.lines[0].suffix,
             Some(("+4.2%".to_string(), CLR_GREEN))
         );
-        assert_eq!(full.hud.lines[1].text, "Clear       85.4%");
+        assert_eq!(full.hud.lines[1].text, "Run Clear    85.4%");
         assert_eq!(
             full.hud.lines[1].suffix,
             Some(("-1.5%".to_string(), CLR_RED))
@@ -2114,6 +2302,7 @@ mod tests {
                 advice: &advice,
                 screen: Some(&screen),
                 latched_targeted: None,
+                latched_equiv_slots: &[],
                 win_rate: Some(wr),
             },
         );
@@ -2122,13 +2311,38 @@ mod tests {
         assert!(wr_only.pills.is_empty());
         assert!(wr_only.banner.is_none());
         assert_eq!(wr_only.hud.lines.len(), 2);
-        assert_eq!(wr_only.hud.footer, "[F8] Win Rate Only");
+        assert_eq!(wr_only.hud.footer, "Win Rate Only  |  [F8] Cycle");
+
+        let mut stale_next_round = advice.clone();
+        stale_next_round.round = 13;
+        stale_next_round.eval = None;
+        let stale_hud = hud(OverlayMode::WinRate, &stale_next_round, Some(wr));
+        assert_eq!(stale_hud.lines[2].text, "Last estimate (Round 12)");
+
+        let mut stale_same_round = advice.clone();
+        stale_same_round.eval = None;
+        let stale_same = hud(OverlayMode::WinRate, &stale_same_round, Some(wr));
+        assert_eq!(stale_same.lines[2].text, "Last estimate (updating...)");
+
+        let mut raw_err = advice.clone();
+        raw_err.status = "error".to_string();
+        raw_err.message = "Unknown soul ID 'SOULS_SECRET_TEST'".to_string();
+        raw_err.eval = None;
+        let wr_err = hud(OverlayMode::WinRate, &raw_err, None);
+        assert!(
+            wr_err
+                .lines
+                .iter()
+                .all(|l| !l.text.contains("SOULS_SECRET_TEST"))
+        );
+        assert_eq!(wr_err.lines[0].text, "Advisor error (see engine.log)");
 
         let tiny_delta = WinRateSnapshot {
             round_win: 0.5,
             clear: 0.5,
             delta_round_win: Some(0.0004),
             delta_clear: Some(-0.0004),
+            round: 12,
         };
         let tiny_hud = hud(OverlayMode::WinRate, &advice, Some(tiny_delta));
         assert_eq!(tiny_hud.lines[0].suffix, None);
@@ -2144,6 +2358,219 @@ mod tests {
         assert_eq!(waiting_wr.lines[0].text, "Waiting for match state...");
         assert_eq!(waiting_wr.lines[0].color, CLR_MUTED);
         assert!(!waiting_wr.lines[0].bold);
+    }
+
+    #[test]
+    fn symmetric_choices_hoh_faces_and_partial_shop_render_clearly() {
+        let (mut advice, mut screen, rect) = fixture();
+
+        // 1. 3-way symmetric SelectGlass highlights all 3 glasses with 33% each.
+        advice.slots.push(SlotBeliefSummary {
+            slot: 2,
+            intact: true,
+            opened: false,
+            first_pick: false,
+            mult: 1,
+            certain: false,
+            expected_alc: 3.0,
+            p_player_bust: 0.0,
+            p_fam_kill: 0.0,
+            top_drinks: vec![],
+        });
+        let sym3 = ActionRecommendation {
+            action: Action::SelectGlass(0).to_index(),
+            label: "Drink Any Glass".to_string(),
+            slot: Some(0),
+            equiv_slots: vec![0, 1, 2],
+            prob: 1.0,
+            utility: 1.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.9,
+            p_nd: 0.6,
+            v_round: 0.9,
+            bust: 0.0,
+        };
+        advice.best_action = Some(sym3.clone());
+        advice.recommendations = vec![sym3];
+        let m3 = build(&advice, &screen, None);
+        assert_eq!(m3.boxes.len(), 3);
+        assert!(m3.boxes.iter().all(|b| b.emphasized));
+        assert!(
+            m3.boxes
+                .iter()
+                .all(|b| b.badge.as_deref().unwrap().starts_with("BEST 33%"))
+        );
+        let fallback3 = build(&advice, &ScreenLayout::default(), None);
+        assert_eq!(fallback3.banner.unwrap().headline, "BEST ANY GLASS (33%)");
+
+        // 2. 2-way symmetric SelectGlass highlights slots 0 and 2 with 50% each.
+        let sym2 = ActionRecommendation {
+            action: Action::SelectGlass(0).to_index(),
+            label: "Drink Glass 1/3".to_string(),
+            slot: Some(0),
+            equiv_slots: vec![0, 2],
+            prob: 1.0,
+            utility: 1.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.9,
+            p_nd: 0.6,
+            v_round: 0.9,
+            bust: 0.0,
+        };
+        advice.best_action = Some(sym2.clone());
+        advice.recommendations = vec![sym2];
+        let m2 = build(&advice, &screen, None);
+        assert_eq!(m2.boxes.iter().filter(|b| b.emphasized).count(), 2);
+        assert!(
+            m2.boxes.iter().filter(|b| b.emphasized).all(|b| b
+                .badge
+                .as_deref()
+                .unwrap()
+                .starts_with("BEST 50%"))
+        );
+
+        // 3. Symmetric Check highlights all 3 glasses and labels card "Any Glass".
+        advice.phase = "TrickPhase".to_string();
+        screen.hand_cards = serde_json::from_str(
+            r#"[{"slot":0,"skill_id":1,"rect":{"x0":1,"y0":2,"x1":4,"y1":6}}]"#,
+        )
+        .unwrap();
+        let sym_check = ActionRecommendation {
+            action: Action::UseCheck(0).to_index(),
+            label: "Check Any Glass".to_string(),
+            slot: Some(0),
+            equiv_slots: vec![0, 1, 2],
+            prob: 1.0,
+            utility: 2.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.92,
+            p_nd: 0.65,
+            v_round: 0.92,
+            bust: 0.0,
+        };
+        advice.best_action = Some(sym_check.clone());
+        advice.recommendations = vec![sym_check];
+        let mc = build(&advice, &screen, None);
+        assert!(
+            mc.boxes
+                .iter()
+                .any(|b| b.badge.as_deref() == Some("BEST USE 100% -> Any Glass"))
+        );
+        assert_eq!(
+            mc.boxes
+                .iter()
+                .filter(|b| b.badge.as_deref() == Some("TARGET"))
+                .count(),
+            3
+        );
+        assert_eq!(mc.banner.unwrap().headline, "CHECK -> ANY GLASS");
+
+        // 4. HoH Heaven / Hell wording (pre-coinflip, coinflip, and fallback).
+        let hoh_heaven = Action::UseHeavenOrHell {
+            slot: 1,
+            want_hell: false,
+        };
+        let pre_hoh = build_overlay_model(
+            OverlayMode::Full,
+            &OverlayContext {
+                advice: &advice,
+                screen: Some(&ScreenLayout {
+                    waiting_glass_select: true,
+                    glasses: screen.glasses,
+                    ..Default::default()
+                }),
+                latched_targeted: Some(hoh_heaven),
+                latched_equiv_slots: &[0, 2],
+                win_rate: None,
+            },
+        );
+        assert_eq!(
+            pre_hoh.banner.as_ref().unwrap().headline,
+            "HEAVEN OR HELL -> CLICK GLASS 1/3 (L/R)"
+        );
+        assert_eq!(
+            pre_hoh.banner.as_ref().unwrap().subline.as_deref(),
+            Some("CHOOSE HEAVEN (WATER -3)")
+        );
+        let flip_hoh = build_overlay_model(
+            OverlayMode::Full,
+            &OverlayContext {
+                advice: &advice,
+                screen: Some(&ScreenLayout {
+                    hoh_coinflip_open: true,
+                    ..Default::default()
+                }),
+                latched_targeted: Some(hoh_heaven),
+                latched_equiv_slots: &[1],
+                win_rate: None,
+            },
+        );
+        let fb = flip_hoh.banner.unwrap();
+        assert_eq!(fb.headline, "STOP ON HEAVEN  (WATER -3)");
+        assert_eq!(fb.subline.as_deref(), Some("Target: GLASS 2 (C)"));
+        assert_eq!(fb.accent_color, CLR_CYAN);
+
+        let fallback_flip = build_overlay_model(
+            OverlayMode::Full,
+            &OverlayContext {
+                advice: &advice,
+                screen: Some(&ScreenLayout {
+                    hoh_coinflip_open: true,
+                    ..Default::default()
+                }),
+                latched_targeted: None,
+                latched_equiv_slots: &[],
+                win_rate: None,
+            },
+        );
+        assert_eq!(
+            fallback_flip.banner.unwrap().subline.as_deref(),
+            Some("HEAVEN = WATER (-3)  |  HELL = HELLSPIRYTUS (+9)")
+        );
+
+        // 5. Partial F7 SoulShop shows scope note, INSPECT on uninspected spots, and partial banner.
+        advice.phase = "SoulShop".to_string();
+        advice.status = "ok".to_string();
+        let leave_rec = ActionRecommendation {
+            action: Action::LeaveSoulShop.to_index(),
+            label: "Leave Shop".to_string(),
+            slot: None,
+            equiv_slots: vec![],
+            prob: 1.0,
+            utility: 1.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.8,
+            p_nd: 0.5,
+            v_round: 0.8,
+            bust: 0.0,
+        };
+        advice.best_action = Some(leave_rec.clone());
+        advice.recommendations = vec![leave_rec];
+        advice.shop = Some(ShopSummary {
+            scanned: 0,
+            total: 3,
+            searches_left: 2,
+            headline: "SKIP".to_string(),
+            offers: vec![],
+        });
+        screen.shop_spots = serde_json::from_str(&format!(
+            r#"[{{"point_id":7,"rect":{{"x0":{},"y0":{},"x1":{},"y1":{}}},"soul_id":null,"inspected":false,"is_interacting":false}}]"#,
+            rect.x0, rect.y0, rect.x1, rect.y1
+        ))
+        .unwrap();
+        let partial_shop = build(&advice, &screen, None);
+        assert!(
+            partial_shop
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text == "0/3 souls inspected (inspect first)" && l.color == CLR_GOLD)
+        );
+        assert_eq!(
+            partial_shop.banner.unwrap().headline,
+            "PARTIAL (0/3) -> INSPECT OR EXIT"
+        );
+        assert_eq!(partial_shop.boxes[0].badge.as_deref(), Some("INSPECT"));
     }
 
     #[test]
@@ -2166,12 +2593,21 @@ mod tests {
                 .hud
                 .lines
                 .iter()
-                .any(|l| l.text.contains("Ambiguous Heaven or Hell"))
+                .any(|l| l.color == CLR_RED && l.bold && l.text == "Heaven or Hell target unclear")
         );
         assert!(
-            model.hud.lines.iter().any(|l| l.color == CLR_RED
-                && l.bold
-                && l.text.contains("Ambiguous Heaven or Hell"))
+            model
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text == "Holding advice for this board" && l.color == CLR_MUTED)
+        );
+        assert!(
+            !model
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text.contains("Ambiguous Heaven or Hell"))
         );
     }
 }
