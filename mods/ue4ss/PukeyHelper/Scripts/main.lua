@@ -1778,7 +1778,7 @@ local function find_active_board_ability()
     end
 end
 
-local function read_hand_snapshot(prog_sub, hand_widget, is_discard_phase, discard_mode_opt)
+local function read_hand_snapshot(prog_sub, hand_widget, is_discard_phase, raw_discard_mode, mode_provided)
     local out = {
         cards = {},
         active = false,
@@ -1823,13 +1823,22 @@ local function read_hand_snapshot(prog_sub, hand_widget, is_discard_phase, disca
         enum_ok = false
     end
 
-    local discard_mode
-    if discard_mode_opt ~= nil then
-        discard_mode = (discard_mode_opt == true)
-    else
-        discard_mode = is_valid_uobj(hand_widget) and (safe_get(hand_widget, "bDiscardMode") == true)
+    if not is_discard_phase then
+        out.consistent = enum_ok
+        return out
     end
-    if not is_discard_phase or not discard_mode then
+
+    local mode_val = nil
+    if mode_provided then
+        mode_val = raw_discard_mode
+    elseif is_valid_uobj(hand_widget) then
+        mode_val = safe_get(hand_widget, "bDiscardMode")
+    end
+    if type(mode_val) ~= "boolean" then
+        out.consistent = false
+        return out
+    end
+    if not mode_val then
         out.consistent = enum_ok
         return out
     end
@@ -1900,7 +1909,8 @@ local function build_live_snapshot()
 
     local effective_phase = tracker.phase
     local hand_widget = nil
-    local discard_mode = false
+    local raw_discard_mode = nil
+    local discard_mode_read = false
     local discard_state = {
         cards = {},
         active = false,
@@ -1934,9 +1944,12 @@ local function build_live_snapshot()
         end
         local director = safe_get(main_sub, "MainGameDirector")
         hand_widget = safe_get(director, "HandCardsWidget")
-        discard_mode = (safe_get(hand_widget, "bDiscardMode") == true)
+        if is_valid_uobj(hand_widget) then
+            raw_discard_mode = safe_get(hand_widget, "bDiscardMode")
+        end
+        discard_mode_read = true
         local overflow = safe_call(prog_sub, "GetHandOverflowCount") or 0
-        if (discard_mode or (effective_phase == "Resolving" and type(overflow) == "number" and overflow > 0))
+        if ((raw_discard_mode == true) or (effective_phase == "Resolving" and type(overflow) == "number" and overflow > 0))
             and effective_phase ~= "TerminalCleared"
             and effective_phase ~= "TerminalFailed"
         then
@@ -2008,7 +2021,13 @@ local function build_live_snapshot()
     end
     local hand = {}
     if in_combat or is_lose then
-        discard_state = read_hand_snapshot(prog_sub, hand_widget, effective_phase == "DiscardExcess", discard_mode)
+        discard_state = read_hand_snapshot(
+            prog_sub,
+            hand_widget,
+            effective_phase == "DiscardExcess",
+            raw_discard_mode,
+            discard_mode_read
+        )
         for i = 1, #discard_state.cards do
             local c = discard_state.cards[i]
             hand[i] = json.object({
@@ -2939,7 +2958,7 @@ local function extract_hand_choice_ptrs(widget)
     return left_ptr, right_ptr, (left_vis or right_vis)
 end
 
-local function measure_hand(screen, widget_ptrs, main_sub, discard_state)
+local function measure_hand(screen, widget_ptrs, main_sub, is_discard_phase, discard_state)
     local hand = safe_get(safe_get(main_sub, "MainGameDirector"), "HandCardsWidget")
     local right = find_child_widget(hand, "WB_ChoiseHandItem_Right")
     if widget_is_visible(right) then
@@ -2948,7 +2967,13 @@ local function measure_hand(screen, widget_ptrs, main_sub, discard_state)
             widget_ptrs.right_button = widget_ptr(find_child_widget(right_root, "WidgetSwitcher_Image_Right")) or json.null
         end
     end
-    local hs = discard_state or read_hand_snapshot(find_subsystem("BCS_PlayerProgressSubsystem"), hand, true, nil)
+    local hs = discard_state or read_hand_snapshot(
+        find_subsystem("BCS_PlayerProgressSubsystem"),
+        hand,
+        is_discard_phase == true,
+        nil,
+        false
+    )
     screen.discard_mode = hs.active
     screen.discard_selected_count = hs.selected_count
     screen.discard_required_count = hs.required_count
@@ -3265,7 +3290,7 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose, dis
         end
     elseif effective_phase ~= "Idle" then
         if effective_phase == "TrickPhase" or effective_phase == "DiscardExcess" then
-            measure_hand(screen, widget_ptrs, main, discard_state)
+            measure_hand(screen, widget_ptrs, main, effective_phase == "DiscardExcess", discard_state)
         end
         local player = safe_get(main, "Player")
         local glasses = read_visual_glasses(main)
