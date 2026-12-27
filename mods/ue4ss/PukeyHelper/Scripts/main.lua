@@ -790,26 +790,39 @@ local function install_native_hooks()
             local main_sub = nil
             pcall(function() main_sub = ctx:get() end)
             main_sub = is_valid_uobj(main_sub) and main_sub or find_subsystem("BCS_MainGameSubsystem")
-            local cur_turn = read_turn_in_round(main_sub)
+            local cur_turn, cur_turn_known = read_turn_in_round(main_sub)
             local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
             local cur_round = math.max(1, math.min(99, read_win_count(prog_sub) + 1))
-            local resumed_same_turn_reroll = tracker.phase == "Idle"
-                and tracker.reroll_in_progress_round == cur_round
-                and tracker.reroll_in_progress_turn == cur_turn
+            local reroll_same_round = tracker.reroll_in_progress_round == cur_round
+                and (not cur_turn_known
+                    or tracker.reroll_in_progress_turn == nil
+                    or tracker.reroll_in_progress_turn == cur_turn)
+            local resumed_same_turn_reroll = tracker.phase == "Idle" and reroll_same_round
             tracker.reroll_in_progress_round = nil
             tracker.reroll_in_progress_turn = nil
             tracker.fam_suggest_gauge_pending = false
             if resumed_same_turn_reroll then
                 tracker.turn_rerolls_used = 1
-                tracker.last_turn = cur_turn
                 tracker.last_dealt_round = cur_round
-                tracker.last_dealt_turn = cur_turn
+                if cur_turn_known then
+                    tracker.last_turn = cur_turn
+                    tracker.last_dealt_turn = cur_turn
+                else
+                    tracker.last_dealt_turn = -1
+                end
                 clear_turn_trick_flags()
-            elseif cur_round ~= tracker.last_dealt_round or cur_turn ~= tracker.last_dealt_turn then
+            elseif cur_round ~= tracker.last_dealt_round
+                or (cur_turn_known and cur_turn ~= tracker.last_dealt_turn)
+                or (not cur_turn_known and not reroll_same_round)
+            then
                 tracker.turn_rerolls_used = 0
-                tracker.last_turn = cur_turn
                 tracker.last_dealt_round = cur_round
-                tracker.last_dealt_turn = cur_turn
+                if cur_turn_known then
+                    tracker.last_turn = cur_turn
+                    tracker.last_dealt_turn = cur_turn
+                else
+                    tracker.last_dealt_turn = -1
+                end
                 clear_turn_trick_flags()
             else
                 tracker.turn_rerolls_used = tracker.turn_rerolls_used + 1
@@ -1290,7 +1303,8 @@ local bp_hook_specs = {
             local main_sub = find_subsystem("BCS_MainGameSubsystem")
             local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
             tracker.reroll_in_progress_round = math.max(1, math.min(99, read_win_count(prog_sub) + 1))
-            tracker.reroll_in_progress_turn = read_turn_in_round(main_sub)
+            local r_turn, r_known = read_turn_in_round(main_sub)
+            tracker.reroll_in_progress_turn = r_known and r_turn or nil
         end,
     },
     {
@@ -1300,7 +1314,8 @@ local bp_hook_specs = {
             pcall(function() ability = ctx:get() end)
             if is_valid_uobj(ability) then
                 tracker.board_ability = ability
-                tracker.board_ability_turn = read_turn_in_round(find_subsystem("BCS_MainGameSubsystem"))
+                local ab_turn, ab_known = read_turn_in_round(find_subsystem("BCS_MainGameSubsystem"))
+                tracker.board_ability_turn = ab_known and ab_turn or -1
                 if tracker.phase == "Idle" and not tracker.is_shuffled then
                     -- On reload, the UI confirms the phase but cannot prove the deck is pre-pour.
                     tracker.phase = "BoardReroll"
@@ -1310,8 +1325,12 @@ local bp_hook_specs = {
                         local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
                         tracker.turn_rerolls_used = math.floor(ab_r)
                         tracker.last_dealt_round = math.max(1, math.min(99, read_win_count(prog_sub) + 1))
-                        tracker.last_dealt_turn = tracker.board_ability_turn
-                        tracker.last_turn = tracker.board_ability_turn
+                        if ab_known then
+                            tracker.last_dealt_turn = ab_turn
+                            tracker.last_turn = ab_turn
+                        else
+                            tracker.last_dealt_turn = -1
+                        end
                     end
                 end
             end
@@ -1766,6 +1785,45 @@ local function foreach_hand_card(prog_sub, visit)
     end)
 end
 
+local function read_discard_selection_state(prog_sub, hand_widget)
+    local out = {
+        active = false,
+        consistent = true,
+        selected_by_slot = {},
+        selected_count = 0,
+        required_count = 0,
+        can_confirm = false,
+    }
+    if not is_valid_uobj(hand_widget) or safe_get(hand_widget, "bDiscardMode") ~= true then
+        return out
+    end
+    out.active = true
+    local sel = safe_get(hand_widget, "DiscardSelection")
+    if not is_valid_uobj(sel) then
+        out.consistent = false
+        return out
+    end
+    local selected, ok_s = safe_call(sel, "GetSelectedCount")
+    local required, ok_r = safe_call(sel, "GetRequiredCount")
+    local can_confirm, ok_c = safe_call(sel, "CanConfirm")
+    local count_known = ok_s and finite(selected) and selected >= 0
+    out.selected_count = count_known and math.floor(selected) or 0
+    out.required_count = (ok_r and finite(required) and required >= 0) and math.floor(required) or 0
+    out.can_confirm = ok_c and can_confirm == true
+    local observed, any_err = 0, false
+    foreach_hand_card(prog_sub, function(card, slot)
+        local is_sel, ok_sel = safe_call(sel, "IsSelected", card)
+        if not ok_sel or type(is_sel) ~= "boolean" then
+            any_err = true
+        elseif is_sel then
+            out.selected_by_slot[slot] = true
+            observed = observed + 1
+        end
+    end)
+    out.consistent = (not any_err) and ((not count_known) or (observed == out.selected_count))
+    return out
+end
+
 local function build_live_snapshot()
     local main_sub = find_subsystem("BCS_MainGameSubsystem")
     local prog_sub = find_subsystem("BCS_PlayerProgressSubsystem")
@@ -1804,7 +1862,14 @@ local function build_live_snapshot()
     end
 
     local effective_phase = tracker.phase
-    local discard_sel = nil
+    local discard_state = {
+        active = false,
+        consistent = true,
+        selected_by_slot = {},
+        selected_count = 0,
+        required_count = 0,
+        can_confirm = false,
+    }
     if search_active then
         if tracker.phase ~= "SoulShop" then
             on_new_shop_room(resolve_shop_is_lose(search_sub), false)
@@ -1838,7 +1903,7 @@ local function build_live_snapshot()
         then
             clear_turn_trick_flags()
             if discard_mode then
-                discard_sel = safe_get(hand_widget, "DiscardSelection")
+                discard_state = read_discard_selection_state(prog_sub, hand_widget)
             end
             effective_phase = "DiscardExcess"
         end
@@ -1910,9 +1975,7 @@ local function build_live_snapshot()
         foreach_hand_card(prog_sub, function(card, slot, id, sealed)
             local auto_rm = safe_get(card, "bAutoRemove") == true
             local rem = auto_rm and (safe_get(card, "AutoRemoveRemainTurn") or -1) or -1
-            local selected = (effective_phase == "DiscardExcess"
-                and is_valid_uobj(discard_sel)
-                and safe_call(discard_sel, "IsSelected", card) == true)
+            local selected = (effective_phase == "DiscardExcess" and discard_state.selected_by_slot[slot] == true)
             hand[slot + 1] = json.object({
                 skill_id = id,
                 remain_turns = math.floor(rem),
@@ -1931,12 +1994,14 @@ local function build_live_snapshot()
             if tracker.phase == "Idle" then
                 tracker.phase = "BoardReroll"
             end
-            if tracker.last_dealt_round ~= round or tracker.last_dealt_turn ~= turn_in_round then
-                if turn_known or tracker.last_turn < 1 then
-                    tracker.last_turn = turn_in_round
-                end
+            if tracker.last_dealt_round ~= round or (turn_known and tracker.last_dealt_turn ~= turn_in_round) then
                 tracker.last_dealt_round = round
-                tracker.last_dealt_turn = turn_in_round
+                if turn_known then
+                    tracker.last_turn = turn_in_round
+                    tracker.last_dealt_turn = turn_in_round
+                else
+                    tracker.last_dealt_turn = -1
+                end
             end
         end
     end
@@ -2133,12 +2198,16 @@ local function build_live_snapshot()
     local ui_cost
     if effective_phase == "BoardReroll" and not is_valid_uobj(tracker.board_ability) then
         tracker.board_ability = find_active_board_ability()
-        if tracker.board_ability then tracker.board_ability_turn = turn_in_round end
+        if tracker.board_ability then
+            tracker.board_ability_turn = turn_known and turn_in_round or -1
+        end
+    elseif effective_phase == "BoardReroll" and tracker.board_ability_turn == -1 and turn_known then
+        tracker.board_ability_turn = turn_in_round
     end
     -- `RerollCount` is exposed directly on PlayDrinkToBoard ability; reconcile against coherent `ui_cost`.
     if effective_phase == "BoardReroll"
         and is_valid_uobj(tracker.board_ability)
-        and tracker.board_ability_turn == turn_in_round
+        and (tracker.board_ability_turn == turn_in_round or (not turn_known and tracker.board_ability_turn == -1))
     then
         local ab_rerolls = safe_get(tracker.board_ability, "RerollCount")
         local has_ab_rerolls = finite(ab_rerolls) and ab_rerolls >= 0
@@ -2146,8 +2215,10 @@ local function build_live_snapshot()
             tracker.turn_rerolls_used = math.floor(ab_rerolls)
             if tracker.pre_shuffle_drinks ~= nil or tracker.turn_rerolls_used > 0 then
                 tracker.last_dealt_round = round
-                tracker.last_dealt_turn = turn_in_round
-                tracker.last_turn = turn_in_round
+                if turn_known then
+                    tracker.last_dealt_turn = turn_in_round
+                    tracker.last_turn = turn_in_round
+                end
             end
         end
         local raw_cost = safe_get(tracker.board_ability, "RerollCost")
@@ -2161,8 +2232,10 @@ local function build_live_snapshot()
                     tracker.turn_rerolls_used = math.max(tracker.turn_rerolls_used, total_free + paid_step - 1)
                 end
                 tracker.last_dealt_round = round
-                tracker.last_dealt_turn = turn_in_round
-                tracker.last_turn = turn_in_round
+                if turn_known then
+                    tracker.last_dealt_turn = turn_in_round
+                    tracker.last_turn = turn_in_round
+                end
             elseif not has_ab_rerolls then
                 tracker.turn_rerolls_used = math.min(tracker.turn_rerolls_used, math.max(0, total_free - 1))
             end
@@ -2276,6 +2349,7 @@ local function build_live_snapshot()
         active_fam_rule_ids = active_fam,
         pending_fam_rule_ids = pending_fam,
         hand = hand,
+        discard_selection_uncertain = (effective_phase == "DiscardExcess" and discard_state.active and not discard_state.consistent),
         dealt_drink_ids = dealt_ids,
         glasses = glasses,
         shop_is_lose = is_lose,
@@ -2290,7 +2364,7 @@ local function build_live_snapshot()
         pending_next_round_soul_ids = pending_next_round_soul_ids,
         next_round_draw_soul_id = json.null,
         next_round_draw_count = 0,
-    }
+    }, discard_state
 end
 
 local function append_trace(encoded)
@@ -2323,13 +2397,13 @@ end
 
 local function write_state_if_changed()
     ensure_bp_hooks_installed()
-    local snap = build_live_snapshot()
+    local snap, discard_state = build_live_snapshot()
     -- Compare without seq first so unchanged ticks never bump seq.
     snap.seq = 0
     snap.hook_events = {}
     local body_key = json.encode(snap)
     if body_key == tracker.last_state_json then
-        return snap.phase, tracker.seq, snap.shop_is_lose == true, true
+        return snap.phase, tracker.seq, snap.shop_is_lose == true, true, discard_state
     end
 
     local next_seq = tracker.seq + 1
@@ -2356,7 +2430,7 @@ local function write_state_if_changed()
             log_diag("write state.json failed (x5): " .. tostring(err))
         end
     end
-    return snap.phase, tracker.seq, snap.shop_is_lose == true, ok
+    return snap.phase, tracker.seq, snap.shop_is_lose == true, ok, discard_state
 end
 
 local function q(v)
@@ -2486,6 +2560,25 @@ end
 
 local function widget_is_visible(w)
     return is_valid_uobj(w) and safe_call(w, "IsVisible") == true
+end
+
+local function widget_is_attached_to_screen(w, depth)
+    if not widget_is_visible(w) then
+        return false
+    end
+    depth = depth or 0
+    if depth > 16 then
+        return false
+    end
+    local in_vp, ok_vp = safe_call(w, "IsInViewport")
+    if ok_vp and in_vp == true then
+        return true
+    end
+    local parent = safe_call(w, "GetParent")
+    if is_valid_uobj(parent) then
+        return widget_is_attached_to_screen(parent, depth + 1)
+    end
+    return not (ok_vp and in_vp == false)
 end
 
 local function widget_ptr(w)
@@ -2654,12 +2747,10 @@ local function choice_button_role(button)
     local candidates = {
         safe_get(button, "NavText"),
         safe_get(button, "NavRichText"),
-        find_child_widget(button, "NavText"),
-        find_child_widget(button, "NavRichText"),
     }
-    for i = 1, 4 do
+    for i = 1, 2 do
         local w = candidates[i]
-        if widget_is_visible(w) then
+        if widget_is_attached_to_screen(w) then
             local text = safe_ftext_str(safe_call(w, "GetText"))
             if text then
                 first_text = first_text or text
@@ -2738,15 +2829,17 @@ end
 
 local function collect_wb_choise_simple_roots(primary)
     local roots, seen_addrs, seen_objs = {}, {}, {}
-    local primary_has_choice_menu = false
     for i = 1, #primary do
         local w = primary[i]
-        if append_unique_widget(roots, seen_addrs, seen_objs, w) and widget_has_visible_choice_buttons(w) then
-            primary_has_choice_menu = true
+        if widget_is_attached_to_screen(w) and widget_has_visible_choice_buttons(w) then
+            return { w }
         end
     end
-    if primary_has_choice_menu then
-        return roots
+    for i = 1, #primary do
+        local w = primary[i]
+        if widget_is_attached_to_screen(w) then
+            append_unique_widget(roots, seen_addrs, seen_objs, w)
+        end
     end
     if FindAllOf then
         local ok, list = pcall(FindAllOf, "WB_ChoiseSimple_C")
@@ -2755,8 +2848,7 @@ local function collect_wb_choise_simple_roots(primary)
                 if is_valid_uobj(cand) then
                     local nm = safe_call(cand, "GetFullName")
                     if (type(nm) ~= "string" or not nm:find("Default__", 1, true))
-                        and widget_is_visible(cand)
-                        and safe_call(cand, "IsInViewport") ~= false
+                        and widget_is_attached_to_screen(cand)
                     then
                         append_unique_widget(roots, seen_addrs, seen_objs, cand)
                     end
@@ -2770,7 +2862,10 @@ end
 local function collect_wb_choise_roots(primary)
     local roots, seen_addrs, seen_objs = {}, {}, {}
     for i = 1, #primary do
-        append_unique_widget(roots, seen_addrs, seen_objs, primary[i])
+        local w = primary[i]
+        if widget_is_attached_to_screen(w) then
+            append_unique_widget(roots, seen_addrs, seen_objs, w)
+        end
     end
     if FindAllOf then
         local ok, list = pcall(FindAllOf, "WB_Choise_C")
@@ -2779,8 +2874,7 @@ local function collect_wb_choise_roots(primary)
                 if is_valid_uobj(cand) then
                     local nm = safe_call(cand, "GetFullName")
                     if (type(nm) ~= "string" or not nm:find("Default__", 1, true))
-                        and widget_is_visible(cand)
-                        and safe_call(cand, "IsInViewport") ~= false
+                        and widget_is_attached_to_screen(cand)
                     then
                         append_unique_widget(roots, seen_addrs, seen_objs, cand)
                     end
@@ -2792,7 +2886,7 @@ local function collect_wb_choise_roots(primary)
 end
 
 local function extract_hand_choice_ptrs(widget)
-    if not widget_is_visible(widget) then
+    if not widget_is_attached_to_screen(widget) then
         return nil, nil, false
     end
     local left_ptr, right_ptr = nil, nil
@@ -2810,7 +2904,7 @@ local function extract_hand_choice_ptrs(widget)
     return left_ptr, right_ptr, (left_vis or right_vis)
 end
 
-local function measure_hand(screen, widget_ptrs, main_sub)
+local function measure_hand(screen, widget_ptrs, main_sub, discard_state)
     local hand = safe_get(safe_get(main_sub, "MainGameDirector"), "HandCardsWidget")
     local right = find_child_widget(hand, "WB_ChoiseHandItem_Right")
     if widget_is_visible(right) then
@@ -2819,15 +2913,11 @@ local function measure_hand(screen, widget_ptrs, main_sub)
             widget_ptrs.right_button = widget_ptr(find_child_widget(right_root, "WidgetSwitcher_Image_Right")) or json.null
         end
     end
-    screen.discard_mode = safe_get(hand, "bDiscardMode") == true
-    local sel = safe_get(hand, "DiscardSelection")
-    if screen.discard_mode and is_valid_uobj(sel) then
-        local selected = safe_call(sel, "GetSelectedCount")
-        local required = safe_call(sel, "GetRequiredCount")
-        if finite(selected) and selected >= 0 then screen.discard_selected_count = math.floor(selected) end
-        if finite(required) and required >= 0 then screen.discard_required_count = math.floor(required) end
-        screen.discard_can_confirm = safe_call(sel, "CanConfirm") == true
-    end
+    local ds = discard_state or read_discard_selection_state(find_subsystem("BCS_PlayerProgressSubsystem"), hand)
+    screen.discard_mode = ds.active
+    screen.discard_selected_count = ds.selected_count
+    screen.discard_required_count = ds.required_count
+    screen.discard_can_confirm = ds.can_confirm
 
     local switcher = find_child_widget(hand, "WidgetSwitcher")
     local panel = safe_call(switcher, "GetActiveWidget")
@@ -2847,7 +2937,7 @@ local function measure_hand(screen, widget_ptrs, main_sub)
         if ptr then
             widget_ptrs.hand_cards[#widget_ptrs.hand_cards + 1] = json.object({
                 slot = entry.slot, skill_id = entry.skill_id, sealed = entry.sealed,
-                selected = screen.discard_mode and safe_call(sel, "IsSelected", entry.uobj) == true,
+                selected = ds.selected_by_slot[entry.slot] == true,
                 addr = ptr,
             })
         end
@@ -2979,7 +3069,7 @@ local function has_visible_coinflip()
     return false
 end
 
-local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
+local function build_screen_layout(effective_phase, state_seq, shop_is_lose, discard_state)
     local pc = find_subsystem("BP_PlayerController_MainGame_C") or find_subsystem("PlayerController")
     local w, h = viewport_size(pc)
     local screen = json.object({
@@ -3029,7 +3119,7 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
                 local cur_dlg = safe_get(current, "WB Dialoge")
                 local cur_confirm = safe_get(current, "WB Confirm")
                 local left_ptr, right_ptr, any_hand = extract_hand_choice_ptrs(cur_wb)
-                if any_hand or widget_is_visible(cur_wb) or widget_is_visible(cur_dlg) or widget_is_visible(cur_confirm) then
+                if any_hand or widget_is_attached_to_screen(cur_wb) or widget_is_attached_to_screen(cur_dlg) or widget_is_attached_to_screen(cur_confirm) then
                     screen.shop_popup_open = true
                     widget_ptrs.shop_confirm_no = left_ptr or json.null
                     widget_ptrs.shop_confirm_yes = right_ptr or json.null
@@ -3049,7 +3139,7 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
             local name = safe_call(widget, "GetFullName")
             local coinflip = (type(name) == "string" and name:find("WB_CoinFlip", 1, true))
                 or safe_class_name(widget):find("WB_CoinFlip", 1, true)
-            if coinflip and widget_is_visible(widget) then
+            if coinflip and widget_is_attached_to_screen(widget) then
                 screen.hoh_coinflip_open = true
             end
         end
@@ -3100,7 +3190,7 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
         end
         if not screen.shop_popup_open then
             for _, widget in ipairs(collect_wb_choise_simple_roots({ active or false, sub or false })) do
-                if widget_is_visible(widget) then
+                if widget_is_attached_to_screen(widget) then
                     local buttons = {}
                     foreach_tarray(safe_get(widget, "ChoiceButtons"), function(_, button)
                         buttons[#buttons + 1] = button
@@ -3140,7 +3230,7 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose)
         end
     elseif effective_phase ~= "Idle" then
         if effective_phase == "TrickPhase" or effective_phase == "DiscardExcess" then
-            measure_hand(screen, widget_ptrs, main)
+            measure_hand(screen, widget_ptrs, main, discard_state)
         end
         local player = safe_get(main, "Player")
         local glasses = read_visual_glasses(main)
@@ -3176,8 +3266,8 @@ local function has_any_widget_ptr(ptrs)
         or #ptrs.hand_cards > 0
 end
 
-local function write_screen_if_changed(phase, state_seq, shop_is_lose)
-    local screen, widget_ptrs = build_screen_layout(phase, state_seq, shop_is_lose)
+local function write_screen_if_changed(phase, state_seq, shop_is_lose, discard_state)
+    local screen, widget_ptrs = build_screen_layout(phase, state_seq, shop_is_lose, discard_state)
     local body = json.encode(json.object({ layout = screen, widget_ptrs = widget_ptrs }))
     local changed = body ~= tracker.last_screen_req_body
     local write_ok = true
@@ -3215,9 +3305,9 @@ local function update_live_files()
     if not tracker.dll_ok then
         return false
     end
-    local phase, state_seq, shop_is_lose, state_ok = write_state_if_changed()
+    local phase, state_seq, shop_is_lose, state_ok, discard_state = write_state_if_changed()
     if state_ok then
-        write_screen_if_changed(phase, state_seq, shop_is_lose)
+        write_screen_if_changed(phase, state_seq, shop_is_lose, discard_state)
     end
     return false
 end
@@ -3316,9 +3406,9 @@ pcall(function()
                     end
                 end
             end)
-            local snap = build_live_snapshot()
+            local snap, discard_state = build_live_snapshot()
             log_diag("Live snapshot: " .. json.encode(snap))
-            local diag_screen, diag_ptrs = build_screen_layout(snap.phase, snap.seq, snap.shop_is_lose == true)
+            local diag_screen, diag_ptrs = build_screen_layout(snap.phase, snap.seq, snap.shop_is_lose == true, discard_state)
             log_diag("Live screen: " .. json.encode(diag_screen) .. " ptrs=" .. json.encode(diag_ptrs))
             local ab_rerolls = is_valid_uobj(tracker.board_ability) and safe_get(tracker.board_ability, "RerollCount") or nil
             local pc_diag = find_subsystem("BP_PlayerController_MainGame_C") or find_subsystem("PlayerController")
@@ -3361,7 +3451,7 @@ pcall(function()
                 local cur_obj = is_valid_uobj(search_sub) and safe_get(search_sub, "CurrentInteractingObject") or nil
                 local choice_texts = {}
                 for _, w in ipairs(collect_wb_choise_simple_roots({ act_w or false, sub_w or false })) do
-                    if widget_is_visible(w) then
+                    if widget_is_attached_to_screen(w) then
                         foreach_tarray(safe_get(w, "ChoiceButtons"), function(_, button)
                             if widget_is_visible(button) then
                                 local role, text = choice_button_role(button)

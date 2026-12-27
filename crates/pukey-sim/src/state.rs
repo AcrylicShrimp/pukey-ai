@@ -2125,7 +2125,7 @@ impl ChallengeState {
                 if let Some(pos) = self.hand.iter().position(|c| c.kind == kind) {
                     self.hand.remove(pos);
                     let gain = self.scaled_coin_gain(data.hand_discard_coin_per_card);
-                    self.coins = (self.coins + gain).clamp(0, data.max_coins);
+                    self.coins = self.coins.saturating_add(gain).clamp(0, data.max_coins);
                 }
                 if self.hand.len() <= self.hand_limit as usize {
                     self.after_draw_card_phase(data, crn);

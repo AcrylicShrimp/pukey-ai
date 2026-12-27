@@ -181,7 +181,12 @@ fn humanize_warning(warn: &str) -> &str {
     }
 }
 
-fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapshot>) -> HudPanel {
+fn hud(
+    mode: OverlayMode,
+    advice: &AdviceOutput,
+    win_rate: Option<WinRateSnapshot>,
+    discard_ready: bool,
+) -> HudPanel {
     if mode == OverlayMode::Off {
         return HudPanel {
             title: String::new(),
@@ -275,7 +280,17 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
         }
     }
 
-    if advice.status == "ok" {
+    let partial_unscanned_shop = advice
+        .shop
+        .as_ref()
+        .is_some_and(|shop| is_partial_shop_eval(advice, shop) && shop.scanned == 0);
+    if discard_ready {
+        lines.push(OverlayLine::new(
+            "Ready to confirm discard",
+            CLR_GREEN,
+            true,
+        ));
+    } else if advice.status == "ok" && !partial_unscanned_shop {
         let recs: &[pukey_engine::advisor::ActionRecommendation] =
             if advice.recommendations.is_empty() {
                 advice.best_action.as_slice()
@@ -295,6 +310,7 @@ fn hud(mode: OverlayMode, advice: &AdviceOutput, win_rate: Option<WinRateSnapsho
                 bold,
             ));
         }
+    } else if advice.status == "ok" {
     } else if advice.status == "scanning"
         && let Some(shop) = &advice.shop
     {
@@ -1090,11 +1106,15 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
     let a = ctx.advice;
     let empty = ScreenLayout::default();
     let s = ctx.screen.unwrap_or(&empty);
+    let discard_ready = a.phase == "DiscardExcess"
+        && s.discard_mode
+        && s.discard_can_confirm
+        && matches!(a.status.as_str(), "ok" | "waiting");
     let mut m = OverlayModel {
         visible: mode != OverlayMode::Off,
         viewport_w: s.viewport_w,
         viewport_h: s.viewport_h,
-        hud: hud(mode, a, ctx.win_rate),
+        hud: hud(mode, a, ctx.win_rate, discard_ready),
         boxes: vec![],
         pills: vec![],
         banner: None,
@@ -1154,11 +1174,7 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
         }
         return m;
     }
-    if phase == "DiscardExcess"
-        && s.discard_mode
-        && s.discard_can_confirm
-        && matches!(a.status.as_str(), "ok" | "waiting")
-    {
+    if discard_ready {
         if !m.push_choice_box(s.right_button, true, CLR_GREEN, "BEST CONFIRM".into()) {
             m.announce("CONFIRM DISCARD".into(), CLR_GREEN, false);
         }
@@ -1650,9 +1666,36 @@ mod tests {
         );
         screen.discard_mode = true;
         screen.discard_can_confirm = true;
-        assert_eq!(
-            build(&advice, &screen, None).boxes[0].badge.as_deref(),
-            Some("BEST CONFIRM")
+        let ready = build(&advice, &screen, None);
+        assert_eq!(ready.boxes[0].badge.as_deref(), Some("BEST CONFIRM"));
+        assert!(
+            ready
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text == "Ready to confirm discard" && l.color == CLR_GREEN && l.bold)
+        );
+        assert!(
+            ready
+                .hud
+                .lines
+                .iter()
+                .all(|l| !l.text.starts_with("1) ") && !l.text.contains("Discard"))
+        );
+        screen.discard_mode = false;
+        let stale = build(&advice, &screen, None);
+        assert!(
+            stale
+                .boxes
+                .iter()
+                .all(|b| b.badge.as_deref() != Some("BEST CONFIRM"))
+        );
+        assert!(
+            stale
+                .hud
+                .lines
+                .iter()
+                .all(|l| l.text != "Ready to confirm discard")
         );
     }
 
@@ -2173,7 +2216,7 @@ mod tests {
             shop: None,
             search_ms: 1.0,
         };
-        let model = hud(OverlayMode::Full, &advice, None);
+        let model = hud(OverlayMode::Full, &advice, None, false);
         assert!(
             model
                 .lines
@@ -2215,7 +2258,7 @@ mod tests {
             shop: None,
             search_ms: 0.0,
         };
-        let err_model = hud(OverlayMode::Full, &long_path_err, None);
+        let err_model = hud(OverlayMode::Full, &long_path_err, None, false);
         assert_eq!(err_model.title, "PUKEY AI");
         assert_eq!(err_model.footer, "See runtime/engine.log");
         assert_eq!(err_model.lines.len(), 3);
@@ -2264,7 +2307,7 @@ mod tests {
             }),
             search_ms: 0.5,
         };
-        let shop_model = hud(OverlayMode::Full, &shop_long, None);
+        let shop_model = hud(OverlayMode::Full, &shop_long, None, false);
         assert_eq!(shop_model.title, "PUKEY AI | Round 50 - Soul Shop");
         assert_eq!(shop_model.footer, "Full  |  [F8] Cycle");
         assert!(
@@ -2329,7 +2372,7 @@ mod tests {
             }),
             search_ms: 0.1,
         };
-        let scan_model = hud(OverlayMode::Full, &scanning_shop, None);
+        let scan_model = hud(OverlayMode::Full, &scanning_shop, None, false);
         assert_eq!(scan_model.footer, "Full  |  [F8] Cycle   [F7] Eval");
         assert!(
             scan_model
@@ -2353,7 +2396,7 @@ mod tests {
 
         let mut ok_warn = shop_long;
         ok_warn.warning = Some("WARN: END05 TripDeath unknown (assuming no overkill)".to_string());
-        let ok_warn_model = hud(OverlayMode::Full, &ok_warn, None);
+        let ok_warn_model = hud(OverlayMode::Full, &ok_warn, None, false);
         assert!(
             ok_warn_model
                 .lines
@@ -2364,7 +2407,7 @@ mod tests {
         let mut scan_warn = scanning_shop;
         scan_warn.warning =
             Some("WARN: END05 TripDeath unknown (assuming no overkill)".to_string());
-        let scan_warn_model = hud(OverlayMode::Full, &scan_warn, None);
+        let scan_warn_model = hud(OverlayMode::Full, &scan_warn, None, false);
         assert!(
             scan_warn_model
                 .lines
@@ -2436,19 +2479,19 @@ mod tests {
         let mut stale_next_round = advice.clone();
         stale_next_round.round = 13;
         stale_next_round.eval = None;
-        let stale_hud = hud(OverlayMode::WinRate, &stale_next_round, Some(wr));
+        let stale_hud = hud(OverlayMode::WinRate, &stale_next_round, Some(wr), false);
         assert_eq!(stale_hud.lines[2].text, "Last estimate (Round 12)");
 
         let mut stale_same_round = advice.clone();
         stale_same_round.eval = None;
-        let stale_same = hud(OverlayMode::WinRate, &stale_same_round, Some(wr));
+        let stale_same = hud(OverlayMode::WinRate, &stale_same_round, Some(wr), false);
         assert_eq!(stale_same.lines[2].text, "Last estimate (updating...)");
 
         let mut raw_err = advice.clone();
         raw_err.status = "error".to_string();
         raw_err.message = "Unknown soul ID 'SOULS_SECRET_TEST'".to_string();
         raw_err.eval = None;
-        let wr_err = hud(OverlayMode::WinRate, &raw_err, None);
+        let wr_err = hud(OverlayMode::WinRate, &raw_err, None, false);
         assert!(
             wr_err
                 .lines
@@ -2464,7 +2507,7 @@ mod tests {
             delta_clear: Some(-0.0004),
             round: 12,
         };
-        let tiny_hud = hud(OverlayMode::WinRate, &advice, Some(tiny_delta));
+        let tiny_hud = hud(OverlayMode::WinRate, &advice, Some(tiny_delta), false);
         assert_eq!(tiny_hud.lines[0].suffix, None);
         assert_eq!(tiny_hud.lines[1].suffix, None);
 
@@ -2472,7 +2515,7 @@ mod tests {
         waiting.status = "waiting".to_string();
         waiting.eval = None;
         waiting.round = 0;
-        let waiting_wr = hud(OverlayMode::WinRate, &waiting, None);
+        let waiting_wr = hud(OverlayMode::WinRate, &waiting, None, false);
         assert_eq!(waiting_wr.title, "PUKEY AI");
         assert_eq!(waiting_wr.lines.len(), 1);
         assert_eq!(waiting_wr.lines[0].text, "Waiting for match state...");
@@ -2523,7 +2566,7 @@ mod tests {
         let fallback3 = build(&advice, &ScreenLayout::default(), None);
         assert_eq!(fallback3.banner.unwrap().headline, "BEST ANY GLASS (100%)");
 
-        // 2. 2-way symmetric SelectGlass highlights slots 0 and 2 with 50% each.
+        // 2. 2-way symmetric SelectGlass highlights slots 0 and 2 with 30% each (60% group total).
         let sym2 = ActionRecommendation {
             action: Action::SelectGlass(0).to_index(),
             label: "Drink Glass 1 or 3".to_string(),
@@ -2691,6 +2734,13 @@ mod tests {
                 .iter()
                 .any(|l| l.text == "0/3 souls inspected (inspect first)" && l.color == CLR_GOLD)
         );
+        assert!(
+            partial_shop
+                .hud
+                .lines
+                .iter()
+                .all(|l| !l.text.contains("Leave"))
+        );
         assert_eq!(
             partial_shop.banner.unwrap().headline,
             "PARTIAL (0/3) -> INSPECT SPOTS FIRST"
@@ -2740,6 +2790,13 @@ mod tests {
             buy_recommended: false,
         }];
         let partial_exit_1 = build(&advice, &screen, None);
+        assert!(
+            partial_exit_1
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text.starts_with("1) ") && l.text.contains("Leave"))
+        );
         assert_eq!(
             partial_exit_1.banner.unwrap().headline,
             "PARTIAL (1/3) -> INSPECT OR EXIT"
@@ -2787,7 +2844,7 @@ mod tests {
             v_round: 0.8,
             v_rounds: 80.0,
         });
-        let panel = hud(OverlayMode::WinRate, &advice, Some(prev));
+        let panel = hud(OverlayMode::WinRate, &advice, Some(prev), false);
         assert_eq!(panel.title, "PUKEY AI | Round 13");
         assert!(
             panel

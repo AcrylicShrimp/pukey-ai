@@ -525,6 +525,7 @@ fn normalize_eval_key(snap: &LiveStateSnapshot) -> LiveStateSnapshot {
         for hc in &mut key.hand {
             hc.selected = false;
         }
+        key.discard_selection_uncertain = false;
     }
     key.unlocked_drink_ids.sort_unstable();
     key.owned_unique_soul_ids.sort();

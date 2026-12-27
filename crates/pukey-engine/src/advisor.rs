@@ -184,6 +184,8 @@ pub struct LiveStateSnapshot {
     #[serde(default)]
     pub hand: Vec<LiveHandCard>,
     #[serde(default)]
+    pub discard_selection_uncertain: bool,
+    #[serde(default)]
     pub dealt_drink_ids: [Option<i32>; 3],
     #[serde(default)]
     pub glasses: [LiveGlass; 3],
@@ -505,6 +507,14 @@ impl AdvisorSession {
             }
         }
 
+        if phase == Phase::DiscardExcess && snap.discard_selection_uncertain {
+            return Ok(waiting_output(
+                snap,
+                "Waiting for discard selection...",
+                start,
+            ));
+        }
+
         let st = self.reconstruct_state(data, snap, phase)?;
         if phase == Phase::SelectGlass
             && (st.skip_player_pick
@@ -805,7 +815,7 @@ impl AdvisorSession {
                 if let Some(kind) = card_kind_from_skill_id(data, hc.skill_id) {
                     if phase == Phase::DiscardExcess && hc.selected {
                         let gain = st.scaled_coin_gain(data.hand_discard_coin_per_card);
-                        st.coins = (st.coins + gain).clamp(0, data.max_coins);
+                        st.coins = st.coins.saturating_add(gain).clamp(0, data.max_coins);
                         continue;
                     }
                     st.hand.push(HandCard {
@@ -1530,6 +1540,7 @@ pub fn snapshot_from_challenge_state(
         active_fam_rule_ids,
         pending_fam_rule_ids,
         hand,
+        discard_selection_uncertain: false,
         dealt_drink_ids,
         glasses,
         shop_is_lose: st.shop_is_lose,
@@ -1647,6 +1658,7 @@ mod tests {
                     selected: false,
                 },
             ],
+            discard_selection_uncertain: false,
             dealt_drink_ids: [Some(10), Some(20), Some(40)],
             glasses: [
                 LiveGlass {
@@ -2716,5 +2728,51 @@ mod tests {
         let ready = session.process_snapshot(&data, &net, &snap);
         assert_eq!(ready.status, "waiting");
         assert_eq!(ready.message, "Ready to confirm discard");
+
+        // Uncertain discard selection holds advice instead of recommending extra discards.
+        snap.seq = 3;
+        snap.discard_selection_uncertain = true;
+        let unc = session.process_snapshot(&data, &net, &snap);
+        assert_eq!(unc.status, "waiting");
+        assert_eq!(unc.message, "Waiting for discard selection...");
+
+        // Near max_coins and huge finite coin_multiplier saturate cleanly without overflow.
+        snap.discard_selection_uncertain = false;
+        snap.hand[2].selected = false;
+        snap.coins = data.max_coins - 10;
+        snap.round_mods.coin_multiplier = 2.0;
+        let near_cap = session
+            .reconstruct_state(&data, &snap, Phase::DiscardExcess)
+            .unwrap();
+        assert_eq!(near_cap.coins, data.max_coins);
+
+        snap.coins = 1;
+        snap.round_mods.coin_multiplier = 200_000_000.0;
+        let huge_rec = session
+            .reconstruct_state(&data, &snap, Phase::DiscardExcess)
+            .unwrap();
+        assert_eq!(huge_rec.coins, data.max_coins);
+
+        let mut step_st = ChallengeState::new(&data, 7);
+        step_st.phase = Phase::DiscardExcess;
+        step_st.hand_limit = 1;
+        step_st.coins = 1;
+        step_st.round_coin_multiplier = 200_000_000.0;
+        step_st.hand.push(HandCard {
+            kind: CardKind::Active(pukey_sim::state::TRICK_CHECK as u8),
+            remain_turns: -1,
+            sealed: false,
+        });
+        step_st.hand.push(HandCard {
+            kind: CardKind::Active(pukey_sim::state::TRICK_COOL_OFF as u8),
+            remain_turns: -1,
+            sealed: false,
+        });
+        step_st.step(
+            &data,
+            Action::DiscardCardType(CardKind::Active(pukey_sim::state::TRICK_CHECK as u8))
+                .to_index(),
+        );
+        assert_eq!(step_st.coins, data.max_coins);
     }
 }
