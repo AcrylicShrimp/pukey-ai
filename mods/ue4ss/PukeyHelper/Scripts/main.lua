@@ -194,6 +194,62 @@ local function safe_call(obj, method, ...)
     return nil, false
 end
 
+local function widget_is_visible(w)
+    return is_valid_uobj(w) and safe_call(w, "IsVisible") == true
+end
+
+local function widget_is_attached_to_screen(w, depth)
+    if not widget_is_visible(w) then
+        return false
+    end
+    depth = depth or 0
+    if depth > 16 then
+        return false
+    end
+    local in_vp, ok_vp = safe_call(w, "IsInViewport")
+    if ok_vp and in_vp == true then
+        return true
+    end
+    local parent = safe_call(w, "GetParent")
+    if is_valid_uobj(parent) then
+        return widget_is_attached_to_screen(parent, depth + 1)
+    end
+    return not (ok_vp and in_vp == false)
+end
+
+local function is_live_run_skill_widget(w)
+    if not is_valid_uobj(w) then
+        return false
+    end
+    local name = safe_call(w, "GetFullName")
+    return (type(name) ~= "string" or not name:find("Default__", 1, true))
+        and widget_is_attached_to_screen(w)
+end
+
+local function has_visible_run_skill()
+    for _, cls in ipairs({ "BCS_RunSkillWidget", "WB_MainGame_RunSkill_C" }) do
+        local enumerated = false
+        if FindAllOf then
+            local ok, list = pcall(FindAllOf, cls)
+            if ok and type(list) == "table" then
+                enumerated = true
+                for _, w in ipairs(list) do
+                    if is_live_run_skill_widget(w) then
+                        return true
+                    end
+                end
+            end
+        end
+        if not enumerated and FindFirstOf then
+            local ok, w = pcall(FindFirstOf, cls)
+            if ok and is_live_run_skill_widget(w) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 local FAM_GAUGE_DRINK_HOOK = "/Script/Bacchus.BCS_MainGameSubsystem:OnBartenderDrinkedForFamRuleGauge"
 local FAM_GAUGE_RESET_HOOK = "/Script/Bacchus.BCS_MainGameSubsystem:ResetFamRuleGauge"
 
@@ -1919,15 +1975,18 @@ local function build_live_snapshot()
         required_count = 0,
         can_confirm = false,
     }
+    local status_check_open = false
+    local run_skill_visible = false
     if search_active then
         if tracker.phase ~= "SoulShop" then
             on_new_shop_room(resolve_shop_is_lose(search_sub), false)
         end
         effective_phase = "SoulShop"
     elseif main_active then
+        local status_sub = find_subsystem("BCS_StatusCheckSubsystem")
+        status_check_open = is_valid_uobj(status_sub) and (safe_call(status_sub, "IsStatusCheckOpen") == true)
         if effective_phase ~= "TerminalCleared" and effective_phase ~= "TerminalFailed" then
-            local status_sub = find_subsystem("BCS_StatusCheckSubsystem")
-            local avail = is_valid_uobj(status_sub) and safe_call(status_sub, "GetAvailablePhase") or nil
+            local avail, ok_avail = safe_call(status_sub, "GetAvailablePhase")
             if avail == 1 and effective_phase ~= "FamRuleSuggest" then
                 effective_phase = "TrickPhase"
                 tracker.phase = "TrickPhase"
@@ -1941,6 +2000,19 @@ local function build_live_snapshot()
             elseif effective_phase == "Idle" or effective_phase == "SoulShop" then
                 effective_phase = "BoardReroll"
             end
+
+            if effective_phase == "TrickPhase" or tracker.phase == "TrickPhase" then
+                run_skill_visible = has_visible_run_skill()
+            end
+            if effective_phase == "TrickPhase" and (
+                (ok_avail and avail == 0)
+                or status_check_open
+                or run_skill_visible
+            ) then
+                effective_phase = "Resolving"
+            elseif effective_phase == "SelectGlass" and status_check_open then
+                effective_phase = "Resolving"
+            end
         end
         local director = safe_get(main_sub, "MainGameDirector")
         hand_widget = safe_get(director, "HandCardsWidget")
@@ -1949,7 +2021,7 @@ local function build_live_snapshot()
         end
         discard_mode_read = true
         local overflow = safe_call(prog_sub, "GetHandOverflowCount") or 0
-        if ((raw_discard_mode == true) or (effective_phase == "Resolving" and type(overflow) == "number" and overflow > 0))
+        if ((raw_discard_mode == true) or (tracker.phase == "Resolving" and type(overflow) == "number" and overflow > 0))
             and effective_phase ~= "TerminalCleared"
             and effective_phase ~= "TerminalFailed"
         then
@@ -2418,7 +2490,10 @@ local function build_live_snapshot()
         pending_next_round_soul_ids = pending_next_round_soul_ids,
         next_round_draw_soul_id = json.null,
         next_round_draw_count = 0,
-    }, discard_state
+    }, discard_state, {
+        status_check_open = status_check_open,
+        run_skill_visible = run_skill_visible,
+    }
 end
 
 local function append_trace(encoded)
@@ -2451,13 +2526,13 @@ end
 
 local function write_state_if_changed()
     ensure_bp_hooks_installed()
-    local snap, discard_state = build_live_snapshot()
+    local snap, discard_state, overlay_block = build_live_snapshot()
     -- Compare without seq first so unchanged ticks never bump seq.
     snap.seq = 0
     snap.hook_events = {}
     local body_key = json.encode(snap)
     if body_key == tracker.last_state_json then
-        return snap.phase, tracker.seq, snap.shop_is_lose == true, true, discard_state
+        return snap.phase, tracker.seq, snap.shop_is_lose == true, true, discard_state, overlay_block
     end
 
     local next_seq = tracker.seq + 1
@@ -2484,7 +2559,7 @@ local function write_state_if_changed()
             log_diag("write state.json failed (x5): " .. tostring(err))
         end
     end
-    return snap.phase, tracker.seq, snap.shop_is_lose == true, ok, discard_state
+    return snap.phase, tracker.seq, snap.shop_is_lose == true, ok, discard_state, overlay_block
 end
 
 local function q(v)
@@ -2610,29 +2685,6 @@ local function actor_bounds_rect(actor, project, vp_w, vp_h)
     local ok, a, b = pcall(function() return actor:GetActorBounds(false, orig, ext) end)
     if not ok then return end
     return project_aabb_rect(xyz(orig) or xyz(a), xyz(ext) or xyz(b), project, vp_w, vp_h)
-end
-
-local function widget_is_visible(w)
-    return is_valid_uobj(w) and safe_call(w, "IsVisible") == true
-end
-
-local function widget_is_attached_to_screen(w, depth)
-    if not widget_is_visible(w) then
-        return false
-    end
-    depth = depth or 0
-    if depth > 16 then
-        return false
-    end
-    local in_vp, ok_vp = safe_call(w, "IsInViewport")
-    if ok_vp and in_vp == true then
-        return true
-    end
-    local parent = safe_call(w, "GetParent")
-    if is_valid_uobj(parent) then
-        return widget_is_attached_to_screen(parent, depth + 1)
-    end
-    return not (ok_vp and in_vp == false)
 end
 
 local function widget_ptr(w)
@@ -2960,13 +3012,6 @@ end
 
 local function measure_hand(screen, widget_ptrs, main_sub, is_discard_phase, discard_state)
     local hand = safe_get(safe_get(main_sub, "MainGameDirector"), "HandCardsWidget")
-    local right = find_child_widget(hand, "WB_ChoiseHandItem_Right")
-    if widget_is_visible(right) then
-        local right_root = safe_get(right, "Root_Hand_Right")
-        if widget_is_visible(right_root) then
-            widget_ptrs.right_button = widget_ptr(find_child_widget(right_root, "WidgetSwitcher_Image_Right")) or json.null
-        end
-    end
     local hs = discard_state or read_hand_snapshot(
         find_subsystem("BCS_PlayerProgressSubsystem"),
         hand,
@@ -2978,6 +3023,17 @@ local function measure_hand(screen, widget_ptrs, main_sub, is_discard_phase, dis
     screen.discard_selected_count = hs.selected_count
     screen.discard_required_count = hs.required_count
     screen.discard_can_confirm = hs.can_confirm
+
+    if not widget_is_attached_to_screen(hand) then
+        return
+    end
+    local right = find_child_widget(hand, "WB_ChoiseHandItem_Right")
+    if widget_is_visible(right) then
+        local right_root = safe_get(right, "Root_Hand_Right")
+        if widget_is_visible(right_root) then
+            widget_ptrs.right_button = widget_ptr(find_child_widget(right_root, "WidgetSwitcher_Image_Right")) or json.null
+        end
+    end
 
     local switcher = find_child_widget(hand, "WidgetSwitcher")
     local panel = safe_call(switcher, "GetActiveWidget")
@@ -3129,7 +3185,7 @@ local function has_visible_coinflip()
     return false
 end
 
-local function build_screen_layout(effective_phase, state_seq, shop_is_lose, discard_state)
+local function build_screen_layout(effective_phase, state_seq, shop_is_lose, discard_state, overlay_block)
     local pc = find_subsystem("BP_PlayerController_MainGame_C") or find_subsystem("PlayerController")
     local w, h = viewport_size(pc)
     local screen = json.object({
@@ -3276,7 +3332,19 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose, dis
             end
         end
     end
-    if not screen.hoh_coinflip_open
+    local status_check_open
+    local run_skill_visible
+    if overlay_block ~= nil then
+        status_check_open = overlay_block.status_check_open == true
+        run_skill_visible = overlay_block.run_skill_visible == true
+    else
+        local status_sub = find_subsystem("BCS_StatusCheckSubsystem")
+        status_check_open = is_valid_uobj(status_sub) and (safe_call(status_sub, "IsStatusCheckOpen") == true)
+        run_skill_visible = nil
+    end
+    if status_check_open then
+        screen.hoh_coinflip_open = false
+    elseif not screen.hoh_coinflip_open
         and (effective_phase == "TrickPhase"
             or effective_phase == "Resolving"
             or (effective_phase == "SelectGlass" and tracker.hoh_cast_pending))
@@ -3296,9 +3364,22 @@ local function build_screen_layout(effective_phase, state_seq, shop_is_lose, dis
         local glasses = read_visual_glasses(main)
         local sel_sub = find_subsystem("BCS_ActorSelectionSubsystem")
         local sel_enabled, ok_sel = safe_call(sel_sub, "IsSelectionEnabled")
-        local allow_trick_glass_wait = (effective_phase == "TrickPhase")
-            and ((ok_sel and sel_enabled == true)
-                or (not ok_sel and widget_ptrs.right_button == json.null and #widget_ptrs.hand_cards == 0))
+        local trick_glass_phase = (effective_phase == "TrickPhase")
+            or (effective_phase == "Resolving" and tracker.phase == "TrickPhase")
+        if run_skill_visible == nil and trick_glass_phase then
+            run_skill_visible = has_visible_run_skill()
+        end
+        local allow_trick_glass_wait = trick_glass_phase
+            and not status_check_open
+            and not screen.hoh_coinflip_open
+            and not run_skill_visible
+            and (
+                (ok_sel and sel_enabled == true)
+                or (not ok_sel
+                    and effective_phase == "TrickPhase"
+                    and widget_ptrs.right_button == json.null
+                    and #widget_ptrs.hand_cards == 0)
+            )
         for i = 1, 3 do
             local glass = glasses[i]
             if glass then
@@ -3326,8 +3407,8 @@ local function has_any_widget_ptr(ptrs)
         or #ptrs.hand_cards > 0
 end
 
-local function write_screen_if_changed(phase, state_seq, shop_is_lose, discard_state)
-    local screen, widget_ptrs = build_screen_layout(phase, state_seq, shop_is_lose, discard_state)
+local function write_screen_if_changed(phase, state_seq, shop_is_lose, discard_state, overlay_block)
+    local screen, widget_ptrs = build_screen_layout(phase, state_seq, shop_is_lose, discard_state, overlay_block)
     local body = json.encode(json.object({ layout = screen, widget_ptrs = widget_ptrs }))
     local changed = body ~= tracker.last_screen_req_body
     local write_ok = true
@@ -3365,9 +3446,9 @@ local function update_live_files()
     if not tracker.dll_ok then
         return false
     end
-    local phase, state_seq, shop_is_lose, state_ok, discard_state = write_state_if_changed()
+    local phase, state_seq, shop_is_lose, state_ok, discard_state, overlay_block = write_state_if_changed()
     if state_ok then
-        write_screen_if_changed(phase, state_seq, shop_is_lose, discard_state)
+        write_screen_if_changed(phase, state_seq, shop_is_lose, discard_state, overlay_block)
     end
     return false
 end
@@ -3466,9 +3547,9 @@ pcall(function()
                     end
                 end
             end)
-            local snap, discard_state = build_live_snapshot()
+            local snap, discard_state, overlay_block = build_live_snapshot()
             log_diag("Live snapshot: " .. json.encode(snap))
-            local diag_screen, diag_ptrs = build_screen_layout(snap.phase, snap.seq, snap.shop_is_lose == true, discard_state)
+            local diag_screen, diag_ptrs = build_screen_layout(snap.phase, snap.seq, snap.shop_is_lose == true, discard_state, overlay_block)
             log_diag("Live screen: " .. json.encode(diag_screen) .. " ptrs=" .. json.encode(diag_ptrs))
             local ab_rerolls = is_valid_uobj(tracker.board_ability) and safe_get(tracker.board_ability, "RerollCount") or nil
             local pc_diag = find_subsystem("BP_PlayerController_MainGame_C") or find_subsystem("PlayerController")

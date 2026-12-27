@@ -2603,3 +2603,178 @@ fn mode_and_non_eval_updates_preserve_nonzero_deltas_and_error_modes() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trick_animation_resolving_suppresses_overlays_freezes_win_rate_and_preserves_latch() {
+    let dir = std::env::temp_dir().join("pukey_helper_trick_anim_resolving_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let data = GameData::load_embedded().unwrap();
+    let net = CpuNet::new_deterministic_for_test();
+    let reload = ReloadTracker::new();
+    let env = WorkerEnv {
+        data: &data,
+        net: &net,
+        screen_path: &dir.join("screen.json"),
+        advice_path: &dir.join("advice.json"),
+        log_path: &dir.join("engine.log"),
+        reload: &reload,
+    };
+    let mut ws = WorkerState::new(0, None, None);
+    let st = pukey_sim::ChallengeState::new(&data, 7);
+    let mut snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 1, 1);
+    snap.phase = "TrickPhase".to_string();
+    let base_key = normalize_eval_key(&snap);
+    let rect = crate::screen::ScreenRect {
+        x0: 10.0,
+        y0: 20.0,
+        x1: 60.0,
+        y1: 120.0,
+    };
+    let glass = crate::screen::ScreenGlass {
+        rect,
+        label_x: 35.0,
+        label_y: 10.0,
+    };
+
+    let hoh = Action::UseHeavenOrHell {
+        slot: 0,
+        want_hell: false,
+    };
+    let rec = pukey_engine::advisor::ActionRecommendation {
+        action: hoh.to_index(),
+        label: "Heaven or Hell Glass 1".to_string(),
+        slot: Some(0),
+        equiv_slots: vec![0],
+        prob: 1.0,
+        utility: 3.0,
+        delta_p_clear: 0.0,
+        p_clear: 0.974,
+        p_nd: 0.65,
+        v_round: 0.938,
+        bust: 0.0,
+    };
+    let advice1 = Box::new(AdviceOutput {
+        seq: 1,
+        status: "ok".to_string(),
+        message: rec.label.clone(),
+        warning: None,
+        round: 3,
+        phase: "TrickPhase".to_string(),
+        eval: Some(pukey_engine::advisor::EvalSnapshot {
+            p_clear: 0.974,
+            p_nd: 0.65,
+            v_round: 0.938,
+            v_rounds: 90.0,
+        }),
+        best_action: Some(rec.clone()),
+        recommendations: vec![rec],
+        slots: vec![pukey_engine::advisor::SlotBeliefSummary {
+            slot: 0,
+            intact: true,
+            opened: false,
+            first_pick: false,
+            mult: 1,
+            certain: false,
+            expected_alc: 3.0,
+            p_player_bust: 0.33,
+            p_fam_kill: 0.0,
+            top_drinks: vec![],
+        }],
+        shop: None,
+        search_ms: 1.0,
+    });
+    ws.screen = Some(ScreenLayout {
+        state_seq: 1,
+        viewport_w: 1920,
+        viewport_h: 1080,
+        glasses: [Some(glass), None, None],
+        right_button: Some(rect),
+        ..Default::default()
+    });
+    let mut rendered = None;
+    ws.commit_and_render(
+        &env,
+        true,
+        Some(PendingStateCommit {
+            raw: "{}".into(),
+            advice: advice1,
+            overlay_mode: OverlayMode::Full,
+            board: 1,
+            clear_latch: false,
+            preserve_hoh_latch: false,
+            game_key: Some(Box::new(base_key.clone())),
+        }),
+        |m, ctx| rendered = Some(crate::overlay::build_overlay_model(m, ctx)),
+    );
+    let wr1 = ws.win_rate.current().expect("win_rate seeded");
+    assert!((wr1.round_win - 0.938).abs() < 1e-6);
+    assert!((wr1.clear - 0.974).abs() < 1e-6);
+    assert_eq!(ws.latch.as_ref().map(|(_, a, _)| *a), Some(hoh));
+    assert!(rendered.unwrap().banner.is_some());
+
+    // Frame 2: Resolving + waiting_glass_select=true -> win_rate frozen, latch kept, BEST TARGET shown.
+    let mut key2 = base_key.clone();
+    key2.phase = "Resolving".to_string();
+    let commit_resolving =
+        |ws: &mut WorkerState, seq: u64, waiting_glass_select: bool, hoh_coinflip_open: bool| {
+            ws.screen = Some(ScreenLayout {
+                state_seq: seq,
+                viewport_w: 1920,
+                viewport_h: 1080,
+                glasses: [Some(glass), None, None],
+                waiting_glass_select,
+                hoh_coinflip_open,
+                ..Default::default()
+            });
+            let mut adv = make_status_advice(seq, "waiting", "Resolving turn...");
+            adv.phase = "Resolving".to_string();
+            adv.round = 3;
+            let mut out = None;
+            ws.commit_and_render(
+                &env,
+                true,
+                Some(PendingStateCommit {
+                    raw: "{}".into(),
+                    advice: Box::new(adv),
+                    overlay_mode: OverlayMode::Full,
+                    board: 1,
+                    clear_latch: false,
+                    preserve_hoh_latch: false,
+                    game_key: Some(Box::new(key2.clone())),
+                }),
+                |m, ctx| out = Some(crate::overlay::build_overlay_model(m, ctx)),
+            );
+            out.unwrap()
+        };
+
+    let m2 = commit_resolving(&mut ws, 2, true, false);
+    assert_eq!(ws.win_rate.current(), Some(wr1));
+    assert_eq!(ws.latch.as_ref().map(|(_, a, _)| *a), Some(hoh));
+    assert!(
+        m2.boxes
+            .iter()
+            .any(|b| b.badge.as_deref() == Some("BEST TARGET"))
+    );
+    assert!(m2.banner.is_some());
+
+    // Frame 3: Resolving during WB_MainGame_RunSkill movie -> all overlays suppressed, latch & win_rate kept.
+    let m3 = commit_resolving(&mut ws, 3, false, false);
+    assert_eq!(ws.win_rate.current(), Some(wr1));
+    assert_eq!(ws.latch.as_ref().map(|(_, a, _)| *a), Some(hoh));
+    assert!(m3.boxes.is_empty());
+    assert!(m3.pills.is_empty());
+    assert!(m3.banner.is_none());
+
+    // Frame 4: Resolving with HoH coinflip open -> prominent banner restored from preserved latch.
+    let m4 = commit_resolving(&mut ws, 4, false, true);
+    assert_eq!(ws.win_rate.current(), Some(wr1));
+    assert_eq!(ws.latch.as_ref().map(|(_, a, _)| *a), Some(hoh));
+    assert_eq!(
+        m4.banner.as_ref().map(|b| b.headline.as_str()),
+        Some("STOP ON HEAVEN  (WATER -3)")
+    );
+    assert!(m4.banner.unwrap().prominent);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -3,7 +3,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use pukey_sim::action::CardKind;
 use pukey_sim::data::NUM_DRINKS;
-use pukey_sim::state::TRICK_DOPING;
+use pukey_sim::state::{FAM_LIMIT, TRICK_DOPING};
 use pukey_sim::{
     Action, ChallengeState, GLOBAL_DIM, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA,
     Rng, SLOT_DIM, SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,
@@ -951,6 +951,34 @@ fn best_slot_in_range(mask: &[bool], lp: &[f32], range: std::ops::Range<usize>) 
         .max_by(|&a, &b| lp[a].total_cmp(&lp[b]))
 }
 
+fn fam_limit_in_round_table(data: &GameData, state: &ChallengeState) -> bool {
+    if !data.fam_skills[FAM_LIMIT].is_enabled {
+        return false;
+    }
+    let table = &data.fam_tables[state.effective_fam_table_level(data) - 1];
+    table
+        .skills
+        .iter()
+        .any(|s| s.skill_idx == FAM_LIMIT && s.weight > 0.0)
+        || table.combos.iter().any(|c| {
+            c.weight > 0.0 && (c.skill_a == Some(FAM_LIMIT) || c.skill_b == Some(FAM_LIMIT))
+        })
+}
+
+/// Exact deterministic dominance: `UseCheck` only opens the targeted glass (and at Lv.2-4
+/// optionally one other intact unopened glass). When every intact unopened glass is already
+/// certain and `FAM_LIMIT` cannot appear in this round's Fam rule table (so hand-thinning
+/// `Check` cannot improve a `FAM_LIMIT` lock roll on this or a subsequent turn), `UseCheck`
+/// reveals zero hidden information and strictly wastes a card.
+#[inline]
+fn is_zero_info_check(data: &GameData, state: &ChallengeState, action: usize) -> bool {
+    matches!(Action::from_index(action), Some(Action::UseCheck(_)))
+        && (0..3).all(|s| {
+            !state.glass_intact[s] || state.glass_opened[s] || state.belief.is_slot_certain(s)
+        })
+        && !fam_limit_in_round_table(data, state)
+}
+
 fn trick_root_candidates(
     data: &GameData,
     state: &ChallengeState,
@@ -958,13 +986,27 @@ fn trick_root_candidates(
     lp: &[f32],
     mask: &[bool],
 ) -> Vec<usize> {
-    let mut legal: Vec<usize> = (0..NUM_ACTIONS).filter(|&i| mask[i]).collect();
+    let all_legal: Vec<usize> = (0..NUM_ACTIONS).filter(|&i| mask[i]).collect();
+    let non_zero_info: Vec<usize> = all_legal
+        .iter()
+        .copied()
+        .filter(|&i| !is_zero_info_check(data, state, i))
+        .collect();
+    let filter_zero_info = !non_zero_info.is_empty();
+    let mut legal = if filter_zero_info {
+        non_zero_info
+    } else {
+        all_legal
+    };
     legal.sort_by(|&a, &b| lp[b].total_cmp(&lp[a]));
     let dedup = filter_symmetric_trick_actions(state, &legal);
 
     let mut out: Vec<usize> = dedup.iter().copied().take(4).collect();
     let mut maybe_push = |a: usize| {
-        if mask[a] && !out.contains(&a) {
+        if mask[a]
+            && (!filter_zero_info || !is_zero_info_check(data, state, a))
+            && !out.contains(&a)
+        {
             out.push(a);
         }
     };
@@ -1004,15 +1046,30 @@ fn trick_inner_candidates(
     is_last_ply: bool,
 ) -> Vec<usize> {
     let reset_act = Action::UseResettingShot.to_index();
-    let mut legal: Vec<usize> = (0..NUM_ACTIONS)
+    let all_legal: Vec<usize> = (0..NUM_ACTIONS)
         .filter(|&i| mask[i] && (!is_last_ply || i != reset_act))
         .collect();
+    let non_zero_info: Vec<usize> = all_legal
+        .iter()
+        .copied()
+        .filter(|&i| !is_zero_info_check(data, state, i))
+        .collect();
+    let filter_zero_info = !non_zero_info.is_empty();
+    let mut legal = if filter_zero_info {
+        non_zero_info
+    } else {
+        all_legal
+    };
     legal.sort_by(|&a, &b| lp[b].total_cmp(&lp[a]));
     let dedup = filter_symmetric_trick_actions(state, &legal);
 
     let mut out: Vec<usize> = dedup.into_iter().take(2).collect();
     let mut maybe_push = |a: usize| {
-        if mask[a] && (!is_last_ply || a != reset_act) && !out.contains(&a) {
+        if mask[a]
+            && (!is_last_ply || a != reset_act)
+            && (!filter_zero_info || !is_zero_info_check(data, state, a))
+            && !out.contains(&a)
+        {
             out.push(a);
         }
     };
@@ -3558,5 +3615,411 @@ mod tests {
         for &p in &adv.decision.pi[24..=26] {
             assert!((p - 1.0 / 3.0).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn zero_info_check_dominance_excludes_certain_boards_and_keeps_uncertain() {
+        use pukey_sim::state::{
+            HandBuf, HandCard, TRICK_BREAKTHROUGH, TRICK_CHECK, TRICK_COOL_OFF,
+            TRICK_DEMONS_BLESSING,
+        };
+
+        #[derive(Clone, Copy)]
+        struct HighCheckPriorBackend;
+
+        impl SearchBackend for HighCheckPriorBackend {
+            fn infer_actor_one_tls(self, _obs: &[f32], mask: &[bool], out_lp: &mut [f32]) {
+                out_lp.fill(-1.0e9);
+                let end_act = Action::EndTrickPhase.to_index();
+                let mut weights = [0.0f32; NUM_ACTIONS];
+                let mut sum = 0.0f32;
+                for (i, &ok) in mask.iter().enumerate() {
+                    if !ok {
+                        continue;
+                    }
+                    let w = if (9..=11).contains(&i) {
+                        30.0
+                    } else if i == end_act {
+                        8.0
+                    } else {
+                        0.5
+                    };
+                    weights[i] = w;
+                    sum += w;
+                }
+                for (i, &ok) in mask.iter().enumerate() {
+                    if ok {
+                        out_lp[i] = (weights[i] / sum).ln();
+                    }
+                }
+            }
+
+            fn infer_batch_actor_seq(
+                self,
+                _obs_flat: &[f32],
+                mask_flat: &[bool],
+                batch: usize,
+                out_lp: &mut [f32],
+            ) {
+                for i in 0..batch {
+                    self.infer_actor_one_tls(
+                        &[],
+                        &mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                        &mut out_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                    );
+                }
+            }
+
+            fn infer_batch_critic_seq(
+                self,
+                _obs_flat: &[f32],
+                batch: usize,
+                out_v: &mut [f32],
+                out_pr: &mut [f32],
+                out_pc: &mut [f32],
+                out_pnd: &mut [f32],
+            ) {
+                out_v[..batch].fill(50.0);
+                out_pr[..batch].fill(0.90);
+                out_pc[..batch].fill(0.80);
+                out_pnd[..batch].fill(0.50);
+            }
+        }
+
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d20 = data.find_drink_index_by_id(20).unwrap() as u8;
+        let water = data.water_idx as u8;
+        let end_act = Action::EndTrickPhase.to_index();
+
+        let mk_state = |drinks: [u8; 3], opened: [bool; 3], belief: BoardBelief| {
+            let mut st = ChallengeState::new(&data, 601);
+            st.phase = Phase::TrickPhase;
+            st.lp = 0;
+            st.max_lp = 1;
+            st.player_alcohol = 6;
+            st.player_alcohol_max = 20;
+            st.fam_alcohol = 0;
+            st.fam_alcohol_max = 100;
+            st.hand_limit = 3;
+            st.glass_drinks = drinks;
+            st.glass_intact = [true; 3];
+            st.glass_opened = opened;
+            st.glass_mult = [1; 3];
+            st.belief = belief;
+            st.hand = HandBuf::from_slice(&[
+                HandCard {
+                    kind: CardKind::Active(TRICK_DEMONS_BLESSING as u8),
+                    remain_turns: -1,
+                    sealed: false,
+                },
+                HandCard {
+                    kind: CardKind::Active(TRICK_COOL_OFF as u8),
+                    remain_turns: -1,
+                    sealed: false,
+                },
+                HandCard {
+                    kind: CardKind::Active(TRICK_CHECK as u8),
+                    remain_turns: -1,
+                    sealed: false,
+                },
+            ]);
+            st
+        };
+
+        let eval_cands = |st: &ChallengeState| {
+            let mut obs = [0.0f32; OBS_DIM];
+            let mut mask = [false; NUM_ACTIONS];
+            let mut lp = [-1.0e9f32; NUM_ACTIONS];
+            st.write_obs(&data, &mut obs);
+            st.legal_action_mask(&data, &mut mask);
+            HighCheckPriorBackend.infer_actor_one_tls(&obs, &mask, &mut lp);
+            let root = trick_root_candidates(&data, st, &obs, &lp, &mask);
+            let inner = trick_inner_candidates(&data, st, &obs, &lp, &mask, false);
+            (mask, root, inner)
+        };
+
+        // 1. 1/1/1 board (dealt=[10,10,10]): UseCheck is legal but strictly zero-info.
+        // Even with huge prior mass on UseCheck, advise_cached excludes it, assigns pi[9..=11] == 0.0,
+        // and selects EndTrickPhase. trick_inner_candidates also excludes it.
+        let st_all_same = mk_state(
+            [d10, d10, d10],
+            [false; 3],
+            BoardBelief::from_dealt([d10, d10, d10]),
+        );
+        let (mask_same, root_same, inner_same) = eval_cands(&st_all_same);
+        assert!(mask_same[Action::UseCheck(0).to_index()]);
+        assert!(
+            !root_same
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
+        );
+        assert!(
+            !inner_same
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
+        );
+        let mut cache = LeafCache::new();
+        let adv_same = advise_cached(&data, HighCheckPriorBackend, &st_all_same, &mut cache);
+        assert_eq!(adv_same.decision.action, end_act);
+        assert_eq!(adv_same.decision.pi[9..=11], [0.0, 0.0, 0.0]);
+        assert!(
+            !adv_same
+                .candidates
+                .iter()
+                .any(|c| matches!(Action::from_index(c.action), Some(Action::UseCheck(_))))
+        );
+
+        // 2. [10, 10, 20] after slot 0 is revealed as 20: unopened slots 1 and 2 are certain 10.
+        let mut belief_det = BoardBelief::from_dealt([d10, d10, d20]);
+        belief_det.observe_original_slot(0, d20);
+        let st_det = mk_state([d20, d10, d10], [true, false, false], belief_det);
+        let (mask_det, root_det, inner_det) = eval_cands(&st_det);
+        assert!(mask_det[Action::UseCheck(1).to_index()]);
+        assert!(mask_det[Action::UseCheck(2).to_index()]);
+        assert!(
+            !root_det
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
+        );
+        assert!(
+            !inner_det
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
+        );
+        let adv_det = advise_cached(&data, HighCheckPriorBackend, &st_det, &mut cache);
+        assert_eq!(adv_det.decision.action, end_act);
+        assert_eq!(adv_det.decision.pi[9..=11], [0.0, 0.0, 0.0]);
+
+        // 3. Unopened uncertain [10, 10, 20]: UseCheck remains in both root and inner candidates.
+        let st_unc = mk_state(
+            [d10, d10, d20],
+            [false; 3],
+            BoardBelief::from_dealt([d10, d10, d20]),
+        );
+        let (_, root_unc, inner_unc) = eval_cands(&st_unc);
+        assert!(
+            root_unc
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
+        );
+        assert!(
+            inner_unc
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
+        );
+
+        // 4. [10, 10, 20] with slot 0 overridden by Heaven or Hell while unopened slots 1 and 2
+        // remain uncertain: UseCheck still reveals information and stays in both candidate sets.
+        let mut belief_hoh = BoardBelief::from_dealt([d10, d10, d20]);
+        belief_hoh.set_override(0, water);
+        let st_hoh = mk_state([water, d10, d20], [true, false, false], belief_hoh);
+        let (_, root_hoh, inner_hoh) = eval_cands(&st_hoh);
+        assert!(
+            root_hoh
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
+        );
+        assert!(
+            inner_hoh
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
+        );
+
+        // 5. FAM_LIMIT hand-thinning counterexample (Round 55, unlocked IDs 10/20/80, [20,20,20],
+        // fam_rule_gauge=2, 1 from player bust, 6 from Fam bust, <200 coins, hand=[Check, BT, BT]):
+        // burning Check before Breakthrough prevents FAM_LIMIT from locking Check and sealing the
+        // second Breakthrough, turning a next-turn simultaneous bust into a round win.
+        let d80 = data.find_drink_index_by_id(80).unwrap() as u8;
+        let mut st_lim = ChallengeState::new(&data, 602);
+        st_lim.round = 55;
+        st_lim.phase = Phase::TrickPhase;
+        st_lim.lp = 0;
+        st_lim.max_lp = 1;
+        st_lim.coins = 0;
+        st_lim.fam_rule_gauge = 2;
+        st_lim.player_alcohol_max = 15;
+        st_lim.player_alcohol = 14;
+        st_lim.fam_alcohol_max = 100;
+        st_lim.fam_alcohol = 94;
+        st_lim.hand_limit = 5;
+        st_lim.skill_ranks = [0; pukey_sim::data::NUM_ACTIVE_TRICKS];
+        st_lim.unlocked_drinks = (1u16 << d10) | (1u16 << d20) | (1u16 << d80);
+        st_lim.glass_drinks = [d20, d20, d20];
+        st_lim.glass_intact = [true; 3];
+        st_lim.glass_opened = [false; 3];
+        st_lim.glass_mult = [1; 3];
+        st_lim.belief = BoardBelief::from_dealt([d20, d20, d20]);
+        st_lim.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BREAKTHROUGH as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BREAKTHROUGH as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+        st_lim.rng = Rng::new(3);
+
+        let (_, root_lim, inner_lim) = eval_cands(&st_lim);
+        assert!(
+            root_lim
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_)))),
+            "UseCheck must stay in root candidates when FAM_LIMIT can trigger"
+        );
+        assert!(
+            inner_lim
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_)))),
+            "UseCheck must stay in inner candidates when FAM_LIMIT can trigger"
+        );
+
+        // Verify the counterexample outcome directly via ChallengeState::step:
+        // Without Check: Breakthrough -> FAM_LIMIT locks Check and seals the 2nd Breakthrough.
+        let mut without_check = st_lim.clone();
+        without_check.step(&data, Action::UseBreakthrough(0).to_index());
+        assert_eq!(without_check.phase, Phase::FamRuleSuggest);
+        without_check.step(&data, Action::AcceptFamRule.to_index());
+        assert!(without_check.has_active_fam_rule(FAM_LIMIT));
+        assert_eq!(without_check.locked_trick_type, Some(TRICK_CHECK as u8));
+        assert!(
+            without_check
+                .hand
+                .iter()
+                .any(|c| c.kind == CardKind::Active(TRICK_BREAKTHROUGH as u8) && c.sealed)
+        );
+        without_check.step(&data, Action::AcceptBoard.to_index());
+        without_check.step(&data, Action::EndTrickPhase.to_index());
+        without_check.step(&data, Action::SelectGlass(0).to_index());
+        assert!(
+            !is_round_won(55, false, &without_check),
+            "direct Breakthrough path cannot win after FAM_LIMIT seals 2nd Breakthrough"
+        );
+
+        // With Check first: Check -> Breakthrough -> FAM_LIMIT locks Breakthrough -> 2nd Breakthrough wins.
+        let mut with_check = st_lim.clone();
+        with_check.step(&data, Action::UseCheck(0).to_index());
+        with_check.step(&data, Action::UseBreakthrough(0).to_index());
+        assert_eq!(with_check.phase, Phase::FamRuleSuggest);
+        with_check.step(&data, Action::AcceptFamRule.to_index());
+        assert!(with_check.has_active_fam_rule(FAM_LIMIT));
+        assert_eq!(with_check.locked_trick_type, Some(TRICK_BREAKTHROUGH as u8));
+        with_check.step(&data, Action::AcceptBoard.to_index());
+        with_check.step(&data, Action::UseBreakthrough(0).to_index());
+        assert!(
+            is_round_won(55, false, &with_check),
+            "burning Check first lets 2nd Breakthrough win next turn under FAM_LIMIT"
+        );
+
+        // 6. Multi-turn FAM_LIMIT hand-thinning counterexample (fam_rule_gauge=1, fam_alcohol=89/100,
+        // hand_limit=7, hand=[Check x 4, Breakthrough x 3], rng=Rng::new(5124)):
+        // Even though FAM_LIMIT cannot fire at the end of turn t, turn t+1 only has 3 glasses so at
+        // most 3 Checks can be burned then. Keeping all 4 Checks leaves 1 Check when FAM_LIMIT fires
+        // after the 2nd Breakthrough, sealing the 3rd Breakthrough -> simultaneous bust; burning 1
+        // Check on turn t lets turn t+1 burn the remaining 3 Checks and win with the 3rd Breakthrough.
+        let mut st_lim2 = st_lim.clone();
+        st_lim2.fam_rule_gauge = 1;
+        st_lim2.fam_alcohol = 89;
+        st_lim2.hand_limit = 7;
+        st_lim2.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BREAKTHROUGH as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BREAKTHROUGH as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BREAKTHROUGH as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+        st_lim2.rng = Rng::new(5124);
+
+        let (_, root_lim2, inner_lim2) = eval_cands(&st_lim2);
+        assert!(
+            root_lim2
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_)))),
+            "UseCheck must stay in root candidates across multi-turn FAM_LIMIT rounds"
+        );
+        assert!(
+            inner_lim2
+                .iter()
+                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_)))),
+            "UseCheck must stay in inner candidates across multi-turn FAM_LIMIT rounds"
+        );
+
+        let mut no_burn = st_lim2.clone();
+        no_burn.step(&data, Action::UseBreakthrough(0).to_index());
+        no_burn.step(&data, Action::AcceptBoard.to_index());
+        assert_eq!(no_burn.glass_drinks, [d20, d20, d20]);
+        for s in 0..3 {
+            no_burn.step(&data, Action::UseCheck(s).to_index());
+        }
+        no_burn.step(&data, Action::UseBreakthrough(0).to_index());
+        assert_eq!(no_burn.phase, Phase::FamRuleSuggest);
+        no_burn.step(&data, Action::AcceptFamRule.to_index());
+        assert!(no_burn.has_active_fam_rule(FAM_LIMIT));
+        assert_eq!(no_burn.locked_trick_type, Some(TRICK_CHECK as u8));
+        no_burn.step(&data, Action::AcceptBoard.to_index());
+        no_burn.step(&data, Action::EndTrickPhase.to_index());
+        no_burn.step(&data, Action::SelectGlass(0).to_index());
+        assert!(
+            !is_round_won(55, false, &no_burn),
+            "skipping Check on turn t leaves 1 Check on turn t+1 and loses to FAM_LIMIT"
+        );
+
+        let mut burn_one = st_lim2.clone();
+        burn_one.step(&data, Action::UseCheck(0).to_index());
+        burn_one.step(&data, Action::UseBreakthrough(0).to_index());
+        burn_one.step(&data, Action::AcceptBoard.to_index());
+        for s in 0..3 {
+            burn_one.step(&data, Action::UseCheck(s).to_index());
+        }
+        burn_one.step(&data, Action::UseBreakthrough(0).to_index());
+        assert_eq!(burn_one.phase, Phase::FamRuleSuggest);
+        burn_one.step(&data, Action::AcceptFamRule.to_index());
+        assert!(burn_one.has_active_fam_rule(FAM_LIMIT));
+        assert_eq!(burn_one.locked_trick_type, Some(TRICK_BREAKTHROUGH as u8));
+        burn_one.step(&data, Action::AcceptBoard.to_index());
+        burn_one.step(&data, Action::UseBreakthrough(0).to_index());
+        assert!(
+            is_round_won(55, false, &burn_one),
+            "burning 1 Check on turn t lets turn t+1 clear remaining 3 Checks and win under FAM_LIMIT"
+        );
     }
 }

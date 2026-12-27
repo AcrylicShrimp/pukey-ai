@@ -1276,10 +1276,7 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
                     continue;
                 }
                 let p_card = card_prob(c.skill_id) * 100.;
-                let is_best_card = !marked_best_card && best_skill_id == Some(c.skill_id);
-                if is_best_card {
-                    marked_best_card = true;
-                }
+                let is_best_card = best_skill_id == Some(c.skill_id);
                 let badge = if is_best_card {
                     if let Some((_, tslot, _)) = best.and_then(target) {
                         format!(
@@ -1292,7 +1289,10 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
                 } else {
                     format!("{p_card:.0}%")
                 };
-                m.push_choice_box(Some(c.rect), is_best_card, CLR_GREEN, badge);
+                let drawn = m.push_choice_box(Some(c.rect), is_best_card, CLR_GREEN, badge);
+                if is_best_card && drawn {
+                    marked_best_card = true;
+                }
             }
             if best_skill_id.is_some()
                 && !marked_best_card
@@ -1391,15 +1391,15 @@ pub fn build_overlay_model(mode: OverlayMode, ctx: &OverlayContext<'_>) -> Overl
                 let kind = hand_card_kind(c.skill_id);
                 let p = kind.map_or(0.0, |k| action_prob(a, DiscardCardType(k)) * 100.);
                 let is_best = kind.is_some() && kind == best_kind;
-                if is_best {
-                    marked_best = true;
-                }
                 let badge = if is_best {
                     format!("BEST DISCARD {p:.0}%")
                 } else {
                     format!("DISCARD {p:.0}%")
                 };
-                m.push_choice_box(Some(c.rect), is_best, CLR_RED, badge);
+                let drawn = m.push_choice_box(Some(c.rect), is_best, CLR_RED, badge);
+                if is_best && drawn {
+                    marked_best = true;
+                }
             }
             if !marked_best {
                 m.announce(
@@ -3068,6 +3068,131 @@ mod tests {
                 .lines
                 .iter()
                 .any(|l| l.text.contains("Ambiguous Heaven or Hell"))
+        );
+    }
+
+    #[test]
+    fn duplicate_best_trick_cards_highlight_equally() {
+        let (mut advice, mut screen, _) = fixture();
+        advice.phase = "TrickPhase".to_string();
+        let sym_check = ActionRecommendation {
+            action: Action::UseCheck(0).to_index(),
+            label: "Check Any Glass".to_string(),
+            slot: Some(0),
+            equiv_slots: vec![0, 1, 2],
+            prob: 1.0,
+            utility: 2.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.974,
+            p_nd: 0.65,
+            v_round: 0.938,
+            bust: 0.0,
+        };
+        advice.best_action = Some(sym_check.clone());
+        advice.recommendations = vec![sym_check];
+        screen.hand_cards = serde_json::from_str(
+            r#"[
+                {"slot":0,"skill_id":1,"sealed":false,"rect":{"x0":10,"y0":20,"x1":50,"y1":80}},
+                {"slot":1,"skill_id":1,"sealed":false,"rect":{"x0":60,"y0":20,"x1":100,"y1":80}},
+                {"slot":2,"skill_id":1,"sealed":true,"rect":{"x0":110,"y0":20,"x1":150,"y1":80}}
+            ]"#,
+        )
+        .unwrap();
+        let m = build(&advice, &screen, None);
+        let best_cards: Vec<_> = m
+            .boxes
+            .iter()
+            .filter(|b| b.badge.as_deref() == Some("BEST USE 100% -> Any Glass"))
+            .collect();
+        assert_eq!(best_cards.len(), 2);
+        assert!(
+            best_cards
+                .iter()
+                .all(|b| b.emphasized && b.color == CLR_GREEN)
+        );
+        // Sealed copy is skipped; only the 2 unsealed Check boxes + right button + 3 target glasses exist.
+        assert!(!m.boxes.iter().any(|b| b.rect.x0 == 110.0));
+
+        // Non-targeted trick (UseCoolOff, no show_target banner): when all matching rects are
+        // invalid, !marked_best_card must emit the recommendation label banner.
+        let cool = ActionRecommendation {
+            action: Action::UseCoolOff.to_index(),
+            label: "Cool Off".to_string(),
+            slot: None,
+            equiv_slots: vec![],
+            prob: 1.0,
+            utility: 2.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.974,
+            p_nd: 0.65,
+            v_round: 0.938,
+            bust: 0.0,
+        };
+        advice.best_action = Some(cool.clone());
+        advice.recommendations = vec![cool];
+        screen.hand_cards = serde_json::from_str(
+            r#"[
+                {"slot":0,"skill_id":3,"sealed":false,"rect":{"x0":10,"y0":20,"x1":50,"y1":80}},
+                {"slot":1,"skill_id":3,"sealed":false,"rect":{"x0":60,"y0":20,"x1":100,"y1":80}}
+            ]"#,
+        )
+        .unwrap();
+        let cool_valid = build(&advice, &screen, None);
+        assert_eq!(
+            cool_valid
+                .boxes
+                .iter()
+                .filter(|b| b.badge.as_deref() == Some("BEST USE 100%"))
+                .count(),
+            2
+        );
+        assert!(cool_valid.banner.is_none());
+
+        screen.hand_cards = serde_json::from_str(
+            r#"[
+                {"slot":0,"skill_id":3,"sealed":false,"rect":{"x0":10,"y0":20,"x1":10,"y1":80}},
+                {"slot":1,"skill_id":3,"sealed":false,"rect":{"x0":60,"y0":20,"x1":60,"y1":80}}
+            ]"#,
+        )
+        .unwrap();
+        let cool_fallback = build(&advice, &screen, None);
+        assert_eq!(
+            cool_fallback.banner.as_ref().map(|b| b.headline.as_str()),
+            Some("Cool Off")
+        );
+        assert_eq!(
+            cool_fallback.banner.as_ref().map(|b| b.accent_color),
+            Some(CLR_GOLD)
+        );
+
+        // DiscardExcess: when all matching cards have invalid rects, !marked_best emits the label.
+        advice.phase = "DiscardExcess".to_string();
+        let disc = ActionRecommendation {
+            action: Action::DiscardCardType(pukey_sim::action::CardKind::Active(
+                pukey_sim::state::TRICK_COOL_OFF as u8,
+            ))
+            .to_index(),
+            label: "Discard Cool Off".to_string(),
+            slot: None,
+            equiv_slots: vec![],
+            prob: 1.0,
+            utility: 2.0,
+            delta_p_clear: 0.0,
+            p_clear: 0.974,
+            p_nd: 0.65,
+            v_round: 0.938,
+            bust: 0.0,
+        };
+        advice.best_action = Some(disc.clone());
+        advice.recommendations = vec![disc];
+        let disc_fallback = build(&advice, &screen, None);
+        assert_eq!(
+            disc_fallback.banner.as_ref().map(|b| b.headline.as_str()),
+            Some("Discard Cool Off")
+        );
+        assert_eq!(
+            disc_fallback.banner.as_ref().map(|b| b.accent_color),
+            Some(CLR_RED)
         );
     }
 }
