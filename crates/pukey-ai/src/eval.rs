@@ -1119,16 +1119,41 @@ pub fn eval_search_with_evaluator(
                 && total_na <= crate::gpu_eval::MAX_GPU_BATCH
             {
                 let (c_dst, a_dst, m_dst) = srv.stage_wave_slot_mut(slot, total_nc, total_na);
-                for ep in group {
-                    if ep.c_len > 0 {
-                        c_dst[ep.c_off * OBS_DIM..(ep.c_off + ep.c_len) * OBS_DIM]
-                            .copy_from_slice(ep.local_batch.critic_obs());
+                if group.len() >= PAR_GROUP_THRESHOLD && total_nc + total_na >= 256 {
+                    let mut c_rem = c_dst;
+                    let mut a_rem = a_dst;
+                    let mut m_rem = m_dst;
+                    let mut jobs = Vec::with_capacity(group.len());
+                    for ep in group {
+                        let (cs, c_next) = c_rem.split_at_mut(ep.c_len * OBS_DIM);
+                        c_rem = c_next;
+                        let (as_, a_next) = a_rem.split_at_mut(ep.a_len * OBS_DIM);
+                        a_rem = a_next;
+                        let (ms, m_next) = m_rem.split_at_mut(ep.a_len * NUM_ACTIONS);
+                        m_rem = m_next;
+                        jobs.push((ep, cs, as_, ms));
                     }
-                    if ep.a_len > 0 {
-                        a_dst[ep.a_off * OBS_DIM..(ep.a_off + ep.a_len) * OBS_DIM]
-                            .copy_from_slice(ep.local_batch.actor_obs());
-                        m_dst[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS]
-                            .copy_from_slice(ep.local_batch.actor_masks());
+                    jobs.into_par_iter().for_each(|(ep, cs, as_, ms)| {
+                        if ep.c_len > 0 {
+                            cs.copy_from_slice(ep.local_batch.critic_obs());
+                        }
+                        if ep.a_len > 0 {
+                            as_.copy_from_slice(ep.local_batch.actor_obs());
+                            ms.copy_from_slice(ep.local_batch.actor_masks());
+                        }
+                    });
+                } else {
+                    for ep in group {
+                        if ep.c_len > 0 {
+                            c_dst[ep.c_off * OBS_DIM..(ep.c_off + ep.c_len) * OBS_DIM]
+                                .copy_from_slice(ep.local_batch.critic_obs());
+                        }
+                        if ep.a_len > 0 {
+                            a_dst[ep.a_off * OBS_DIM..(ep.a_off + ep.a_len) * OBS_DIM]
+                                .copy_from_slice(ep.local_batch.actor_obs());
+                            m_dst[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS]
+                                .copy_from_slice(ep.local_batch.actor_masks());
+                        }
                     }
                 }
                 srv.submit_wave_slot(slot, total_nc, total_na);

@@ -1,4 +1,4 @@
-use pukey_cuda::{CudaEvent, CudaGraph, GraphPool, PinnedBoolBuf, PinnedF32Buf};
+use pukey_cuda::{CudaEvent, CudaGraph, CudaStream, GraphPool, PinnedBoolBuf, PinnedF32Buf};
 use pukey_engine::Val5;
 use pukey_engine::cpu_infer::CpuNet;
 use pukey_engine::search::WaveBatch;
@@ -7,7 +7,9 @@ use tch::{Device, Kind, Tensor};
 
 use crate::model::PolicyValueNet;
 
-const BUCKETS: [usize; 8] = [16, 64, 128, 256, 512, 1024, 2048, 4096];
+const BUCKETS: [usize; 14] = [
+    16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 4096,
+];
 pub const MAX_GPU_BATCH: usize = 4096;
 pub const CRITIC_OUT_STRIDE: usize = 5;
 
@@ -17,7 +19,8 @@ struct WavePinSlot {
     act_mask: PinnedBoolBuf,
     crit_out: PinnedF32Buf,
     act_out: PinnedF32Buf,
-    done_ev: CudaEvent,
+    crit_done_ev: CudaEvent,
+    act_done_ev: CudaEvent,
     nc: usize,
     na: usize,
     in_flight: bool,
@@ -36,7 +39,8 @@ impl WavePinSlot {
             act_mask,
             crit_out: PinnedF32Buf::new(MAX_GPU_BATCH * CRITIC_OUT_STRIDE),
             act_out: PinnedF32Buf::new(MAX_GPU_BATCH * NUM_ACTIONS),
-            done_ev: CudaEvent::new(dev_idx),
+            crit_done_ev: CudaEvent::new(dev_idx),
+            act_done_ev: CudaEvent::new(dev_idx),
             nc: 0,
             na: 0,
             in_flight: false,
@@ -51,13 +55,18 @@ pub enum CaptureMode {
     ActorCritic,
 }
 
-/// CUDA-Graph inference engine over bucketed batch sizes with 2 ping-pong async wave slots.
+/// CUDA-Graph inference engine over bucketed batch sizes with 2 ping-pong async wave slots
+/// and concurrent Critic/Actor pool streams (isolated graph pools prevent VRAM aliasing).
 ///
 /// Must be constructed AFTER `FlatAdamW::new` (when training) so captured CUDA Graphs read the
 /// in-place updated parameter buffer directly with zero re-capture across training steps.
 pub struct GpuEvalServer {
     dev_idx: usize,
-    obs_gpu: Tensor,
+    crit_stream: CudaStream,
+    act_stream: CudaStream,
+    sync_ev: CudaEvent,
+    crit_obs_gpu: Tensor,
+    act_obs_gpu: Tensor,
     mask_gpu: Tensor,
     lp_gpu: Tensor,
     crit_gpu: Tensor,
@@ -70,11 +79,23 @@ pub struct GpuEvalServer {
     critic_graphs: Vec<(usize, CudaGraph)>,
 }
 
+impl Drop for GpuEvalServer {
+    fn drop(&mut self) {
+        self.drain_wave_slots();
+    }
+}
+
 impl GpuEvalServer {
     pub fn capture(dev_idx: usize, net: &PolicyValueNet, mode: CaptureMode) -> Self {
         let dev = Device::Cuda(dev_idx);
-        let pool = GraphPool::new();
-        let obs_gpu = Tensor::zeros([MAX_GPU_BATCH as i64, OBS_DIM as i64], (Kind::Float, dev));
+        let crit_pool = GraphPool::new();
+        let act_pool = GraphPool::new();
+        let crit_stream = CudaStream::new(dev_idx);
+        let act_stream = CudaStream::new(dev_idx);
+        let sync_ev = CudaEvent::new(dev_idx);
+        let crit_obs_gpu =
+            Tensor::zeros([MAX_GPU_BATCH as i64, OBS_DIM as i64], (Kind::Float, dev));
+        let act_obs_gpu = Tensor::zeros([MAX_GPU_BATCH as i64, OBS_DIM as i64], (Kind::Float, dev));
         let mut init_mask = vec![false; MAX_GPU_BATCH * NUM_ACTIONS];
         for r in 0..MAX_GPU_BATCH {
             init_mask[r * NUM_ACTIONS + 47] = true;
@@ -96,12 +117,12 @@ impl GpuEvalServer {
             let bi = b as i64;
             let g = CudaGraph::capture(
                 dev_idx,
-                pool,
+                act_pool,
                 2,
                 || {
                     tch::no_grad(|| {
                         net.forward_actor_fused_into(
-                            &obs_gpu.narrow(0, 0, bi),
+                            &act_obs_gpu.narrow(0, 0, bi),
                             &mask_gpu.narrow(0, 0, bi),
                             &lp_gpu.narrow(0, 0, bi),
                         );
@@ -110,7 +131,7 @@ impl GpuEvalServer {
                 || {
                     tch::no_grad(|| {
                         net.forward_actor_fused_into(
-                            &obs_gpu.narrow(0, 0, bi),
+                            &act_obs_gpu.narrow(0, 0, bi),
                             &mask_gpu.narrow(0, 0, bi),
                             &lp_gpu.narrow(0, 0, bi),
                         );
@@ -127,12 +148,12 @@ impl GpuEvalServer {
                 let bi = b as i64;
                 let g = CudaGraph::capture(
                     dev_idx,
-                    pool,
+                    crit_pool,
                     2,
                     || {
                         tch::no_grad(|| {
                             net.forward_critic_fused_into(
-                                &obs_gpu.narrow(0, 0, bi),
+                                &crit_obs_gpu.narrow(0, 0, bi),
                                 &crit_gpu.narrow(0, 0, bi),
                             );
                         });
@@ -140,7 +161,7 @@ impl GpuEvalServer {
                     || {
                         tch::no_grad(|| {
                             net.forward_critic_fused_into(
-                                &obs_gpu.narrow(0, 0, bi),
+                                &crit_obs_gpu.narrow(0, 0, bi),
                                 &crit_gpu.narrow(0, 0, bi),
                             );
                         });
@@ -157,7 +178,11 @@ impl GpuEvalServer {
 
         Self {
             dev_idx,
-            obs_gpu,
+            crit_stream,
+            act_stream,
+            sync_ev,
+            crit_obs_gpu,
+            act_obs_gpu,
             mask_gpu,
             lp_gpu,
             crit_gpu,
@@ -202,7 +227,12 @@ impl GpuEvalServer {
     pub fn drain_wave_slots(&mut self) {
         for slot in &mut self.wave_slots {
             if slot.in_flight {
-                slot.done_ev.synchronize();
+                if slot.nc > 0 {
+                    slot.crit_done_ev.synchronize();
+                }
+                if slot.na > 0 {
+                    slot.act_done_ev.synchronize();
+                }
                 slot.in_flight = false;
             }
         }
@@ -236,8 +266,9 @@ impl GpuEvalServer {
         )
     }
 
-    /// Enqueues async H2D, CUDA Graph replays, and async D2H for `slot` on the in-order stream.
-    /// The caller may stage and submit slot `1 - slot` before calling [`Self::wait_wave_slot`].
+    /// Enqueues async H2D, concurrent Critic/Actor CUDA Graph replays, and async D2H for `slot`.
+    /// Synchronizes both pool streams with the caller's stream so prior default-stream weight
+    /// updates are visible before either graph runs.
     pub fn submit_wave_slot(&mut self, slot: usize, nc: usize, na: usize) {
         assert!(slot < 2, "wave slot {slot} >= 2");
         assert!(
@@ -251,25 +282,41 @@ impl GpuEvalServer {
                 "submit_wave_slot critic requires CaptureMode::ActorCritic"
             );
         }
+        if nc > 0 || na > 0 {
+            self.sync_ev.record_current(self.dev_idx);
+        }
+        let dev_idx = self.dev_idx;
+        let sync_ev = &self.sync_ev;
+        let crit_obs_gpu = &self.crit_obs_gpu;
+        let act_obs_gpu = &self.act_obs_gpu;
+        let mask_gpu = &self.mask_gpu;
+        let crit_gpu = &self.crit_gpu;
+        let lp_gpu = &self.lp_gpu;
         let ws = &mut self.wave_slots[slot];
         if nc > 0 {
-            ws.crit_obs
-                .copy_to_tensor_async(&self.obs_gpu, nc * OBS_DIM);
             let b_idx = Self::bucket_index(nc);
-            self.critic_graphs[b_idx].1.replay();
-            ws.crit_out
-                .copy_from_tensor_async(&self.crit_gpu, nc * CRITIC_OUT_STRIDE);
+            let crit_graph = &self.critic_graphs[b_idx].1;
+            self.crit_stream.with_current(|| {
+                sync_ev.wait_on_current(dev_idx);
+                ws.crit_obs.copy_to_tensor_async(crit_obs_gpu, nc * OBS_DIM);
+                crit_graph.replay();
+                ws.crit_out
+                    .copy_from_tensor_async(crit_gpu, nc * CRITIC_OUT_STRIDE);
+                ws.crit_done_ev.record_current(dev_idx);
+            });
         }
         if na > 0 {
-            ws.act_obs.copy_to_tensor_async(&self.obs_gpu, na * OBS_DIM);
-            ws.act_mask
-                .copy_to_tensor_async(&self.mask_gpu, na * NUM_ACTIONS);
             let b_idx = Self::bucket_index(na);
-            self.actor_graphs[b_idx].1.replay();
-            ws.act_out
-                .copy_from_tensor_async(&self.lp_gpu, na * NUM_ACTIONS);
+            let act_graph = &self.actor_graphs[b_idx].1;
+            self.act_stream.with_current(|| {
+                sync_ev.wait_on_current(dev_idx);
+                ws.act_obs.copy_to_tensor_async(act_obs_gpu, na * OBS_DIM);
+                ws.act_mask.copy_to_tensor_async(mask_gpu, na * NUM_ACTIONS);
+                act_graph.replay();
+                ws.act_out.copy_from_tensor_async(lp_gpu, na * NUM_ACTIONS);
+                ws.act_done_ev.record_current(dev_idx);
+            });
         }
-        ws.done_ev.record_current(self.dev_idx);
         ws.nc = nc;
         ws.na = na;
         ws.in_flight = true;
@@ -285,10 +332,15 @@ impl GpuEvalServer {
         assert!(slot < 2, "wave slot {slot} >= 2");
         let ws = &mut self.wave_slots[slot];
         assert!(ws.in_flight, "wave slot {slot} is not in flight");
-        ws.done_ev.synchronize();
-        ws.in_flight = false;
         let nc = ws.nc;
         let na = ws.na;
+        if nc > 0 {
+            ws.crit_done_ev.synchronize();
+        }
+        if na > 0 {
+            ws.act_done_ev.synchronize();
+        }
+        ws.in_flight = false;
         critic_out.clear();
         critic_out.reserve(nc);
         if nc > 0 {
@@ -312,7 +364,7 @@ impl GpuEvalServer {
         }
         assert!(rows <= MAX_GPU_BATCH, "rows {rows} > MAX_GPU_BATCH");
         self.obs_pin
-            .copy_to_tensor_async(&self.obs_gpu, rows * OBS_DIM);
+            .copy_to_tensor_async(&self.act_obs_gpu, rows * OBS_DIM);
         self.mask_pin
             .copy_to_tensor_async(&self.mask_gpu, rows * NUM_ACTIONS);
         let b_idx = Self::bucket_index(rows);
@@ -335,7 +387,7 @@ impl GpuEvalServer {
             "run_critic_staged requires CaptureMode::ActorCritic"
         );
         self.obs_pin
-            .copy_to_tensor_async(&self.obs_gpu, rows * OBS_DIM);
+            .copy_to_tensor_async(&self.crit_obs_gpu, rows * OBS_DIM);
         let b_idx = Self::bucket_index(rows);
         self.critic_graphs[b_idx].1.replay();
         self.crit_pin
@@ -826,6 +878,87 @@ mod tests {
         assert!(max_masked_lp_diff(&got_a0, &ref_a0, &mask_a[..na0 * NUM_ACTIONS]) < 1.0e-5);
         assert!(max_val5_diff(&got_c1, &ref_c1) < 1.0e-5);
         assert!(max_masked_lp_diff(&got_a1, &ref_a1, &mask_b[..na1 * NUM_ACTIONS]) < 1.0e-5);
+    }
+
+    #[test]
+    fn gpu_eval_server_two_stream_sees_default_stream_weight_update() {
+        if !pukey_cuda::is_available() {
+            return;
+        }
+        tch::manual_seed(909);
+        let dev = Device::Cuda(0);
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(dev, pukey_engine::ModelArch::DEFAULT);
+        let mut actor_opt = FlatAdamW::new(&net.actor_vs, 1.0e-4);
+        let mut critic_opt = FlatAdamW::new(&net.critic_vs, 1.0e-4);
+        let mut server = GpuEvalServer::capture(0, &net, CaptureMode::ActorCritic);
+
+        let (nc, na) = (192usize, 129usize);
+        let (obs, mask) = sample_obs_masks(&data, nc);
+
+        // Baseline outputs before the default-stream update.
+        let mut pre_c = Vec::new();
+        let mut pre_a = Vec::new();
+        {
+            let (co, ao, am) = server.stage_wave_slot_mut(0, nc, na);
+            co.copy_from_slice(&obs[..nc * OBS_DIM]);
+            ao.copy_from_slice(&obs[..na * OBS_DIM]);
+            am.copy_from_slice(&mask[..na * NUM_ACTIONS]);
+        }
+        server.submit_wave_slot(0, nc, na);
+        server.wait_wave_slot(0, &mut pre_c, &mut pre_a);
+
+        // Unsynchronized default-stream FlatAdamW step on both actor and critic.
+        let o_t = Tensor::from_slice(&obs[..64 * OBS_DIM])
+            .view([64, OBS_DIM as i64])
+            .to_device(dev);
+        let m_t = Tensor::from_slice(&mask[..64 * NUM_ACTIONS])
+            .view([64, NUM_ACTIONS as i64])
+            .to_device(dev);
+        let lp_t = net.forward_actor(&o_t, &m_t);
+        let a_loss = lp_t
+            .where_self(&m_t, &Tensor::zeros([1], (Kind::Float, dev)))
+            .square()
+            .mean(Kind::Float);
+        actor_opt.backward_step(&a_loss, 5.0e-2, 1.0);
+        let c_loss = net.forward_critic_logits(&o_t).square().mean(Kind::Float);
+        critic_opt.backward_step(&c_loss, 5.0e-2, 1.0);
+
+        // Immediately replay on the two pool streams without device_synchronize().
+        let mut got_c = Vec::new();
+        let mut got_a = Vec::new();
+        {
+            let (co, ao, am) = server.stage_wave_slot_mut(0, nc, na);
+            co.copy_from_slice(&obs[..nc * OBS_DIM]);
+            ao.copy_from_slice(&obs[..na * OBS_DIM]);
+            am.copy_from_slice(&mask[..na * NUM_ACTIONS]);
+        }
+        server.submit_wave_slot(0, nc, na);
+        server.wait_wave_slot(0, &mut got_c, &mut got_a);
+
+        let cpu = crate::model::cpu_net_from_model(&net);
+        let mut ref_c = vec![Val5::ZERO; nc];
+        let mut ref_a = vec![0.0f32; na * NUM_ACTIONS];
+        cpu.infer_batch_critic_seq(&obs[..nc * OBS_DIM], nc, &mut ref_c);
+        cpu.infer_batch_actor_seq(
+            &obs[..na * OBS_DIM],
+            &mask[..na * NUM_ACTIONS],
+            na,
+            &mut ref_a,
+        );
+
+        let c_diff = max_val5_diff(&got_c, &ref_c);
+        let a_diff = max_masked_lp_diff(&got_a, &ref_a, &mask[..na * NUM_ACTIONS]);
+        assert!(
+            c_diff < 5.0e-3 && a_diff < 5.0e-3,
+            "two-stream post-update parity mismatch: val5={c_diff}, lp={a_diff}"
+        );
+        let c_delta = max_val5_diff(&got_c, &pre_c);
+        let a_delta = max_masked_lp_diff(&got_a, &pre_a, &mask[..na * NUM_ACTIONS]);
+        assert!(
+            c_delta > 1.0e-3 && a_delta > 1.0e-3,
+            "expected post-update output change: val5_delta={c_delta}, lp_delta={a_delta}"
+        );
     }
 
     #[test]

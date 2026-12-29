@@ -552,6 +552,51 @@ enum OutcomeSpec {
     },
 }
 
+const NO_OUTCOME: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct PathStep {
+    node: u32,
+    edge: u16,
+    outcome: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PathBuf {
+    steps: [PathStep; MAX_DEPTH + 1],
+    len: u8,
+}
+
+impl PathBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            steps: [PathStep {
+                node: 0,
+                edge: 0,
+                outcome: NO_OUTCOME,
+            }; MAX_DEPTH + 1],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, node: usize, edge: usize, outcome: u32) {
+        debug_assert!((self.len as usize) < self.steps.len());
+        self.steps[self.len as usize] = PathStep {
+            node: node as u32,
+            edge: edge as u16,
+            outcome,
+        };
+        self.len += 1;
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[PathStep] {
+        &self.steps[..self.len as usize]
+    }
+}
+
 enum WaveJob {
     InitRoot {
         c_idx: usize,
@@ -559,13 +604,13 @@ enum WaveJob {
         pre_expand: Vec<(usize, Vec<OutcomeSpec>)>,
     },
     ExpandEdge {
-        path: Vec<(usize, usize, usize)>,
+        path: PathBuf,
         node_id: usize,
         edge_idx: usize,
         specs: Vec<OutcomeSpec>,
     },
     ExpandNodeActor {
-        path: Vec<(usize, usize, usize)>,
+        path: PathBuf,
         child_id: usize,
         a_idx: usize,
         mask: [bool; NUM_ACTIONS],
@@ -587,7 +632,8 @@ fn build_edges(
     lp: &[f32; NUM_ACTIONS],
 ) -> Vec<GEdge> {
     let eff_mask = effective_action_mask(data, st, legal_mask);
-    let mut class_members: Vec<([usize; 3], u8, f32)> = Vec::with_capacity(16);
+    let mut class_members: [([usize; 3], u8, f32); NUM_ACTIONS] = [([0; 3], 0, 0.0); NUM_ACTIONS];
+    let mut cm_len = 0usize;
     for act in 0..NUM_ACTIONS {
         if !eff_mask[act] {
             continue;
@@ -597,7 +643,7 @@ fn build_edges(
             let base = 9 + ((act - 9) / 3) * 3;
             let slot = act - base;
             let mut matched = false;
-            for entry in &mut class_members {
+            for entry in &mut class_members[..cm_len] {
                 let rep = entry.0[0];
                 if (9..27).contains(&rep) && 9 + ((rep - 9) / 3) * 3 == base {
                     let rep_slot = rep - base;
@@ -614,68 +660,69 @@ fn build_edges(
                 }
             }
             if !matched {
-                class_members.push(([act, 0, 0], 1, act_lp));
+                class_members[cm_len] = ([act, 0, 0], 1, act_lp);
+                cm_len += 1;
             }
         } else {
-            class_members.push(([act, 0, 0], 1, act_lp));
+            class_members[cm_len] = ([act, 0, 0], 1, act_lp);
+            cm_len += 1;
         }
     }
 
-    if class_members.is_empty() {
+    if cm_len == 0 {
         return Vec::new();
     }
 
     let mut max_lp = f32::NEG_INFINITY;
-    for &(_, _, clp) in &class_members {
+    for &(_, _, clp) in &class_members[..cm_len] {
         if clp > max_lp {
             max_lp = clp;
         }
     }
     let mut sum_e = 0.0f32;
-    let mut priors = Vec::with_capacity(class_members.len());
-    for &(_, _, clp) in &class_members {
+    let mut priors = [0.0f32; NUM_ACTIONS];
+    for (i, &(_, _, clp)) in class_members[..cm_len].iter().enumerate() {
         let e = if max_lp.is_finite() {
             (clp - max_lp).exp()
         } else {
             1.0
         };
-        priors.push(e);
+        priors[i] = e;
         sum_e += e;
     }
     if !sum_e.is_finite() || sum_e <= 0.0 {
-        let u = 1.0 / (class_members.len() as f32);
-        priors.fill(u);
+        let u = 1.0 / (cm_len as f32);
+        priors[..cm_len].fill(u);
     } else {
         let inv = 1.0 / sum_e;
-        for p in &mut priors {
+        for p in &mut priors[..cm_len] {
             *p *= inv;
         }
     }
 
-    class_members
-        .into_iter()
-        .zip(priors)
-        .map(|((members, members_len, _), prior)| {
-            let p_clamped = prior.max(1.0e-12);
-            GEdge {
-                action: members[0],
-                members,
-                members_len,
-                equiv_mask: slot_equiv_mask(&members[..members_len as usize]),
-                prior,
-                prior_logit: p_clamped.ln(),
-                gumbel: 0.0,
-                expanded: false,
-                expanding_in_wave: false,
-                fully_resolved: false,
-                q_vec: Val5::ZERO,
-                q: 0.0,
-                visits: 0,
-                in_flight: 0,
-                outcomes: Vec::new(),
-            }
-        })
-        .collect()
+    let mut edges = Vec::with_capacity(cm_len);
+    for (i, &(members, members_len, _)) in class_members[..cm_len].iter().enumerate() {
+        let prior = priors[i];
+        let p_clamped = prior.max(1.0e-12);
+        edges.push(GEdge {
+            action: members[0],
+            members,
+            members_len,
+            equiv_mask: slot_equiv_mask(&members[..members_len as usize]),
+            prior,
+            prior_logit: p_clamped.ln(),
+            gumbel: 0.0,
+            expanded: false,
+            expanding_in_wave: false,
+            fully_resolved: false,
+            q_vec: Val5::ZERO,
+            q: 0.0,
+            visits: 0,
+            in_flight: 0,
+            outcomes: Vec::new(),
+        });
+    }
+    edges
 }
 
 fn sample_gumbel_open(rng: &mut Rng) -> f32 {
@@ -683,9 +730,10 @@ fn sample_gumbel_open(rng: &mut Rng) -> f32 {
     (-(-u.ln()).ln()) as f32
 }
 
-fn softmax_into(scores: &[f32], out: &mut Vec<f32>) {
-    out.clear();
-    if scores.is_empty() {
+fn softmax_into(scores: &[f32], out: &mut [f32]) {
+    let n = scores.len();
+    debug_assert!(out.len() >= n);
+    if n == 0 {
         return;
     }
     let mut m = f32::NEG_INFINITY;
@@ -695,40 +743,43 @@ fn softmax_into(scores: &[f32], out: &mut Vec<f32>) {
         }
     }
     let mut sum = 0.0f32;
-    for &s in scores {
+    for (dst, &s) in out[..n].iter_mut().zip(scores.iter()) {
         let e = if m.is_finite() && s.is_finite() {
             (s - m).exp()
         } else {
             0.0
         };
-        out.push(e);
+        *dst = e;
         sum += e;
     }
     if sum > 0.0 && sum.is_finite() {
         let inv = 1.0 / sum;
-        for p in out.iter_mut() {
+        for p in &mut out[..n] {
             *p *= inv;
         }
     } else {
-        let u = 1.0 / (scores.len() as f32);
-        out.fill(u);
+        let u = 1.0 / (n as f32);
+        out[..n].fill(u);
     }
 }
 
 /// Computes Danihelka et al. (ICLR 2022) `prior_logit + sigma(completedQ)` scores and clean
 /// `g = 0` improved policy `pi_imp` over all surviving equivalence classes at `node`.
-fn improved_policy(node: &GNode) -> (Vec<f32>, Vec<f32>) {
+fn improved_policy(node: &GNode) -> ([f32; NUM_ACTIONS], [f32; NUM_ACTIONS]) {
     let n = node.edges.len();
+    debug_assert!(n <= NUM_ACTIONS);
+    let mut pi = [0.0f32; NUM_ACTIONS];
+    let mut scores = [0.0f32; NUM_ACTIONS];
     if n == 0 {
-        return (Vec::new(), Vec::new());
+        return (pi, scores);
     }
     let v_mix_u = node.v_mix_vec.utility();
-    let mut cq = Vec::with_capacity(n);
+    let mut cq = [0.0f32; NUM_ACTIONS];
     let mut q_max = f32::NEG_INFINITY;
     let mut max_n = 0u32;
-    for e in &node.edges {
+    for (i, e) in node.edges.iter().enumerate() {
         let val = if e.visits > 0 { e.q } else { v_mix_u };
-        cq.push(val);
+        cq[i] = val;
         if val > q_max {
             q_max = val;
         }
@@ -736,15 +787,16 @@ fn improved_policy(node: &GNode) -> (Vec<f32>, Vec<f32>) {
             max_n = e.visits;
         }
     }
-    if !cq.iter().all(|v| v.is_finite()) {
-        let scores: Vec<f32> = node.edges.iter().map(|e| e.prior_logit).collect();
-        let mut pi = Vec::with_capacity(n);
-        softmax_into(&scores, &mut pi);
+    if !cq[..n].iter().all(|v| v.is_finite()) {
+        for (i, e) in node.edges.iter().enumerate() {
+            scores[i] = e.prior_logit;
+        }
+        softmax_into(&scores[..n], &mut pi[..n]);
         return (pi, scores);
     }
     let q_floor = q_max - Q_SPAN_CAP;
     let mut q_min = f32::INFINITY;
-    for &val in &cq {
+    for &val in &cq[..n] {
         let c = val.max(q_floor);
         if c < q_min {
             q_min = c;
@@ -753,13 +805,11 @@ fn improved_policy(node: &GNode) -> (Vec<f32>, Vec<f32>) {
     let span = (q_max - q_min).clamp(Q_SPAN_FLOOR, Q_SPAN_CAP);
     let scale = (C_VISIT + max_n as f32) * C_SCALE / span;
 
-    let mut scores = Vec::with_capacity(n);
     for (i, e) in node.edges.iter().enumerate() {
         let sigma = scale * (cq[i].max(q_floor) - q_min);
-        scores.push(e.prior_logit + sigma);
+        scores[i] = e.prior_logit + sigma;
     }
-    let mut pi = Vec::with_capacity(n);
-    softmax_into(&scores, &mut pi);
+    softmax_into(&scores[..n], &mut pi[..n]);
     (pi, scores)
 }
 
@@ -823,21 +873,25 @@ fn best_resolved_edge_idx(node: &GNode) -> Option<usize> {
 }
 
 /// Optimal tie-set policy over a fully resolved node (prior-softmax strictly across max-Q actions).
-fn resolved_policy(node: &GNode, best_idx: usize) -> Vec<f32> {
+fn resolved_policy(node: &GNode, best_idx: usize) -> [f32; NUM_ACTIONS] {
+    let n = node.edges.len();
+    debug_assert!(n <= NUM_ACTIONS);
     let max_q = node.edges[best_idx].q;
-    let mut opt_indices = Vec::new();
-    let mut opt_logits = Vec::new();
+    let mut opt_indices = [0usize; NUM_ACTIONS];
+    let mut opt_logits = [0.0f32; NUM_ACTIONS];
+    let mut opt_len = 0usize;
     for (i, e) in node.edges.iter().enumerate() {
         if e.q == max_q {
-            opt_indices.push(i);
-            opt_logits.push(e.prior_logit);
+            opt_indices[opt_len] = i;
+            opt_logits[opt_len] = e.prior_logit;
+            opt_len += 1;
         }
     }
-    let mut opt_probs = Vec::with_capacity(opt_indices.len());
-    softmax_into(&opt_logits, &mut opt_probs);
-    let mut pi = vec![0.0f32; node.edges.len()];
-    for (idx, p) in opt_indices.into_iter().zip(opt_probs) {
-        pi[idx] = p;
+    let mut opt_probs = [0.0f32; NUM_ACTIONS];
+    softmax_into(&opt_logits[..opt_len], &mut opt_probs[..opt_len]);
+    let mut pi = [0.0f32; NUM_ACTIONS];
+    for i in 0..opt_len {
+        pi[opt_indices[i]] = opt_probs[i];
     }
     pi
 }
@@ -890,6 +944,20 @@ fn neumaier_sum_pair(vals: &mut [f64]) -> (f64, f64) {
     two_sum(sum, comp)
 }
 
+#[derive(Default)]
+struct WeightedMeanScratch {
+    terms: Vec<(u32, f32, f64, f64)>,
+    groups: Vec<(u32, f32, f64, f64)>,
+    weights: Vec<f64>,
+    ws: Vec<f64>,
+    dprods: Vec<f64>,
+}
+
+thread_local! {
+    static WEIGHTED_MEAN_SCRATCH: std::cell::RefCell<WeightedMeanScratch> =
+        std::cell::RefCell::new(WeightedMeanScratch::default());
+}
+
 fn weighted_mean_f32(outcomes: &[GOutcome], field: fn(Val5) -> f32) -> f32 {
     if outcomes.is_empty() {
         return 0.0;
@@ -911,125 +979,135 @@ fn weighted_mean_f32(outcomes: &[GOutcome], field: fn(Val5) -> f32) -> f32 {
             return if v0_raw == 0.0 { 0.0 } else { v0_raw };
         }
     }
-    let mut terms: Vec<(u32, f32, f64, f64)> = Vec::with_capacity(outcomes.len());
-    let mut non_finite = false;
-    for o in outcomes {
-        let v = field(o.val);
-        if !v.is_finite() {
-            non_finite = true;
-            break;
-        }
-        let key = if v == 0.0 { 0u32 } else { v.to_bits() };
-        terms.push((key, v, o.weight, o.weight_lo));
-    }
-    if non_finite {
-        let mut sum_w = 0.0f64;
-        let mut acc = 0.0f64;
+    WEIGHTED_MEAN_SCRATCH.with(|cell| {
+        let mut sc_guard = cell.borrow_mut();
+        let WeightedMeanScratch {
+            terms,
+            groups,
+            weights,
+            ws,
+            dprods,
+        } = &mut *sc_guard;
+        terms.clear();
+        let mut non_finite = false;
         for o in outcomes {
-            sum_w += o.weight;
-            acc += o.weight * f64::from(field(o.val));
-        }
-        return if sum_w > 0.0 && sum_w.is_finite() {
-            (acc / sum_w) as f32
-        } else {
-            acc as f32
-        };
-    }
-    if terms.is_empty() {
-        return 0.0;
-    }
-    terms.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.2.total_cmp(&b.2))
-            .then_with(|| a.3.total_cmp(&b.3))
-    });
-    let mut groups: Vec<(u32, f32, f64, f64)> = Vec::with_capacity(terms.len());
-    let mut idx = 0usize;
-    while idx < terms.len() {
-        let key = terms[idx].0;
-        let v = if terms[idx].1 == 0.0 {
-            0.0
-        } else {
-            terms[idx].1
-        };
-        let mut weights = Vec::new();
-        while idx < terms.len() && terms[idx].0 == key {
-            weights.push(terms[idx].2);
-            if terms[idx].3 != 0.0 {
-                weights.push(terms[idx].3);
+            let v = field(o.val);
+            if !v.is_finite() {
+                non_finite = true;
+                break;
             }
-            idx += 1;
+            let key = if v == 0.0 { 0u32 } else { v.to_bits() };
+            terms.push((key, v, o.weight, o.weight_lo));
         }
-        let (wh, wl) = neumaier_sum_pair(&mut weights);
-        groups.push((key, v, wh, wl));
-    }
-    if groups.len() == 1 {
-        return groups[0].1;
-    }
-    let max_exact_int = (1u64 << 53) as f64;
-    if groups
-        .iter()
-        .all(|g| g.3 == 0.0 && g.2 > 0.0 && g.2 < max_exact_int && g.2.fract() == 0.0)
-    {
-        let g = groups.iter().fold(0u64, |acc, e| gcd_u64(acc, e.2 as u64));
-        if g > 1 {
-            let gf = g as f64;
-            for entry in &mut groups {
-                entry.2 /= gf;
+        if non_finite {
+            let mut sum_w = 0.0f64;
+            let mut acc = 0.0f64;
+            for o in outcomes {
+                sum_w += o.weight;
+                acc += o.weight * f64::from(field(o.val));
             }
+            return if sum_w > 0.0 && sum_w.is_finite() {
+                (acc / sum_w) as f32
+            } else {
+                acc as f32
+            };
         }
-    }
-    let max_wt = groups.iter().map(|g| g.2).fold(0.0f64, f64::max);
-    let sc = if max_wt > 0.0 {
-        pow2_scale(max_wt)
-    } else {
-        1.0
-    };
-    let anchor = groups
-        .iter()
-        .max_by(|a, b| {
-            a.2.total_cmp(&b.2)
+        if terms.is_empty() {
+            return 0.0;
+        }
+        terms.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.2.total_cmp(&b.2))
                 .then_with(|| a.3.total_cmp(&b.3))
-                .then_with(|| a.0.cmp(&b.0))
-        })
-        .expect("non-empty groups");
-    let v0 = f64::from(anchor.1);
-    let mut ws: Vec<f64> = Vec::with_capacity(groups.len() * 2);
-    let mut dprods: Vec<f64> = Vec::with_capacity(groups.len() * 4);
-    for &(_, v, wh, wl) in &groups {
-        let whs = wh * sc;
-        let wls = wl * sc;
-        ws.push(whs);
-        if wls != 0.0 {
-            ws.push(wls);
+        });
+        groups.clear();
+        let mut idx = 0usize;
+        while idx < terms.len() {
+            let key = terms[idx].0;
+            let v = if terms[idx].1 == 0.0 {
+                0.0
+            } else {
+                terms[idx].1
+            };
+            weights.clear();
+            while idx < terms.len() && terms[idx].0 == key {
+                weights.push(terms[idx].2);
+                if terms[idx].3 != 0.0 {
+                    weights.push(terms[idx].3);
+                }
+                idx += 1;
+            }
+            let (wh, wl) = neumaier_sum_pair(weights);
+            groups.push((key, v, wh, wl));
         }
-        let vf = f64::from(v);
-        if vf != v0 {
-            let (dv_hi, dv_lo) = two_sum(vf, -v0);
-            let p = whs * dv_hi;
-            let e = whs.mul_add(dv_hi, -p);
-            dprods.push(p);
-            if e != 0.0 {
-                dprods.push(e);
+        if groups.len() == 1 {
+            return groups[0].1;
+        }
+        let max_exact_int = (1u64 << 53) as f64;
+        if groups
+            .iter()
+            .all(|g| g.3 == 0.0 && g.2 > 0.0 && g.2 < max_exact_int && g.2.fract() == 0.0)
+        {
+            let g = groups.iter().fold(0u64, |acc, e| gcd_u64(acc, e.2 as u64));
+            if g > 1 {
+                let gf = g as f64;
+                for entry in groups.iter_mut() {
+                    entry.2 /= gf;
+                }
             }
-            if dv_lo != 0.0 {
-                dprods.push(whs * dv_lo);
-            }
+        }
+        let max_wt = groups.iter().map(|g| g.2).fold(0.0f64, f64::max);
+        let sc = if max_wt > 0.0 {
+            pow2_scale(max_wt)
+        } else {
+            1.0
+        };
+        let anchor = groups
+            .iter()
+            .max_by(|a, b| {
+                a.2.total_cmp(&b.2)
+                    .then_with(|| a.3.total_cmp(&b.3))
+                    .then_with(|| a.0.cmp(&b.0))
+            })
+            .expect("non-empty groups");
+        let v0 = f64::from(anchor.1);
+        ws.clear();
+        dprods.clear();
+        for &(_, v, wh, wl) in groups.iter() {
+            let whs = wh * sc;
+            let wls = wl * sc;
+            ws.push(whs);
             if wls != 0.0 {
-                dprods.push(wls * dv_hi);
+                ws.push(wls);
+            }
+            let vf = f64::from(v);
+            if vf != v0 {
+                let (dv_hi, dv_lo) = two_sum(vf, -v0);
+                let p = whs * dv_hi;
+                let e = whs.mul_add(dv_hi, -p);
+                dprods.push(p);
+                if e != 0.0 {
+                    dprods.push(e);
+                }
+                if dv_lo != 0.0 {
+                    dprods.push(whs * dv_lo);
+                }
+                if wls != 0.0 {
+                    dprods.push(wls * dv_hi);
+                }
             }
         }
-    }
-    let (sw_hi, sw_lo) = neumaier_sum_pair(&mut ws);
-    let (da_hi, da_lo) = neumaier_sum_pair(&mut dprods);
-    if sw_hi > 0.0 && sw_hi.is_finite() {
-        let q1 = da_hi / sw_hi;
-        let r = (-q1).mul_add(sw_hi, da_hi) + da_lo - q1 * sw_lo;
-        let (s_hi, s_lo) = two_sum(v0, q1);
-        (s_hi + (s_lo + r / sw_hi)) as f32
-    } else {
-        (v0 + da_hi) as f32
-    }
+        let (sw_hi, sw_lo) = neumaier_sum_pair(ws);
+        let (da_hi, da_lo) = neumaier_sum_pair(dprods);
+        if sw_hi > 0.0 && sw_hi.is_finite() {
+            let q1 = da_hi / sw_hi;
+            let r = (-q1).mul_add(sw_hi, da_hi) + da_lo - q1 * sw_lo;
+            let (s_hi, s_lo) = two_sum(v0, q1);
+            (s_hi + (s_lo + r / sw_hi)) as f32
+        } else {
+            (v0 + da_hi) as f32
+        }
+    })
 }
 
 fn recompute_edge_q(edge: &mut GEdge) {
@@ -1116,16 +1194,16 @@ fn backup_continuing_val(child: Val5, toast_d: f32) -> Val5 {
     }
 }
 
-fn unwind_in_flight(nodes: &mut [GNode], path: &[(usize, usize, usize)]) {
-    for &(n_id, e_idx, o_idx) in path {
-        let n = &mut nodes[n_id];
+fn unwind_in_flight(nodes: &mut [GNode], path: &[PathStep]) {
+    for &step in path {
+        let n = &mut nodes[step.node as usize];
         debug_assert!(n.in_flight > 0);
         n.in_flight -= 1;
-        let e = &mut n.edges[e_idx];
+        let e = &mut n.edges[step.edge as usize];
         debug_assert!(e.in_flight > 0);
         e.in_flight -= 1;
-        if o_idx != usize::MAX {
-            let o = &mut e.outcomes[o_idx];
+        if step.outcome != NO_OUTCOME {
+            let o = &mut e.outcomes[step.outcome as usize];
             debug_assert!(o.in_flight > 0);
             o.in_flight -= 1;
         }
@@ -1375,12 +1453,18 @@ fn build_expand_edge_job(
     node_id: usize,
     edge_idx: usize,
     next_depth: usize,
-    path: Vec<(usize, usize, usize)>,
+    path: PathBuf,
     batch: &mut WaveBatch,
 ) -> WaveJob {
-    let parent_st = nodes[node_id].state.clone();
     let act = nodes[node_id].edges[edge_idx].action;
-    let specs = build_expand_edge_specs(data, &parent_st, act, root_crn, next_depth, batch);
+    let specs = build_expand_edge_specs(
+        data,
+        &nodes[node_id].state,
+        act,
+        root_crn,
+        next_depth,
+        batch,
+    );
     nodes[node_id].edges[edge_idx].expanding_in_wave = true;
     WaveJob::ExpandEdge {
         path,
@@ -1407,8 +1491,8 @@ pub struct TreeSearch {
     active: Vec<usize>,
     num_rounds: usize,
     round_idx: usize,
-    targets: Vec<usize>,
-    done: Vec<usize>,
+    targets: [usize; ROOT_TOP_K],
+    done: [usize; ROOT_TOP_K],
     rr_cursor: usize,
     pending_jobs: Vec<WaveJob>,
     forced_action: Option<usize>,
@@ -1475,8 +1559,8 @@ impl TreeSearch {
             active: Vec::new(),
             num_rounds: 0,
             round_idx: 0,
-            targets: Vec::new(),
-            done: Vec::new(),
+            targets: [0; ROOT_TOP_K],
+            done: [0; ROOT_TOP_K],
             rr_cursor: 0,
             pending_jobs: Vec::new(),
             forced_action,
@@ -1489,32 +1573,39 @@ impl TreeSearch {
     }
 
     fn init_halving_round(&mut self) {
-        if self.active.len() <= 1 || self.spent >= self.sims {
+        let a_len = self.active.len();
+        debug_assert!(a_len <= ROOT_TOP_K);
+        if a_len <= 1 || self.spent >= self.sims {
             self.phase = SearchPhase::Done;
             return;
         }
-        let unresolved_pos: Vec<usize> = (0..self.active.len())
-            .filter(|&pos| !self.nodes[0].edges[self.active[pos]].fully_resolved)
-            .collect();
-        if unresolved_pos.is_empty() {
+        let mut unresolved_pos = [0usize; ROOT_TOP_K];
+        let mut u_len = 0usize;
+        for pos in 0..a_len {
+            if !self.nodes[0].edges[self.active[pos]].fully_resolved {
+                unresolved_pos[u_len] = pos;
+                u_len += 1;
+            }
+        }
+        if u_len == 0 {
             self.phase = SearchPhase::Done;
             return;
         }
         let rem_sims = self.sims - self.spent;
-        let is_last = self.round_idx + 1 >= self.num_rounds || self.active.len() == 2;
+        let is_last = self.round_idx + 1 >= self.num_rounds || a_len == 2;
         let rounds_left = self.num_rounds.saturating_sub(self.round_idx).max(1);
         let round_budget = if is_last {
             rem_sims
         } else {
             (rem_sims / rounds_left).max(1)
         };
-        let per_arm = round_budget / unresolved_pos.len();
-        let rem = round_budget % unresolved_pos.len();
-        self.targets = vec![0; self.active.len()];
-        for (idx, &pos) in unresolved_pos.iter().enumerate() {
+        let per_arm = round_budget / u_len;
+        let rem = round_budget % u_len;
+        self.targets[..a_len].fill(0);
+        for (idx, &pos) in unresolved_pos[..u_len].iter().enumerate() {
             self.targets[pos] = per_arm + usize::from(idx < rem);
         }
-        self.done = vec![0; self.active.len()];
+        self.done[..a_len].fill(0);
         self.rr_cursor = 0;
         self.phase = SearchPhase::Halving;
     }
@@ -1589,11 +1680,14 @@ impl TreeSearch {
             }
             SearchPhase::PreExpand => {
                 let mut jobs = Vec::with_capacity(self.active.len());
-                for &arm_idx in &self.active.clone() {
+                for i in 0..self.active.len() {
+                    let arm_idx = self.active[i];
                     if !self.nodes[0].edges[arm_idx].expanded && self.spent < self.sims {
                         self.nodes[0].in_flight += 1;
                         self.nodes[0].edges[arm_idx].in_flight += 1;
                         self.spent += 1;
+                        let mut path = PathBuf::new();
+                        path.push(0, arm_idx, NO_OUTCOME);
                         let job = build_expand_edge_job(
                             data,
                             &mut self.nodes,
@@ -1601,7 +1695,7 @@ impl TreeSearch {
                             0,
                             arm_idx,
                             1,
-                            vec![(0, arm_idx, usize::MAX)],
+                            path,
                             batch,
                         );
                         jobs.push(job);
@@ -1617,25 +1711,28 @@ impl TreeSearch {
                 }
             }
             SearchPhase::Halving => {
+                let a_len = self.active.len();
+                debug_assert!(a_len <= ROOT_TOP_K);
                 let mut leftover = 0usize;
-                let mut open_pos = Vec::with_capacity(self.active.len());
-                for pos in 0..self.active.len() {
+                let mut open_pos = [0usize; ROOT_TOP_K];
+                let mut open_len = 0usize;
+                for pos in 0..a_len {
                     if self.nodes[0].edges[self.active[pos]].fully_resolved {
                         leftover += self.targets[pos].saturating_sub(self.done[pos]);
                         self.targets[pos] = self.done[pos];
                     } else {
-                        open_pos.push(pos);
+                        open_pos[open_len] = pos;
+                        open_len += 1;
                     }
                 }
-                if leftover > 0 && !open_pos.is_empty() {
+                if leftover > 0 && open_len > 0 {
                     for k in 0..leftover {
-                        self.targets[open_pos[k % open_pos.len()]] += 1;
+                        self.targets[open_pos[k % open_len]] += 1;
                     }
                 }
-                if !self
-                    .done
+                if !self.done[..a_len]
                     .iter()
-                    .zip(self.targets.iter())
+                    .zip(self.targets[..a_len].iter())
                     .any(|(&d, &t)| d < t)
                     || self.spent >= self.sims
                 {
@@ -1652,24 +1749,28 @@ impl TreeSearch {
 
                 while jobs.len() < WAVE_WIDTH
                     && self.spent < self.sims
-                    && spins < self.active.len()
+                    && spins < a_len
                     && !hit_wave_conflict
                 {
-                    let pos = self.rr_cursor % self.active.len();
+                    let pos = self.rr_cursor % a_len;
                     self.rr_cursor += 1;
                     let arm_idx = self.active[pos];
                     if self.nodes[0].edges[arm_idx].fully_resolved {
                         let extra = self.targets[pos].saturating_sub(self.done[pos]);
                         self.targets[pos] = self.done[pos];
                         if extra > 0 {
-                            let rem_open: Vec<usize> = (0..self.active.len())
-                                .filter(|&p| !self.nodes[0].edges[self.active[p]].fully_resolved)
-                                .collect();
-                            for k in 0..extra {
-                                if rem_open.is_empty() {
-                                    break;
+                            let mut rem_open = [0usize; ROOT_TOP_K];
+                            let mut rem_len = 0usize;
+                            for p in 0..a_len {
+                                if !self.nodes[0].edges[self.active[p]].fully_resolved {
+                                    rem_open[rem_len] = p;
+                                    rem_len += 1;
                                 }
-                                self.targets[rem_open[k % rem_open.len()]] += 1;
+                            }
+                            if rem_len > 0 {
+                                for k in 0..extra {
+                                    self.targets[rem_open[k % rem_len]] += 1;
+                                }
                             }
                         }
                         spins += 1;
@@ -1681,7 +1782,7 @@ impl TreeSearch {
                     }
                     spins = 0;
 
-                    let mut path: Vec<(usize, usize, usize)> = Vec::with_capacity(MAX_DEPTH);
+                    let mut path = PathBuf::new();
                     let mut cur_node = 0usize;
                     let mut cur_edge = arm_idx;
                     let mut depth = 0usize;
@@ -1692,12 +1793,12 @@ impl TreeSearch {
 
                         if !self.nodes[cur_node].edges[cur_edge].expanded {
                             if self.nodes[cur_node].edges[cur_edge].expanding_in_wave {
-                                path.push((cur_node, cur_edge, usize::MAX));
-                                unwind_in_flight(&mut self.nodes, &path);
+                                path.push(cur_node, cur_edge, NO_OUTCOME);
+                                unwind_in_flight(&mut self.nodes, path.as_slice());
                                 hit_wave_conflict = true;
                                 break None;
                             }
-                            path.push((cur_node, cur_edge, usize::MAX));
+                            path.push(cur_node, cur_edge, NO_OUTCOME);
                             let job = build_expand_edge_job(
                                 data,
                                 &mut self.nodes,
@@ -1716,20 +1817,20 @@ impl TreeSearch {
                             &self.nodes,
                             &self.nodes[cur_node].edges[cur_edge],
                         ) else {
-                            path.push((cur_node, cur_edge, usize::MAX));
-                            unwind_in_flight(&mut self.nodes, &path);
+                            path.push(cur_node, cur_edge, NO_OUTCOME);
+                            unwind_in_flight(&mut self.nodes, path.as_slice());
                             self.nodes[cur_node].edges[cur_edge].fully_resolved = true;
                             break None;
                         };
                         self.nodes[cur_node].edges[cur_edge].outcomes[o_idx].in_flight += 1;
-                        path.push((cur_node, cur_edge, o_idx));
+                        path.push(cur_node, cur_edge, o_idx as u32);
 
                         let child_id = self.nodes[cur_node].edges[cur_edge].outcomes[o_idx]
                             .child_node
                             .expect("continuing outcome must have child_node");
                         if !self.nodes[child_id].actor_expanded {
                             if self.nodes[child_id].actor_expanding_in_wave {
-                                unwind_in_flight(&mut self.nodes, &path);
+                                unwind_in_flight(&mut self.nodes, path.as_slice());
                                 hit_wave_conflict = true;
                                 break None;
                             }
@@ -1748,7 +1849,7 @@ impl TreeSearch {
                         }
                         let Some(next_edge) = select_interior_edge_eq14(&self.nodes[child_id])
                         else {
-                            unwind_in_flight(&mut self.nodes, &path);
+                            unwind_in_flight(&mut self.nodes, path.as_slice());
                             self.nodes[child_id].fully_resolved = true;
                             break None;
                         };
@@ -1791,7 +1892,7 @@ impl TreeSearch {
             lp
         };
 
-        let mut backup_paths: Vec<Vec<(usize, usize, usize)>> = Vec::with_capacity(jobs.len());
+        let mut backup_paths: Vec<PathBuf> = Vec::with_capacity(jobs.len());
 
         for job in jobs {
             match job {
@@ -1914,7 +2015,6 @@ impl TreeSearch {
                     edge.outcomes = outcomes;
                     edge.expanded = true;
                     edge.fully_resolved = edge.outcomes.iter().all(|o| o.resolved);
-                    recompute_edge_q(edge);
                     backup_paths.push(path);
                 }
                 WaveJob::ExpandNodeActor {
@@ -1937,23 +2037,41 @@ impl TreeSearch {
 
         // Clear all virtual in_flight reservations before exact bottom-up backup.
         for path in &backup_paths {
-            unwind_in_flight(&mut self.nodes, path);
+            unwind_in_flight(&mut self.nodes, path.as_slice());
         }
         debug_assert_eq!(self.nodes[0].in_flight, 0);
 
-        // Exact pure-tree Bellman backup bottom-up along every completed path.
-        for path in &backup_paths {
-            for &(n_id, e_idx, o_idx) in path.iter().rev() {
-                if o_idx != usize::MAX {
+        // Exact depth-grouped pure-tree Bellman backup: recomputes each touched edge/node once per level.
+        debug_assert!(backup_paths.len() <= 16);
+        let max_len = backup_paths
+            .iter()
+            .map(|p| p.len as usize)
+            .max()
+            .unwrap_or(0);
+        for d in (0..max_len).rev() {
+            let mut touched_edges = [(0usize, 0usize); 16];
+            let mut te_len = 0usize;
+            let mut touched_nodes = [0usize; 16];
+            let mut tn_len = 0usize;
+            for path in &backup_paths {
+                if (path.len as usize) <= d {
+                    continue;
+                }
+                let step = path.steps[d];
+                let n_id = step.node as usize;
+                let e_idx = step.edge as usize;
+                let o_idx = step.outcome;
+                if o_idx != NO_OUTCOME {
+                    let oi = o_idx as usize;
                     let (child_vmix, child_resolved) =
-                        match self.nodes[n_id].edges[e_idx].outcomes[o_idx].child_node {
+                        match self.nodes[n_id].edges[e_idx].outcomes[oi].child_node {
                             Some(cid) => (
                                 Some(node_backup_val(&self.nodes[cid])),
                                 self.nodes[cid].fully_resolved,
                             ),
                             None => (None, true),
                         };
-                    let o = &mut self.nodes[n_id].edges[e_idx].outcomes[o_idx];
+                    let o = &mut self.nodes[n_id].edges[e_idx].outcomes[oi];
                     if let Some(vm) = child_vmix
                         && o.kind == OutcomeKind::Continuing
                     {
@@ -1962,13 +2080,25 @@ impl TreeSearch {
                     o.resolved = child_resolved;
                     o.visits += 1;
                 }
-                let e = &mut self.nodes[n_id].edges[e_idx];
-                recompute_edge_q(e);
-                e.visits += 1;
-                e.fully_resolved = e.expanded && e.outcomes.iter().all(|o| o.resolved);
+                self.nodes[n_id].edges[e_idx].visits += 1;
+                self.nodes[n_id].total_visits += 1;
+                if !touched_edges[..te_len].contains(&(n_id, e_idx)) {
+                    touched_edges[te_len] = (n_id, e_idx);
+                    te_len += 1;
+                }
+                if !touched_nodes[..tn_len].contains(&n_id) {
+                    touched_nodes[tn_len] = n_id;
+                    tn_len += 1;
+                }
+            }
+            for &(n_id, e_idx) in &touched_edges[..te_len] {
+                let edge = &mut self.nodes[n_id].edges[e_idx];
+                recompute_edge_q(edge);
+                edge.fully_resolved = edge.expanded && edge.outcomes.iter().all(|o| o.resolved);
+            }
+            for &n_id in &touched_nodes[..tn_len] {
                 let all_edges_resolved = self.nodes[n_id].edges.iter().all(|ed| ed.fully_resolved);
                 let n = &mut self.nodes[n_id];
-                n.total_visits += 1;
                 n.fully_resolved = n.actor_expanded && all_edges_resolved;
                 recompute_node_v_mix(n);
             }
@@ -1976,15 +2106,16 @@ impl TreeSearch {
 
         if self.phase == SearchPhase::PreExpand {
             self.init_halving_round();
-        } else if self.phase == SearchPhase::Halving
-            && (!self
-                .done
+        } else if self.phase == SearchPhase::Halving {
+            let a_len = self.active.len();
+            if !self.done[..a_len]
                 .iter()
-                .zip(self.targets.iter())
+                .zip(self.targets[..a_len].iter())
                 .any(|(&d, &t)| d < t)
-                || self.spent >= self.sims)
-        {
-            self.finish_halving_round();
+                || self.spent >= self.sims
+            {
+                self.finish_halving_round();
+            }
         }
     }
 
