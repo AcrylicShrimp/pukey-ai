@@ -9,7 +9,7 @@ use crate::{INV_MAX_ROUNDS, Val5, are_slots_symmetric, slot_equiv_mask};
 pub const DEFAULT_SEARCH_SIMS: usize = 32;
 
 const ROOT_TOP_K: usize = 8;
-const WAVE_WIDTH: usize = 4;
+const WAVE_WIDTH: usize = 8;
 const MAX_DEPTH: usize = 20;
 const C_VISIT: f32 = 50.0;
 const C_SCALE: f32 = 0.1;
@@ -556,6 +556,7 @@ enum WaveJob {
     InitRoot {
         c_idx: usize,
         a_idx: Option<usize>,
+        pre_expand: Vec<(usize, Vec<OutcomeSpec>)>,
     },
     ExpandEdge {
         path: Vec<(usize, usize, usize)>,
@@ -1131,31 +1132,44 @@ fn unwind_in_flight(nodes: &mut [GNode], path: &[(usize, usize, usize)]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_expand_edge_job(
+fn build_expand_edge_specs(
     data: &GameData,
-    nodes: &mut [GNode],
+    parent_st: &ChallengeState,
+    act: usize,
     root_crn: u64,
-    node_id: usize,
-    edge_idx: usize,
     next_depth: usize,
-    path: Vec<(usize, usize, usize)>,
     batch: &mut WaveBatch,
-) -> WaveJob {
-    let parent_st = nodes[node_id].state.clone();
-    let act = nodes[node_id].edges[edge_idx].action;
-    let toast_d = if is_toast_action(&parent_st, act) {
+) -> Vec<OutcomeSpec> {
+    let toast_d = if is_toast_action(parent_st, act) {
         1.0f32
     } else {
         0.0f32
     };
-    let branches = expand_chance_outcomes(data, &parent_st, act, root_crn, next_depth);
+    let branches = expand_chance_outcomes(data, parent_st, act, root_crn, next_depth);
     let is_det = branches.len() == 1;
+    let top_cont_idx = if !is_det && next_depth < MAX_DEPTH {
+        let mut best_w = f64::NEG_INFINITY;
+        let mut best_i = None;
+        for (i, (weight, _, next_st)) in branches.iter().enumerate() {
+            if !matches!(next_st.phase, Phase::Terminal { .. })
+                && next_st.total_busts <= parent_st.total_busts
+                && parent_st.transition_round_reward(next_st) <= 0.0
+                && *weight > best_w
+            {
+                best_w = *weight;
+                best_i = Some(i);
+            }
+        }
+        best_i
+    } else {
+        None
+    };
+
     let mut specs = Vec::with_capacity(branches.len());
     let mut obs = [0.0f32; OBS_DIM];
     let mut sim_mask = [false; NUM_ACTIONS];
 
-    for (weight, weight_lo, next_st) in branches {
+    for (branch_idx, (weight, weight_lo, next_st)) in branches.into_iter().enumerate() {
         if matches!(next_st.phase, Phase::Terminal { cleared: true }) {
             specs.push(OutcomeSpec::Fixed {
                 weight,
@@ -1214,7 +1228,7 @@ fn build_expand_edge_job(
             });
             continue;
         }
-        let (a_idx, mask_opt) = if is_det {
+        let (a_idx, mask_opt) = if is_det || top_cont_idx == Some(branch_idx) {
             next_st.legal_action_mask(data, &mut sim_mask);
             let a_idx = batch.push_actor(&obs, &sim_mask);
             (Some(a_idx), Some(sim_mask))
@@ -1232,6 +1246,141 @@ fn build_expand_edge_job(
         });
     }
 
+    specs
+}
+
+fn materialize_outcomes(
+    data: &GameData,
+    nodes: &mut Vec<GNode>,
+    specs: Vec<OutcomeSpec>,
+    critic_out: &[Val5],
+    actor_out: &[f32],
+) -> Vec<GOutcome> {
+    let read_actor = |a_idx: usize| -> [f32; NUM_ACTIONS] {
+        let start = a_idx * NUM_ACTIONS;
+        let mut lp = [0.0f32; NUM_ACTIONS];
+        lp.copy_from_slice(&actor_out[start..start + NUM_ACTIONS]);
+        lp
+    };
+    let mut outcomes = Vec::with_capacity(specs.len());
+    for spec in specs {
+        match spec {
+            OutcomeSpec::Fixed {
+                weight,
+                weight_lo,
+                val,
+            } => {
+                outcomes.push(GOutcome {
+                    weight,
+                    weight_lo,
+                    toast_d: 0.0,
+                    kind: OutcomeKind::Fixed,
+                    child_node: None,
+                    val,
+                    visits: 0,
+                    in_flight: 0,
+                    resolved: true,
+                });
+            }
+            OutcomeSpec::CriticLeaf {
+                weight,
+                weight_lo,
+                toast_d,
+                kind,
+                c_idx,
+            } => {
+                let cv = critic_out[c_idx];
+                let val = match kind {
+                    OutcomeKind::BustLeaf => Val5 {
+                        c: cv.c,
+                        n: 0.0,
+                        r: cv.r,
+                        w: 0.0,
+                        m: 0.0,
+                    },
+                    OutcomeKind::WinLeaf => Val5 {
+                        c: cv.c,
+                        n: cv.n,
+                        r: (INV_MAX_ROUNDS + cv.r).min(1.0),
+                        w: 1.0,
+                        m: toast_d,
+                    },
+                    OutcomeKind::Continuing => backup_continuing_val(cv, toast_d),
+                    OutcomeKind::Fixed => cv,
+                };
+                outcomes.push(GOutcome {
+                    weight,
+                    weight_lo,
+                    toast_d,
+                    kind,
+                    child_node: None,
+                    val,
+                    visits: 0,
+                    in_flight: 0,
+                    resolved: true,
+                });
+            }
+            OutcomeSpec::NewChild {
+                weight,
+                weight_lo,
+                toast_d,
+                state,
+                c_idx,
+                a_idx,
+                mask,
+            } => {
+                let cv = critic_out[c_idx];
+                let (actor_expanded, edges) = match (a_idx, mask) {
+                    (Some(ai), Some(mk)) => {
+                        let lp = read_actor(ai);
+                        (true, build_edges(data, &state, &mk, &lp))
+                    }
+                    _ => (false, Vec::new()),
+                };
+                let resolved = actor_expanded && edges.is_empty();
+                let cid = nodes.len();
+                nodes.push(GNode {
+                    state: *state,
+                    v_init_vec: cv,
+                    v_mix_vec: cv,
+                    actor_expanded,
+                    actor_expanding_in_wave: false,
+                    fully_resolved: resolved,
+                    total_visits: 0,
+                    in_flight: 0,
+                    edges,
+                });
+                outcomes.push(GOutcome {
+                    weight,
+                    weight_lo,
+                    toast_d,
+                    kind: OutcomeKind::Continuing,
+                    child_node: Some(cid),
+                    val: backup_continuing_val(cv, toast_d),
+                    visits: 0,
+                    in_flight: 0,
+                    resolved,
+                });
+            }
+        }
+    }
+    outcomes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_expand_edge_job(
+    data: &GameData,
+    nodes: &mut [GNode],
+    root_crn: u64,
+    node_id: usize,
+    edge_idx: usize,
+    next_depth: usize,
+    path: Vec<(usize, usize, usize)>,
+    batch: &mut WaveBatch,
+) -> WaveJob {
+    let parent_st = nodes[node_id].state.clone();
+    let act = nodes[node_id].edges[edge_idx].action;
+    let specs = build_expand_edge_specs(data, &parent_st, act, root_crn, next_depth, batch);
     nodes[node_id].edges[edge_idx].expanding_in_wave = true;
     WaveJob::ExpandEdge {
         path,
@@ -1249,6 +1398,7 @@ pub struct TreeSearch {
     root_lp: [f32; NUM_ACTIONS],
     root_crn: u64,
     root_gumbels: Vec<f32>,
+    class_reps: Vec<usize>,
     has_gumbel: bool,
     sims: usize,
     spent: usize,
@@ -1316,6 +1466,7 @@ impl TreeSearch {
             root_lp: [-1.0e9; NUM_ACTIONS],
             root_crn: state.root_crn_seed(),
             root_gumbels,
+            class_reps,
             has_gumbel,
             sims,
             spent: 0,
@@ -1412,7 +1563,29 @@ impl TreeSearch {
                 } else {
                     None
                 };
-                self.pending_jobs.push(WaveJob::InitRoot { c_idx, a_idx });
+                let mut pre_expand = Vec::new();
+                if !self.class_reps.is_empty()
+                    && self.class_reps.len() <= ROOT_TOP_K
+                    && self.sims >= self.class_reps.len()
+                {
+                    pre_expand.reserve(self.class_reps.len());
+                    for &act in &self.class_reps {
+                        let specs = build_expand_edge_specs(
+                            data,
+                            &self.root_state,
+                            act,
+                            self.root_crn,
+                            1,
+                            batch,
+                        );
+                        pre_expand.push((act, specs));
+                    }
+                }
+                self.pending_jobs.push(WaveJob::InitRoot {
+                    c_idx,
+                    a_idx,
+                    pre_expand,
+                });
             }
             SearchPhase::PreExpand => {
                 let mut jobs = Vec::with_capacity(self.active.len());
@@ -1622,7 +1795,11 @@ impl TreeSearch {
 
         for job in jobs {
             match job {
-                WaveJob::InitRoot { c_idx, a_idx } => {
+                WaveJob::InitRoot {
+                    c_idx,
+                    a_idx,
+                    pre_expand,
+                } => {
                     let root_v = critic_out[c_idx];
                     let (actor_expanded, edges) = if let Some(ai) = a_idx {
                         let lp = read_actor(ai);
@@ -1675,24 +1852,53 @@ impl TreeSearch {
                         self.active = vec![0];
                         self.num_rounds = 1;
                         self.round_idx = 0;
-                        self.phase = SearchPhase::PreExpand;
-                        return;
+                    } else {
+                        let mut order: Vec<usize> = (0..self.nodes[0].edges.len()).collect();
+                        order.sort_by(|&a, &b| {
+                            let ea = &self.nodes[0].edges[a];
+                            let eb = &self.nodes[0].edges[b];
+                            (eb.gumbel + eb.prior_logit)
+                                .total_cmp(&(ea.gumbel + ea.prior_logit))
+                                .then_with(|| ea.action.cmp(&eb.action))
+                        });
+                        let k_cap = order.len().min(ROOT_TOP_K).min(self.sims);
+                        let active = order[..k_cap].to_vec();
+                        self.num_rounds = (active.len() as f32).log2().ceil().max(1.0) as usize;
+                        self.round_idx = 0;
+                        self.active = active;
                     }
-
-                    let mut order: Vec<usize> = (0..self.nodes[0].edges.len()).collect();
-                    order.sort_by(|&a, &b| {
-                        let ea = &self.nodes[0].edges[a];
-                        let eb = &self.nodes[0].edges[b];
-                        (eb.gumbel + eb.prior_logit)
-                            .total_cmp(&(ea.gumbel + ea.prior_logit))
-                            .then_with(|| ea.action.cmp(&eb.action))
-                    });
-                    let k_cap = order.len().min(ROOT_TOP_K).min(self.sims);
-                    let active = order[..k_cap].to_vec();
-                    self.num_rounds = (active.len() as f32).log2().ceil().max(1.0) as usize;
-                    self.round_idx = 0;
-                    self.active = active;
-                    self.phase = SearchPhase::PreExpand;
+                    if !pre_expand.is_empty() {
+                        for (act, specs) in pre_expand {
+                            let edge_idx = self.nodes[0]
+                                .edges
+                                .iter()
+                                .position(|e| e.action == act)
+                                .expect("pre-expanded action must exist at root");
+                            let outcomes = materialize_outcomes(
+                                data,
+                                &mut self.nodes,
+                                specs,
+                                critic_out,
+                                actor_out,
+                            );
+                            let edge = &mut self.nodes[0].edges[edge_idx];
+                            edge.outcomes = outcomes;
+                            edge.expanded = true;
+                            edge.visits = 1;
+                            edge.fully_resolved = edge.outcomes.iter().all(|o| o.resolved);
+                            recompute_edge_q(edge);
+                            self.nodes[0].total_visits += 1;
+                            self.spent += 1;
+                        }
+                        let all_edges_resolved =
+                            self.nodes[0].edges.iter().all(|ed| ed.fully_resolved);
+                        let root = &mut self.nodes[0];
+                        root.fully_resolved = root.actor_expanded && all_edges_resolved;
+                        recompute_node_v_mix(root);
+                        self.init_halving_round();
+                    } else {
+                        self.phase = SearchPhase::PreExpand;
+                    }
                     return;
                 }
                 WaveJob::ExpandEdge {
@@ -1702,108 +1908,8 @@ impl TreeSearch {
                     specs,
                 } => {
                     self.nodes[node_id].edges[edge_idx].expanding_in_wave = false;
-                    let mut outcomes = Vec::with_capacity(specs.len());
-                    for spec in specs {
-                        match spec {
-                            OutcomeSpec::Fixed {
-                                weight,
-                                weight_lo,
-                                val,
-                            } => {
-                                outcomes.push(GOutcome {
-                                    weight,
-                                    weight_lo,
-                                    toast_d: 0.0,
-                                    kind: OutcomeKind::Fixed,
-                                    child_node: None,
-                                    val,
-                                    visits: 0,
-                                    in_flight: 0,
-                                    resolved: true,
-                                });
-                            }
-                            OutcomeSpec::CriticLeaf {
-                                weight,
-                                weight_lo,
-                                toast_d,
-                                kind,
-                                c_idx,
-                            } => {
-                                let cv = critic_out[c_idx];
-                                let val = match kind {
-                                    OutcomeKind::BustLeaf => Val5 {
-                                        c: cv.c,
-                                        n: 0.0,
-                                        r: cv.r,
-                                        w: 0.0,
-                                        m: 0.0,
-                                    },
-                                    OutcomeKind::WinLeaf => Val5 {
-                                        c: cv.c,
-                                        n: cv.n,
-                                        r: (INV_MAX_ROUNDS + cv.r).min(1.0),
-                                        w: 1.0,
-                                        m: toast_d,
-                                    },
-                                    OutcomeKind::Continuing => backup_continuing_val(cv, toast_d),
-                                    OutcomeKind::Fixed => cv,
-                                };
-                                outcomes.push(GOutcome {
-                                    weight,
-                                    weight_lo,
-                                    toast_d,
-                                    kind,
-                                    child_node: None,
-                                    val,
-                                    visits: 0,
-                                    in_flight: 0,
-                                    resolved: true,
-                                });
-                            }
-                            OutcomeSpec::NewChild {
-                                weight,
-                                weight_lo,
-                                toast_d,
-                                state,
-                                c_idx,
-                                a_idx,
-                                mask,
-                            } => {
-                                let cv = critic_out[c_idx];
-                                let (actor_expanded, edges) = match (a_idx, mask) {
-                                    (Some(ai), Some(mk)) => {
-                                        let lp = read_actor(ai);
-                                        (true, build_edges(data, &state, &mk, &lp))
-                                    }
-                                    _ => (false, Vec::new()),
-                                };
-                                let resolved = actor_expanded && edges.is_empty();
-                                let cid = self.nodes.len();
-                                self.nodes.push(GNode {
-                                    state: *state,
-                                    v_init_vec: cv,
-                                    v_mix_vec: cv,
-                                    actor_expanded,
-                                    actor_expanding_in_wave: false,
-                                    fully_resolved: resolved,
-                                    total_visits: 0,
-                                    in_flight: 0,
-                                    edges,
-                                });
-                                outcomes.push(GOutcome {
-                                    weight,
-                                    weight_lo,
-                                    toast_d,
-                                    kind: OutcomeKind::Continuing,
-                                    child_node: Some(cid),
-                                    val: backup_continuing_val(cv, toast_d),
-                                    visits: 0,
-                                    in_flight: 0,
-                                    resolved,
-                                });
-                            }
-                        }
-                    }
+                    let outcomes =
+                        materialize_outcomes(data, &mut self.nodes, specs, critic_out, actor_out);
                     let edge = &mut self.nodes[node_id].edges[edge_idx];
                     edge.outcomes = outcomes;
                     edge.expanded = true;

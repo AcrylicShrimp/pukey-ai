@@ -21,7 +21,8 @@ use crate::optim::{EmaSwapGuard, FlatAdamW};
 const ACTOR_WD: f64 = 1.0e-4;
 const CRITIC_WD: f64 = 1.0e-2;
 const GRAD_CLIP_NORM: f64 = 0.5;
-const SELF_PLAY_CONCURRENCY: usize = 512;
+const SELF_PLAY_CONCURRENCY: usize = 1024;
+const PAR_GROUP_THRESHOLD: usize = 24;
 
 #[derive(Clone)]
 pub struct TrainConfig {
@@ -86,6 +87,13 @@ struct CollectedBatch {
     y_c_pos: usize,
     y_n_cond: usize,
     waves: usize,
+    total_crit_rows: usize,
+    total_act_rows: usize,
+    prep_secs: f64,
+    sub_secs: f64,
+    wait_secs: f64,
+    apply_secs: f64,
+    tail_waves: usize,
 }
 
 impl CollectedBatch {
@@ -102,6 +110,13 @@ impl CollectedBatch {
         self.y_c_pos += other.y_c_pos;
         self.y_n_cond += other.y_n_cond;
         self.waves += other.waves;
+        self.total_crit_rows += other.total_crit_rows;
+        self.total_act_rows += other.total_act_rows;
+        self.prep_secs += other.prep_secs;
+        self.sub_secs += other.sub_secs;
+        self.wait_secs += other.wait_secs;
+        self.apply_secs += other.apply_secs;
+        self.tail_waves += other.tail_waves;
     }
 }
 
@@ -555,7 +570,7 @@ fn prepare_train_group(
     if group.is_empty() {
         return Ok((0, 0));
     }
-    group.par_iter_mut().try_for_each(|ep| -> Result<()> {
+    let step_ep = |ep: &mut TrainEp| -> Result<()> {
         ep.local_batch.clear();
         ep.c_len = 0;
         ep.a_len = 0;
@@ -585,11 +600,33 @@ fn prepare_train_group(
                 ep.local_batch.clear();
                 continue;
             }
+            if ep.local_batch.critic_rows() == 0 && ep.local_batch.actor_rows() == 0 {
+                let finished_now = {
+                    let tree = ep.search.as_mut().unwrap();
+                    tree.apply_wave(data, &[], &[]);
+                    tree.is_done()
+                };
+                if finished_now {
+                    let res = ep.search.take().unwrap().finish();
+                    validate_search_decision(&res)?;
+                    let pi_opt = res.is_choice.then_some(res.pi_imp);
+                    ep.record_step(data, res.action, pi_opt);
+                }
+                ep.local_batch.clear();
+                continue;
+            }
             ep.c_len = ep.local_batch.critic_rows();
             ep.a_len = ep.local_batch.actor_rows();
             return Ok(());
         }
-    })?;
+    };
+    if group.len() >= PAR_GROUP_THRESHOLD {
+        group.par_iter_mut().try_for_each(step_ep)?;
+    } else {
+        for ep in group.iter_mut() {
+            step_ep(ep)?;
+        }
+    }
     drain_finished_eps(group, completed);
     let mut total_nc = 0usize;
     let mut total_na = 0usize;
@@ -674,7 +711,7 @@ fn apply_train_group(
     if actor_out.iter().any(|x| !x.is_finite()) {
         anyhow::bail!("non-finite actor output in GPU self-play wave");
     }
-    group.par_iter_mut().try_for_each(|ep| -> Result<()> {
+    let apply_ep = |ep: &mut TrainEp| -> Result<()> {
         if let Some(tree) = ep.search.as_mut() {
             let c_slice = &critic_out[ep.c_off..ep.c_off + ep.c_len];
             let a_slice = &actor_out[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS];
@@ -687,7 +724,14 @@ fn apply_train_group(
             }
         }
         Ok(())
-    })?;
+    };
+    if group.len() >= PAR_GROUP_THRESHOLD {
+        group.par_iter_mut().try_for_each(apply_ep)?;
+    } else {
+        for ep in group.iter_mut() {
+            apply_ep(ep)?;
+        }
+    }
     drain_finished_eps(group, completed);
     Ok(())
 }
@@ -757,8 +801,16 @@ fn collect_gumbel_pvi_episodes(
     let mut completed: Vec<(usize, CollectedBatch)> = Vec::with_capacity(episodes);
     let mut next_ep = 0usize;
     let mut waves = 0usize;
+    let mut total_crit_rows = 0usize;
+    let mut total_act_rows = 0usize;
+    let mut prep_secs = 0.0f64;
+    let mut sub_secs = 0.0f64;
+    let mut wait_secs = 0.0f64;
+    let mut apply_secs = 0.0f64;
+    let mut tail_waves = 0usize;
 
     for slot in 0..2 {
+        let tp = Instant::now();
         let (nc, na) = prepare_train_group(
             data,
             &mut groups[slot],
@@ -769,7 +821,13 @@ fn collect_gumbel_pvi_episodes(
             target_cap,
             &mut completed,
         )?;
-        if !groups[slot].is_empty() && (nc > 0 || na > 0) {
+        prep_secs += tp.elapsed().as_secs_f64();
+        if !groups[slot].is_empty() {
+            debug_assert!(nc > 0 || na > 0);
+            if groups[slot].len() <= 32 {
+                tail_waves += 1;
+            }
+            let ts = Instant::now();
             pending[slot] = Some(submit_train_group_gpu(
                 srv,
                 slot,
@@ -779,6 +837,9 @@ fn collect_gumbel_pvi_episodes(
                 &mut crit_bufs[slot],
                 &mut act_bufs[slot],
             ));
+            sub_secs += ts.elapsed().as_secs_f64();
+            total_crit_rows += nc;
+            total_act_rows += na;
             waves += 1;
         }
     }
@@ -791,8 +852,11 @@ fn collect_gumbel_pvi_episodes(
         let mode = pending[cur].take().unwrap();
         let other = 1 - cur;
         if matches!(mode, PendingGroup::Async) {
+            let tw = Instant::now();
             srv.wait_wave_slot(cur, &mut crit_bufs[cur], &mut act_bufs[cur]);
+            wait_secs += tw.elapsed().as_secs_f64();
         }
+        let ta = Instant::now();
         if let Err(err) = apply_train_group(
             data,
             &mut groups[cur],
@@ -803,41 +867,19 @@ fn collect_gumbel_pvi_episodes(
             srv.drain_wave_slots();
             return Err(err);
         }
+        apply_secs += ta.elapsed().as_secs_f64();
 
-        // Split tail stragglers across both ping-pong groups when the peer is idle.
+        // Consolidate stragglers into one group once the tail fits in a single small batch.
         if next_ep >= episodes
+            && groups[0].len() + groups[1].len() <= 32
             && pending[other].is_none()
-            && groups[other].is_empty()
-            && groups[cur].len() >= 2
+            && !groups[other].is_empty()
         {
-            let move_cnt = groups[cur].len() / 2;
-            let split_at = groups[cur].len() - move_cnt;
-            let tail: Vec<TrainEp> = groups[cur].drain(split_at..).collect();
-            groups[other].extend(tail);
-            let (onc, ona) = prepare_train_group(
-                data,
-                &mut groups[other],
-                &mut next_ep,
-                episodes,
-                seed_base,
-                sims,
-                target_cap,
-                &mut completed,
-            )?;
-            if !groups[other].is_empty() && (onc > 0 || ona > 0) {
-                pending[other] = Some(submit_train_group_gpu(
-                    srv,
-                    other,
-                    &groups[other],
-                    onc,
-                    ona,
-                    &mut crit_bufs[other],
-                    &mut act_bufs[other],
-                ));
-                waves += 1;
-            }
+            let tail = std::mem::take(&mut groups[other]);
+            groups[cur].extend(tail);
         }
 
+        let tp = Instant::now();
         let (nc, na) = prepare_train_group(
             data,
             &mut groups[cur],
@@ -848,7 +890,13 @@ fn collect_gumbel_pvi_episodes(
             target_cap,
             &mut completed,
         )?;
-        if !groups[cur].is_empty() && (nc > 0 || na > 0) {
+        prep_secs += tp.elapsed().as_secs_f64();
+        if !groups[cur].is_empty() {
+            debug_assert!(nc > 0 || na > 0);
+            if groups[cur].len() <= 32 {
+                tail_waves += 1;
+            }
+            let ts = Instant::now();
             pending[cur] = Some(submit_train_group_gpu(
                 srv,
                 cur,
@@ -858,16 +906,27 @@ fn collect_gumbel_pvi_episodes(
                 &mut crit_bufs[cur],
                 &mut act_bufs[cur],
             ));
+            sub_secs += ts.elapsed().as_secs_f64();
+            total_crit_rows += nc;
+            total_act_rows += na;
             waves += 1;
         }
         cur = other;
     }
 
+    assert_eq!(completed.len(), episodes, "GPU collect dropped episodes");
     completed.sort_unstable_by_key(|(idx, _)| *idx);
     for (_, part) in completed {
         out.merge(part);
     }
     out.waves = waves;
+    out.total_crit_rows = total_crit_rows;
+    out.total_act_rows = total_act_rows;
+    out.prep_secs = prep_secs;
+    out.sub_secs = sub_secs;
+    out.wait_secs = wait_secs;
+    out.apply_secs = apply_secs;
+    out.tail_waves = tail_waves;
     Ok(out)
 }
 
@@ -1513,8 +1572,11 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         let ep_f = collected.episodes.max(1) as f64;
         let mean_r = collected.round_sum as f64 / ep_f;
         let t_per_r = collected.toasts_sum as f64 / collected.round_sum.max(1) as f64;
+        let w_f = collected.waves.max(1) as f64;
+        let avg_c = collected.total_crit_rows as f64 / w_f;
+        let avg_a = collected.total_act_rows as f64 / w_f;
         println!(
-            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={} crt={} y_c+={} y_n+={} | loss=({act_loss:.4}, {crt_loss:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s (col={col_secs:.2}s upd={upd_secs:.2}s waves={})",
+            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={} crt={} y_c+={} y_n+={} | loss=({act_loss:.4}, {crt_loss:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s (col={col_secs:.2}s[p={:.2} s={:.2} w={:.2} a={:.2}] upd={upd_secs:.2}s waves={} tail={} avg_b={avg_c:.0}/{avg_a:.0})",
             cfg.iters,
             collected.episodes,
             collected.incomplete,
@@ -1526,7 +1588,12 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
             collected.y_c_pos,
             collected.y_n_cond,
             t0.elapsed().as_secs_f64(),
+            collected.prep_secs,
+            collected.sub_secs,
+            collected.wait_secs,
+            collected.apply_secs,
             collected.waves,
+            collected.tail_waves,
         );
 
         let should_eval = iter % cfg.eval_every == 0 || iter == cfg.iters;
@@ -2354,5 +2421,41 @@ mod tests {
         assert_eq!(std::fs::read(&latest_path).unwrap(), orig_latest);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_collect_and_eval_complete_all_episodes_without_drops() {
+        if !pukey_cuda::is_available() {
+            return;
+        }
+        let data = GameData::load_default().unwrap();
+        tch::manual_seed(777);
+        let net = PolicyValueNet::new_with_arch(Device::Cuda(0), crate::model::TEST_SMALL_ARCH);
+        let cpu_net = cpu_net_from_model(&net);
+        let mut srv = GpuEvalServer::capture(0, &net, CaptureMode::ActorCritic);
+
+        const EPS: usize = 16;
+        const SIMS: usize = 8;
+        const SEED: u64 = 42;
+
+        let mut gpu_ev = WaveEvaluator::Gpu(&mut srv);
+        let gpu_col = collect_gumbel_pvi_episodes(&data, &mut gpu_ev, EPS, SIMS, SEED).unwrap();
+        let (gpu_sum, _) = eval_search_with_evaluator(&data, &mut gpu_ev, EPS, SIMS, SEED, None);
+
+        let mut cpu_ev = WaveEvaluator::Cpu(&cpu_net);
+        let cpu_col = collect_gumbel_pvi_episodes(&data, &mut cpu_ev, EPS, SIMS, SEED).unwrap();
+        let (cpu_sum, _) = eval_search_with_evaluator(&data, &mut cpu_ev, EPS, SIMS, SEED, None);
+
+        assert_eq!(gpu_col.episodes, EPS);
+        assert_eq!(cpu_col.episodes, EPS);
+        assert_eq!(gpu_sum.episodes, EPS);
+        assert_eq!(cpu_sum.episodes, EPS);
+        assert!(gpu_col.waves > 0);
+        assert_eq!(gpu_col.round_sum, cpu_col.round_sum);
+        assert_eq!(gpu_col.clears, cpu_col.clears);
+        assert_eq!(gpu_col.no_deaths, cpu_col.no_deaths);
+        assert_eq!(gpu_sum.mean_round, cpu_sum.mean_round);
+        assert_eq!(gpu_sum.clear_rate, cpu_sum.clear_rate);
+        assert_eq!(gpu_sum.zero_death_rate, cpu_sum.zero_death_rate);
     }
 }

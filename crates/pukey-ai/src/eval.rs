@@ -1008,6 +1008,7 @@ pub fn eval_search_with_evaluator(
     if let WaveEvaluator::Gpu(srv) = evaluator
         && trace_from_round.is_none()
     {
+        const PAR_GROUP_THRESHOLD: usize = 24;
         enum PendingEvalGroup {
             Async,
             SyncOverflow,
@@ -1041,7 +1042,7 @@ pub fn eval_search_with_evaluator(
             if group.is_empty() {
                 return (0, 0);
             }
-            group.par_iter_mut().for_each(|ep| {
+            let step_ep = |ep: &mut EvalEp| {
                 ep.local_batch.clear();
                 ep.c_len = 0;
                 ep.a_len = 0;
@@ -1069,11 +1070,31 @@ pub fn eval_search_with_evaluator(
                         ep.local_batch.clear();
                         continue;
                     }
+                    if ep.local_batch.critic_rows() == 0 && ep.local_batch.actor_rows() == 0 {
+                        let finished_now = {
+                            let tree = ep.search.as_mut().unwrap();
+                            tree.apply_wave(data, &[], &[]);
+                            tree.is_done()
+                        };
+                        if finished_now {
+                            let res = ep.search.take().unwrap().finish();
+                            ep.apply_action(data, res.action, false);
+                        }
+                        ep.local_batch.clear();
+                        continue;
+                    }
                     ep.c_len = ep.local_batch.critic_rows();
                     ep.a_len = ep.local_batch.actor_rows();
                     return;
                 }
-            });
+            };
+            if group.len() >= PAR_GROUP_THRESHOLD {
+                group.par_iter_mut().for_each(step_ep);
+            } else {
+                for ep in group.iter_mut() {
+                    step_ep(ep);
+                }
+            }
             drain_done(group, done_out);
             let mut total_nc = 0usize;
             let mut total_na = 0usize;
@@ -1152,7 +1173,7 @@ pub fn eval_search_with_evaluator(
             actor_out: &[f32],
             done_out: &mut Vec<EvalEpOut>,
         ) {
-            group.par_iter_mut().for_each(|ep| {
+            let apply_ep = |ep: &mut EvalEp| {
                 if let Some(tree) = ep.search.as_mut() {
                     let c_slice = &critic_out[ep.c_off..ep.c_off + ep.c_len];
                     let a_slice =
@@ -1163,11 +1184,18 @@ pub fn eval_search_with_evaluator(
                         ep.apply_action(data, res.action, false);
                     }
                 }
-            });
+            };
+            if group.len() >= PAR_GROUP_THRESHOLD {
+                group.par_iter_mut().for_each(apply_ep);
+            } else {
+                for ep in group.iter_mut() {
+                    apply_ep(ep);
+                }
+            }
             drain_done(group, done_out);
         }
 
-        let slot_cap = episodes.min(512);
+        let slot_cap = episodes.min(1024);
         let target_cap = slot_cap.div_ceil(2).max(1);
         let mut groups: [Vec<EvalEp>; 2] = [
             Vec::with_capacity(target_cap),
@@ -1190,7 +1218,8 @@ pub fn eval_search_with_evaluator(
                 target_cap,
                 &mut done_out,
             );
-            if !groups[slot].is_empty() && (nc > 0 || na > 0) {
+            if !groups[slot].is_empty() {
+                debug_assert!(nc > 0 || na > 0);
                 pending[slot] = Some(submit_eval_group(
                     srv,
                     slot,
@@ -1221,35 +1250,12 @@ pub fn eval_search_with_evaluator(
                 &mut done_out,
             );
             if next_ep >= episodes
+                && groups[0].len() + groups[1].len() <= 32
                 && pending[other].is_none()
-                && groups[other].is_empty()
-                && groups[cur].len() >= 2
+                && !groups[other].is_empty()
             {
-                let move_cnt = groups[cur].len() / 2;
-                let split_at = groups[cur].len() - move_cnt;
-                let tail: Vec<EvalEp> = groups[cur].drain(split_at..).collect();
-                groups[other].extend(tail);
-                let (onc, ona) = prepare_eval_group(
-                    data,
-                    &mut groups[other],
-                    &mut next_ep,
-                    episodes,
-                    base_seed,
-                    sims,
-                    target_cap,
-                    &mut done_out,
-                );
-                if !groups[other].is_empty() && (onc > 0 || ona > 0) {
-                    pending[other] = Some(submit_eval_group(
-                        srv,
-                        other,
-                        &groups[other],
-                        onc,
-                        ona,
-                        &mut crit_bufs[other],
-                        &mut act_bufs[other],
-                    ));
-                }
+                let tail = std::mem::take(&mut groups[other]);
+                groups[cur].extend(tail);
             }
             let (nc, na) = prepare_eval_group(
                 data,
@@ -1261,7 +1267,8 @@ pub fn eval_search_with_evaluator(
                 target_cap,
                 &mut done_out,
             );
-            if !groups[cur].is_empty() && (nc > 0 || na > 0) {
+            if !groups[cur].is_empty() {
+                debug_assert!(nc > 0 || na > 0);
                 pending[cur] = Some(submit_eval_group(
                     srv,
                     cur,
@@ -1274,6 +1281,7 @@ pub fn eval_search_with_evaluator(
             }
             cur = other;
         }
+        assert_eq!(done_out.len(), episodes, "GPU eval dropped episodes");
         return finalize_eval_outputs(&label, done_out, start.elapsed().as_secs_f64());
     }
 
