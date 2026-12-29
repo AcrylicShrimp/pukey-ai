@@ -134,6 +134,8 @@ impl ReloadTracker {
 
     fn begin_reload(&self, runtime_dir: &Path, on_clear: impl FnOnce()) {
         let mut guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let next_gen = guard.gen_id.wrapping_add(1);
+        self.gen_id.store(next_gen, Ordering::Release);
         let _ = fs::create_dir_all(runtime_dir);
         for name in [
             "screen_req.json",
@@ -147,13 +149,11 @@ impl ReloadTracker {
         }
         let stale_state = clear_or_capture_stale(&runtime_dir.join("state.json"));
         let stale_screen = clear_or_capture_stale(&runtime_dir.join("screen.json"));
-        let next_gen = guard.gen_id.wrapping_add(1);
         *guard = ReloadSnapshot {
             gen_id: next_gen,
             stale_state,
             stale_screen,
         };
-        self.gen_id.store(next_gen, Ordering::Release);
         on_clear();
     }
 }
@@ -438,6 +438,8 @@ struct WinRateTracker {
     last_in_shop: bool,
     crossed_shop_boundary: bool,
     last_was_terminal: bool,
+    last_total_busts: Option<u16>,
+    last_lp: Option<i32>,
     last_eval_key: Option<LiveStateSnapshot>,
 }
 
@@ -485,9 +487,14 @@ impl WinRateTracker {
             return;
         }
         let (delta_round_win, delta_clear) = if let Some(prev) = self.current {
+            let bust_changed = match (self.last_total_busts, eval_key.total_busts) {
+                (Some(prev_b), Some(cur_b)) => cur_b != prev_b,
+                _ => self.last_lp.is_some_and(|prev_lp| eval_key.lp < prev_lp),
+            };
             let same_round_ctx = advice.round == self.last_round
                 && in_shop == self.last_in_shop
-                && !self.crossed_shop_boundary;
+                && !self.crossed_shop_boundary
+                && !bust_changed;
             (
                 same_round_ctx.then_some(fresh.round_win - prev.round_win),
                 Some(fresh.clear - prev.clear),
@@ -506,11 +513,13 @@ impl WinRateTracker {
         self.last_in_shop = in_shop;
         self.crossed_shop_boundary = false;
         self.last_was_terminal = is_terminal;
+        self.last_total_busts = eval_key.total_busts;
+        self.last_lp = Some(eval_key.lp);
         self.last_eval_key = Some(eval_key.clone());
     }
 }
 
-fn normalize_eval_key(snap: &LiveStateSnapshot) -> LiveStateSnapshot {
+fn normalize_eval_key(data: &GameData, snap: &LiveStateSnapshot) -> LiveStateSnapshot {
     let mut key = snap.clone();
     key.seq = 0;
     key.overlay_mode = OverlayMode::Full;
@@ -519,6 +528,11 @@ fn normalize_eval_key(snap: &LiveStateSnapshot) -> LiveStateSnapshot {
     key.ui_reroll_cost = None;
     key.fam_rule_gauge_known = None;
     if key.phase == "BoardReroll" {
+        key.dealt_drink_ids =
+            match pukey_engine::advisor::resolved_board_reroll_deal_ids(data, snap) {
+                Some([a, b, c]) => [Some(a), Some(b), Some(c)],
+                None => [None; 3],
+            };
         key.glasses = Default::default();
     }
     if key.phase != "DiscardExcess" {
@@ -530,7 +544,6 @@ fn normalize_eval_key(snap: &LiveStateSnapshot) -> LiveStateSnapshot {
     key.unlocked_drink_ids.sort_unstable();
     key.owned_unique_soul_ids.sort();
     key.active_fam_rule_ids.sort_unstable();
-    key.pending_next_round_soul_ids.sort();
     key
 }
 
@@ -565,7 +578,7 @@ fn process_state_guarded(
     let preserve_hoh_latch = snap.phase == "SelectGlass"
         && snap.hoh_attribution_ambiguous
         && !snap.hoh_board_unattributed;
-    let game_key = Box::new(normalize_eval_key(&snap));
+    let game_key = Box::new(normalize_eval_key(data, &snap));
     match catch_unwind(AssertUnwindSafe(|| {
         session.process_snapshot(data, net, &snap)
     })) {
@@ -848,18 +861,21 @@ impl WorkerState {
                                 ))
                             }
                             StateProcessOutcome::ParseErr(_) => None,
-                            StateProcessOutcome::Panic(mode, msg) => Some((
-                                Box::new(make_status_advice(
-                                    0,
-                                    "error",
-                                    format!("Internal advisor panic: {msg}"),
-                                )),
-                                mode,
-                                self.board,
-                                true,
-                                false,
-                                None,
-                            )),
+                            StateProcessOutcome::Panic(mode, msg) => {
+                                self.session = AdvisorSession::new();
+                                Some((
+                                    Box::new(make_status_advice(
+                                        0,
+                                        "error",
+                                        format!("Internal advisor panic: {msg}"),
+                                    )),
+                                    mode,
+                                    self.board,
+                                    true,
+                                    false,
+                                    None,
+                                ))
+                            }
                         };
                         if env.reload.current_gen() != self.seen_reload {
                             return true;
@@ -947,24 +963,24 @@ pub fn run_worker_loop(mod_root: PathBuf) {
                 }
                 Err(err) => {
                     let log_msg = format!(
-                        "Failed to load {}: {err:#}. Place a valid v13 .pukey model file there or update `model` in config.json.",
+                        "Failed to load {}: {err:#}. Place a valid v14 .pukey model file there or update `model` in config.json.",
                         model_path.display()
                     );
                     if last_model_err.as_deref() != Some(log_msg.as_str()) {
                         append_log(&log_path, &log_msg);
-                        show_startup_error("Failed to load v13 model (see engine.log)");
+                        show_startup_error("Failed to load v14 model (see engine.log)");
                         last_model_err = Some(log_msg);
                     }
                 }
             }
         } else {
             let log_msg = format!(
-                "Missing model weights: place a v13 .pukey file at {} (or set `model` in config.json)",
+                "Missing model weights: place a v14 .pukey file at {} (or set `model` in config.json)",
                 model_path.display()
             );
             if last_model_err.as_deref() != Some(log_msg.as_str()) {
                 append_log(&log_path, &log_msg);
-                show_startup_error("Missing v13 model.pukey (see engine.log)");
+                show_startup_error("Missing v14 model.pukey (see engine.log)");
                 last_model_err = Some(log_msg);
             }
         }
@@ -2276,16 +2292,17 @@ fn reload_and_missing_screen_drop_stale_geometry_at_repeated_seq() {
     ws.overlay_mode = OverlayMode::Full;
     let data = GameData::load_embedded().unwrap();
     let st = pukey_sim::ChallengeState::new(&data, 1);
-    let key = normalize_eval_key(&pukey_engine::advisor::snapshot_from_challenge_state(
-        &data, &st, 1, 1,
-    ));
+    let key = normalize_eval_key(
+        &data,
+        &pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 1, 1),
+    );
     ws.win_rate.observe(
         &AdviceOutput {
             eval: Some(pukey_engine::advisor::EvalSnapshot {
                 p_clear: 0.9,
                 p_nd: 0.6,
-                v_round: 0.95,
-                v_rounds: 90.0,
+                p_win_round: 0.95,
+                expected_toasts: 1.0,
             }),
             ..make_status_advice(1, "ok", "active")
         },
@@ -2320,7 +2337,7 @@ fn win_rate_tracker_handles_waits_non_eval_fields_shop_retry_and_terminal_reset(
         st.player_alcohol = alc;
         let mut snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 1, 1);
         snap.phase = phase.to_string();
-        normalize_eval_key(&snap)
+        normalize_eval_key(&data, &snap)
     };
     let make_adv = |seq: u64, round: usize, phase: &str, eval: Option<(f32, f32)>| AdviceOutput {
         seq,
@@ -2336,11 +2353,11 @@ fn win_rate_tracker_handles_waits_non_eval_fields_shop_retry_and_terminal_reset(
         warning: None,
         round,
         phase: phase.to_string(),
-        eval: eval.map(|(v_round, p_clear)| EvalSnapshot {
-            v_round,
+        eval: eval.map(|(p_win_round, p_clear)| EvalSnapshot {
+            p_win_round,
             p_clear,
             p_nd: 0.5,
-            v_rounds: 50.0,
+            expected_toasts: 1.0,
         }),
         best_action: None,
         recommendations: Vec::new(),
@@ -2428,7 +2445,7 @@ fn win_rate_tracker_handles_waits_non_eval_fields_shop_retry_and_terminal_reset(
     assert!(after_seq_reg.delta_round_win.is_none());
     assert!(after_seq_reg.delta_clear.is_none());
 
-    // Transient Resolving inside SoulShop does NOT clear Round Score delta on recovery or next eval.
+    // Transient Resolving inside SoulShop does NOT clear Round Win delta on recovery or next eval.
     let key_shop_b = make_key(9, "SoulShop", 10);
     let key_shop_c = make_key(9, "SoulShop", 20);
     let key_shop_wait = make_key(9, "Resolving", 10);
@@ -2485,6 +2502,57 @@ fn win_rate_tracker_handles_waits_non_eval_fields_shop_retry_and_terminal_reset(
     assert!(new_run.delta_round_win.is_none());
     assert!(new_run.delta_clear.is_none());
 
+    // Same-round retry after empty Lose-Shop (total_busts increment without SoulShop) clears
+    // delta_round_win while keeping delta_clear.
+    let mut key_r11_before = make_key(11, "TrickPhase", 3);
+    key_r11_before.total_busts = Some(0);
+    let mut key_r11_after = make_key(11, "BoardReroll", 0);
+    key_r11_after.total_busts = Some(1);
+    tr.observe(
+        &make_adv(50, 11, "TrickPhase", Some((0.55, 0.82))),
+        &key_r11_before,
+    );
+    tr.observe(
+        &make_adv(51, 11, "BoardReroll", Some((0.68, 0.74))),
+        &key_r11_after,
+    );
+    let after_direct_bust = tr.current().unwrap();
+    assert!(after_direct_bust.delta_round_win.is_none());
+    assert!((after_direct_bust.delta_clear.unwrap() - (-0.08)).abs() < 1e-5);
+
+    // One-sided missing total_busts with LP drop also suppresses delta_round_win.
+    for (prev_b, cur_b, seq_base) in [(Some(0), None, 60u64), (None, Some(1), 70u64)] {
+        let mut kb = make_key(12, "TrickPhase", 1);
+        kb.lp = 1;
+        kb.total_busts = prev_b;
+        let mut ka = make_key(12, "BoardReroll", 0);
+        ka.lp = 0;
+        ka.total_busts = cur_b;
+        tr.observe(
+            &make_adv(seq_base, 12, "TrickPhase", Some((0.55, 0.82))),
+            &kb,
+        );
+        tr.observe(
+            &make_adv(seq_base + 1, 12, "BoardReroll", Some((0.68, 0.74))),
+            &ka,
+        );
+        let cur = tr.current().unwrap();
+        assert!(
+            cur.delta_round_win.is_none(),
+            "expected delta_round_win suppressed for ({prev_b:?}, {cur_b:?}) with lp 1->0"
+        );
+        assert!((cur.delta_clear.unwrap() - (-0.08)).abs() < 1e-5);
+    }
+
+    // normalize_eval_key preserves pending_next_round_soul_ids order.
+    let mut ordered_snap = make_key(11, "SoulShop", 0);
+    ordered_snap.pending_next_round_soul_ids =
+        vec!["SOULS_Z_LAST".to_string(), "SOULS_A_FIRST".to_string()];
+    assert_eq!(
+        normalize_eval_key(&data, &ordered_snap).pending_next_round_soul_ids,
+        vec!["SOULS_Z_LAST".to_string(), "SOULS_A_FIRST".to_string()]
+    );
+
     // Idle clears snapshot completely.
     tr.observe(&make_adv(44, 1, "Idle", None), &make_key(1, "Idle", 0));
     assert!(tr.current().is_none());
@@ -2511,7 +2579,7 @@ fn mode_and_non_eval_updates_preserve_nonzero_deltas_and_error_modes() {
     // Seed non-zero deltas directly in tracker, paired with the normalized key of `snap`.
     let st = pukey_sim::ChallengeState::new(&data, 123);
     let mut snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 2, 1);
-    let seeded_key = normalize_eval_key(&snap);
+    let seeded_key = normalize_eval_key(&data, &snap);
     let expected_wr = WinRateSnapshot {
         round_win: 0.72,
         clear: 0.84,
@@ -2530,7 +2598,7 @@ fn mode_and_non_eval_updates_preserve_nonzero_deltas_and_error_modes() {
         "SOULS_UNIQUE_WRATH01".to_string(),
         "SOULS_UNIQUE_PRIDE01".to_string(),
     ];
-    let mut ws_key = normalize_eval_key(&snap);
+    let mut ws_key = normalize_eval_key(&data, &snap);
     ws_key.owned_unique_soul_ids.sort();
     ws.win_rate.last_eval_key = Some(ws_key);
 
@@ -2624,7 +2692,7 @@ fn trick_animation_resolving_suppresses_overlays_freezes_win_rate_and_preserves_
     let st = pukey_sim::ChallengeState::new(&data, 7);
     let mut snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, 1, 1);
     snap.phase = "TrickPhase".to_string();
-    let base_key = normalize_eval_key(&snap);
+    let base_key = normalize_eval_key(&data, &snap);
     let rect = crate::screen::ScreenRect {
         x0: 10.0,
         y0: 20.0,
@@ -2647,12 +2715,10 @@ fn trick_animation_resolving_suppresses_overlays_freezes_win_rate_and_preserves_
         slot: Some(0),
         equiv_slots: vec![0],
         prob: 1.0,
-        utility: 3.0,
-        delta_p_clear: 0.0,
         p_clear: 0.974,
         p_nd: 0.65,
-        v_round: 0.938,
-        bust: 0.0,
+        p_win_round: 0.938,
+        expected_toasts: 1.0,
     };
     let advice1 = Box::new(AdviceOutput {
         seq: 1,
@@ -2664,8 +2730,8 @@ fn trick_animation_resolving_suppresses_overlays_freezes_win_rate_and_preserves_
         eval: Some(pukey_engine::advisor::EvalSnapshot {
             p_clear: 0.974,
             p_nd: 0.65,
-            v_round: 0.938,
-            v_rounds: 90.0,
+            p_win_round: 0.938,
+            expected_toasts: 1.0,
         }),
         best_action: Some(rec.clone()),
         recommendations: vec![rec],
@@ -2777,4 +2843,126 @@ fn trick_animation_resolving_suppresses_overlays_freezes_win_rate_and_preserves_
     assert!(m4.banner.unwrap().prominent);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn board_reroll_eval_key_tracks_resolved_deal_multiset_across_corrections_and_permutations() {
+    use pukey_engine::advisor::{EvalSnapshot, LiveGlass};
+
+    let data = GameData::load_embedded().unwrap();
+    let st = pukey_sim::ChallengeState::new(&data, 1);
+    let make_reroll_snap = |seq: u64, dealt: [Option<i32>; 3], opened_ids: [i32; 3]| {
+        let mut snap = pukey_engine::advisor::snapshot_from_challenge_state(&data, &st, seq, 7);
+        snap.phase = "BoardReroll".to_string();
+        snap.dealt_drink_ids = dealt;
+        snap.glasses = opened_ids.map(|id| LiveGlass {
+            intact: true,
+            opened: true,
+            mult: 1,
+            known_drink_id: Some(id),
+            overridden_drink_id: None,
+        });
+        snap
+    };
+    let make_adv = |seq: u64, p_win_round: f32, p_clear: f32| AdviceOutput {
+        seq,
+        status: "ok".to_string(),
+        message: "Accept Board".to_string(),
+        warning: None,
+        round: st.round,
+        phase: "BoardReroll".to_string(),
+        eval: Some(EvalSnapshot {
+            p_win_round,
+            p_clear,
+            p_nd: 0.5,
+            expected_toasts: 1.0,
+        }),
+        best_action: None,
+        recommendations: Vec::new(),
+        slots: Vec::new(),
+        shop: None,
+        search_ms: 0.1,
+    };
+
+    // 1. Implicit opened_pre_shuffle correction [10,10,10] -> [20,20,20] updates tracker and HUD.
+    let s1 = make_reroll_snap(1, [None; 3], [10, 10, 10]);
+    let s2 = make_reroll_snap(2, [None; 3], [20, 20, 20]);
+    let k1 = normalize_eval_key(&data, &s1);
+    let k2 = normalize_eval_key(&data, &s2);
+    assert_ne!(k1, k2);
+    assert_eq!(k1.dealt_drink_ids, [Some(10), Some(10), Some(10)]);
+    assert_eq!(k2.dealt_drink_ids, [Some(20), Some(20), Some(20)]);
+
+    let mut tr = WinRateTracker::default();
+    let a1 = make_adv(1, 0.58, 0.50);
+    let a2 = make_adv(2, 0.71, 0.99);
+    tr.observe(&a1, &k1);
+    tr.observe(&a2, &k2);
+    let cur = tr.current().unwrap();
+    assert!((cur.round_win - 0.71).abs() < 1e-6);
+    assert!((cur.clear - 0.99).abs() < 1e-6);
+    assert!((cur.delta_round_win.unwrap() - 0.13).abs() < 1e-5);
+    assert!((cur.delta_clear.unwrap() - 0.49).abs() < 1e-5);
+
+    let model = crate::overlay::build_overlay_model(
+        OverlayMode::Full,
+        &crate::overlay::OverlayContext {
+            advice: &a2,
+            screen: None,
+            latched_targeted: None,
+            latched_equiv_slots: &[],
+            win_rate: tr.current(),
+        },
+    );
+    assert!(
+        model
+            .hud
+            .lines
+            .iter()
+            .any(|l| l.text.contains("Run Clear") && l.text.contains("99.0%")),
+        "expected Run Clear 99.0% in HUD lines: {:?}",
+        model.hud.lines
+    );
+
+    // 2. Permuted opened_pre_shuffle and explicit-to-opened with same multiset keep identical key
+    // and preserve existing non-zero deltas.
+    let s_perm_a = make_reroll_snap(3, [None; 3], [10, 20, 30]);
+    let s_perm_b = make_reroll_snap(4, [None; 3], [30, 10, 20]);
+    let s_explicit = make_reroll_snap(5, [Some(20), Some(10), Some(30)], [10, 10, 10]);
+    let ka = normalize_eval_key(&data, &s_perm_a);
+    let kb = normalize_eval_key(&data, &s_perm_b);
+    let ke = normalize_eval_key(&data, &s_explicit);
+    assert_eq!(ka, kb);
+    assert_eq!(ka, ke);
+
+    let mut tr_keep = WinRateTracker::default();
+    let expected_keep = WinRateSnapshot {
+        round_win: 0.65,
+        clear: 0.80,
+        delta_round_win: Some(0.07),
+        delta_clear: Some(-0.04),
+        round: st.round,
+    };
+    tr_keep.current = Some(expected_keep);
+    tr_keep.last_round = st.round;
+    tr_keep.last_eval_key = Some(ke);
+    tr_keep.observe(&make_adv(6, 0.99, 0.99), &kb);
+    assert_eq!(tr_keep.current(), Some(expected_keep));
+
+    // 3. Unregistered dealt_drink_ids falls back to opened_pre_shuffle and updates on correction.
+    let u1 = make_reroll_snap(7, [Some(9999), Some(10), Some(20)], [10, 10, 10]);
+    let u2 = make_reroll_snap(8, [Some(9999), Some(10), Some(20)], [20, 20, 20]);
+    let ku1 = normalize_eval_key(&data, &u1);
+    let ku2 = normalize_eval_key(&data, &u2);
+    assert_ne!(ku1, ku2);
+    assert_eq!(ku1.dealt_drink_ids, [Some(10), Some(10), Some(10)]);
+    assert_eq!(ku2.dealt_drink_ids, [Some(20), Some(20), Some(20)]);
+    let mut tr_u = WinRateTracker::default();
+    tr_u.observe(&make_adv(7, 0.50, 0.40), &ku1);
+    tr_u.observe(&make_adv(8, 0.70, 0.90), &ku2);
+    let cur_u = tr_u.current().unwrap();
+    assert!((cur_u.round_win - 0.70).abs() < 1e-6);
+    assert!((cur_u.clear - 0.90).abs() < 1e-6);
+    assert!((cur_u.delta_round_win.unwrap() - 0.20).abs() < 1e-5);
+    assert!((cur_u.delta_clear.unwrap() - 0.50).abs() < 1e-5);
 }

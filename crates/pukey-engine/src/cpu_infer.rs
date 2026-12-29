@@ -9,11 +9,11 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-use crate::{BIN_WIDTH, MAX_PUKEY_BYTES, ModelArch, NUM_VALUE_BINS, VALUE_MIN};
+use crate::{MAX_PUKEY_BYTES, ModelArch, Val4, pack_val4_logits};
 
 const PUK_MAGIC: &[u8; 8] = b"PUKEYWT1";
-const PUK_VERSION: u32 = 2;
-const PUKEY_HEADER_BYTES: usize = 8 + 4 + 13 * 4;
+const PUK_VERSION: u32 = 3;
+const PUKEY_HEADER_BYTES: usize = 8 + 4 + 12 * 4;
 
 const NEG_MASK_F32: f32 = -1.0e9;
 const MIN_PAR_CHUNK: usize = 16;
@@ -40,6 +40,12 @@ impl LinearW {
                 "LinearW bias len mismatch: got {}, expected {out_dim}",
                 b.len()
             );
+        }
+        if let Some(i) = w.iter().position(|v| !v.is_finite()) {
+            bail!("LinearW contains non-finite weight at index {i}");
+        }
+        if let Some(i) = b.iter().position(|v| !v.is_finite()) {
+            bail!("LinearW contains non-finite bias at index {i}");
         }
         Ok(Self {
             in_dim,
@@ -74,6 +80,12 @@ impl LayerNormW {
                 w.len(),
                 b.len()
             );
+        }
+        if let Some(i) = w.iter().position(|v| !v.is_finite()) {
+            bail!("LayerNormW contains non-finite weight at index {i}");
+        }
+        if let Some(i) = b.iter().position(|v| !v.is_finite()) {
+            bail!("LayerNormW contains non-finite bias at index {i}");
         }
         Ok(Self { dim, w, b })
     }
@@ -710,11 +722,8 @@ pub struct CpuNet {
     actor_offer_fc1: LinearW,
     actor_offer_fc2: LinearW,
     critic_trunk: CpuTrunk,
-    value_fc1: LinearW,
-    value_fc2: LinearW,
-    survival_fc1: LinearW,
-    survival_fc2: LinearW,
-    bin_centers: [f32; NUM_VALUE_BINS as usize],
+    critic_head_fc1: LinearW,
+    critic_head_fc2: LinearW,
 }
 
 /// Reusable zero-allocation scratch buffer for single-sample `CpuNet` calls.
@@ -736,7 +745,6 @@ pub struct CpuScratch {
     ent_in: Vec<f32>,
     ent_hidden: Vec<f32>,
     critic_hidden: Vec<f32>,
-    val_logits: [f32; NUM_VALUE_BINS as usize],
 }
 
 impl Default for CpuScratch {
@@ -764,7 +772,6 @@ impl CpuScratch {
             ent_in: Vec::new(),
             ent_hidden: Vec::new(),
             critic_hidden: Vec::new(),
-            val_logits: [0.0; NUM_VALUE_BINS as usize],
         }
     }
 
@@ -851,8 +858,7 @@ struct BlasBatchScratch {
     ffn_gu: Vec<f32>,
     ffn_act: Vec<f32>,
     critic_h: Vec<f32>,
-    val_logits: Vec<f32>,
-    surv_logits: Vec<f32>,
+    critic_logits: Vec<f32>,
     act_slot_in: Vec<f32>,
     act_slot_h: Vec<f32>,
     act_slot_out: Vec<f32>,
@@ -899,8 +905,7 @@ impl BlasBatchScratch {
             ffn_gu: Vec::new(),
             ffn_act: Vec::new(),
             critic_h: Vec::new(),
-            val_logits: Vec::new(),
-            surv_logits: Vec::new(),
+            critic_logits: Vec::new(),
             act_slot_in: Vec::new(),
             act_slot_h: Vec::new(),
             act_slot_out: Vec::new(),
@@ -962,9 +967,7 @@ impl BlasBatchScratch {
         self.ffn_gu.resize(alloc_cap * 2 * trunk_fd, 0.0);
         self.ffn_act.resize(alloc_cap * trunk_fd, 0.0);
         self.critic_h.resize(alloc_cap * ch, 0.0);
-        self.val_logits
-            .resize(alloc_cap * NUM_VALUE_BINS as usize, 0.0);
-        self.surv_logits.resize(alloc_cap * 3, 0.0);
+        self.critic_logits.resize(alloc_cap * 4, 0.0);
         self.act_slot_in.reserve(max_ent * ent_in_d);
         self.act_slot_h.resize(max_ent * ent_h_d, 0.0);
         self.act_slot_out.resize(max_ent * 6, 0.0);
@@ -995,10 +998,8 @@ impl CpuNet {
         actor_offer_fc1: LinearW,
         actor_offer_fc2: LinearW,
         critic_trunk: CpuTrunk,
-        value_fc1: LinearW,
-        value_fc2: LinearW,
-        survival_fc1: LinearW,
-        survival_fc2: LinearW,
+        critic_head_fc1: LinearW,
+        critic_head_fc2: LinearW,
     ) -> Result<Self> {
         let arch = actor_trunk.arch();
         arch.validate()?;
@@ -1009,7 +1010,6 @@ impl CpuNet {
         let ed = arch.entity_dim as usize;
         let eh = arch.entity_head_hidden as usize;
         let ch = arch.critic_head_hidden as usize;
-        let nb = NUM_VALUE_BINS as usize;
 
         let check = |l: &LinearW, i: usize, o: usize, name: &str| -> Result<()> {
             if l.in_dim != i || l.out_dim != o {
@@ -1030,15 +1030,9 @@ impl CpuNet {
         check(&actor_shop_decision, hd, 2, "actor_shop_decision")?;
         check(&actor_offer_fc1, hd + ed, eh, "actor_offer_fc1")?;
         check(&actor_offer_fc2, eh, 1, "actor_offer_fc2")?;
-        check(&value_fc1, hd, ch, "value_fc1")?;
-        check(&value_fc2, ch, nb, "value_fc2")?;
-        check(&survival_fc1, hd, ch, "survival_fc1")?;
-        check(&survival_fc2, ch, 3, "survival_fc2")?;
+        check(&critic_head_fc1, hd, ch, "critic_head_fc1")?;
+        check(&critic_head_fc2, ch, 4, "critic_head_fc2")?;
 
-        let mut bin_centers = [0.0f32; NUM_VALUE_BINS as usize];
-        for (k, c) in bin_centers.iter_mut().enumerate() {
-            *c = VALUE_MIN + (k as f32) * BIN_WIDTH;
-        }
         Ok(Self {
             arch,
             actor_trunk,
@@ -1052,11 +1046,8 @@ impl CpuNet {
             actor_offer_fc1,
             actor_offer_fc2,
             critic_trunk,
-            value_fc1,
-            value_fc2,
-            survival_fc1,
-            survival_fc2,
-            bin_centers,
+            critic_head_fc1,
+            critic_head_fc2,
         })
     }
 
@@ -1067,7 +1058,6 @@ impl CpuNet {
         let ed = arch.entity_dim as usize;
         let eh = arch.entity_head_hidden as usize;
         let ch = arch.critic_head_hidden as usize;
-        let nb = NUM_VALUE_BINS as usize;
         let mut net = Self::from_parts(
             CpuTrunk::zeros_test(arch),
             LinearW::zeros(hd, 2),
@@ -1081,16 +1071,14 @@ impl CpuNet {
             LinearW::zeros(eh, 1),
             CpuTrunk::zeros_test(arch),
             LinearW::zeros(hd, ch),
-            LinearW::zeros(ch, nb),
-            LinearW::zeros(hd, ch),
-            LinearW::zeros(ch, 3),
+            LinearW::zeros(ch, 4),
         )
         .expect("deterministic test shapes");
         // Seed small non-zero weights on output biases so roundtrip tests see distinct bits.
         for (i, v) in net.actor_board.b.iter_mut().enumerate() {
             *v = 0.05 * (i as f32 + 1.0);
         }
-        for (i, v) in net.survival_fc2.b.iter_mut().enumerate() {
+        for (i, v) in net.critic_head_fc2.b.iter_mut().enumerate() {
             *v = -0.1 * (i as f32);
         }
         net
@@ -1128,16 +1116,10 @@ impl CpuNet {
         }
 
         write_trunk(&mut buf, &self.critic_trunk)?;
-        for l in [
-            &self.value_fc1,
-            &self.value_fc2,
-            &self.survival_fc1,
-            &self.survival_fc2,
-        ] {
+        for l in [&self.critic_head_fc1, &self.critic_head_fc2] {
             write_linear(&mut buf, l)?;
         }
 
-        write_f32s(&mut buf, &self.bin_centers);
         let csum = fnv1a64(&buf);
         buf.extend_from_slice(&csum.to_le_bytes());
         if buf.len() != expected_bytes {
@@ -1189,7 +1171,7 @@ impl CpuNet {
                 path.display()
             );
         }
-        let mut hdr = [0u32; 13];
+        let mut hdr = [0u32; 12];
         for slot in &mut hdr {
             *slot = take_u32(&mut hdr_cur)?;
         }
@@ -1199,7 +1181,6 @@ impl CpuNet {
             (2usize, SLOT_DIM as u32),
             (3usize, OFFER_DIM as u32),
             (4usize, NUM_ACTIONS as u32),
-            (12usize, NUM_VALUE_BINS as u32),
         ];
         for (idx, exp) in game_checks {
             if hdr[idx] != exp {
@@ -1273,12 +1254,8 @@ impl CpuNet {
         let actor_offer_fc2 = read_linear(&mut cur)?;
 
         let critic_trunk = read_trunk(&mut cur, arch)?;
-        let value_fc1 = read_linear(&mut cur)?;
-        let value_fc2 = read_linear(&mut cur)?;
-        let survival_fc1 = read_linear(&mut cur)?;
-        let survival_fc2 = read_linear(&mut cur)?;
-
-        let bins = take_f32s(&mut cur, NUM_VALUE_BINS as usize)?;
+        let critic_head_fc1 = read_linear(&mut cur)?;
+        let critic_head_fc2 = read_linear(&mut cur)?;
         if !cur.is_empty() {
             bail!(
                 "{} has {} trailing unparsed bytes",
@@ -1286,7 +1263,7 @@ impl CpuNet {
                 cur.len()
             );
         }
-        let mut net = Self::from_parts(
+        Self::from_parts(
             actor_trunk,
             actor_board,
             actor_trick_family,
@@ -1298,13 +1275,9 @@ impl CpuNet {
             actor_offer_fc1,
             actor_offer_fc2,
             critic_trunk,
-            value_fc1,
-            value_fc2,
-            survival_fc1,
-            survival_fc2,
-        )?;
-        net.bin_centers.copy_from_slice(&bins);
-        Ok(net)
+            critic_head_fc1,
+            critic_head_fc2,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1459,33 +1432,21 @@ impl CpuNet {
         );
     }
 
-    /// Returns `(v_rounds, v_round, p_clear, p_nd)`.
-    pub fn infer_critic_one(&self, obs: &[f32], scratch: &mut CpuScratch) -> (f32, f32, f32, f32) {
+    /// Evaluates the single 4-output critic head into a structured [`Val4`].
+    pub fn infer_critic_one(&self, obs: &[f32], scratch: &mut CpuScratch) -> Val4 {
         debug_assert_eq!(obs.len(), OBS_DIM);
         scratch.ensure_arch(self.arch);
         self.critic_trunk.forward_one(obs, scratch);
 
-        matvec_bias(&self.value_fc1, &scratch.h_out, &mut scratch.critic_hidden);
-        silu_inplace(&mut scratch.critic_hidden);
         matvec_bias(
-            &self.value_fc2,
-            &scratch.critic_hidden,
-            &mut scratch.val_logits,
-        );
-        let val = hl_expectation(&scratch.val_logits, &self.bin_centers);
-
-        matvec_bias(
-            &self.survival_fc1,
+            &self.critic_head_fc1,
             &scratch.h_out,
             &mut scratch.critic_hidden,
         );
         silu_inplace(&mut scratch.critic_hidden);
-        let mut surv_logits = [0.0f32; 3];
-        matvec_bias(&self.survival_fc2, &scratch.critic_hidden, &mut surv_logits);
-        let v_round = 1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[0]));
-        let p_clear = 1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[1]));
-        let p_nd = p_clear * (1.0f32 / (1.0f32 + fast_exp_f32(-surv_logits[2])));
-        (val, v_round, p_clear, p_nd)
+        let mut logits = [0.0f32; 4];
+        matvec_bias(&self.critic_head_fc2, &scratch.critic_hidden, &mut logits);
+        pack_val4_logits(logits)
     }
 
     pub fn infer_full_one(
@@ -1494,7 +1455,7 @@ impl CpuNet {
         mask: &[bool],
         out_lp: &mut [f32],
         scratch: &mut CpuScratch,
-    ) -> (f32, f32, f32, f32) {
+    ) -> Val4 {
         self.infer_actor_one(obs, mask, out_lp, scratch);
         self.infer_critic_one(obs, scratch)
     }
@@ -1789,89 +1750,50 @@ impl CpuNet {
         }
     }
 
-    fn infer_critic_chunk_blas(
-        &self,
-        obs_c: &[f32],
-        v_c: &mut [f32],
-        pr_c: &mut [f32],
-        pc_c: &mut [f32],
-        pnd_c: &mut [f32],
-    ) {
+    fn infer_critic_chunk_blas(&self, obs_c: &[f32], out_c: &mut [Val4]) {
         let hd = self.arch.hidden_dim as usize;
         let ch = self.arch.critic_head_hidden as usize;
-        let nb = NUM_VALUE_BINS as usize;
-        let n = v_c.len();
+        let n = out_c.len();
         BLAS_SCRATCH.with_borrow_mut(|bs| {
             self.critic_trunk.forward_batch_blas(obs_c, n, false, bs);
 
             linear_blas(
-                &self.value_fc1,
+                &self.critic_head_fc1,
                 &bs.h_out[..n * hd],
                 n,
                 &mut bs.critic_h[..n * ch],
             );
             silu_inplace(&mut bs.critic_h[..n * ch]);
             linear_blas(
-                &self.value_fc2,
+                &self.critic_head_fc2,
                 &bs.critic_h[..n * ch],
                 n,
-                &mut bs.val_logits[..n * nb],
+                &mut bs.critic_logits[..n * 4],
             );
 
-            linear_blas(
-                &self.survival_fc1,
-                &bs.h_out[..n * hd],
-                n,
-                &mut bs.critic_h[..n * ch],
-            );
-            silu_inplace(&mut bs.critic_h[..n * ch]);
-            linear_blas(
-                &self.survival_fc2,
-                &bs.critic_h[..n * ch],
-                n,
-                &mut bs.surv_logits[..n * 3],
-            );
-
-            for lane in 0..n {
-                let v_slice = &bs.val_logits[lane * nb..(lane + 1) * nb];
-                v_c[lane] = hl_expectation(v_slice, &self.bin_centers);
-                pr_c[lane] = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3]));
-                let pc = 1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3 + 1]));
-                pc_c[lane] = pc;
-                pnd_c[lane] =
-                    pc * (1.0f32 / (1.0f32 + fast_exp_f32(-bs.surv_logits[lane * 3 + 2])));
+            for (lane, dst) in out_c.iter_mut().enumerate() {
+                let b = lane * 4;
+                *dst = pack_val4_logits([
+                    bs.critic_logits[b],
+                    bs.critic_logits[b + 1],
+                    bs.critic_logits[b + 2],
+                    bs.critic_logits[b + 3],
+                ]);
             }
         });
     }
 
     /// Single-thread batched critic inference (never enters Rayon; used inside outer-parallel search).
-    pub fn infer_batch_critic_seq(
-        &self,
-        obs_flat: &[f32],
-        batch: usize,
-        out_v: &mut [f32],
-        out_pr: &mut [f32],
-        out_pc: &mut [f32],
-        out_pnd: &mut [f32],
-    ) {
+    pub fn infer_batch_critic_seq(&self, obs_flat: &[f32], batch: usize, out: &mut [Val4]) {
         if batch == 0 {
             return;
         }
         assert!(obs_flat.len() >= batch * OBS_DIM);
-        assert!(
-            out_v.len() >= batch
-                && out_pr.len() >= batch
-                && out_pc.len() >= batch
-                && out_pnd.len() >= batch
-        );
+        assert!(out.len() >= batch);
 
         if batch == 1 {
             ONE_SCRATCH.with_borrow_mut(|sc| {
-                let (v, pr, pc, pnd) = self.infer_critic_one(&obs_flat[..OBS_DIM], sc);
-                out_v[0] = v;
-                out_pr[0] = pr;
-                out_pc[0] = pc;
-                out_pnd[0] = pnd;
+                out[0] = self.infer_critic_one(&obs_flat[..OBS_DIM], sc);
             });
             return;
         }
@@ -1881,104 +1803,68 @@ impl CpuNet {
             let n = SEQ_BLAS_TILE.min(batch - off);
             self.infer_critic_chunk_blas(
                 &obs_flat[off * OBS_DIM..(off + n) * OBS_DIM],
-                &mut out_v[off..off + n],
-                &mut out_pr[off..off + n],
-                &mut out_pc[off..off + n],
-                &mut out_pnd[off..off + n],
+                &mut out[off..off + n],
             );
             off += n;
         }
     }
 
-    pub fn infer_batch_critic(
-        &self,
-        obs_flat: &[f32],
-        batch: usize,
-        out_v: &mut [f32],
-        out_pr: &mut [f32],
-        out_pc: &mut [f32],
-        out_pnd: &mut [f32],
-    ) {
+    pub fn infer_batch_critic(&self, obs_flat: &[f32], batch: usize, out: &mut [Val4]) {
         if batch <= MIN_PAR_CHUNK {
-            self.infer_batch_critic_seq(obs_flat, batch, out_v, out_pr, out_pc, out_pnd);
+            self.infer_batch_critic_seq(obs_flat, batch, out);
             return;
         }
         assert!(obs_flat.len() >= batch * OBS_DIM);
-        assert!(
-            out_v.len() >= batch
-                && out_pr.len() >= batch
-                && out_pc.len() >= batch
-                && out_pnd.len() >= batch
-        );
+        assert!(out.len() >= batch);
 
         let chunk = adaptive_blas_chunk(batch);
         if chunk >= batch {
-            self.infer_critic_chunk_blas(
-                &obs_flat[..batch * OBS_DIM],
-                &mut out_v[..batch],
-                &mut out_pr[..batch],
-                &mut out_pc[..batch],
-                &mut out_pnd[..batch],
-            );
+            self.infer_critic_chunk_blas(&obs_flat[..batch * OBS_DIM], &mut out[..batch]);
         } else {
-            out_v[..batch]
+            out[..batch]
                 .par_chunks_mut(chunk)
-                .zip(out_pr[..batch].par_chunks_mut(chunk))
-                .zip(out_pc[..batch].par_chunks_mut(chunk))
-                .zip(out_pnd[..batch].par_chunks_mut(chunk))
                 .enumerate()
-                .for_each(|(c_idx, (((v_c, pr_c), pc_c), pnd_c))| {
+                .for_each(|(c_idx, out_c)| {
                     let start = c_idx * chunk;
-                    let n = v_c.len();
+                    let n = out_c.len();
                     self.infer_critic_chunk_blas(
                         &obs_flat[start * OBS_DIM..(start + n) * OBS_DIM],
-                        v_c,
-                        pr_c,
-                        pc_c,
-                        pnd_c,
+                        out_c,
                     );
                 });
         }
     }
 
     /// Single-thread batched actor+critic inference (never enters Rayon; used inside outer-parallel workers).
-    #[allow(clippy::too_many_arguments)]
     pub fn infer_batch_full_seq(
         &self,
         obs_flat: &[f32],
         mask_flat: &[bool],
         batch: usize,
         out_lp: &mut [f32],
-        out_v: &mut [f32],
-        out_pr: &mut [f32],
-        out_pc: &mut [f32],
-        out_pnd: &mut [f32],
+        out_val: &mut [Val4],
     ) {
         if batch == 0 {
             return;
         }
         self.infer_batch_actor_seq(obs_flat, mask_flat, batch, out_lp);
-        self.infer_batch_critic_seq(obs_flat, batch, out_v, out_pr, out_pc, out_pnd);
+        self.infer_batch_critic_seq(obs_flat, batch, out_val);
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn infer_batch_full(
         &self,
         obs_flat: &[f32],
         mask_flat: &[bool],
         batch: usize,
         out_lp: &mut [f32],
-        out_v: &mut [f32],
-        out_pr: &mut [f32],
-        out_pc: &mut [f32],
-        out_pnd: &mut [f32],
+        out_val: &mut [Val4],
     ) {
         if batch == 0 {
             return;
         }
         rayon::join(
             || self.infer_batch_actor(obs_flat, mask_flat, batch, out_lp),
-            || self.infer_batch_critic(obs_flat, batch, out_v, out_pr, out_pc, out_pnd),
+            || self.infer_batch_critic(obs_flat, batch, out_val),
         );
     }
 }
@@ -2214,24 +2100,6 @@ fn attention_active_tokens(
     }
 }
 
-fn hl_expectation(val_logits: &[f32], bin_centers: &[f32]) -> f32 {
-    debug_assert_eq!(val_logits.len(), bin_centers.len());
-    let mut max_v = f32::NEG_INFINITY;
-    for &x in val_logits.iter() {
-        if x > max_v {
-            max_v = x;
-        }
-    }
-    let mut sum_e = 0.0f32;
-    let mut weighted = 0.0f32;
-    for (&logit, &center) in val_logits.iter().zip(bin_centers.iter()) {
-        let e = fast_exp_f32(logit - max_v);
-        sum_e += e;
-        weighted += e * center;
-    }
-    weighted / sum_e.max(1.0e-12)
-}
-
 fn pool_entities(toks: &[f32], valid: &[bool], ed: usize, out_mean_max: &mut [f32]) {
     let (mean_out, max_out) = out_mean_max.split_at_mut(ed);
     mean_out.fill(0.0);
@@ -2288,7 +2156,7 @@ fn masked_log_softmax_slice(logits: &[f32], mask: &[bool], out: &mut [f32]) {
     }
 }
 
-fn pukey_arch_header(arch: ModelArch) -> Result<[u32; 13]> {
+fn pukey_arch_header(arch: ModelArch) -> Result<[u32; 12]> {
     Ok([
         u32::try_from(OBS_DIM)?,
         u32::try_from(GLOBAL_DIM)?,
@@ -2302,7 +2170,6 @@ fn pukey_arch_header(arch: ModelArch) -> Result<[u32; 13]> {
         u32::try_from(arch.entity_head_hidden)?,
         u32::try_from(arch.critic_head_hidden)?,
         u32::try_from(arch.ffn_dim)?,
-        u32::try_from(NUM_VALUE_BINS)?,
     ])
 }
 
@@ -2382,8 +2249,12 @@ fn take_f32s(cur: &mut &[u8], count: usize) -> Result<Vec<f32>> {
         .ok_or_else(|| anyhow::anyhow!("f32 count overflow"))?;
     let b = take_bytes(cur, byte_len)?;
     let mut out = Vec::with_capacity(count);
-    for &chunk in b.as_chunks::<4>().0 {
-        out.push(f32::from_le_bytes(chunk));
+    for (idx, &chunk) in b.as_chunks::<4>().0.iter().enumerate() {
+        let v = f32::from_le_bytes(chunk);
+        if !v.is_finite() {
+            bail!("non-finite f32 value ({v}) in .pukey payload at element {idx}");
+        }
+        out.push(v);
     }
     Ok(out)
 }
@@ -2529,10 +2400,8 @@ mod tests {
         fill_linear(&mut net.actor_offer_fc1, &mut seed);
         fill_linear(&mut net.actor_offer_fc2, &mut seed);
         fill_trunk(&mut net.critic_trunk, &mut seed);
-        fill_linear(&mut net.value_fc1, &mut seed);
-        fill_linear(&mut net.value_fc2, &mut seed);
-        fill_linear(&mut net.survival_fc1, &mut seed);
-        fill_linear(&mut net.survival_fc2, &mut seed);
+        fill_linear(&mut net.critic_head_fc1, &mut seed);
+        fill_linear(&mut net.critic_head_fc2, &mut seed);
         net
     }
 
@@ -2654,69 +2523,40 @@ mod tests {
             let mut sc = CpuScratch::new();
 
             let mut scalar_lp = vec![0.0f32; batch * NUM_ACTIONS];
-            let mut scalar_v = vec![0.0f32; batch];
-            let mut scalar_pr = vec![0.0f32; batch];
-            let mut scalar_pc = vec![0.0f32; batch];
-            let mut scalar_pnd = vec![0.0f32; batch];
-            for i in 0..batch {
-                let (v, pr, pc, pnd) = net.infer_full_one(
+            let mut scalar_v = vec![Val4::ZERO; batch];
+            for (i, dst) in scalar_v.iter_mut().enumerate() {
+                *dst = net.infer_full_one(
                     &obs[i * OBS_DIM..(i + 1) * OBS_DIM],
                     &mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                     &mut scalar_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                     &mut sc,
                 );
-                scalar_v[i] = v;
-                scalar_pr[i] = pr;
-                scalar_pc[i] = pc;
-                scalar_pnd[i] = pnd;
             }
 
             let mut batch_lp = vec![0.0f32; batch * NUM_ACTIONS];
-            let mut batch_v = vec![0.0f32; batch];
-            let mut batch_pr = vec![0.0f32; batch];
-            let mut batch_pc = vec![0.0f32; batch];
-            let mut batch_pnd = vec![0.0f32; batch];
-            net.infer_batch_full(
-                &obs,
-                &mask,
-                batch,
-                &mut batch_lp,
-                &mut batch_v,
-                &mut batch_pr,
-                &mut batch_pc,
-                &mut batch_pnd,
-            );
+            let mut batch_v = vec![Val4::ZERO; batch];
+            net.infer_batch_full(&obs, &mask, batch, &mut batch_lp, &mut batch_v);
 
-            let mut seq_v = vec![0.0f32; batch];
-            let mut seq_pr = vec![0.0f32; batch];
-            let mut seq_pc = vec![0.0f32; batch];
-            let mut seq_pnd = vec![0.0f32; batch];
-            net.infer_batch_critic_seq(
-                &obs,
-                batch,
-                &mut seq_v,
-                &mut seq_pr,
-                &mut seq_pc,
-                &mut seq_pnd,
-            );
+            let mut seq_v = vec![Val4::ZERO; batch];
+            net.infer_batch_critic_seq(&obs, batch, &mut seq_v);
 
             for i in 0..batch * NUM_ACTIONS {
                 let d = (scalar_lp[i] - batch_lp[i]).abs();
                 assert!(d <= 1.0e-5, "arch={arch:?} lp[{i}] diff={d}");
             }
             for i in 0..batch {
-                assert!(
-                    (scalar_v[i] - batch_v[i]).abs() <= 1.0e-5,
-                    "arch={arch:?} v[{i}] diff={}",
-                    (scalar_v[i] - batch_v[i]).abs()
-                );
-                assert!((scalar_pr[i] - batch_pr[i]).abs() <= 1.0e-5);
-                assert!((scalar_pc[i] - batch_pc[i]).abs() <= 1.0e-5);
-                assert!((scalar_pnd[i] - batch_pnd[i]).abs() <= 1.0e-5);
-                assert!((scalar_v[i] - seq_v[i]).abs() <= 1.0e-5);
-                assert!((scalar_pr[i] - seq_pr[i]).abs() <= 1.0e-5);
-                assert!((scalar_pc[i] - seq_pc[i]).abs() <= 1.0e-5);
-                assert!((scalar_pnd[i] - seq_pnd[i]).abs() <= 1.0e-5);
+                let sv = scalar_v[i];
+                let bv = batch_v[i];
+                let qv = seq_v[i];
+                assert!(sv.is_finite() && sv.n <= sv.c && sv.n <= sv.w && sv.m >= 0.0);
+                assert!((sv.c - bv.c).abs() <= 1.0e-5);
+                assert!((sv.n - bv.n).abs() <= 1.0e-5);
+                assert!((sv.w - bv.w).abs() <= 1.0e-5);
+                assert!((sv.m - bv.m).abs() <= 1.0e-5);
+                assert!((sv.c - qv.c).abs() <= 1.0e-5);
+                assert!((sv.n - qv.n).abs() <= 1.0e-5);
+                assert!((sv.w - qv.w).abs() <= 1.0e-5);
+                assert!((sv.m - qv.m).abs() <= 1.0e-5);
             }
         }
     }
@@ -2745,37 +2585,22 @@ mod tests {
             &mut t_ref_sc,
         );
         let mut s_ref_lp_b = vec![0.0f32; 8 * NUM_ACTIONS];
-        let mut s_ref_v_b = [0.0f32; 8];
-        let mut s_ref_pr_b = [0.0f32; 8];
-        let mut s_ref_pc_b = [0.0f32; 8];
-        let mut s_ref_pnd_b = [0.0f32; 8];
+        let mut s_ref_v_b = [Val4::ZERO; 8];
         let mut t_ref_lp_b = vec![0.0f32; 8 * NUM_ACTIONS];
-        let mut t_ref_v_b = [0.0f32; 8];
-        let mut t_ref_pr_b = [0.0f32; 8];
-        let mut t_ref_pc_b = [0.0f32; 8];
-        let mut t_ref_pnd_b = [0.0f32; 8];
+        let mut t_ref_v_b = [Val4::ZERO; 8];
         for i in 0..8 {
-            let (v, pr, pc, pnd) = student.infer_full_one(
+            s_ref_v_b[i] = student.infer_full_one(
                 &obs[i * OBS_DIM..(i + 1) * OBS_DIM],
                 &mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                 &mut s_ref_lp_b[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                 &mut s_ref_sc,
             );
-            s_ref_v_b[i] = v;
-            s_ref_pr_b[i] = pr;
-            s_ref_pc_b[i] = pc;
-            s_ref_pnd_b[i] = pnd;
-
-            let (v, pr, pc, pnd) = teacher.infer_full_one(
+            t_ref_v_b[i] = teacher.infer_full_one(
                 &obs[i * OBS_DIM..(i + 1) * OBS_DIM],
                 &mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                 &mut t_ref_lp_b[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                 &mut t_ref_sc,
             );
-            t_ref_v_b[i] = v;
-            t_ref_pr_b[i] = pr;
-            t_ref_pc_b[i] = pc;
-            t_ref_pnd_b[i] = pnd;
         }
 
         // Interleave TEST_SMALL_ARCH -> DEFAULT -> TEST_SMALL_ARCH on ONE_SCRATCH (TLS scalar path).
@@ -2800,19 +2625,17 @@ mod tests {
 
         // Interleave TEST_SMALL_ARCH (8) -> DEFAULT (4) -> TEST_SMALL_ARCH (6) on BLAS_SCRATCH (TLS batch path).
         let mut b_lp = vec![0.0f32; 8 * NUM_ACTIONS];
-        let mut b_v = vec![0.0f32; 8];
-        let mut b_pr = vec![0.0f32; 8];
-        let mut b_pc = vec![0.0f32; 8];
-        let mut b_pnd = vec![0.0f32; 8];
+        let mut b_v = vec![Val4::ZERO; 8];
 
-        student.infer_batch_full_seq(
-            &obs, &mask, 8, &mut b_lp, &mut b_v, &mut b_pr, &mut b_pc, &mut b_pnd,
-        );
+        student.infer_batch_full_seq(&obs, &mask, 8, &mut b_lp, &mut b_v);
         for i in 0..8 * NUM_ACTIONS {
             assert!((b_lp[i] - s_ref_lp_b[i]).abs() <= 1.0e-5);
         }
         for i in 0..8 {
-            assert!((b_v[i] - s_ref_v_b[i]).abs() <= 1.0e-5);
+            assert!((b_v[i].c - s_ref_v_b[i].c).abs() <= 1.0e-5);
+            assert!((b_v[i].n - s_ref_v_b[i].n).abs() <= 1.0e-5);
+            assert!((b_v[i].w - s_ref_v_b[i].w).abs() <= 1.0e-5);
+            assert!((b_v[i].m - s_ref_v_b[i].m).abs() <= 1.0e-5);
         }
 
         // Smaller batch on DEFAULT while BLAS_SCRATCH.cap == 8 exercises cap >= batch && arch != Some(arch).
@@ -2822,15 +2645,15 @@ mod tests {
             4,
             &mut b_lp[..4 * NUM_ACTIONS],
             &mut b_v[..4],
-            &mut b_pr[..4],
-            &mut b_pc[..4],
-            &mut b_pnd[..4],
         );
         for i in 0..4 * NUM_ACTIONS {
             assert!((b_lp[i] - t_ref_lp_b[i]).abs() <= 1.0e-5);
         }
         for i in 0..4 {
-            assert!((b_v[i] - t_ref_v_b[i]).abs() <= 1.0e-5);
+            assert!((b_v[i].c - t_ref_v_b[i].c).abs() <= 1.0e-5);
+            assert!((b_v[i].n - t_ref_v_b[i].n).abs() <= 1.0e-5);
+            assert!((b_v[i].w - t_ref_v_b[i].w).abs() <= 1.0e-5);
+            assert!((b_v[i].m - t_ref_v_b[i].m).abs() <= 1.0e-5);
         }
 
         // Switch back to TEST_SMALL_ARCH with batch == 6 <= cap (8).
@@ -2840,18 +2663,15 @@ mod tests {
             6,
             &mut b_lp[..6 * NUM_ACTIONS],
             &mut b_v[..6],
-            &mut b_pr[..6],
-            &mut b_pc[..6],
-            &mut b_pnd[..6],
         );
         for i in 0..6 * NUM_ACTIONS {
             assert!((b_lp[i] - s_ref_lp_b[i]).abs() <= 1.0e-5);
         }
         for i in 0..6 {
-            assert!((b_v[i] - s_ref_v_b[i]).abs() <= 1.0e-5);
-            assert!((b_pr[i] - s_ref_pr_b[i]).abs() <= 1.0e-5);
-            assert!((b_pc[i] - s_ref_pc_b[i]).abs() <= 1.0e-5);
-            assert!((b_pnd[i] - s_ref_pnd_b[i]).abs() <= 1.0e-5);
+            assert!((b_v[i].c - s_ref_v_b[i].c).abs() <= 1.0e-5);
+            assert!((b_v[i].n - s_ref_v_b[i].n).abs() <= 1.0e-5);
+            assert!((b_v[i].w - s_ref_v_b[i].w).abs() <= 1.0e-5);
+            assert!((b_v[i].m - s_ref_v_b[i].m).abs() <= 1.0e-5);
         }
     }
 
@@ -2958,7 +2778,7 @@ mod tests {
         net.save_pukey(&base_path).expect("save student");
         let orig = fs::read(&base_path).expect("read student");
 
-        // 2. Valid student 68-byte header padded with extra trailing bytes (both small and 512 MiB sparse)
+        // 2. Valid student 60-byte header padded with extra trailing bytes (both small and 256 MiB sparse)
         // is rejected cleanly after reading the header without allocating/hashing the tail.
         let mut small_padded = orig[..PUKEY_HEADER_BYTES].to_vec();
         small_padded.extend_from_slice(&[0u8; 256]);
@@ -2977,10 +2797,17 @@ mod tests {
             use std::io::Write;
             let mut f = fs::File::create(&sparse_hdr_path).expect("create sparse padded");
             f.write_all(&orig[..PUKEY_HEADER_BYTES])
-                .expect("write 68-byte header");
+                .expect("write 60-byte header");
             f.set_len(MAX_PUKEY_BYTES).expect("set_len MAX_PUKEY_BYTES");
         }
         assert!(CpuNet::load_pukey(&sparse_hdr_path).is_err());
+
+        // 3. Version 2 header is strictly rejected.
+        let mut v2 = orig.clone();
+        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let v2_path = dir.join("v2.pukey");
+        fs::write(&v2_path, &v2).expect("write v2");
+        assert!(CpuNet::load_pukey(&v2_path).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3001,7 +2828,6 @@ mod tests {
         let ed = a1.entity_dim as usize;
         let eh = a1.entity_head_hidden as usize;
         let ch = a1.critic_head_hidden as usize;
-        let nb = NUM_VALUE_BINS as usize;
 
         let bad_trunks = CpuNet::from_parts(
             CpuTrunk::zeros_test(a1),
@@ -3016,9 +2842,7 @@ mod tests {
             LinearW::zeros(eh, 1),
             CpuTrunk::zeros_test(a2),
             LinearW::zeros(hd, ch),
-            LinearW::zeros(ch, nb),
-            LinearW::zeros(hd, ch),
-            LinearW::zeros(ch, 3),
+            LinearW::zeros(ch, 4),
         );
         assert!(bad_trunks.is_err());
 
@@ -3035,9 +2859,7 @@ mod tests {
             LinearW::zeros(eh, 1),
             CpuTrunk::zeros_test(a1),
             LinearW::zeros(hd, ch),
-            LinearW::zeros(ch, nb),
-            LinearW::zeros(hd, ch),
-            LinearW::zeros(ch, 3),
+            LinearW::zeros(ch, 4),
         );
         assert!(bad_head.is_err());
     }
@@ -3133,7 +2955,6 @@ mod tests {
 
         let eh = a1.entity_head_hidden as usize;
         let ch = a1.critic_head_hidden as usize;
-        let nb = NUM_VALUE_BINS as usize;
 
         // 3. CpuNet::from_parts rejects mismatched trunk arches sharing hidden_dim.
         assert!(
@@ -3150,9 +2971,7 @@ mod tests {
                 pub_linear(eh, 1),
                 pub_trunk(a2),
                 pub_linear(hd, ch),
-                pub_linear(ch, nb),
-                pub_linear(hd, ch),
-                pub_linear(ch, 3),
+                pub_linear(ch, 4),
             )
             .is_err()
         );
@@ -3172,9 +2991,7 @@ mod tests {
                 pub_linear(eh, 1),
                 pub_trunk(a1),
                 pub_linear(hd, ch),
-                pub_linear(ch, nb),
-                pub_linear(hd, ch),
-                pub_linear(ch, 3),
+                pub_linear(ch, 4),
             )
             .is_err()
         );
@@ -3194,9 +3011,7 @@ mod tests {
                 pub_linear(eh, 1),
                 pub_trunk(a1),
                 pub_linear(hd, ch),
-                pub_linear(ch, nb),
-                pub_linear(hd, ch),
-                pub_linear(ch, 3),
+                pub_linear(ch, 4),
             )
             .is_ok()
         );
@@ -3223,38 +3038,23 @@ mod tests {
         let mut sc_a = CpuScratch::new();
         let mut sc_b = CpuScratch::new();
         let mut ref_a_lp = vec![0.0f32; 8 * NUM_ACTIONS];
-        let mut ref_a_v = [0.0f32; 8];
-        let mut ref_a_pr = [0.0f32; 8];
-        let mut ref_a_pc = [0.0f32; 8];
-        let mut ref_a_pnd = [0.0f32; 8];
+        let mut ref_a_v = [Val4::ZERO; 8];
         let mut ref_b_lp = vec![0.0f32; 8 * NUM_ACTIONS];
-        let mut ref_b_v = [0.0f32; 8];
-        let mut ref_b_pr = [0.0f32; 8];
-        let mut ref_b_pc = [0.0f32; 8];
-        let mut ref_b_pnd = [0.0f32; 8];
+        let mut ref_b_v = [Val4::ZERO; 8];
 
         for i in 0..8 {
-            let (v, pr, pc, pnd) = net_a.infer_full_one(
+            ref_a_v[i] = net_a.infer_full_one(
                 &obs[i * OBS_DIM..(i + 1) * OBS_DIM],
                 &mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                 &mut ref_a_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                 &mut sc_a,
             );
-            ref_a_v[i] = v;
-            ref_a_pr[i] = pr;
-            ref_a_pc[i] = pc;
-            ref_a_pnd[i] = pnd;
-
-            let (v, pr, pc, pnd) = net_b.infer_full_one(
+            ref_b_v[i] = net_b.infer_full_one(
                 &obs[i * OBS_DIM..(i + 1) * OBS_DIM],
                 &mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                 &mut ref_b_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                 &mut sc_b,
             );
-            ref_b_v[i] = v;
-            ref_b_pr[i] = pr;
-            ref_b_pc[i] = pc;
-            ref_b_pnd[i] = pnd;
         }
         // Interleave on ONE_SCRATCH (TLS scalar path) and shared CpuScratch.
         let mut lp1 = vec![0.0f32; NUM_ACTIONS];
@@ -3268,31 +3068,29 @@ mod tests {
         let mut shared_sc = CpuScratch::new();
         assert_eq!(
             net_b.infer_critic_one(&obs[..OBS_DIM], &mut shared_sc),
-            (ref_b_v[0], ref_b_pr[0], ref_b_pc[0], ref_b_pnd[0])
+            ref_b_v[0]
         );
         assert_eq!(
             net_a.infer_critic_one(&obs[..OBS_DIM], &mut shared_sc),
-            (ref_a_v[0], ref_a_pr[0], ref_a_pc[0], ref_a_pnd[0])
+            ref_a_v[0]
         );
-        assert!(ref_a_pnd[0] <= ref_a_pc[0]);
-        assert!(ref_b_pnd[0] <= ref_b_pc[0]);
+        assert!(
+            ref_a_v[0].n <= ref_a_v[0].c && ref_a_v[0].n <= ref_a_v[0].w && ref_a_v[0].m >= 0.0
+        );
+        assert!(
+            ref_b_v[0].n <= ref_b_v[0].c && ref_b_v[0].n <= ref_b_v[0].w && ref_b_v[0].m >= 0.0
+        );
 
         // Interleave on BLAS_SCRATCH with shrinking batch sizes: A(8) -> B(5) -> A(3) -> B(7) -> A(2).
         struct BatchRef<'a> {
             net: &'a CpuNet,
             bs: usize,
             lp: &'a [f32],
-            v: &'a [f32],
-            pr: &'a [f32],
-            pc: &'a [f32],
-            pnd: &'a [f32],
+            v: &'a [Val4],
         }
 
         let mut b_lp = vec![0.0f32; 8 * NUM_ACTIONS];
-        let mut b_v = [0.0f32; 8];
-        let mut b_pr = [0.0f32; 8];
-        let mut b_pc = [0.0f32; 8];
-        let mut b_pnd = [0.0f32; 8];
+        let mut b_v = [Val4::ZERO; 8];
 
         let steps = [
             BatchRef {
@@ -3300,45 +3098,30 @@ mod tests {
                 bs: 8,
                 lp: &ref_a_lp,
                 v: &ref_a_v,
-                pr: &ref_a_pr,
-                pc: &ref_a_pc,
-                pnd: &ref_a_pnd,
             },
             BatchRef {
                 net: &net_b,
                 bs: 5,
                 lp: &ref_b_lp,
                 v: &ref_b_v,
-                pr: &ref_b_pr,
-                pc: &ref_b_pc,
-                pnd: &ref_b_pnd,
             },
             BatchRef {
                 net: &net_a,
                 bs: 3,
                 lp: &ref_a_lp,
                 v: &ref_a_v,
-                pr: &ref_a_pr,
-                pc: &ref_a_pc,
-                pnd: &ref_a_pnd,
             },
             BatchRef {
                 net: &net_b,
                 bs: 7,
                 lp: &ref_b_lp,
                 v: &ref_b_v,
-                pr: &ref_b_pr,
-                pc: &ref_b_pc,
-                pnd: &ref_b_pnd,
             },
             BatchRef {
                 net: &net_a,
                 bs: 2,
                 lp: &ref_a_lp,
                 v: &ref_a_v,
-                pr: &ref_a_pr,
-                pc: &ref_a_pc,
-                pnd: &ref_a_pnd,
             },
         ];
         for s in steps {
@@ -3348,27 +3131,38 @@ mod tests {
                 s.bs,
                 &mut b_lp[..s.bs * NUM_ACTIONS],
                 &mut b_v[..s.bs],
-                &mut b_pr[..s.bs],
-                &mut b_pc[..s.bs],
-                &mut b_pnd[..s.bs],
             );
             for i in 0..s.bs * NUM_ACTIONS {
                 assert!((b_lp[i] - s.lp[i]).abs() <= 1.0e-5);
             }
             for i in 0..s.bs {
-                assert!(
-                    (b_v[i] - s.v[i]).abs() <= 5.0e-5,
-                    "bs={} i={} b_v={} s_v={} diff={}",
-                    s.bs,
-                    i,
-                    b_v[i],
-                    s.v[i],
-                    (b_v[i] - s.v[i]).abs()
-                );
-                assert!((b_pr[i] - s.pr[i]).abs() <= 1.0e-5);
-                assert!((b_pc[i] - s.pc[i]).abs() <= 1.0e-5);
-                assert!((b_pnd[i] - s.pnd[i]).abs() <= 1.0e-5);
+                assert!((b_v[i].c - s.v[i].c).abs() <= 1.0e-5);
+                assert!((b_v[i].n - s.v[i].n).abs() <= 1.0e-5);
+                assert!((b_v[i].w - s.v[i].w).abs() <= 1.0e-5);
+                assert!((b_v[i].m - s.v[i].m).abs() <= 1.0e-5);
             }
         }
+    }
+
+    #[test]
+    fn pukey_rejects_non_finite_weights_with_valid_checksum() {
+        assert!(LinearW::new(2, 1, vec![0.0, f32::NAN], vec![0.0]).is_err());
+        assert!(LinearW::new(2, 1, vec![0.0, 0.0], vec![f32::INFINITY]).is_err());
+        assert!(LayerNormW::new(2, vec![1.0, f32::NEG_INFINITY], vec![0.0, 0.0]).is_err());
+        assert!(LayerNormW::new(2, vec![1.0, 1.0], vec![f32::NAN, 0.0]).is_err());
+
+        let base = CpuNet::new_deterministic_for_test();
+        let tmp =
+            std::env::temp_dir().join(format!("pukey_nonfinite_test_{}.pukey", std::process::id()));
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut corrupted = base.clone();
+            corrupted.critic_head_fc2.b[0] = bad;
+            corrupted.save_pukey(&tmp).unwrap();
+            assert!(
+                CpuNet::load_pukey(&tmp).is_err(),
+                "expected load_pukey to reject {bad} even with valid checksum"
+            );
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 }

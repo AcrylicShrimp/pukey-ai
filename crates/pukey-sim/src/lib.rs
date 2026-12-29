@@ -13,6 +13,4 @@ pub use obs::{
     SLOT_INTACT_OFFSET, SLOT_P_BOTH_BUST_OFFSET, SLOT_P_BUST_OFFSET, SLOT_P_PLAYER_OVERKILL_OFFSET,
 };
 pub use rng::Rng;
-pub use state::{
-    ChallengeState, CrnClock, HandBuf, MAX_SNAPSHOT_JSON_BYTES, Phase, ROUND_TURN_GAMMA, StepResult,
-};
+pub use state::{ChallengeState, CrnClock, HandBuf, MAX_SNAPSHOT_JSON_BYTES, Phase, StepResult};

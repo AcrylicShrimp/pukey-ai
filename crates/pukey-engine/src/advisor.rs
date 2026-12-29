@@ -1,4 +1,4 @@
-//! Strictly Fair-Play advisor session bridging public game snapshots to Expectimax Search.
+//! Strictly Fair-Play advisor session bridging public game snapshots to Gumbel-CBMCTS search.
 //! Never accepts hidden post-shuffle glass identities; maintains exact Bayesian `BoardBelief`
 //! from the pre-shuffle sorted multiset plus player-visible reveals/overrides only.
 
@@ -17,7 +17,8 @@ use pukey_sim::{Action, GameData, Phase, Rng};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::search::{LeafCache, SearchAdvice, SearchBackend, advise_cached};
+use crate::cpu_infer::CpuNet;
+use crate::search::{DEFAULT_SEARCH_SIMS, SearchResult, run_search_cpu};
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct LiveHandCard {
@@ -239,8 +240,8 @@ fn default_one_usize() -> usize {
 pub struct EvalSnapshot {
     pub p_clear: f32,
     pub p_nd: f32,
-    pub v_round: f32,
-    pub v_rounds: f32,
+    pub p_win_round: f32,
+    pub expected_toasts: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -273,12 +274,10 @@ pub struct ActionRecommendation {
     #[serde(default)]
     pub equiv_slots: Vec<usize>,
     pub prob: f32,
-    pub utility: f32,
-    pub delta_p_clear: f32,
     pub p_clear: f32,
     pub p_nd: f32,
-    pub v_round: f32,
-    pub bust: f32,
+    pub p_win_round: f32,
+    pub expected_toasts: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -288,7 +287,7 @@ pub struct ShopOfferSummary {
     pub name: String,
     pub category: String,
     pub cost: i32,
-    pub buy_recommended: bool,
+    pub buy_order: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -296,7 +295,6 @@ pub struct ShopSummary {
     pub scanned: usize,
     pub total: usize,
     pub searches_left: i32,
-    pub headline: String,
     pub offers: Vec<ShopOfferSummary>,
 }
 
@@ -317,13 +315,13 @@ pub struct AdviceOutput {
     pub search_ms: f64,
 }
 
-/// Stateful Fair-Play advisor session tracking `BoardBelief` and `LeafCache` across live turns.
+/// Stateful Fair-Play advisor session tracking validated `BoardBelief` across live turns.
+/// Search trees are created fresh per decision with zero cross-decision tree reuse.
 pub struct AdvisorSession {
     last_seq: u64,
     board_gen: u64,
     belief: BoardBelief,
     belief_locked: bool,
-    cache: LeafCache,
 }
 
 impl Default for AdvisorSession {
@@ -339,18 +337,17 @@ impl AdvisorSession {
             board_gen: u64::MAX,
             belief: BoardBelief::from_dealt([0; 3]),
             belief_locked: false,
-            cache: LeafCache::new(),
         }
     }
 
-    pub fn process_snapshot<B: SearchBackend>(
+    pub fn process_snapshot(
         &mut self,
         data: &GameData,
-        backend: B,
+        net: &CpuNet,
         snap: &LiveStateSnapshot,
     ) -> AdviceOutput {
         let start = std::time::Instant::now();
-        match self.process_inner(data, backend, snap, start) {
+        match self.process_inner(data, net, snap, start) {
             Ok(out) => out,
             Err(err) => AdviceOutput {
                 seq: snap.seq,
@@ -369,30 +366,39 @@ impl AdvisorSession {
         }
     }
 
-    fn process_inner<B: SearchBackend>(
+    fn process_inner(
         &mut self,
         data: &GameData,
-        backend: B,
+        net: &CpuNet,
         snap: &LiveStateSnapshot,
         start: std::time::Instant,
     ) -> Result<AdviceOutput> {
+        let mut next_board_gen = self.board_gen;
+        let mut next_belief = self.belief;
+        let mut next_locked = self.belief_locked;
         if snap.seq < self.last_seq {
-            self.board_gen = u64::MAX;
-            self.belief_locked = false;
+            next_board_gen = u64::MAX;
+            next_locked = false;
         }
-        self.last_seq = snap.seq;
 
         if let Some(wait_msg) = waiting_phase_message(&snap.phase) {
             if snap.phase == "Idle" {
-                self.belief_locked = false;
+                next_locked = false;
             }
+            self.last_seq = snap.seq;
+            self.board_gen = next_board_gen;
+            self.belief = next_belief;
+            self.belief_locked = next_locked;
             return Ok(waiting_output(snap, wait_msg, start));
         }
 
         let phase = parse_phase(&snap.phase)?;
         if matches!(phase, Phase::Terminal { .. }) {
-            self.belief_locked = false;
             let cleared = matches!(phase, Phase::Terminal { cleared: true });
+            self.last_seq = snap.seq;
+            self.board_gen = next_board_gen;
+            self.belief = next_belief;
+            self.belief_locked = false;
             return Ok(AdviceOutput {
                 seq: snap.seq,
                 status: "terminal".to_string(),
@@ -406,13 +412,9 @@ impl AdvisorSession {
                 phase: snap.phase.clone(),
                 eval: Some(EvalSnapshot {
                     p_clear: if cleared { 1.0 } else { 0.0 },
-                    p_nd: if cleared && snap.total_busts == Some(0) {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    v_round: if cleared { 1.0 } else { 0.0 },
-                    v_rounds: 0.0,
+                    p_nd: if cleared { 1.0 } else { 0.0 },
+                    p_win_round: if cleared { 1.0 } else { 0.0 },
+                    expected_toasts: 0.0,
                 }),
                 best_action: None,
                 recommendations: Vec::new(),
@@ -452,8 +454,38 @@ impl AdvisorSession {
                     start,
                 ));
             }
-            self.update_belief(data, snap, phase);
-            if !self.belief_locked {
+            match compute_next_belief(
+                data,
+                snap,
+                phase,
+                &mut next_board_gen,
+                &mut next_belief,
+                &mut next_locked,
+            ) {
+                BeliefUpdate::Ready => {}
+                BeliefUpdate::AwaitingDeal => {
+                    // New board entered without pre-shuffle deal IDs: invalidate the old board
+                    // lock while preserving prior belief and last_seq until a fresh deal arrives.
+                    self.belief_locked = false;
+                    return Ok(waiting_output(
+                        snap,
+                        "Waiting for next board deal to lock pre-shuffle drinks",
+                        start,
+                    ));
+                }
+                BeliefUpdate::Contradictory => {
+                    return Ok(waiting_output(
+                        snap,
+                        "Contradictory glass drink observation; waiting for consistent state",
+                        start,
+                    ));
+                }
+            }
+            if !next_locked {
+                self.last_seq = snap.seq;
+                self.board_gen = next_board_gen;
+                self.belief = next_belief;
+                self.belief_locked = false;
                 return Ok(waiting_output(
                     snap,
                     "Waiting for next board deal to lock pre-shuffle drinks",
@@ -461,6 +493,10 @@ impl AdvisorSession {
                 ));
             }
             if phase != Phase::BoardReroll && !snap.glasses.iter().any(|g| g.intact) {
+                self.last_seq = snap.seq;
+                self.board_gen = next_board_gen;
+                self.belief = next_belief;
+                self.belief_locked = next_locked;
                 return Ok(waiting_output(
                     snap,
                     "Waiting for active board glasses...",
@@ -470,15 +506,14 @@ impl AdvisorSession {
         }
 
         if phase == Phase::SoulShop {
-            self.belief_locked = false;
+            next_locked = false;
             let total = expected_shop_offers(snap);
-            let scanned = snap
-                .shop_scanned_soul_ids
-                .iter()
-                .flatten()
-                .filter(|id| !id.is_empty())
-                .count();
+            let (scanned, validated_slots) = validate_shop_scanned_souls(data, snap)?;
             if snap.shop_searches_left > 0 && scanned < total && !snap.force_shop_advise {
+                self.last_seq = snap.seq;
+                self.board_gen = next_board_gen;
+                self.belief = next_belief;
+                self.belief_locked = false;
                 let warning = live_state_warning(snap, phase);
                 let message = if warning.is_some()
                     && snap.shop_is_lose
@@ -501,13 +536,23 @@ impl AdvisorSession {
                     best_action: None,
                     recommendations: Vec::new(),
                     slots: Vec::new(),
-                    shop: Some(build_scanning_shop_summary(data, snap, scanned, total)),
+                    shop: Some(build_scanning_shop_summary(
+                        data,
+                        snap,
+                        &validated_slots,
+                        scanned,
+                        total,
+                    )),
                     search_ms: start.elapsed().as_secs_f64() * 1000.0,
                 });
             }
         }
 
         if phase == Phase::DiscardExcess && snap.discard_selection_uncertain {
+            self.last_seq = snap.seq;
+            self.board_gen = next_board_gen;
+            self.belief = next_belief;
+            self.belief_locked = next_locked;
             return Ok(waiting_output(
                 snap,
                 "Waiting for discard selection...",
@@ -515,18 +560,33 @@ impl AdvisorSession {
             ));
         }
 
-        let st = self.reconstruct_state(data, snap, phase)?;
-        if phase == Phase::SelectGlass
-            && (st.skip_player_pick
-                || !(0..3).any(|s| st.glass_intact[s] && st.first_player_pick != Some(s)))
-        {
-            return Ok(waiting_output(
-                snap,
-                "Waiting for Cheer resolution...",
-                start,
-            ));
+        let st = reconstruct_state_with_belief(data, snap, phase, next_belief)?;
+        if phase == Phase::SelectGlass {
+            let pickable_glasses = (0..3)
+                .filter(|&s| st.glass_intact[s] && st.first_player_pick != Some(s))
+                .count();
+            let needed_picks = if st.double_fist_remaining >= 2 && st.first_player_pick.is_none() {
+                2
+            } else {
+                1
+            };
+            if st.skip_player_pick || pickable_glasses < needed_picks {
+                self.last_seq = snap.seq;
+                self.board_gen = next_board_gen;
+                self.belief = next_belief;
+                self.belief_locked = next_locked;
+                return Ok(waiting_output(
+                    snap,
+                    "Waiting for Cheer resolution...",
+                    start,
+                ));
+            }
         }
         if phase == Phase::DiscardExcess && st.hand.len() <= st.hand_limit as usize {
+            self.last_seq = snap.seq;
+            self.board_gen = next_board_gen;
+            self.belief = next_belief;
+            self.belief_locked = next_locked;
             let msg = if snap.hand.iter().any(|c| c.selected) {
                 "Waiting for discard confirmation..."
             } else {
@@ -535,6 +595,10 @@ impl AdvisorSession {
             return Ok(waiting_output(snap, msg, start));
         }
         if phase == Phase::FamRuleSuggest && st.pending_fam_rules_len == 0 {
+            self.last_seq = snap.seq;
+            self.board_gen = next_board_gen;
+            self.belief = next_belief;
+            self.belief_locked = next_locked;
             return Ok(waiting_output(
                 snap,
                 "Waiting for Fam rule suggestion...",
@@ -542,7 +606,13 @@ impl AdvisorSession {
             ));
         }
 
-        let advice = advise_cached(data, backend, &st, &mut self.cache);
+        // Commit session state only after parsing, belief checks, and reconstruction succeed.
+        self.last_seq = snap.seq;
+        self.board_gen = next_board_gen;
+        self.belief = next_belief;
+        self.belief_locked = next_locked;
+
+        let advice = run_search_cpu(data, net, &st, DEFAULT_SEARCH_SIMS, None);
         Ok(self.format_advice(
             data,
             snap,
@@ -552,251 +622,377 @@ impl AdvisorSession {
         ))
     }
 
-    fn update_belief(&mut self, data: &GameData, snap: &LiveStateSnapshot, phase: Phase) {
-        if snap.board_gen != self.board_gen {
-            self.board_gen = snap.board_gen;
-            self.belief_locked = false;
-        }
-
-        let dealt_res: Option<[u8; 3]> = (|| {
-            let d0 = data.find_drink_index_by_id(snap.dealt_drink_ids[0]?)? as u8;
-            let d1 = data.find_drink_index_by_id(snap.dealt_drink_ids[1]?)? as u8;
-            let d2 = data.find_drink_index_by_id(snap.dealt_drink_ids[2]?)? as u8;
-            Some([d0, d1, d2])
-        })();
-
-        if let Some(dealt) = dealt_res {
-            let fresh = BoardBelief::from_dealt(dealt);
-            if phase == Phase::BoardReroll
-                || !self.belief_locked
-                || fresh.multiset_drinks != self.belief.multiset_drinks
-            {
-                self.belief = fresh;
-                self.belief_locked = true;
-            }
-        } else if !self.belief_locked {
-            // Mid-board attachment: lock only if every slot was already explicitly revealed.
-            let full_revealed: Option<[u8; 3]> = (|| {
-                let g0 = snap.glasses[0]
-                    .known_drink_id
-                    .or(snap.glasses[0].overridden_drink_id)?;
-                let g1 = snap.glasses[1]
-                    .known_drink_id
-                    .or(snap.glasses[1].overridden_drink_id)?;
-                let g2 = snap.glasses[2]
-                    .known_drink_id
-                    .or(snap.glasses[2].overridden_drink_id)?;
-                Some([
-                    data.find_drink_index_by_id(g0)? as u8,
-                    data.find_drink_index_by_id(g1)? as u8,
-                    data.find_drink_index_by_id(g2)? as u8,
-                ])
-            })();
-            if let Some(rev) = full_revealed {
-                self.belief = BoardBelief::from_dealt(rev);
-                if phase != Phase::BoardReroll {
-                    for (s, &d_idx) in rev.iter().enumerate() {
-                        self.belief.observe_original_slot(s, d_idx);
-                    }
-                }
-                self.belief_locked = true;
-            }
-        }
-
-        if !self.belief_locked || phase == Phase::BoardReroll {
-            return;
-        }
-        for (s, g) in snap.glasses.iter().enumerate() {
-            if let Some(known_id) = g.known_drink_id
-                && let Some(d_idx) = data.find_drink_index_by_id(known_id)
-            {
-                let d = d_idx as u8;
-                if self.belief.can_observe_original_slot(s, d) {
-                    self.belief.observe_original_slot(s, d);
-                } else {
-                    self.belief.set_override(s, d);
-                }
-            }
-            if let Some(ovr_id) = g.overridden_drink_id
-                && let Some(d_idx) = data.find_drink_index_by_id(ovr_id)
-            {
-                self.belief.set_override(s, d_idx as u8);
-            }
-        }
-    }
-
+    #[cfg(test)]
     fn reconstruct_state(
         &self,
         data: &GameData,
         snap: &LiveStateSnapshot,
         phase: Phase,
     ) -> Result<ChallengeState> {
-        let mut st = ChallengeState::new(data, 1);
-        st.rng = Rng::new(snap.seq.wrapping_add(1));
-        st.phase = phase;
-        st.round = snap.round.clamp(1, data.challenge.rounds.len());
-        st.milestone_retry_cleared = match snap.challenge_level4_battle {
-            Some(false) => st.is_level4_milestone(data),
-            Some(true) | None => false,
+        reconstruct_state_with_belief(data, snap, phase, self.belief)
+    }
+}
+
+enum BeliefUpdate {
+    Ready,
+    AwaitingDeal,
+    Contradictory,
+}
+
+/// Returns the sorted pre-shuffle deal drink IDs adopted for a `BoardReroll` snapshot:
+/// either all 3 explicit registered `dealt_drink_ids`, or (when explicit deal IDs are absent
+/// or invalid) all 3 opened, non-overridden glasses with registered `known_drink_id`.
+pub fn resolved_board_reroll_deal_ids(
+    data: &GameData,
+    snap: &LiveStateSnapshot,
+) -> Option<[i32; 3]> {
+    if snap
+        .glasses
+        .iter()
+        .any(|g| !g.opened && (g.known_drink_id.is_some() || g.overridden_drink_id.is_some()))
+    {
+        return None;
+    }
+    let explicit: Option<[i32; 3]> = (|| {
+        let mut ids = [
+            snap.dealt_drink_ids[0]?,
+            snap.dealt_drink_ids[1]?,
+            snap.dealt_drink_ids[2]?,
+        ];
+        for &id in &ids {
+            data.find_drink_index_by_id(id)?;
+        }
+        ids.sort_unstable();
+        Some(ids)
+    })();
+    if explicit.is_some() {
+        return explicit;
+    }
+    // Mid-board attach in BoardReroll only if every glass is explicitly opened with its
+    // original known_drink_id and NO HoH overrides. Never silently reuse a prior board lock.
+    let mut ids = [0i32; 3];
+    for (s, g) in snap.glasses.iter().enumerate() {
+        if !g.opened || g.overridden_drink_id.is_some() {
+            return None;
+        }
+        let id = g.known_drink_id?;
+        data.find_drink_index_by_id(id)?;
+        ids[s] = id;
+    }
+    ids.sort_unstable();
+    Some(ids)
+}
+
+fn compute_next_belief(
+    data: &GameData,
+    snap: &LiveStateSnapshot,
+    phase: Phase,
+    board_gen: &mut u64,
+    belief: &mut BoardBelief,
+    belief_locked: &mut bool,
+) -> BeliefUpdate {
+    if snap
+        .glasses
+        .iter()
+        .any(|g| !g.opened && (g.known_drink_id.is_some() || g.overridden_drink_id.is_some()))
+    {
+        return BeliefUpdate::Contradictory;
+    }
+
+    if snap.board_gen != *board_gen {
+        *board_gen = snap.board_gen;
+        *belief_locked = false;
+    }
+
+    if phase == Phase::BoardReroll {
+        if let Some(ids) = resolved_board_reroll_deal_ids(data, snap) {
+            let dealt = [
+                data.find_drink_index_by_id(ids[0]).unwrap() as u8,
+                data.find_drink_index_by_id(ids[1]).unwrap() as u8,
+                data.find_drink_index_by_id(ids[2]).unwrap() as u8,
+            ];
+            *belief = BoardBelief::from_dealt(dealt);
+            *belief_locked = true;
+            return BeliefUpdate::Ready;
+        }
+        return BeliefUpdate::AwaitingDeal;
+    }
+
+    let dealt_res: Option<[u8; 3]> = (|| {
+        let d0 = data.find_drink_index_by_id(snap.dealt_drink_ids[0]?)? as u8;
+        let d1 = data.find_drink_index_by_id(snap.dealt_drink_ids[1]?)? as u8;
+        let d2 = data.find_drink_index_by_id(snap.dealt_drink_ids[2]?)? as u8;
+        Some([d0, d1, d2])
+    })();
+
+    let mut cand = *belief;
+    let mut cand_locked = *belief_locked;
+    if let Some(dealt) = dealt_res {
+        let fresh = BoardBelief::from_dealt(dealt);
+        if !cand_locked || fresh.multiset_drinks != cand.multiset_drinks {
+            cand = fresh;
+            cand_locked = true;
+        }
+    } else if !cand_locked {
+        // Mid-board attachment: lock only if every slot was already explicitly revealed.
+        let full_revealed: Option<[u8; 3]> = (|| {
+            let mut arr = [0u8; 3];
+            for (s, g) in snap.glasses.iter().enumerate() {
+                if !g.opened {
+                    return None;
+                }
+                let id = g.known_drink_id.or(g.overridden_drink_id)?;
+                arr[s] = data.find_drink_index_by_id(id)? as u8;
+            }
+            Some(arr)
+        })();
+        if let Some(rev) = full_revealed {
+            cand = BoardBelief::from_dealt(rev);
+            for (s, &d_idx) in rev.iter().enumerate() {
+                cand.observe_original_slot(s, d_idx);
+            }
+            cand_locked = true;
+        }
+    }
+
+    if !cand_locked {
+        *belief = cand;
+        *belief_locked = false;
+        return BeliefUpdate::Ready;
+    }
+
+    let apply_obs = |b: &mut BoardBelief| -> bool {
+        for (s, g) in snap.glasses.iter().enumerate() {
+            if !g.opened {
+                continue;
+            }
+            if let Some(known_id) = g.known_drink_id {
+                let Some(d_idx) = data.find_drink_index_by_id(known_id) else {
+                    return false;
+                };
+                let d = d_idx as u8;
+                if !b.can_observe_original_slot(s, d) {
+                    return false;
+                }
+                b.observe_original_slot(s, d);
+            }
+            if let Some(ovr_id) = g.overridden_drink_id {
+                let Some(d_idx) = data.find_drink_index_by_id(ovr_id) else {
+                    return false;
+                };
+                b.set_override(s, d_idx as u8);
+            }
+        }
+        true
+    };
+
+    if !apply_obs(&mut cand) {
+        // Recover if an earlier transient snapshot over-constrained belief on the same dealt board.
+        // Never wipe a prior HoH override when the new frame reports that slot as unopened.
+        for (s, g) in snap.glasses.iter().enumerate() {
+            if !g.opened && belief.overridden[s].is_some() {
+                return BeliefUpdate::Contradictory;
+            }
+        }
+        let Some(dealt) = dealt_res else {
+            return BeliefUpdate::Contradictory;
         };
-        st.turn_in_round = snap.turn_in_round;
-        st.player_level = snap.player_level.clamp(1, data.player_levels.len());
-        st.total_battle_xp = snap.total_battle_xp.max(0);
-        st.run_alcohol_consumed = snap.run_alcohol_consumed.max(0);
-        st.persistent_alcohol_max_bonus = snap.persistent_alcohol_max_bonus;
-        st.player_alcohol = snap.player_alcohol.max(0);
-        st.fam_alcohol = snap.fam_alcohol.max(0);
-        st.fam_alcohol_max = snap
-            .fam_alcohol_max
-            .unwrap_or_else(|| data.challenge_fam_alcohol_max(st.round))
-            .max(1);
-        st.max_lp = snap
-            .max_lp
-            .unwrap_or_else(|| data.player_level(st.player_level).lp)
-            .clamp(0, 5);
-        st.lp = snap.lp.clamp(0, st.max_lp);
-        st.total_busts = snap
-            .total_busts
-            .unwrap_or_else(|| (st.max_lp - st.lp).max(0) as u16);
-        st.coins = snap.coins.clamp(0, data.max_coins);
+        let mut rebuilt = BoardBelief::from_dealt(dealt);
+        if !apply_obs(&mut rebuilt) {
+            return BeliefUpdate::Contradictory;
+        }
+        cand = rebuilt;
+    }
+    for (s, g) in snap.glasses.iter().enumerate() {
+        if !g.opened && cand.overridden[s].is_some() {
+            return BeliefUpdate::Contradictory;
+        }
+    }
 
-        st.unlocked_drinks = 0;
-        for &d_id in &snap.unlocked_drink_ids {
-            if let Some(d_idx) = data.find_drink_index_by_id(d_id) {
-                st.set_drink_unlocked(d_idx);
+    *belief = cand;
+    *belief_locked = cand_locked;
+    BeliefUpdate::Ready
+}
+
+fn sanitize_mult(v: f32) -> f32 {
+    if v.is_finite() { v.max(1.0) } else { 1.0 }
+}
+
+fn reconstruct_state_with_belief(
+    data: &GameData,
+    snap: &LiveStateSnapshot,
+    phase: Phase,
+    belief: BoardBelief,
+) -> Result<ChallengeState> {
+    let mut st = ChallengeState::new(data, 1);
+    st.rng = Rng::new(snap.seq.wrapping_add(1));
+    st.phase = phase;
+    st.round = snap.round.clamp(1, data.challenge.rounds.len());
+    st.milestone_retry_cleared = match snap.challenge_level4_battle {
+        Some(false) => st.is_level4_milestone(data),
+        Some(true) | None => false,
+    };
+    st.turn_in_round = snap.turn_in_round;
+    st.round_elapsed_turns = st.turn_in_round;
+    st.player_level = snap.player_level.clamp(1, data.player_levels.len());
+    st.total_battle_xp = snap.total_battle_xp.max(0);
+    st.run_alcohol_consumed = snap.run_alcohol_consumed.max(0);
+    st.persistent_alcohol_max_bonus = snap.persistent_alcohol_max_bonus;
+    st.player_alcohol = snap.player_alcohol.max(0);
+    st.fam_alcohol = snap.fam_alcohol.max(0);
+    st.fam_alcohol_max = snap
+        .fam_alcohol_max
+        .unwrap_or_else(|| data.challenge_fam_alcohol_max(st.round))
+        .max(1);
+    st.max_lp = snap
+        .max_lp
+        .unwrap_or_else(|| data.player_level(st.player_level).lp)
+        .clamp(0, 5);
+    st.lp = snap.lp.clamp(0, st.max_lp);
+    st.total_busts = snap
+        .total_busts
+        .unwrap_or_else(|| (st.max_lp - st.lp).max(0) as u16);
+    st.coins = snap.coins.clamp(0, data.max_coins);
+
+    st.unlocked_drinks = 0;
+    for &d_id in &snap.unlocked_drink_ids {
+        if let Some(d_idx) = data.find_drink_index_by_id(d_id) {
+            st.set_drink_unlocked(d_idx);
+        }
+    }
+    if st.unlocked_drinks == 0 {
+        for &d_idx in &data.initial_unlocked_drinks {
+            st.set_drink_unlocked(d_idx);
+        }
+    }
+
+    st.skill_ranks = [0; NUM_ACTIVE_TRICKS];
+    for (&sk_id, &rk) in &snap.skill_ranks {
+        if let Some(sk_idx) = find_active_trick_idx(data, sk_id) {
+            st.skill_ranks[sk_idx] = rk.min(3);
+        }
+    }
+
+    let mut passive_alc_bonus = 0i32;
+    let mut passive_hand_bonus = 0i32;
+    let mut passive_fc_bonus = 0i32;
+    st.owned_unique_souls = 0;
+    for soul_id in &snap.owned_unique_soul_ids {
+        if let Some(s_idx) = data.find_soul_index_by_id(soul_id) {
+            let s = &data.souls[s_idx];
+            if s.category != SoulCategory::Common {
+                if s_idx < 64 {
+                    st.insert_owned_soul(s_idx);
+                }
+                passive_alc_bonus += s.passive_alcohol_max_bonus;
+                passive_hand_bonus += s.passive_hand_limit_bonus;
+                passive_fc_bonus += s.passive_free_change_bonus;
             }
         }
-        if st.unlocked_drinks == 0 {
-            for &d_idx in &data.initial_unlocked_drinks {
-                st.set_drink_unlocked(d_idx);
-            }
-        }
+    }
+    if let Some(pt) = &snap.passive_totals {
+        st.passive_alcohol_max_bonus = pt.alcohol_max_bonus;
+        st.passive_hand_limit_bonus = pt.hand_limit_bonus;
+        st.passive_free_change_bonus = pt.free_change_bonus;
+    } else {
+        st.passive_alcohol_max_bonus = passive_alc_bonus;
+        st.passive_hand_limit_bonus = passive_hand_bonus;
+        st.passive_free_change_bonus = passive_fc_bonus;
+    }
 
-        st.skill_ranks = [0; NUM_ACTIVE_TRICKS];
-        for (&sk_id, &rk) in &snap.skill_ranks {
-            if let Some(sk_idx) = find_active_trick_idx(data, sk_id) {
-                st.skill_ranks[sk_idx] = rk.min(3);
-            }
+    let lvl_def = data.player_level(st.player_level);
+    st.round_alc_bonus = snap.round_mods.alcohol_max_bonus;
+    st.round_free_change_bonus = snap.round_mods.free_change_bonus;
+    st.round_req_alcohol_offset = snap.round_mods.req_alcohol_offset;
+    st.round_coin_multiplier = sanitize_mult(snap.round_mods.coin_multiplier);
+    st.round_drink_boosts = [1.0; NUM_DRINKS];
+    for (&d_id, &mult) in &snap.round_mods.drink_boosts {
+        if let Some(d_idx) = data.find_drink_index_by_id(d_id) {
+            st.round_drink_boosts[d_idx] = sanitize_mult(mult);
         }
+    }
 
-        let mut passive_alc_bonus = 0i32;
-        let mut passive_hand_bonus = 0i32;
-        let mut passive_fc_bonus = 0i32;
-        st.owned_unique_souls = 0;
-        for soul_id in &snap.owned_unique_soul_ids {
+    if !snap.pending_next_round_soul_ids.is_empty() {
+        st.next_round_alc_bonus = 0;
+        st.next_round_req_offset = 0;
+        st.next_round_coin_mult = 1.0;
+        st.next_round_free_change = 0;
+        st.next_round_draw_count = 0;
+        st.next_round_draw_soul = None;
+        st.next_round_drink_boosts = [1.0; NUM_DRINKS];
+        for soul_id in &snap.pending_next_round_soul_ids {
             if let Some(s_idx) = data.find_soul_index_by_id(soul_id) {
                 let s = &data.souls[s_idx];
-                if s.category != SoulCategory::Common {
-                    if s_idx < 64 {
-                        st.insert_owned_soul(s_idx);
+                st.next_round_alc_bonus += s.next_alcohol_max_bonus;
+                st.next_round_req_offset += s.next_req_alcohol_offset;
+                if s.next_coin_multiplier != 1.0 {
+                    st.next_round_coin_mult *= s.next_coin_multiplier;
+                }
+                st.next_round_free_change += s.next_free_change_bonus;
+                if !s.next_draw_candidates.is_empty() && s.next_draw_count > 0 {
+                    st.next_round_draw_soul = Some(s_idx as u8);
+                    st.next_round_draw_count += s.next_draw_count;
+                }
+                for &(d_idx, mult) in &s.next_drink_boosts {
+                    if d_idx < NUM_DRINKS {
+                        st.next_round_drink_boosts[d_idx] *= mult;
                     }
-                    passive_alc_bonus += s.passive_alcohol_max_bonus;
-                    passive_hand_bonus += s.passive_hand_limit_bonus;
-                    passive_fc_bonus += s.passive_free_change_bonus;
                 }
             }
         }
-        if let Some(pt) = &snap.passive_totals {
-            st.passive_alcohol_max_bonus = pt.alcohol_max_bonus;
-            st.passive_hand_limit_bonus = pt.hand_limit_bonus;
-            st.passive_free_change_bonus = pt.free_change_bonus;
-        } else {
-            st.passive_alcohol_max_bonus = passive_alc_bonus;
-            st.passive_hand_limit_bonus = passive_hand_bonus;
-            st.passive_free_change_bonus = passive_fc_bonus;
-        }
-
-        let lvl_def = data.player_level(st.player_level);
-        st.round_alc_bonus = snap.round_mods.alcohol_max_bonus;
-        st.round_free_change_bonus = snap.round_mods.free_change_bonus;
-        st.round_req_alcohol_offset = snap.round_mods.req_alcohol_offset;
-        st.round_coin_multiplier = snap.round_mods.coin_multiplier.max(1.0);
-        st.round_drink_boosts = [1.0; NUM_DRINKS];
-        for (&d_id, &mult) in &snap.round_mods.drink_boosts {
+    } else {
+        st.next_round_alc_bonus = snap.next_round_mods.alcohol_max_bonus;
+        st.next_round_req_offset = snap.next_round_mods.req_alcohol_offset;
+        st.next_round_coin_mult = sanitize_mult(snap.next_round_mods.coin_multiplier);
+        st.next_round_free_change = snap.next_round_mods.free_change_bonus;
+        st.next_round_draw_count = snap.next_round_draw_count;
+        st.next_round_draw_soul = snap
+            .next_round_draw_soul_id
+            .as_deref()
+            .and_then(|id| data.find_soul_index_by_id(id))
+            .map(|idx| idx as u8);
+        st.next_round_drink_boosts = [1.0; NUM_DRINKS];
+        for (&d_id, &mult) in &snap.next_round_mods.drink_boosts {
             if let Some(d_idx) = data.find_drink_index_by_id(d_id) {
-                st.round_drink_boosts[d_idx] = mult.max(1.0);
+                st.next_round_drink_boosts[d_idx] = sanitize_mult(mult);
             }
         }
+    }
 
-        if !snap.pending_next_round_soul_ids.is_empty() {
-            st.next_round_alc_bonus = 0;
-            st.next_round_req_offset = 0;
-            st.next_round_coin_mult = 1.0;
-            st.next_round_free_change = 0;
-            st.next_round_draw_count = 0;
-            st.next_round_draw_soul = None;
-            st.next_round_drink_boosts = [1.0; NUM_DRINKS];
-            for soul_id in &snap.pending_next_round_soul_ids {
-                if let Some(s_idx) = data.find_soul_index_by_id(soul_id) {
-                    let s = &data.souls[s_idx];
-                    st.next_round_alc_bonus += s.next_alcohol_max_bonus;
-                    st.next_round_req_offset += s.next_req_alcohol_offset;
-                    if s.next_coin_multiplier != 1.0 {
-                        st.next_round_coin_mult *= s.next_coin_multiplier;
-                    }
-                    st.next_round_free_change += s.next_free_change_bonus;
-                    if !s.next_draw_candidates.is_empty() && s.next_draw_count > 0 {
-                        st.next_round_draw_soul = Some(s_idx as u8);
-                        st.next_round_draw_count += s.next_draw_count;
-                    }
-                    for &(d_idx, mult) in &s.next_drink_boosts {
-                        if d_idx < NUM_DRINKS {
-                            st.next_round_drink_boosts[d_idx] *= mult;
-                        }
-                    }
-                }
-            }
-        } else {
-            st.next_round_alc_bonus = snap.next_round_mods.alcohol_max_bonus;
-            st.next_round_req_offset = snap.next_round_mods.req_alcohol_offset;
-            st.next_round_coin_mult = snap.next_round_mods.coin_multiplier.max(1.0);
-            st.next_round_free_change = snap.next_round_mods.free_change_bonus;
-            st.next_round_draw_count = snap.next_round_draw_count;
-            st.next_round_draw_soul = snap
-                .next_round_draw_soul_id
-                .as_deref()
-                .and_then(|id| data.find_soul_index_by_id(id))
-                .map(|idx| idx as u8);
-            st.next_round_drink_boosts = [1.0; NUM_DRINKS];
-            for (&d_id, &mult) in &snap.next_round_mods.drink_boosts {
-                if let Some(d_idx) = data.find_drink_index_by_id(d_id) {
-                    st.next_round_drink_boosts[d_idx] = mult.max(1.0);
-                }
-            }
-        }
-
-        let base_alc_max =
-            (lvl_def.alcohol_max + st.passive_alcohol_max_bonus + st.persistent_alcohol_max_bonus)
-                .clamp(0, data.max_alcohol_max);
-        let pre_femme = (lvl_def.alcohol_max
-            + st.passive_alcohol_max_bonus
-            + st.persistent_alcohol_max_bonus
-            + st.round_alc_bonus)
+    let base_alc_max =
+        (lvl_def.alcohol_max + st.passive_alcohol_max_bonus + st.persistent_alcohol_max_bonus)
             .clamp(0, data.max_alcohol_max);
-        st.base_player_alcohol_max = base_alc_max;
-        st.round_femme_penalty = snap
-            .round_femme_penalty
-            .unwrap_or_else(|| (pre_femme - snap.player_alcohol_max).max(0));
-        st.player_alcohol_max = snap.player_alcohol_max.clamp(0, data.max_alcohol_max);
+    let pre_femme = (lvl_def.alcohol_max
+        + st.passive_alcohol_max_bonus
+        + st.persistent_alcohol_max_bonus
+        + st.round_alc_bonus)
+        .clamp(0, data.max_alcohol_max);
+    st.base_player_alcohol_max = base_alc_max;
+    st.round_femme_penalty = snap
+        .round_femme_penalty
+        .unwrap_or_else(|| (pre_femme - snap.player_alcohol_max).max(0))
+        .max(0);
+    st.player_alcohol_max = snap.player_alcohol_max.clamp(0, data.max_alcohol_max);
 
-        st.hand_limit = snap
-            .hand_limit
-            .unwrap_or_else(|| {
-                lvl_def.hand_limit + st.passive_hand_limit_bonus + snap.round_mods.hand_limit_bonus
-            })
-            .clamp(1, 10);
+    st.hand_limit = snap
+        .hand_limit
+        .unwrap_or_else(|| {
+            lvl_def.hand_limit + st.passive_hand_limit_bonus + snap.round_mods.hand_limit_bonus
+        })
+        .clamp(1, 7);
 
-        st.fam_rule_gauge = snap.fam_rule_gauge.max(0);
-        st.reroll_count = snap.reroll_count.max(0);
-        st.free_changes_left = snap.free_changes_left.max(0);
+    st.fam_rule_gauge = snap.fam_rule_gauge.max(0);
+    st.reroll_count = snap.reroll_count.max(0);
+    st.free_changes_left = snap.free_changes_left.max(0);
 
-        st.clear_active_fam_rules();
-        for &r_id in &snap.active_fam_rule_ids {
-            if let Some(r_idx) = find_fam_skill_idx(data, r_id) {
-                st.add_active_fam_rule(r_idx);
-            }
+    st.clear_active_fam_rules();
+    for &r_id in &snap.active_fam_rule_ids {
+        if let Some(r_idx) = find_fam_skill_idx(data, r_id) {
+            st.add_active_fam_rule(r_idx);
         }
+    }
 
+    if phase == Phase::FamRuleSuggest {
         let mut pending = Vec::with_capacity(2);
         for &r_id in snap.pending_fam_rule_ids.iter().take(2) {
             if let Some(r_idx) = find_fam_skill_idx(data, r_id) {
@@ -807,154 +1003,168 @@ impl AdvisorSession {
         st.fam_change_count = snap.fam_change_count;
         st.pending_fam_base_cost = snap
             .pending_fam_base_cost
-            .unwrap_or_else(|| infer_fam_base_cost(data, &st, &pending));
+            .unwrap_or_else(|| infer_fam_base_cost(data, &st, &pending))
+            .max(0);
+    } else {
+        st.set_pending_fam_rules(&[]);
+        st.fam_change_count = 0;
+        st.pending_fam_base_cost = 0;
+    }
 
-        st.hand = HandBuf::new();
-        if phase != Phase::SoulShop {
-            for hc in &snap.hand {
-                if let Some(kind) = card_kind_from_skill_id(data, hc.skill_id) {
-                    if phase == Phase::DiscardExcess && hc.selected {
-                        let gain = st.scaled_coin_gain(data.hand_discard_coin_per_card);
-                        st.coins = st.coins.saturating_add(gain).clamp(0, data.max_coins);
-                        continue;
+    st.hand = HandBuf::new();
+    if phase != Phase::SoulShop {
+        for hc in &snap.hand {
+            if let Some(kind) = card_kind_from_skill_id(data, hc.skill_id) {
+                if phase == Phase::DiscardExcess && hc.selected {
+                    let gain = st.scaled_coin_gain(data.hand_discard_coin_per_card);
+                    st.coins = st.coins.saturating_add(gain).clamp(0, data.max_coins);
+                    continue;
+                }
+                st.hand.push(HandCard {
+                    kind,
+                    remain_turns: hc.remain_turns,
+                    sealed: hc.sealed,
+                });
+            }
+        }
+    }
+
+    st.locked_trick_type = snap
+        .locked_trick_skill_id
+        .and_then(|id| find_active_trick_idx(data, id))
+        .map(|idx| idx as u8);
+    if st.has_active_fam_rule(pukey_sim::state::FAM_LIMIT) && st.locked_trick_type.is_none() {
+        let mut unique_unsealed: Option<u8> = None;
+        let mut multiple = false;
+        for card in st.hand.iter() {
+            if !card.sealed
+                && let CardKind::Active(idx) = card.kind
+            {
+                match unique_unsealed {
+                    None => unique_unsealed = Some(idx),
+                    Some(prev) if prev == idx => {}
+                    Some(_) => {
+                        multiple = true;
+                        break;
                     }
-                    st.hand.push(HandCard {
-                        kind,
-                        remain_turns: hc.remain_turns,
-                        sealed: hc.sealed,
-                    });
                 }
             }
         }
-
-        st.locked_trick_type = snap
-            .locked_trick_skill_id
-            .and_then(|id| find_active_trick_idx(data, id))
-            .map(|idx| idx as u8);
-        if st.has_active_fam_rule(pukey_sim::state::FAM_LIMIT) && st.locked_trick_type.is_none() {
-            let mut unique_unsealed: Option<u8> = None;
-            let mut multiple = false;
-            for card in st.hand.iter() {
-                if !card.sealed
-                    && let CardKind::Active(idx) = card.kind
-                {
-                    match unique_unsealed {
-                        None => unique_unsealed = Some(idx),
-                        Some(prev) if prev == idx => {}
-                        Some(_) => {
-                            multiple = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if !multiple {
-                st.locked_trick_type = unique_unsealed;
-            }
+        if !multiple {
+            st.locked_trick_type = unique_unsealed;
         }
-        st.req_alcohol_addition = snap.req_alcohol_addition;
-        st.trick_coin_cost = snap.trick_coin_cost;
+    }
+    st.req_alcohol_addition = snap.req_alcohol_addition;
+    st.trick_coin_cost = snap.trick_coin_cost;
 
-        st.first_player_pick = snap.first_player_pick.filter(|&s| s < 3);
-        st.double_fist_remaining = if st.first_player_pick.is_some() {
-            1
-        } else {
-            snap.double_fist_remaining.min(2)
-        };
-        st.double_fist_proc_pct = if st.double_fist_remaining > 0 && snap.double_fist_proc_pct == 0
-        {
-            let r = st.effective_rank(data, TRICK_DOUBLE_FIST) as usize;
-            data.active_tricks[TRICK_DOUBLE_FIST].proc_percent[r].clamp(0, 100) as u8
-        } else {
-            snap.double_fist_proc_pct
-        };
-        st.bell_of_confusion_active = snap.bell_of_confusion_active;
-        st.bell_proc_pct = if st.bell_of_confusion_active && snap.bell_proc_pct == 0 {
-            let r = st.effective_rank(data, TRICK_BELL_OF_CONFUSION) as usize;
-            data.active_tricks[TRICK_BELL_OF_CONFUSION].proc_percent[r].clamp(0, 100) as u8
-        } else {
-            snap.bell_proc_pct
-        };
-        st.skip_player_pick = snap.skip_player_pick;
-        st.pukey_kiss_active = snap.pukey_kiss_active;
-        st.pukey_kiss_keep_checks = if st.pukey_kiss_active && snap.pukey_kiss_keep_checks == 0 {
+    st.first_player_pick = snap.first_player_pick.filter(|&s| s < 3);
+    st.double_fist_remaining = if st.first_player_pick.is_some() {
+        1
+    } else {
+        snap.double_fist_remaining.min(2)
+    };
+    st.double_fist_proc_pct = if st.double_fist_remaining > 0 && snap.double_fist_proc_pct == 0 {
+        let r = st.effective_rank(data, TRICK_DOUBLE_FIST) as usize;
+        data.active_tricks[TRICK_DOUBLE_FIST].proc_percent[r].clamp(0, 100) as u8
+    } else {
+        snap.double_fist_proc_pct.min(100)
+    };
+    st.bell_of_confusion_active = snap.bell_of_confusion_active;
+    st.bell_proc_pct = if st.bell_of_confusion_active && snap.bell_proc_pct == 0 {
+        let r = st.effective_rank(data, TRICK_BELL_OF_CONFUSION) as usize;
+        data.active_tricks[TRICK_BELL_OF_CONFUSION].proc_percent[r].clamp(0, 100) as u8
+    } else {
+        snap.bell_proc_pct.min(100)
+    };
+    st.skip_player_pick = snap.skip_player_pick;
+    st.pukey_kiss_active = snap.pukey_kiss_active && phase == Phase::SelectGlass;
+    st.pukey_kiss_keep_checks = if st.pukey_kiss_active {
+        if snap.pukey_kiss_keep_checks == 0 {
             let r = st.effective_rank(data, TRICK_PUKEY_KISS) as usize;
-            data.active_tricks[TRICK_PUKEY_KISS].secondary_value[r]
+            data.active_tricks[TRICK_PUKEY_KISS].secondary_value[r].clamp(0, 3)
         } else {
-            snap.pukey_kiss_keep_checks
-        };
-        st.pending_draw_checks = snap.pending_draw_checks;
-        st.pending_doping_casts = snap.pending_doping_casts;
+            snap.pukey_kiss_keep_checks.clamp(0, 3)
+        }
+    } else {
+        0
+    };
+    st.pending_draw_checks = if matches!(phase, Phase::TrickPhase | Phase::SelectGlass) {
+        snap.pending_draw_checks.clamp(0, 2)
+    } else {
+        0
+    };
+    st.pending_doping_casts = snap.pending_doping_casts;
 
-        if matches!(
-            phase,
-            Phase::BoardReroll | Phase::TrickPhase | Phase::SelectGlass
-        ) {
-            st.belief = self.belief;
-            let worlds = st.belief.consistent_worlds();
-            let rep = worlds
-                .as_slice()
-                .first()
-                .map(|w| w.0)
-                .unwrap_or(self.belief.multiset_drinks);
-            st.glass_drinks = rep;
-            if phase == Phase::BoardReroll {
-                st.glass_intact = [true; 3];
-                st.glass_opened = [false; 3];
-                st.glass_mult = [1; 3];
-            } else {
-                for (s, g) in snap.glasses.iter().enumerate() {
-                    st.glass_intact[s] = g.intact;
-                    st.glass_opened[s] = g.opened;
-                    st.glass_mult[s] = g.mult.max(1);
-                }
-                if let Some(fp) = st.first_player_pick {
-                    st.glass_intact[fp] = true;
-                }
-            }
-        } else {
-            st.belief = BoardBelief::from_dealt([0; 3]);
-            st.glass_intact = [false; 3];
+    if matches!(
+        phase,
+        Phase::BoardReroll | Phase::TrickPhase | Phase::SelectGlass
+    ) {
+        st.belief = belief;
+        let worlds = st.belief.consistent_worlds();
+        let rep = worlds
+            .as_slice()
+            .first()
+            .map(|w| w.0)
+            .unwrap_or(belief.multiset_drinks);
+        st.glass_drinks = rep;
+        if phase == Phase::BoardReroll {
+            st.glass_intact = [true; 3];
             st.glass_opened = [false; 3];
             st.glass_mult = [1; 3];
+        } else {
+            for (s, g) in snap.glasses.iter().enumerate() {
+                st.glass_intact[s] = g.intact;
+                st.glass_opened[s] = g.opened;
+                st.glass_mult[s] = g.mult.max(1);
+            }
+            if let Some(fp) = st.first_player_pick {
+                st.glass_intact[fp] = true;
+            }
         }
+    } else {
+        st.belief = BoardBelief::from_dealt([0; 3]);
+        st.glass_intact = [false; 3];
+        st.glass_opened = [false; 3];
+        st.glass_mult = [1; 3];
+    }
 
+    if phase == Phase::SoulShop {
         st.shop_is_lose = snap.shop_is_lose;
         st.shop_searches_left = snap.shop_searches_left.max(0);
         st.shop_offers = [None; 3];
-        st.trip_death_pending =
-            snap.trip_death_pending.unwrap_or(false) && phase == Phase::SoulShop && st.shop_is_lose;
-        if phase == Phase::SoulShop {
-            for (k, id_opt) in snap.shop_scanned_soul_ids.iter().take(3).enumerate() {
-                if let Some(id) = id_opt
-                    && !id.is_empty()
-                {
-                    let s_idx = data
-                        .find_soul_index_by_id(id)
-                        .with_context(|| format!("Unknown soul ID '{id}'"))?;
-                    if data.souls[s_idx].category != SoulCategory::Common && st.owns_soul(s_idx) {
-                        continue;
-                    }
-                    st.shop_offers[k] = Some(s_idx);
+        st.trip_death_pending = snap.trip_death_pending.unwrap_or(false) && st.shop_is_lose;
+        let (_, validated_slots) = validate_shop_scanned_souls(data, snap)?;
+        for (k, s_opt) in validated_slots.into_iter().enumerate() {
+            if let Some(s_idx) = s_opt {
+                if data.souls[s_idx].category != SoulCategory::Common && st.owns_soul(s_idx) {
+                    continue;
                 }
+                st.shop_offers[k] = Some(s_idx);
             }
         }
-
-        Ok(st)
+    } else {
+        st.shop_is_lose = false;
+        st.shop_searches_left = 0;
+        st.shop_offers = [None; 3];
+        st.trip_death_pending = false;
     }
 
+    Ok(st)
+}
+
+impl AdvisorSession {
     fn format_advice(
         &self,
         data: &GameData,
         snap: &LiveStateSnapshot,
         st: &ChallengeState,
-        advice: &SearchAdvice,
+        advice: &SearchResult,
         search_ms: f64,
     ) -> AdviceOutput {
         let mut obs = [0.0f32; OBS_DIM];
         st.write_obs(data, &mut obs);
 
-        let baseline_pc = advice.root_p_clear;
+        let expected_toasts = |v: crate::Val4| if v.w > 1.0e-6 { v.m / v.w } else { 0.0 };
         let recs: Vec<ActionRecommendation> = advice
             .candidates
             .iter()
@@ -969,12 +1179,10 @@ impl AdvisorSession {
                     slot: action_target_slot(act_enum),
                     equiv_slots,
                     prob: c.prob,
-                    utility: c.utility,
-                    delta_p_clear: c.p_clear - baseline_pc,
-                    p_clear: c.p_clear,
-                    p_nd: c.p_nd,
-                    v_round: c.v_round,
-                    bust: c.bust,
+                    p_clear: c.q_vec.c,
+                    p_nd: c.q_vec.n,
+                    p_win_round: c.q_vec.w,
+                    expected_toasts: expected_toasts(c.q_vec),
                 }
             })
             .collect();
@@ -1018,20 +1226,15 @@ impl AdvisorSession {
 
         let shop = if st.phase == Phase::SoulShop {
             let total = expected_shop_offers(snap);
-            let scanned = snap
-                .shop_scanned_soul_ids
-                .iter()
-                .flatten()
-                .filter(|id| !id.is_empty())
-                .count();
-            let buy_slots: Vec<usize> = advice.shop_best_subset.clone().unwrap_or_default();
-            let selected_mask: u8 = buy_slots
-                .iter()
-                .fold(0u8, |acc, &s| if s < 3 { acc | (1u8 << s) } else { acc });
+            let scanned = validate_shop_scanned_souls(data, snap)
+                .map(|(n, _)| n)
+                .unwrap_or(0);
+            let buy_slots = &advice.shop_buy_plan;
             let mut offers = Vec::new();
             for (k, s_opt) in st.shop_offers.iter().enumerate() {
                 if let Some(s_idx) = s_opt {
                     let s = &data.souls[*s_idx];
+                    let buy_order = buy_slots.iter().position(|&slot| slot == k).map(|i| i + 1);
                     offers.push(ShopOfferSummary {
                         slot: k,
                         soul_id: s.soul_id.clone(),
@@ -1042,41 +1245,14 @@ impl AdvisorSession {
                             SoulCategory::Special => "Special".to_string(),
                         },
                         cost: s.required_coin,
-                        buy_recommended: buy_slots.contains(&k),
+                        buy_order,
                     });
                 }
             }
-            let best_u = advice
-                .shop_subsets
-                .iter()
-                .find(|(m, _)| *m == selected_mask)
-                .map(|(_, ev)| ev);
-            let skip_u = advice
-                .shop_subsets
-                .iter()
-                .find(|(m, _)| *m == 0)
-                .map(|(_, ev)| ev);
-            let headline = if buy_slots.is_empty() {
-                "SKIP ALL -> LEAVE SHOP".to_string()
-            } else {
-                let names: Vec<String> = offers
-                    .iter()
-                    .filter(|o| o.buy_recommended)
-                    .map(|o| format!("{} ({}c)", o.name, o.cost))
-                    .collect();
-                let delta_str = match (best_u, skip_u) {
-                    (Some(b), Some(s)) => {
-                        format!(" ({:+.2}% Clear)", (b.p_clear - s.p_clear) * 100.0)
-                    }
-                    _ => String::new(),
-                };
-                format!("BUY {}{}", names.join(" + "), delta_str)
-            };
             Some(ShopSummary {
                 scanned,
                 total,
                 searches_left: st.shop_searches_left,
-                headline,
                 offers,
             })
         } else {
@@ -1103,10 +1279,10 @@ impl AdvisorSession {
             round: st.round,
             phase: snap.phase.clone(),
             eval: Some(EvalSnapshot {
-                p_clear: advice.root_p_clear,
-                p_nd: advice.root_p_nd,
-                v_round: advice.root_v_round,
-                v_rounds: advice.root_v_rounds,
+                p_clear: advice.root_eval.c,
+                p_nd: advice.root_eval.n,
+                p_win_round: advice.root_eval.w,
+                expected_toasts: expected_toasts(advice.root_eval),
             }),
             best_action: recs.first().cloned(),
             recommendations: recs,
@@ -1230,19 +1406,37 @@ fn infer_fam_base_cost(data: &GameData, st: &ChallengeState, pending: &[usize]) 
     ((c0 + c1) * table.random_pair_cost_pct) / 100
 }
 
+fn validate_shop_scanned_souls(
+    data: &GameData,
+    snap: &LiveStateSnapshot,
+) -> Result<(usize, [Option<usize>; 3])> {
+    let mut slots = [None; 3];
+    let mut scanned = 0usize;
+    for (k, id_opt) in snap.shop_scanned_soul_ids.iter().take(3).enumerate() {
+        if let Some(id) = id_opt
+            && !id.is_empty()
+        {
+            let s_idx = data
+                .find_soul_index_by_id(id)
+                .with_context(|| format!("Unknown soul ID '{id}'"))?;
+            slots[k] = Some(s_idx);
+            scanned += 1;
+        }
+    }
+    Ok((scanned, slots))
+}
+
 fn build_scanning_shop_summary(
     data: &GameData,
     snap: &LiveStateSnapshot,
+    validated_slots: &[Option<usize>; 3],
     scanned: usize,
     total: usize,
 ) -> ShopSummary {
     let mut offers = Vec::new();
-    for (k, id_opt) in snap.shop_scanned_soul_ids.iter().take(3).enumerate() {
-        if let Some(id) = id_opt
-            && !id.is_empty()
-            && let Some(s_idx) = data.find_soul_index_by_id(id)
-        {
-            let s = &data.souls[s_idx];
+    for (k, s_opt) in validated_slots.iter().enumerate() {
+        if let Some(s_idx) = s_opt {
+            let s = &data.souls[*s_idx];
             offers.push(ShopOfferSummary {
                 slot: k,
                 soul_id: s.soul_id.clone(),
@@ -1253,7 +1447,7 @@ fn build_scanning_shop_summary(
                     SoulCategory::Special => "Special".to_string(),
                 },
                 cost: s.required_coin,
-                buy_recommended: false,
+                buy_order: None,
             });
         }
     }
@@ -1261,7 +1455,6 @@ fn build_scanning_shop_summary(
         scanned,
         total,
         searches_left: snap.shop_searches_left,
-        headline: format!("Scanning Souls ({scanned}/{total})..."),
         offers,
     }
 }
@@ -1586,8 +1779,9 @@ pub fn snapshot_from_challenge_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Val4;
     use crate::cpu_infer::CpuNet;
-    use crate::search::{LeafCache, select_action_for_distill_cached};
+    use crate::search::{DEFAULT_SEARCH_SIMS, run_search_cpu, run_search_with};
 
     #[test]
     fn fair_play_belief_tracking_check_and_hoh_override() {
@@ -1756,7 +1950,7 @@ mod tests {
         assert!(partial.best_action.is_none());
         assert_eq!(partial.shop.as_ref().unwrap().scanned, 1);
 
-        // All 3 scanned -> runs SoulShop Expectimax and recommends exact subset.
+        // All 3 scanned -> runs SoulShop Gumbel-CBMCTS and recommends ordered buy plan.
         snap.seq = 2;
         snap.shop_scanned_soul_ids = full_offers;
         let full = session.process_snapshot(&data, &net, &snap);
@@ -1770,7 +1964,6 @@ mod tests {
         let data = GameData::load_default().expect("local GameData in data/");
         let net = CpuNet::new_deterministic_for_test();
         let mut session = AdvisorSession::new();
-        let mut cache = LeafCache::new();
 
         let mut st = ChallengeState::new(&data, 777);
         let mut board_gen = 1u64;
@@ -1793,7 +1986,7 @@ mod tests {
             let snap = snapshot_from_challenge_state(&data, &st, seq, board_gen);
             let advised = session.process_snapshot(&data, &net, &snap);
             assert_eq!(advised.status, "ok", "seq={seq} phase={:?}", st.phase);
-            let direct = select_action_for_distill_cached(&data, &net, &st, &mut cache);
+            let direct = run_search_cpu(&data, &net, &st, DEFAULT_SEARCH_SIMS, None);
             assert_eq!(
                 advised.best_action.as_ref().unwrap().action,
                 direct.action,
@@ -1969,7 +2162,7 @@ mod tests {
         assert!(matches!(best_act, Some(Action::SelectGlass(1 | 2))));
 
         // Shop contract: pending_next_round_soul_ids folds Common souls cleanly, filters already-owned Unique soul,
-        // and keeps shop_best_subset aligned with best_action.
+        // and keeps shop_buy_plan aligned with best_action.
         snap.seq = 11;
         snap.phase = "SoulShop".to_string();
         snap.coins = 300;
@@ -1999,14 +2192,14 @@ mod tests {
         let best_shop_act = Action::from_index(shop_adv.best_action.as_ref().unwrap().action);
         match best_shop_act {
             Some(Action::LeaveSoulShop) => {
-                assert!(shop_summary.offers.iter().all(|o| !o.buy_recommended));
+                assert!(shop_summary.offers.iter().all(|o| o.buy_order.is_none()));
             }
             Some(Action::BuySoulOffer(k)) => {
                 assert!(
                     shop_summary
                         .offers
                         .iter()
-                        .any(|o| o.slot == k && o.buy_recommended)
+                        .any(|o| o.slot == k && o.buy_order.is_some())
                 );
             }
             other => panic!("unexpected shop best action {other:?}"),
@@ -2275,52 +2468,6 @@ mod tests {
 
     #[test]
     fn live_json_lose_shop_trip_death_pending_reconstructs_and_penalizes_search() {
-        #[derive(Clone, Copy)]
-        struct ConstBackend;
-
-        impl SearchBackend for ConstBackend {
-            fn infer_actor_one_tls(self, _obs: &[f32], mask: &[bool], out_lp: &mut [f32]) {
-                let n = mask.iter().filter(|&&b| b).count().max(1) as f32;
-                let lp = -(n.ln());
-                for (&ok, dst) in mask.iter().zip(out_lp.iter_mut()) {
-                    *dst = if ok { lp } else { -1.0e9 };
-                }
-            }
-
-            fn infer_batch_actor_seq(
-                self,
-                _obs_flat: &[f32],
-                mask_flat: &[bool],
-                batch: usize,
-                out_lp: &mut [f32],
-            ) {
-                for row in 0..batch {
-                    let m = &mask_flat
-                        [row * pukey_sim::NUM_ACTIONS..(row + 1) * pukey_sim::NUM_ACTIONS];
-                    let out = &mut out_lp
-                        [row * pukey_sim::NUM_ACTIONS..(row + 1) * pukey_sim::NUM_ACTIONS];
-                    self.infer_actor_one_tls(&[], m, out);
-                }
-            }
-
-            fn infer_batch_critic_seq(
-                self,
-                _obs_flat: &[f32],
-                batch: usize,
-                out_v: &mut [f32],
-                out_pr: &mut [f32],
-                out_pc: &mut [f32],
-                out_pnd: &mut [f32],
-            ) {
-                for i in 0..batch {
-                    out_v[i] = 10.0;
-                    out_pr[i] = 0.5;
-                    out_pc[i] = 0.8;
-                    out_pnd[i] = 0.6;
-                }
-            }
-        }
-
         let data = GameData::load_default().unwrap();
         let session = AdvisorSession::new();
         let common_idx = data
@@ -2355,17 +2502,146 @@ mod tests {
             .unwrap();
         assert!(overkill_st.trip_death_pending);
 
-        let mut cache_n = LeafCache::new();
-        let mut cache_o = LeafCache::new();
-        let normal_adv =
-            crate::search::advise_cached(&data, ConstBackend, &normal_st, &mut cache_n);
-        let overkill_adv =
-            crate::search::advise_cached(&data, ConstBackend, &overkill_st, &mut cache_o);
-        let n_score = normal_adv.candidates[0].utility;
-        let o_score = overkill_adv.candidates[0].utility;
+        let const_critic = |_obs: &[f32], n: usize, out: &mut [Val4]| {
+            out[..n].fill(Val4 {
+                c: 0.8,
+                n: 0.6,
+                w: 0.5,
+                m: 1.0,
+            });
+        };
+        let uniform_actor = |_obs: &[f32], mask: &[bool], n: usize, out: &mut [f32]| {
+            for row in 0..n {
+                let m = &mask[row * pukey_sim::NUM_ACTIONS..(row + 1) * pukey_sim::NUM_ACTIONS];
+                let o = &mut out[row * pukey_sim::NUM_ACTIONS..(row + 1) * pukey_sim::NUM_ACTIONS];
+                let cnt = m.iter().filter(|&&b| b).count().max(1) as f32;
+                let lp = -(cnt.ln());
+                for (&ok, dst) in m.iter().zip(o.iter_mut()) {
+                    *dst = if ok { lp } else { -1.0e9 };
+                }
+            }
+        };
+        let normal_adv = run_search_with(
+            &data,
+            &normal_st,
+            DEFAULT_SEARCH_SIMS,
+            None,
+            const_critic,
+            uniform_actor,
+        );
+        let overkill_adv = run_search_with(
+            &data,
+            &overkill_st,
+            DEFAULT_SEARCH_SIMS,
+            None,
+            const_critic,
+            uniform_actor,
+        );
+        let n_score = normal_adv.candidates[0].q_vec.utility();
+        let o_score = overkill_adv.candidates[0].q_vec.utility();
         assert!(
-            o_score < n_score - 1.0,
+            o_score < n_score - 0.2,
             "expected overkill Lose-Shop utility ({o_score}) well below normal ({n_score})"
+        );
+    }
+
+    #[test]
+    fn malformed_and_contradictory_snapshots_do_not_mutate_session() {
+        let data = GameData::load_default().unwrap();
+        let net = CpuNet::new_deterministic_for_test();
+        let mut session = AdvisorSession::new();
+
+        let mut st = ChallengeState::new(&data, 123);
+        st.phase = Phase::TrickPhase;
+        st.glass_drinks = [0, 1, 2];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [false; 3];
+        st.belief = BoardBelief::from_dealt([0, 1, 2]);
+        let ok_snap = snapshot_from_challenge_state(&data, &st, 10, 3);
+        assert_eq!(session.process_snapshot(&data, &net, &ok_snap).status, "ok");
+
+        let saved_seq = session.last_seq;
+        let saved_gen = session.board_gen;
+        let saved_belief = session.belief;
+        let saved_locked = session.belief_locked;
+
+        // 1. Unknown phase with higher seq must not advance last_seq.
+        let mut bad_phase = ok_snap.clone();
+        bad_phase.seq = 999;
+        bad_phase.phase = "BogusPhase".to_string();
+        assert_eq!(
+            session.process_snapshot(&data, &net, &bad_phase).status,
+            "error"
+        );
+        assert_eq!(
+            (
+                session.last_seq,
+                session.board_gen,
+                session.belief,
+                session.belief_locked
+            ),
+            (saved_seq, saved_gen, saved_belief, saved_locked)
+        );
+
+        // 2. Unopened slot carrying known_drink_id or overridden_drink_id must not mutate belief.
+        let mut unopened_reveal = ok_snap.clone();
+        unopened_reveal.seq = 11;
+        unopened_reveal.glasses[0].opened = false;
+        unopened_reveal.glasses[0].known_drink_id = Some(data.drink(0).id);
+        assert_eq!(
+            session
+                .process_snapshot(&data, &net, &unopened_reveal)
+                .status,
+            "waiting"
+        );
+        assert_eq!(
+            (
+                session.last_seq,
+                session.board_gen,
+                session.belief,
+                session.belief_locked
+            ),
+            (saved_seq, saved_gen, saved_belief, saved_locked)
+        );
+
+        // 3. Contradictory opened known_drink_id without explicit override must not fabricate HoH override.
+        let mut contra = ok_snap.clone();
+        contra.seq = 12;
+        contra.glasses[0].opened = true;
+        contra.glasses[0].known_drink_id = Some(data.drink(3).id);
+        assert_eq!(
+            session.process_snapshot(&data, &net, &contra).status,
+            "waiting"
+        );
+        assert_eq!(
+            (
+                session.last_seq,
+                session.board_gen,
+                session.belief,
+                session.belief_locked
+            ),
+            (saved_seq, saved_gen, saved_belief, saved_locked)
+        );
+
+        // 4. Unknown soul ID in SoulShop must not mutate last_seq or belief lock.
+        let mut bad_shop = ok_snap;
+        bad_shop.seq = 13;
+        bad_shop.phase = "SoulShop".to_string();
+        bad_shop.shop_searches_left = 1;
+        bad_shop.shop_total_offers = Some(1);
+        bad_shop.shop_scanned_soul_ids = vec![Some("NON_EXISTENT_SOUL_XYZ".to_string())];
+        assert_eq!(
+            session.process_snapshot(&data, &net, &bad_shop).status,
+            "error"
+        );
+        assert_eq!(
+            (
+                session.last_seq,
+                session.board_gen,
+                session.belief,
+                session.belief_locked
+            ),
+            (saved_seq, saved_gen, saved_belief, saved_locked)
         );
     }
 
@@ -2774,5 +3050,408 @@ mod tests {
                 .to_index(),
         );
         assert_eq!(step_st.coins, data.max_coins);
+    }
+
+    #[test]
+    fn fair_play_parity_holds_after_draw_rematch_elapsed_turns_divergence() {
+        let data = GameData::load_default().expect("local GameData in data/");
+        let net = CpuNet::new_deterministic_for_test();
+        let mut session = AdvisorSession::new();
+
+        let mut st = ChallengeState::new(&data, 20000);
+        st.phase = Phase::BoardReroll;
+        st.round = 5;
+        st.turn_in_round = 1;
+        st.round_elapsed_turns = 3;
+        st.free_changes_left = 1;
+        st.reroll_count = 0;
+        st.hand.clear();
+        st.glass_drinks = [0, 0, 1];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [false; 3];
+        st.glass_mult = [1; 3];
+        st.belief = BoardBelief::from_dealt([0, 0, 1]);
+
+        let snap = snapshot_from_challenge_state(&data, &st, 110, 32);
+        let advised = session.process_snapshot(&data, &net, &snap);
+        assert_eq!(advised.status, "ok");
+
+        let oracle = run_search_cpu(&data, &net, &st, DEFAULT_SEARCH_SIMS, None);
+        assert_eq!(advised.best_action.as_ref().unwrap().action, oracle.action);
+        let ev = advised.eval.as_ref().unwrap();
+        assert!((ev.p_clear - oracle.root_eval.c).abs() < 1e-6);
+        assert!((ev.p_nd - oracle.root_eval.n).abs() < 1e-6);
+        assert!((ev.p_win_round - oracle.root_eval.w).abs() < 1e-6);
+        let oracle_toasts = if oracle.root_eval.w > 1.0e-6 {
+            oracle.root_eval.m / oracle.root_eval.w
+        } else {
+            0.0
+        };
+        assert!((ev.expected_toasts - oracle_toasts).abs() < 1e-6);
+
+        assert_eq!(advised.recommendations.len(), oracle.candidates.len());
+        for (rec, cand) in advised.recommendations.iter().zip(oracle.candidates.iter()) {
+            assert_eq!(rec.action, cand.action);
+            assert!(
+                (rec.prob - cand.prob).abs() < 1e-6,
+                "prob mismatch for action {}: {} vs {}",
+                rec.action,
+                rec.prob,
+                cand.prob
+            );
+        }
+    }
+
+    #[test]
+    fn unopened_glass_after_hoh_override_returns_waiting_and_preserves_session() {
+        let data = GameData::load_default().expect("local GameData in data/");
+        let net = CpuNet::new_deterministic_for_test();
+        let mut session = AdvisorSession::new();
+
+        let mut base = ChallengeState::new(&data, 1);
+        base.round = 3;
+        base.phase = Phase::TrickPhase;
+        base.player_alcohol = 2;
+        base.player_alcohol_max = 15;
+        base.glass_drinks = [0, 0, 1];
+        base.glass_intact = [true; 3];
+        base.glass_opened = [true, false, false];
+        base.belief = BoardBelief::from_dealt([0, 0, 1]);
+        base.belief.set_override(0, data.water_idx as u8);
+        base.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(pukey_sim::state::TRICK_CHECK as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+
+        let snap1 = snapshot_from_challenge_state(&data, &base, 1, 10);
+        let out1 = session.process_snapshot(&data, &net, &snap1);
+        assert_eq!(out1.status, "ok");
+        assert_eq!(session.belief.overridden[0], Some(data.water_idx as u8));
+        let saved_belief = session.belief;
+
+        let mut snap2 = snap1;
+        snap2.seq = 2;
+        snap2.glasses[0].opened = false;
+        snap2.glasses[0].known_drink_id = None;
+        snap2.glasses[0].overridden_drink_id = None;
+        let out2 = session.process_snapshot(&data, &net, &snap2);
+        assert_eq!(out2.status, "waiting");
+        assert_eq!(session.belief, saved_belief);
+        assert_eq!(session.belief.overridden[0], Some(data.water_idx as u8));
+    }
+
+    #[test]
+    fn terminal_cleared_with_prior_busts_reports_prospective_p_nd_one() {
+        let data = GameData::load_default().expect("local GameData in data/");
+        let net = CpuNet::new_deterministic_for_test();
+        let mut session = AdvisorSession::new();
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 99;
+        st.total_busts = 2;
+        st.phase = Phase::Terminal { cleared: true };
+        let snap = snapshot_from_challenge_state(&data, &st, 1, 1);
+        let out = session.process_snapshot(&data, &net, &snap);
+        assert_eq!(out.status, "terminal");
+        let ev = out.eval.unwrap();
+        assert_eq!(ev.p_clear, 1.0);
+        assert_eq!(ev.p_nd, 1.0);
+        assert_eq!(ev.p_win_round, 1.0);
+    }
+
+    #[test]
+    fn partial_shop_scan_validates_unknown_soul_and_ignores_extra_slots() {
+        let data = GameData::load_default().expect("local GameData in data/");
+        let net = CpuNet::new_deterministic_for_test();
+        let mut session = AdvisorSession::new();
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 10;
+        st.phase = Phase::SoulShop;
+        st.shop_searches_left = 1;
+        let mut snap = snapshot_from_challenge_state(&data, &st, 5, 2);
+        snap.shop_total_offers = Some(3);
+        snap.shop_scanned_soul_ids = vec![Some("NON_EXISTENT_SOUL_XYZ".to_string())];
+        let err_out = session.process_snapshot(&data, &net, &snap);
+        assert_eq!(err_out.status, "error");
+        assert_eq!(session.last_seq, 0);
+
+        let s0 = data.souls[0].soul_id.clone();
+        let s1 = data.souls[1].soul_id.clone();
+        let s2 = data.souls[2].soul_id.clone();
+        snap.seq = 6;
+        snap.shop_scanned_soul_ids = vec![Some(s0), Some(s1), None, Some(s2)];
+        let scan_out = session.process_snapshot(&data, &net, &snap);
+        assert_eq!(scan_out.status, "scanning");
+        assert_eq!(scan_out.shop.unwrap().scanned, 2);
+    }
+
+    #[test]
+    fn board_reroll_without_dealt_ids_rejects_stale_hoh_override_and_recovers_on_deal() {
+        let data = GameData::load_default().expect("local GameData in data/");
+        let net = CpuNet::new_deterministic_for_test();
+        let mut session = AdvisorSession::new();
+
+        let mut base = ChallengeState::new(&data, 1);
+        base.round = 3;
+        base.phase = Phase::TrickPhase;
+        base.player_alcohol = 2;
+        base.player_alcohol_max = 15;
+        base.glass_drinks = [0, 0, 1];
+        base.glass_intact = [true; 3];
+        base.glass_opened = [true, false, false];
+        base.belief = BoardBelief::from_dealt([0, 0, 1]);
+        base.belief.set_override(0, data.water_idx as u8);
+        base.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(pukey_sim::state::TRICK_CHECK as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+
+        let snap1 = snapshot_from_challenge_state(&data, &base, 1, 10);
+        let out1 = session.process_snapshot(&data, &net, &snap1);
+        assert_eq!(out1.status, "ok");
+        assert_eq!(session.belief.overridden[0], Some(data.water_idx as u8));
+        let saved_belief = session.belief;
+
+        let mut snap2 = snap1.clone();
+        snap2.seq = 2;
+        snap2.phase = "BoardReroll".to_string();
+        snap2.dealt_drink_ids = [None, None, None];
+        snap2.hand.clear();
+        snap2.coins = 0;
+        snap2.free_changes_left = 0;
+        for g in &mut snap2.glasses {
+            g.opened = false;
+            g.known_drink_id = None;
+            g.overridden_drink_id = None;
+        }
+        let out2 = session.process_snapshot(&data, &net, &snap2);
+        assert_eq!(out2.status, "waiting");
+        assert_eq!(session.belief, saved_belief);
+        assert_eq!(session.last_seq, 1);
+
+        let mut snap3 = snap2;
+        snap3.seq = 3;
+        snap3.dealt_drink_ids = snap1.dealt_drink_ids;
+        let out3 = session.process_snapshot(&data, &net, &snap3);
+        assert_eq!(out3.status, "ok");
+        assert!(session.belief.overridden.iter().all(Option::is_none));
+        assert_eq!(session.belief.valid_mask, 0b0011_1111);
+    }
+
+    #[test]
+    fn select_glass_double_fist_requires_two_intact_glasses() {
+        let data = GameData::load_default().expect("local GameData in data/");
+        let net = CpuNet::new_deterministic_for_test();
+        let mut session = AdvisorSession::new();
+
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 3;
+        st.phase = Phase::SelectGlass;
+        st.double_fist_remaining = 2;
+        st.first_player_pick = None;
+        st.glass_intact = [true, false, false];
+        st.glass_opened = [false; 3];
+        st.glass_drinks = [0, 0, 1];
+        st.belief = BoardBelief::from_dealt([0, 0, 1]);
+
+        let snap1 = snapshot_from_challenge_state(&data, &st, 1, 1);
+        let out1 = session.process_snapshot(&data, &net, &snap1);
+        assert_eq!(out1.status, "waiting");
+
+        st.glass_intact = [true, true, false];
+        let snap2 = snapshot_from_challenge_state(&data, &st, 2, 1);
+        let out2 = session.process_snapshot(&data, &net, &snap2);
+        assert_eq!(out2.status, "ok");
+    }
+
+    #[test]
+    fn board_reroll_without_deal_recovers_in_trick_phase_same_multiset_after_hoh_and_reveal() {
+        let data = GameData::load_default().expect("local GameData in data/");
+        let net = CpuNet::new_deterministic_for_test();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d20 = data.find_drink_index_by_id(20).unwrap() as u8;
+
+        // Case A: HoH override on slot 0 -> BoardReroll without deal -> TrickPhase same multiset.
+        let mut session_a = AdvisorSession::new();
+        let mut st_a = ChallengeState::new(&data, 1);
+        st_a.round = 3;
+        st_a.phase = Phase::TrickPhase;
+        st_a.player_alcohol = 2;
+        st_a.player_alcohol_max = 15;
+        st_a.glass_drinks = [d10, d10, d20];
+        st_a.glass_intact = [true; 3];
+        st_a.glass_opened = [true, false, false];
+        st_a.belief = BoardBelief::from_dealt([d10, d10, d20]);
+        st_a.belief.set_override(0, data.water_idx as u8);
+        let snap_a1 = snapshot_from_challenge_state(&data, &st_a, 1, 10);
+        assert_eq!(
+            session_a.process_snapshot(&data, &net, &snap_a1).status,
+            "ok"
+        );
+        let saved_a = session_a.belief;
+
+        let mut snap_a2 = snap_a1.clone();
+        snap_a2.seq = 2;
+        snap_a2.phase = "BoardReroll".to_string();
+        snap_a2.dealt_drink_ids = [None, None, None];
+        for g in &mut snap_a2.glasses {
+            g.opened = false;
+            g.known_drink_id = None;
+            g.overridden_drink_id = None;
+        }
+        assert_eq!(
+            session_a.process_snapshot(&data, &net, &snap_a2).status,
+            "waiting"
+        );
+        assert_eq!(session_a.belief, saved_a);
+        assert_eq!(session_a.last_seq, 1);
+        assert!(!session_a.belief_locked);
+
+        let mut snap_a3 = snap_a2;
+        snap_a3.seq = 3;
+        snap_a3.phase = "TrickPhase".to_string();
+        snap_a3.dealt_drink_ids = snap_a1.dealt_drink_ids;
+        let out_a3 = session_a.process_snapshot(&data, &net, &snap_a3);
+        assert_eq!(out_a3.status, "ok");
+        assert!(session_a.belief.overridden.iter().all(Option::is_none));
+        assert_eq!(session_a.belief.valid_mask, 0b0011_1111);
+
+        // Case B: revealed slot 0 = drink 20 (valid_mask = 0x30) -> BoardReroll without deal -> TrickPhase same multiset.
+        let mut session_b = AdvisorSession::new();
+        let mut st_b = st_a.clone();
+        st_b.glass_drinks = [d20, d10, d10];
+        st_b.belief = BoardBelief::from_dealt([d10, d10, d20]);
+        st_b.belief.observe_original_slot(0, d20);
+        let snap_b1 = snapshot_from_challenge_state(&data, &st_b, 1, 10);
+        assert_eq!(
+            session_b.process_snapshot(&data, &net, &snap_b1).status,
+            "ok"
+        );
+        assert_eq!(session_b.belief.valid_mask, 0x30);
+        let saved_b = session_b.belief;
+
+        let mut snap_b2 = snap_b1.clone();
+        snap_b2.seq = 2;
+        snap_b2.phase = "BoardReroll".to_string();
+        snap_b2.dealt_drink_ids = [None, None, None];
+        for g in &mut snap_b2.glasses {
+            g.opened = false;
+            g.known_drink_id = None;
+            g.overridden_drink_id = None;
+        }
+        assert_eq!(
+            session_b.process_snapshot(&data, &net, &snap_b2).status,
+            "waiting"
+        );
+        assert_eq!(session_b.belief, saved_b);
+        assert_eq!(session_b.last_seq, 1);
+        assert!(!session_b.belief_locked);
+
+        let mut snap_b3 = snap_b2;
+        snap_b3.seq = 3;
+        snap_b3.phase = "TrickPhase".to_string();
+        snap_b3.dealt_drink_ids = snap_b1.dealt_drink_ids;
+        let out_b3 = session_b.process_snapshot(&data, &net, &snap_b3);
+        assert_eq!(out_b3.status, "ok");
+        assert_eq!(session_b.belief.valid_mask, 0b0011_1111);
+        assert!(!out_b3.slots[0].certain);
+        let p20 = out_b3.slots[0]
+            .top_drinks
+            .iter()
+            .find(|dp| dp.drink_id == 20)
+            .map(|dp| dp.prob)
+            .unwrap_or(0.0);
+        assert!(
+            (p20 - (1.0 / 3.0)).abs() < 1e-4,
+            "expected slot 0 P(drink 20) ~= 1/3 after fresh shuffle, got {p20}"
+        );
+
+        // Case C (R4-02): prior board with NO reveal and NO override (valid_mask = 0x3f) must still
+        // wait for a fresh deal in BoardReroll instead of reusing the stale [10, 10, 10] lock.
+        let mut session_c = AdvisorSession::new();
+        let mut st_c = st_a;
+        st_c.turn_in_round = 1;
+        st_c.glass_drinks = [d10, d10, d10];
+        st_c.glass_opened = [false; 3];
+        st_c.belief = BoardBelief::from_dealt([d10, d10, d10]);
+        let snap_c1 = snapshot_from_challenge_state(&data, &st_c, 1, 10);
+        assert_eq!(
+            session_c.process_snapshot(&data, &net, &snap_c1).status,
+            "ok"
+        );
+        assert_eq!(session_c.belief.valid_mask, 0b0011_1111);
+
+        let mut snap_c2 = snap_c1.clone();
+        snap_c2.seq = 2;
+        snap_c2.turn_in_round = 2;
+        snap_c2.phase = "BoardReroll".to_string();
+        snap_c2.dealt_drink_ids = [None, None, None];
+        for g in &mut snap_c2.glasses {
+            g.opened = false;
+            g.known_drink_id = None;
+            g.overridden_drink_id = None;
+        }
+        assert_eq!(
+            session_c.process_snapshot(&data, &net, &snap_c2).status,
+            "waiting"
+        );
+        assert_eq!(session_c.last_seq, 1);
+        assert!(!session_c.belief_locked);
+
+        let mut snap_c3 = snap_c2;
+        snap_c3.seq = 3;
+        snap_c3.dealt_drink_ids = [Some(20), Some(20), Some(20)];
+        let out_c3 = session_c.process_snapshot(&data, &net, &snap_c3);
+        assert_eq!(out_c3.status, "ok");
+        assert!(out_c3.slots[0].certain);
+        assert_eq!(out_c3.slots[0].top_drinks[0].drink_id, 20);
+
+        // Case D (R4-03): after AwaitingDeal unlocks belief, unopened glasses carrying known_drink_id
+        // in BoardReroll must be rejected as contradictory until a valid deal arrives.
+        let mut session_d = AdvisorSession::new();
+        assert_eq!(
+            session_d.process_snapshot(&data, &net, &snap_a1).status,
+            "ok"
+        );
+        let saved_d = session_d.belief;
+        let mut snap_d2 = snap_a1.clone();
+        snap_d2.seq = 2;
+        snap_d2.phase = "BoardReroll".to_string();
+        snap_d2.dealt_drink_ids = [None, None, None];
+        for g in &mut snap_d2.glasses {
+            g.opened = false;
+            g.known_drink_id = None;
+            g.overridden_drink_id = None;
+        }
+        assert_eq!(
+            session_d.process_snapshot(&data, &net, &snap_d2).status,
+            "waiting"
+        );
+        assert!(!session_d.belief_locked);
+        assert_eq!(session_d.last_seq, 1);
+
+        let mut snap_d3 = snap_d2.clone();
+        snap_d3.seq = 3;
+        for g in &mut snap_d3.glasses {
+            g.opened = false;
+            g.known_drink_id = Some(20);
+            g.overridden_drink_id = None;
+        }
+        assert_eq!(
+            session_d.process_snapshot(&data, &net, &snap_d3).status,
+            "waiting"
+        );
+        assert_eq!(session_d.belief, saved_d);
+        assert_eq!(session_d.last_seq, 1);
+        assert!(!session_d.belief_locked);
+
+        let mut snap_d4 = snap_d2;
+        snap_d4.seq = 4;
+        snap_d4.dealt_drink_ids = [Some(20), Some(20), Some(20)];
+        let out_d4 = session_d.process_snapshot(&data, &net, &snap_d4);
+        assert_eq!(out_d4.status, "ok");
+        assert!(out_d4.slots[0].certain);
+        assert_eq!(out_d4.slots[0].top_drinks[0].drink_id, 20);
     }
 }

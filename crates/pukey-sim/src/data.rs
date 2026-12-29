@@ -570,6 +570,14 @@ impl GameData {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let random_pair_cnt = combos.iter().filter(|c| c.random_pair).count();
+                if random_pair_cnt > 1 {
+                    bail!(
+                        "Level {} defines {} random_pair fam combos (expected at most 1)",
+                        gl.level_index,
+                        random_pair_cnt
+                    );
+                }
                 fam_tables_vec.push(FamTableDef {
                     level_index: gl.level_index,
                     combo_base_chance: gl.fam_skill_combo_base_chance,
@@ -1871,5 +1879,27 @@ mod tests {
         })
         .unwrap_err();
         assert!(err_65.to_string().contains("64"), "{err_65}");
+    }
+
+    #[test]
+    fn duplicate_random_pair_fam_combo_in_same_level_rejected() {
+        let err = load_with_modified_decks(|decks| {
+            let combos = decks["game_levels"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|l| l["LevelIndex"].as_i64() == Some(2))
+                .unwrap()["FamSkillCombos"]
+                .as_array_mut()
+                .unwrap();
+            let dup = combos
+                .iter()
+                .find(|c| c["bRandomPair"].as_bool() == Some(true))
+                .unwrap()
+                .clone();
+            combos.push(dup);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("random_pair fam combos"), "{err}");
     }
 }

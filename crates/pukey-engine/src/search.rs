@@ -1,1112 +1,98 @@
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 
-use pukey_sim::action::CardKind;
-use pukey_sim::data::NUM_DRINKS;
-use pukey_sim::state::{FAM_LIMIT, TRICK_DOPING};
-use pukey_sim::{
-    Action, ChallengeState, GLOBAL_DIM, GameData, NUM_ACTIONS, OBS_DIM, Phase, ROUND_TURN_GAMMA,
-    Rng, SLOT_DIM, SLOT_FIRST_PICK_OFFSET, SLOT_INTACT_OFFSET, SLOT_P_BUST_OFFSET,
-};
+use pukey_sim::action::{Action, CardKind, NUM_ACTIONS};
+use pukey_sim::obs::OBS_DIM;
+use pukey_sim::state::{ChallengeState, FAM_LIMIT, Phase};
+use pukey_sim::{GameData, Rng};
 
 use crate::cpu_infer::CpuNet;
-use crate::select_greedy_action;
+use crate::{Val4, are_slots_symmetric, slot_equiv_mask};
 
-/// Inference backend trait implemented by both LibTorch-free `CpuNet` (`&CpuNet`) and
-/// CUDA-Graph `EvalBackend` in `pukey-ai`.
-pub trait SearchBackend: Copy {
-    fn infer_actor_one_tls(self, obs: &[f32], mask: &[bool], out_lp: &mut [f32]);
-    fn infer_batch_actor_seq(
-        self,
-        obs_flat: &[f32],
-        mask_flat: &[bool],
-        batch: usize,
-        out_lp: &mut [f32],
+pub const DEFAULT_SEARCH_SIMS: usize = 32;
+
+const ROOT_TOP_K: usize = 8;
+const WAVE_WIDTH: usize = 4;
+const MAX_DEPTH: usize = 20;
+const C_VISIT: f32 = 50.0;
+const C_SCALE: f32 = 0.1;
+const Q_SPAN_FLOOR: f32 = 0.005;
+const Q_SPAN_CAP: f32 = 0.25;
+const RESETTING_SHOT_K: usize = 4;
+
+const TAG_REROLL: u64 = 0x1111;
+const TAG_TRICK: u64 = 0x2222;
+const TAG_SELECT: u64 = 0x3333;
+const TAG_DISCARD_DEAL: u64 = 0x4444;
+const TAG_FAM_ACCEPT: u64 = 0x5555;
+const TAG_FAM_CHANGE: u64 = 0x6666;
+const TAG_SHOP_DEAL: u64 = 0x7777;
+
+#[inline]
+fn splitmix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn event_crn(root_crn: u64, st: &ChallengeState, depth: usize, tag: u64) -> u64 {
+    let mut z = root_crn ^ tag.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = splitmix64(z ^ ((st.round as u64) << 32) ^ (st.turn_in_round as u64));
+    z = splitmix64(
+        z ^ ((st.total_busts as u64) << 40)
+            ^ ((st.reroll_count as u64) << 20)
+            ^ ((st.free_changes_left as u64) << 8)
+            ^ (st.fam_change_count as u64),
     );
-    fn infer_batch_critic_seq(
-        self,
-        obs_flat: &[f32],
-        batch: usize,
-        out_v: &mut [f32],
-        out_pr: &mut [f32],
-        out_pc: &mut [f32],
-        out_pnd: &mut [f32],
-    );
-}
-
-impl SearchBackend for &CpuNet {
-    #[inline]
-    fn infer_actor_one_tls(self, obs: &[f32], mask: &[bool], out_lp: &mut [f32]) {
-        CpuNet::infer_actor_one_tls(self, obs, mask, out_lp);
-    }
-
-    #[inline]
-    fn infer_batch_actor_seq(
-        self,
-        obs_flat: &[f32],
-        mask_flat: &[bool],
-        batch: usize,
-        out_lp: &mut [f32],
-    ) {
-        CpuNet::infer_batch_actor_seq(self, obs_flat, mask_flat, batch, out_lp);
-    }
-
-    #[inline]
-    fn infer_batch_critic_seq(
-        self,
-        obs_flat: &[f32],
-        batch: usize,
-        out_v: &mut [f32],
-        out_pr: &mut [f32],
-        out_pc: &mut [f32],
-        out_pnd: &mut [f32],
-    ) {
-        CpuNet::infer_batch_critic_seq(self, obs_flat, batch, out_v, out_pr, out_pc, out_pnd);
-    }
-}
-
-// Separated Inner (1-round tactical) + Outer (99-round strategic, gamma = 1.0) utility:
-// - `v_round` (`W_ROUND = 5.0`): 1-round win prob * turn-speed (`0.99^rem_turns`), resets at round end
-// - `v_rounds` (`W_ROUNDS = 0.5`): undiscounted expected remaining rounds cleared (`0..=99`)
-// - `p_clear` (`W_CLEAR = 25.0`): P(clear Round 99)
-// - `p_nd` (`W_ND = 6.0`): P(clear Round 99 with 0 further busts) — non-saturated across R19..R99
-// - LP-aware immediate bust penalty: mild (`2.0`) when spare LP exists (since `p_nd` already drops
-//   to `0.0` on any BustLeaf); strict clutch protection (`100.0`) on last life (`lp == 0`).
-pub const W_ROUND: f32 = 5.0;
-pub const W_ROUNDS: f32 = 0.5;
-pub const W_CLEAR: f32 = 25.0;
-pub const W_ND: f32 = 6.0;
-pub const W_BUST_FATAL: f32 = 100.0;
-pub const W_BUST_NONFATAL: f32 = 2.0;
-const KL_TAU_COMBAT: f32 = 2.0;
-const KL_TAU_MACRO: f32 = 3.0;
-const BUST_EPS: f32 = 1e-4;
-
-#[inline]
-pub fn w_bust_for_lp(lp: i32) -> f32 {
-    if lp <= 0 {
-        W_BUST_FATAL
-    } else {
-        W_BUST_NONFATAL
-    }
+    splitmix64(z ^ (depth as u64))
 }
 
 #[inline]
-pub fn is_round_won(root_round: usize, root_is_win_shop: bool, st: &ChallengeState) -> bool {
-    if root_is_win_shop {
-        return false;
+fn hash_obs_bits(obs: &[f32; OBS_DIM]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &x in obs {
+        h ^= x.to_bits() as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    (!st.shop_is_lose && st.phase == Phase::SoulShop) || st.round > root_round
+    h
 }
 
 #[inline]
-fn phase_kl_tau(phase: Phase) -> f32 {
-    match phase {
-        Phase::TrickPhase | Phase::SelectGlass => KL_TAU_COMBAT,
-        _ => KL_TAU_MACRO,
-    }
-}
-
-const MAX_TRICK_ROOT_EXTRA_PLIES: usize = 3; // Total 4 plies (root + 3 frontier plies)
-const MAX_LOOKAHEAD_TRICK_PLIES: usize = 2; // 2 trick plies after BoardReroll / FamSuggest / Discard
-const MAX_TURN2_TRICK_PLIES: usize = 1; // 1 fast trick ply on Turn t+1 lookahead
-const MAX_TRICK_FRONTIER_PER_PLY: usize = 48;
-const MAX_TURN2_FRONTIER: usize = 24;
-const MAX_KEPT_MULTISETS: usize = 64;
-const RESETTING_SHOT_ROOT_K: usize = 6;
-const RESETTING_SHOT_INNER_K: usize = 3;
-const FAM_CHANGE_TOP_K: usize = 6;
-
-#[derive(Debug, Clone)]
-pub struct SearchDecision {
-    pub action: usize,
-    pub pi: [f32; NUM_ACTIONS],
-    pub root_lp: [f32; NUM_ACTIONS],
-    pub disagreed: bool,
-    pub low_conf: bool,
-    pub has_bust_risk: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ActionScore {
-    pub action: usize,
-    pub utility: f32,
-    pub prob: f32,
-    pub bust: f32,
-    pub v_round: f32,
-    pub v_rounds: f32,
-    pub p_clear: f32,
-    pub p_nd: f32,
-    pub equiv_mask: u8,
-}
-
-#[derive(Debug, Clone)]
-pub struct SearchAdvice {
-    pub decision: SearchDecision,
-    pub root_v_rounds: f32,
-    pub root_v_round: f32,
-    pub root_p_clear: f32,
-    pub root_p_nd: f32,
-    pub candidates: Vec<ActionScore>,
-    pub shop_subsets: Vec<(u8, TreeEval)>,
-    pub shop_best_subset: Option<Vec<usize>>,
-}
-
-#[derive(Default)]
-struct SearchTrace {
-    candidates: Vec<ActionScore>,
-    shop_subsets: Vec<(u8, TreeEval)>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TreeEval {
-    pub bust: f32,
-    pub v_round: f32,
-    pub v_rounds: f32,
-    pub p_clear: f32,
-    pub p_nd: f32,
-}
-
-impl TreeEval {
-    #[inline]
-    pub fn utility(self, w_bust: f32) -> f32 {
-        W_ROUND * self.v_round
-            + W_ROUNDS * self.v_rounds
-            + W_CLEAR * self.p_clear
-            + W_ND * self.p_nd
-            - w_bust * self.bust
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RootCtx {
-    round: usize,
-    root_turn: u16,
-    turns_elapsed: u16,
-    busts: u16,
-    is_win_shop: bool,
-    w_bust: f32,
-    charge_bust: bool,
-    crn: u64,
-    trip_death_chance: f32,
-}
-
-impl RootCtx {
-    #[inline]
-    fn from_state(data: &GameData, state: &ChallengeState) -> Self {
-        Self {
-            round: state.round,
-            root_turn: state.effective_turn_in_round(),
-            turns_elapsed: 0,
-            busts: state.total_busts,
-            is_win_shop: state.phase == Phase::SoulShop && !state.shop_is_lose,
-            w_bust: w_bust_for_lp(state.lp),
-            charge_bust: true,
-            crn: state.root_crn_seed(),
-            trip_death_chance: data.trip_death_chance.clamp(0.0, 1.0),
-        }
-    }
-
-    #[inline]
-    fn win_turn_disc(self, st: &ChallengeState) -> f32 {
-        if self.is_win_shop {
-            1.0
-        } else {
-            let dt = if st.round == self.round {
-                st.effective_turn_in_round()
-                    .saturating_sub(self.root_turn)
-                    .max(self.turns_elapsed)
-            } else {
-                self.turns_elapsed
-            };
-            ROUND_TURN_GAMMA.powi(dt as i32)
-        }
-    }
-
-    #[inline]
-    fn leaf_turn_disc(self, st: &ChallengeState) -> f32 {
-        let dt = st
-            .effective_turn_in_round()
-            .saturating_sub(self.root_turn)
-            .max(self.turns_elapsed);
-        ROUND_TURN_GAMMA.powi(dt as i32)
-    }
-}
-
-struct LeafEvals {
-    v_rounds: Vec<f32>,
-    v_round: Vec<f32>,
-    p_clear: Vec<f32>,
-    p_nd: Vec<f32>,
-}
-
-enum SearchNode {
-    Placeholder,
-    Terminal(TreeEval),
-    BustLeaf(usize, f32),
-    RoundWinLeaf(usize, f32),
-    Leaf(usize, f32),
-    Frontier(usize),
-    Chance(Vec<(f32, f32, SearchNode)>),
-    Max(Vec<SearchNode>),
-}
-
-pub type SlotSig = (bool, bool, i32, i32, bool, [i64; NUM_DRINKS]);
-
-#[inline]
-fn one_hot_action(act: usize) -> [f32; NUM_ACTIONS] {
-    let mut pi = [0.0f32; NUM_ACTIONS];
-    if act < NUM_ACTIONS {
-        pi[act] = 1.0;
-    }
-    pi
-}
-
-/// Returns `(min_bust, max_bust)` across intact unpicked glass slots from observation `p_player_bust`.
-pub fn board_bust_risk(obs: &[f32]) -> (f32, f32) {
-    let mut min_bust = f32::INFINITY;
-    let mut max_bust = 0.0f32;
-    let mut any = false;
-    for s in 0..3 {
-        let base = GLOBAL_DIM + s * SLOT_DIM;
-        if obs[base + SLOT_INTACT_OFFSET] > 0.5 && obs[base + SLOT_FIRST_PICK_OFFSET] <= 0.5 {
-            let pb = obs[base + SLOT_P_BUST_OFFSET];
-            min_bust = min_bust.min(pb);
-            max_bust = max_bust.max(pb);
-            any = true;
-        }
-    }
-    if any {
-        (min_bust, max_bust)
-    } else {
-        (0.0, 0.0)
-    }
-}
-
-const LEAF_CACHE_CAP: usize = 131_072;
-const ACTOR_CACHE_CAP: usize = 32_768;
-
-/// Zero-overhead identity hasher for pre-mixed 128-bit `obs_hash128` keys, eliminating
-/// SipHash overhead on every `LeafCache` lookup and insertion.
-#[derive(Default)]
-struct IdentityHasher(u64);
-
-impl Hasher for IdentityHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (b as u64);
-        }
-    }
-    #[inline]
-    fn write_u128(&mut self, i: u128) {
-        self.0 = (i as u64) ^ ((i >> 64) as u64);
-    }
-}
-
-type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<IdentityHasher>>;
-
-/// Exact observation-bit-hash leaf critic cache (`obs_hash128 -> [v_rounds, v_round, p_clear, p_nd]`)
-/// and actor-output cache (`obs_hash128 ^ mask_hash -> [f32; NUM_ACTIONS]`) with reusable scratch
-/// buffers for zero-allocation `eval_leaves` and `resolve_trick_frontiers` batches.
-#[derive(Default)]
-pub struct LeafCache {
-    map: FastHashMap<u128, [f32; 4]>,
-    actor_map: FastHashMap<u128, [f32; NUM_ACTIONS]>,
-    miss_obs: Vec<f32>,
-    miss_keys: Vec<u128>,
-    miss_map: FastHashMap<u128, usize>,
-    leaf_miss_slot: Vec<usize>,
-    mv: Vec<f32>,
-    mr: Vec<f32>,
-    mc: Vec<f32>,
-    mnd: Vec<f32>,
-    a_miss_obs: Vec<f32>,
-    a_miss_mask: Vec<bool>,
-    a_miss_keys: Vec<u128>,
-    a_miss_map: FastHashMap<u128, usize>,
-    a_miss_slot: Vec<usize>,
-    a_miss_lp: Vec<f32>,
-    pub hits: usize,
-    pub total: usize,
-}
-
-impl LeafCache {
-    pub fn new() -> Self {
-        Self {
-            map: FastHashMap::with_capacity_and_hasher(1024, BuildHasherDefault::default()),
-            actor_map: FastHashMap::with_capacity_and_hasher(512, BuildHasherDefault::default()),
-            miss_obs: Vec::new(),
-            miss_keys: Vec::new(),
-            miss_map: FastHashMap::with_capacity_and_hasher(128, BuildHasherDefault::default()),
-            leaf_miss_slot: Vec::new(),
-            mv: Vec::new(),
-            mr: Vec::new(),
-            mc: Vec::new(),
-            mnd: Vec::new(),
-            a_miss_obs: Vec::new(),
-            a_miss_mask: Vec::new(),
-            a_miss_keys: Vec::new(),
-            a_miss_map: FastHashMap::with_capacity_and_hasher(64, BuildHasherDefault::default()),
-            a_miss_slot: Vec::new(),
-            a_miss_lp: Vec::new(),
-            hits: 0,
-            total: 0,
-        }
-    }
-}
-
-#[inline]
-fn actor_cache_key(obs: &[f32], mask: &[bool]) -> u128 {
+fn hash_obs_mask_bits(obs: &[f32; OBS_DIM], mask: &[bool; NUM_ACTIONS]) -> u64 {
+    let h = hash_obs_bits(obs);
     let mut m_bits = 0u64;
     for (i, &ok) in mask.iter().enumerate() {
         if ok {
             m_bits |= 1u64 << i;
         }
     }
-    let m_lo = m_bits.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    let m_hi = m_bits.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
-    obs_hash128(obs) ^ (((m_hi as u128) << 64) | (m_lo as u128))
-}
-
-/// Computes a fast 8-lane ILP-parallel 128-bit hash (folded 64x64->128 multiplies over `(f32, f32)`
-/// pairs) over exact IEEE-754 bit patterns of `obs` (~11x faster than a serial 1-lane chain).
-#[inline]
-pub fn obs_hash128(obs: &[f32]) -> u128 {
-    const K0: u64 = 0x9e37_79b9_7f4a_7c15;
-    const K1: u64 = 0xbf58_476d_1ce4_e5b9;
-    const K2: u64 = 0x94d0_49bb_1331_11eb;
-    const K3: u64 = 0x517c_c1b7_2722_0a95;
-    const K4: u64 = 0xd6e8_feb8_6659_fd93;
-    const K5: u64 = 0xa076_1d64_78bd_642f;
-    const K6: u64 = 0xe703_7ed1_a0b4_28db;
-    const K7: u64 = 0x8ebc_6af0_9c88_c6e3;
-
-    #[inline(always)]
-    fn fold_mul(a: u64, b: u64) -> u64 {
-        let p = (a as u128).wrapping_mul(b as u128);
-        (p as u64) ^ ((p >> 64) as u64)
-    }
-
-    let mut s = [K0, K1, K2, K3, K4, K5, K6, K7];
-    let (chunks, rem) = obs.as_chunks::<16>();
-    for c in chunks {
-        let w0 = (c[0].to_bits() as u64) | ((c[1].to_bits() as u64) << 32);
-        let w1 = (c[2].to_bits() as u64) | ((c[3].to_bits() as u64) << 32);
-        let w2 = (c[4].to_bits() as u64) | ((c[5].to_bits() as u64) << 32);
-        let w3 = (c[6].to_bits() as u64) | ((c[7].to_bits() as u64) << 32);
-        let w4 = (c[8].to_bits() as u64) | ((c[9].to_bits() as u64) << 32);
-        let w5 = (c[10].to_bits() as u64) | ((c[11].to_bits() as u64) << 32);
-        let w6 = (c[12].to_bits() as u64) | ((c[13].to_bits() as u64) << 32);
-        let w7 = (c[14].to_bits() as u64) | ((c[15].to_bits() as u64) << 32);
-        s[0] = fold_mul(s[0] ^ w0, K1);
-        s[1] = fold_mul(s[1] ^ w1, K2);
-        s[2] = fold_mul(s[2] ^ w2, K3);
-        s[3] = fold_mul(s[3] ^ w3, K4);
-        s[4] = fold_mul(s[4] ^ w4, K5);
-        s[5] = fold_mul(s[5] ^ w5, K6);
-        s[6] = fold_mul(s[6] ^ w6, K7);
-        s[7] = fold_mul(s[7] ^ w7, K0);
-    }
-    let (pairs, last) = rem.as_chunks::<2>();
-    for (idx, p) in pairs.iter().enumerate() {
-        let w = (p[0].to_bits() as u64) | ((p[1].to_bits() as u64) << 32);
-        s[idx & 7] = fold_mul(s[idx & 7] ^ w, K1);
-    }
-    if let Some(&x) = last.first() {
-        s[7] = fold_mul(s[7] ^ (x.to_bits() as u64), K2);
-    }
-
-    let lo = fold_mul(s[0] ^ s[2].rotate_left(17), K3)
-        ^ fold_mul(s[4] ^ s[6].rotate_left(29), K5)
-        ^ (obs.len() as u64).wrapping_mul(K0);
-    let hi = fold_mul(s[1] ^ s[3].rotate_left(23), K4)
-        ^ fold_mul(s[5] ^ s[7].rotate_left(37), K6)
-        ^ lo.rotate_left(31);
-    ((hi as u128) << 64) | (lo as u128)
-}
-
-fn slot_equiv_mask(equiv: &[usize]) -> u8 {
-    let mut m = 0u8;
-    for &a in equiv {
-        if (9..=23).contains(&a) {
-            m |= 1u8 << ((a - 9) % 3);
-        } else if (24..=26).contains(&a) {
-            m |= 1u8 << (a - 24);
-        }
-    }
-    m
-}
-
-/// Symmetry-class total probability of `action` under policy log-probs `lp`.
-pub fn symmetric_class_prob(
-    state: &ChallengeState,
-    mask: &[bool],
-    lp: &[f32],
-    action: usize,
-) -> f32 {
-    let equiv = symmetric_equiv_actions(state, mask, action);
-    let class_lps: Vec<f32> = equiv.iter().map(|&a| lp[a]).collect();
-    logsumexp_slice(&class_lps).exp()
-}
-
-/// Selects the search-optimal legal action using Expectimax with fast early-exit shortcuts enabled.
-pub fn select_best_action<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-) -> usize {
-    let mut cache = LeafCache::new();
-    select_action_internal(data, backend, state, true, None, &mut cache, None).action
-}
-
-/// Same as `select_best_action`, reusing a caller-owned `LeafCache` across an episode.
-pub fn select_best_action_cached<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-    cache: &mut LeafCache,
-) -> usize {
-    select_action_internal(data, backend, state, true, None, cache, None).action
-}
-
-/// Computes exact unshort-circuited search targets and KL policy `pi` for distillation & diagnostics.
-pub fn select_action_for_distill<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-) -> SearchDecision {
-    let mut cache = LeafCache::new();
-    select_action_internal(data, backend, state, false, None, &mut cache, None)
-}
-
-/// Same as `select_action_for_distill`, reusing a caller-owned `LeafCache` across an episode.
-pub fn select_action_for_distill_cached<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-    cache: &mut LeafCache,
-) -> SearchDecision {
-    select_action_internal(data, backend, state, false, None, cache, None)
-}
-
-/// Same as `select_action_for_distill_cached`, reusing precomputed root `(obs, mask, lp)` from
-/// the anchor confidence gate or DAgger batch to avoid duplicate `write_obs` + actor work.
-pub fn select_action_for_distill_precomputed<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-    obs: &[f32; OBS_DIM],
-    mask: &[bool; NUM_ACTIONS],
-    lp: &[f32; NUM_ACTIONS],
-    cache: &mut LeafCache,
-) -> SearchDecision {
-    select_action_internal(
-        data,
-        backend,
-        state,
-        false,
-        Some((obs, mask, lp)),
-        cache,
-        None,
-    )
-}
-
-/// Runs full Expectimax search plus root Critic evaluation, returning top-ranked candidate
-/// utilities, KL posterior weights, and (when in `Phase::SoulShop`) subset evaluations for live UI.
-pub fn advise_cached<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-    cache: &mut LeafCache,
-) -> SearchAdvice {
-    let mut obs = [0.0f32; OBS_DIM];
-    state.write_obs(data, &mut obs);
-    let mut r_vr = [0.0f32; 1];
-    let mut r_vrd = [0.0f32; 1];
-    let mut r_pc = [0.0f32; 1];
-    let mut r_pnd = [0.0f32; 1];
-    backend.infer_batch_critic_seq(&obs, 1, &mut r_vr, &mut r_vrd, &mut r_pc, &mut r_pnd);
-
-    let mut mask = [false; NUM_ACTIONS];
-    state.legal_action_mask(data, &mut mask);
-    let legal_count = mask.iter().filter(|&&b| b).count();
-    let mut lp = [0.0f32; NUM_ACTIONS];
-    let precomputed = if legal_count > 1 {
-        let key = actor_cache_key(&obs, &mask);
-        if let Some(&cached_lp) = cache.actor_map.get(&key) {
-            lp = cached_lp;
-        } else {
-            backend.infer_actor_one_tls(&obs, &mask, &mut lp);
-            if cache.actor_map.len() >= ACTOR_CACHE_CAP {
-                cache.actor_map.clear();
-            }
-            cache.actor_map.insert(key, lp);
-        }
-        Some((&obs, &mask, &lp))
-    } else {
-        None
-    };
-
-    let mut trace = SearchTrace::default();
-    let decision = select_action_internal(
-        data,
-        backend,
-        state,
-        false,
-        precomputed,
-        cache,
-        Some(&mut trace),
-    );
-
-    if trace.candidates.is_empty() {
-        let w_bust = w_bust_for_lp(state.lp);
-        let fallback_ev = TreeEval {
-            bust: 0.0,
-            v_round: r_vrd[0],
-            v_rounds: r_vr[0],
-            p_clear: r_pc[0],
-            p_nd: r_pnd[0],
-        };
-        let u = fallback_ev.utility(w_bust);
-        let mut seen = [false; NUM_ACTIONS];
-        for (act, &ok) in mask.iter().enumerate() {
-            if !ok || seen[act] {
-                continue;
-            }
-            let equiv = symmetric_equiv_actions(state, &mask, act);
-            for &a2 in &equiv {
-                seen[a2] = true;
-            }
-            let rep = if equiv.contains(&decision.action) {
-                decision.action
-            } else {
-                act
-            };
-            let prob: f32 = equiv.iter().map(|&a2| decision.pi[a2]).sum();
-            trace.candidates.push(ActionScore {
-                action: rep,
-                utility: u,
-                prob,
-                bust: fallback_ev.bust,
-                v_round: fallback_ev.v_round,
-                v_rounds: fallback_ev.v_rounds,
-                p_clear: fallback_ev.p_clear,
-                p_nd: fallback_ev.p_nd,
-                equiv_mask: slot_equiv_mask(&equiv),
-            });
-        }
-    }
-
-    trace.candidates.sort_by(|a, b| {
-        let a_best = a.action == decision.action;
-        let b_best = b.action == decision.action;
-        b_best
-            .cmp(&a_best)
-            .then_with(|| b.prob.total_cmp(&a.prob))
-            .then_with(|| b.utility.total_cmp(&a.utility))
-    });
-
-    let w_bust = w_bust_for_lp(state.lp);
-    let shop_best_subset = if !trace.shop_subsets.is_empty() {
-        match Action::from_index(decision.action) {
-            Some(Action::LeaveSoulShop) => Some(Vec::new()),
-            Some(Action::BuySoulOffer(k)) => trace
-                .shop_subsets
-                .iter()
-                .filter(|&&(sub_mask, _)| (sub_mask & (1u8 << k)) != 0)
-                .max_by(|a, b| a.1.utility(w_bust).total_cmp(&b.1.utility(w_bust)))
-                .map(|(sub_mask, _)| (0..3).filter(|&s| (*sub_mask & (1 << s)) != 0).collect())
-                .or_else(|| Some(vec![k])),
-            _ => trace
-                .shop_subsets
-                .iter()
-                .max_by(|a, b| a.1.utility(w_bust).total_cmp(&b.1.utility(w_bust)))
-                .map(|(sub_mask, _)| (0..3).filter(|&s| (*sub_mask & (1 << s)) != 0).collect()),
-        }
-    } else {
-        None
-    };
-
-    SearchAdvice {
-        decision,
-        root_v_rounds: r_vr[0],
-        root_v_round: r_vrd[0],
-        root_p_clear: r_pc[0],
-        root_p_nd: r_pnd[0],
-        candidates: trace.candidates,
-        shop_subsets: trace.shop_subsets,
-        shop_best_subset,
-    }
-}
-
-fn select_action_internal<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-    allow_fast_exit: bool,
-    precomputed: Option<(&[f32; OBS_DIM], &[bool; NUM_ACTIONS], &[f32; NUM_ACTIONS])>,
-    cache: &mut LeafCache,
-    mut trace: Option<&mut SearchTrace>,
-) -> SearchDecision {
-    let mut mask_buf = [false; NUM_ACTIONS];
-    let mask: &[bool; NUM_ACTIONS] = if let Some((_, m, _)) = precomputed {
-        m
-    } else {
-        state.legal_action_mask(data, &mut mask_buf);
-        &mask_buf
-    };
-    let legal: Vec<usize> = mask
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &ok)| ok.then_some(i))
-        .collect();
-    if legal.len() <= 1 {
-        let action = legal.first().copied().unwrap_or(0);
-        let pi = if legal.is_empty() {
-            [0.0f32; NUM_ACTIONS]
-        } else {
-            one_hot_action(action)
-        };
-        let mut root_lp = [-1.0e9f32; NUM_ACTIONS];
-        if !legal.is_empty() {
-            root_lp[action] = 0.0;
-        }
-        return SearchDecision {
-            action,
-            pi,
-            root_lp,
-            disagreed: false,
-            low_conf: false,
-            has_bust_risk: false,
-        };
-    }
-
-    let mut obs_buf = [0.0f32; OBS_DIM];
-    let mut lp_buf = [0.0f32; NUM_ACTIONS];
-    let (obs, lp): (&[f32; OBS_DIM], &[f32; NUM_ACTIONS]) = if let Some((o, _, l)) = precomputed {
-        (o, l)
-    } else {
-        state.write_obs(data, &mut obs_buf);
-        let key = actor_cache_key(&obs_buf, mask);
-        if let Some(&cached_lp) = cache.actor_map.get(&key) {
-            lp_buf = cached_lp;
-        } else {
-            backend.infer_actor_one_tls(&obs_buf, mask, &mut lp_buf);
-            if cache.actor_map.len() >= ACTOR_CACHE_CAP {
-                cache.actor_map.clear();
-            }
-            cache.actor_map.insert(key, lp_buf);
-        }
-        (&obs_buf, &lp_buf)
-    };
-
-    let (action, pi) = match state.phase {
-        Phase::SelectGlass => search_select_glass(
-            data,
-            backend,
-            state,
-            &legal,
-            mask,
-            lp,
-            cache,
-            trace.as_deref_mut(),
-        ),
-        Phase::TrickPhase => search_trick_phase(
-            data,
-            backend,
-            state,
-            obs,
-            mask,
-            lp,
-            cache,
-            trace.as_deref_mut(),
-        ),
-        Phase::BoardReroll => search_board_reroll(
-            data,
-            backend,
-            state,
-            mask,
-            lp,
-            allow_fast_exit,
-            cache,
-            trace.as_deref_mut(),
-        ),
-        Phase::FamRuleSuggest => {
-            search_fam_rule_suggest(data, backend, state, mask, lp, cache, trace.as_deref_mut())
-        }
-        Phase::DiscardExcess => search_discard_excess(
-            data,
-            backend,
-            state,
-            &legal,
-            mask,
-            lp,
-            cache,
-            trace.as_deref_mut(),
-        ),
-        Phase::SoulShop => search_soul_shop(data, backend, state, mask, lp, cache, trace),
-        Phase::Terminal { .. } => (legal[0], one_hot_action(legal[0])),
-    };
-
-    let pol_act = select_greedy_action(state, lp, mask);
-    let equiv_chosen = symmetric_equiv_actions(state, mask, action);
-    let disagreed = !equiv_chosen.contains(&pol_act);
-    // Heuristic DAgger criticality gate: mark states whose symmetry-class policy mass < 0.85
-    // as low-confidence for search distillation up-weighting.
-    let class_lps: Vec<f32> = equiv_chosen.iter().map(|&a| lp[a]).collect();
-    let low_conf = logsumexp_slice(&class_lps).exp() < 0.85;
-    let has_bust_risk = state.is_board_phase() && board_bust_risk(obs).1 > 0.0;
-    SearchDecision {
-        action,
-        pi,
-        root_lp: *lp,
-        disagreed,
-        low_conf,
-        has_bust_risk,
-    }
+    h ^ splitmix64(m_bits)
 }
 
 #[inline]
-fn terminal_or_outcome_node(
-    ctx: RootCtx,
-    st: &ChallengeState,
-    leaf_states: &mut Vec<ChallengeState>,
-) -> Option<SearchNode> {
-    let bust_flag = if ctx.charge_bust { 1.0 } else { 0.0 };
-    if matches!(st.phase, Phase::Terminal { cleared: false }) {
-        Some(SearchNode::Terminal(TreeEval {
-            bust: bust_flag,
-            v_round: 0.0,
-            v_rounds: 0.0,
-            p_clear: 0.0,
-            p_nd: 0.0,
-        }))
-    } else if matches!(st.phase, Phase::Terminal { cleared: true }) {
-        let p_nd = if st.total_busts == ctx.busts {
-            1.0
-        } else {
-            0.0
-        };
-        Some(SearchNode::Terminal(TreeEval {
-            bust: 0.0,
-            v_round: ctx.win_turn_disc(st),
-            v_rounds: 0.0,
-            p_clear: 1.0,
-            p_nd,
-        }))
-    } else if st.total_busts > ctx.busts {
-        if st.trip_death_pending && ctx.trip_death_chance > 0.0 {
-            let death_eval = TreeEval {
-                bust: bust_flag,
-                v_round: 0.0,
-                v_rounds: 0.0,
-                p_clear: 0.0,
-                p_nd: 0.0,
-            };
-            if ctx.trip_death_chance >= 1.0 {
-                return Some(SearchNode::Terminal(death_eval));
-            }
-            let mut survive_st = st.clone();
-            survive_st.trip_death_pending = false;
-            let idx = leaf_states.len();
-            leaf_states.push(survive_st);
-            return Some(SearchNode::Chance(vec![
-                (ctx.trip_death_chance, 0.0, SearchNode::Terminal(death_eval)),
-                (
-                    1.0 - ctx.trip_death_chance,
-                    0.0,
-                    SearchNode::BustLeaf(idx, bust_flag),
-                ),
-            ]));
-        }
-        let idx = leaf_states.len();
-        leaf_states.push(st.clone());
-        Some(SearchNode::BustLeaf(idx, bust_flag))
-    } else if is_round_won(ctx.round, ctx.is_win_shop, st) {
-        let idx = leaf_states.len();
-        leaf_states.push(st.clone());
-        Some(SearchNode::RoundWinLeaf(idx, ctx.win_turn_disc(st)))
-    } else {
-        None
-    }
-}
-
-/// Gate for adaptive Turn `t+1` lookahead on last-life, immediate-danger, lethal-range, or Doping states.
-#[inline]
-fn should_expand_second_turn(state: &ChallengeState) -> bool {
-    state.lp == 0
-        || state.pending_doping_casts != [0; 4]
-        || state.player_alcohol + 6 >= state.player_alcohol_max
-        || state.fam_alcohol + 15 >= state.fam_alcohol_max
-        || (state.player_alcohol * 2 >= state.player_alcohol_max
-            && state
-                .hand
-                .iter()
-                .any(|c| matches!(c.kind, CardKind::Active(k) if k as usize == TRICK_DOPING)))
+fn obs_bits_eq(a: &[f32; OBS_DIM], b_flat: &[f32]) -> bool {
+    a.iter()
+        .zip(b_flat.iter())
+        .all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 #[inline]
-fn push_leaf(
-    ctx: RootCtx,
-    leaf_states: &mut Vec<ChallengeState>,
-    st: ChallengeState,
-) -> SearchNode {
-    let disc = ctx.leaf_turn_disc(&st);
-    let idx = leaf_states.len();
-    leaf_states.push(st);
-    SearchNode::Leaf(idx, disc)
-}
-
-struct FrontierItem {
-    root_idx: usize,
-    slot_id: usize,
-    state: ChallengeState,
+fn sanitize_lp(lp: f32) -> f32 {
+    if lp.is_finite() { lp } else { -1.0e9 }
 }
 
 #[inline]
-fn reserve_frontier(
-    queue: &mut Vec<FrontierItem>,
-    frontier_nodes: &mut Vec<SearchNode>,
-    root_idx: usize,
-    state: ChallengeState,
-) -> SearchNode {
-    let slot_id = frontier_nodes.len();
-    frontier_nodes.push(SearchNode::Placeholder);
-    queue.push(FrontierItem {
-        root_idx,
-        slot_id,
-        state,
-    });
-    SearchNode::Frontier(slot_id)
-}
-
-pub fn slot_signature(st: &ChallengeState, slot: usize) -> SlotSig {
-    let dist = st.belief.slot_drink_distribution(slot);
-    let mut q = [0i64; NUM_DRINKS];
-    for (i, &p) in dist.iter().enumerate() {
-        q[i] = (p * 1_000_000.0).round() as i64;
+fn logaddexp(a: f32, b: f32) -> f32 {
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    if !hi.is_finite() {
+        return hi;
     }
-    (
-        st.glass_intact[slot],
-        st.glass_opened[slot],
-        st.glass_mult[slot],
-        st.slot_rule_mult(slot),
-        st.first_player_pick == Some(slot),
-        q,
-    )
-}
-
-/// Returns all legal actions sharing the exact symmetry equivalence class with `act`.
-pub fn symmetric_equiv_actions(state: &ChallengeState, mask: &[bool], act: usize) -> Vec<usize> {
-    if act >= NUM_ACTIONS || !mask.get(act).copied().unwrap_or(false) {
-        return Vec::new();
-    }
-    if (9..=23).contains(&act) {
-        let family = (act - 9) / 3;
-        let base = 9 + family * 3;
-        let sig = slot_signature(state, (act - 9) % 3);
-        (base..base + 3)
-            .filter(|&a2| {
-                mask.get(a2).copied().unwrap_or(false) && slot_signature(state, (a2 - 9) % 3) == sig
-            })
-            .collect()
-    } else if (24..=26).contains(&act) {
-        let sig = slot_signature(state, act - 24);
-        (24..=26)
-            .filter(|&a2| {
-                mask.get(a2).copied().unwrap_or(false) && slot_signature(state, a2 - 24) == sig
-            })
-            .collect()
-    } else {
-        vec![act]
-    }
-}
-
-fn filter_symmetric_trick_actions(st: &ChallengeState, actions: &[usize]) -> Vec<usize> {
-    let mut out = Vec::with_capacity(actions.len());
-    let mut seen: Vec<(usize, SlotSig)> = Vec::new();
-    for &act in actions {
-        if (9..=23).contains(&act) {
-            let family = (act - 9) / 3;
-            let slot = (act - 9) % 3;
-            let key = (family, slot_signature(st, slot));
-            if seen.contains(&key) {
-                continue;
-            }
-            seen.push(key);
-        }
-        out.push(act);
-    }
-    out
-}
-
-fn best_slot_in_range(mask: &[bool], lp: &[f32], range: std::ops::Range<usize>) -> Option<usize> {
-    range
-        .filter(|&a| mask[a])
-        .max_by(|&a, &b| lp[a].total_cmp(&lp[b]))
-}
-
-fn fam_limit_in_round_table(data: &GameData, state: &ChallengeState) -> bool {
-    if !data.fam_skills[FAM_LIMIT].is_enabled {
-        return false;
-    }
-    let table = &data.fam_tables[state.effective_fam_table_level(data) - 1];
-    table
-        .skills
-        .iter()
-        .any(|s| s.skill_idx == FAM_LIMIT && s.weight > 0.0)
-        || table.combos.iter().any(|c| {
-            c.weight > 0.0 && (c.skill_a == Some(FAM_LIMIT) || c.skill_b == Some(FAM_LIMIT))
-        })
-}
-
-/// Exact deterministic dominance: `UseCheck` only opens the targeted glass (and at Lv.2-4
-/// optionally one other intact unopened glass). When every intact unopened glass is already
-/// certain and `FAM_LIMIT` cannot appear in this round's Fam rule table (so hand-thinning
-/// `Check` cannot improve a `FAM_LIMIT` lock roll on this or a subsequent turn), `UseCheck`
-/// reveals zero hidden information and strictly wastes a card.
-#[inline]
-fn is_zero_info_check(data: &GameData, state: &ChallengeState, action: usize) -> bool {
-    matches!(Action::from_index(action), Some(Action::UseCheck(_)))
-        && (0..3).all(|s| {
-            !state.glass_intact[s] || state.glass_opened[s] || state.belief.is_slot_certain(s)
-        })
-        && !fam_limit_in_round_table(data, state)
-}
-
-fn trick_root_candidates(
-    data: &GameData,
-    state: &ChallengeState,
-    obs: &[f32],
-    lp: &[f32],
-    mask: &[bool],
-) -> Vec<usize> {
-    let all_legal: Vec<usize> = (0..NUM_ACTIONS).filter(|&i| mask[i]).collect();
-    let non_zero_info: Vec<usize> = all_legal
-        .iter()
-        .copied()
-        .filter(|&i| !is_zero_info_check(data, state, i))
-        .collect();
-    let filter_zero_info = !non_zero_info.is_empty();
-    let mut legal = if filter_zero_info {
-        non_zero_info
-    } else {
-        all_legal
-    };
-    legal.sort_by(|&a, &b| lp[b].total_cmp(&lp[a]));
-    let dedup = filter_symmetric_trick_actions(state, &legal);
-
-    let mut out: Vec<usize> = dedup.iter().copied().take(4).collect();
-    let mut maybe_push = |a: usize| {
-        if mask[a]
-            && (!filter_zero_info || !is_zero_info_check(data, state, a))
-            && !out.contains(&a)
-        {
-            out.push(a);
-        }
-    };
-
-    maybe_push(Action::EndTrickPhase.to_index());
-    maybe_push(Action::UseDoubleFist.to_index());
-    maybe_push(Action::UseBellOfConfusion.to_index());
-    maybe_push(Action::UseDoping.to_index());
-    maybe_push(Action::UsePukeyKiss.to_index());
-    // Ensure every offensive/info trick family in hand is explored via its top-prior slot.
-    for r in [9..12, 12..15, 15..18, 21..24] {
-        if let Some(a) = best_slot_in_range(mask, lp, r) {
-            maybe_push(a);
-        }
-    }
-
-    let (_, max_bust) = board_bust_risk(obs);
-    if max_bust > 0.0 {
-        maybe_push(Action::UseResettingShot.to_index());
-        for a in 18..21 {
-            maybe_push(a);
-        }
-        if !state.cool_off_would_self_destruct(data) {
-            maybe_push(Action::UseCoolOff.to_index());
-        }
-    }
-
-    filter_symmetric_trick_actions(state, &out)
-}
-
-fn trick_inner_candidates(
-    data: &GameData,
-    state: &ChallengeState,
-    obs: &[f32],
-    lp: &[f32],
-    mask: &[bool],
-    is_last_ply: bool,
-) -> Vec<usize> {
-    let reset_act = Action::UseResettingShot.to_index();
-    let all_legal: Vec<usize> = (0..NUM_ACTIONS)
-        .filter(|&i| mask[i] && (!is_last_ply || i != reset_act))
-        .collect();
-    let non_zero_info: Vec<usize> = all_legal
-        .iter()
-        .copied()
-        .filter(|&i| !is_zero_info_check(data, state, i))
-        .collect();
-    let filter_zero_info = !non_zero_info.is_empty();
-    let mut legal = if filter_zero_info {
-        non_zero_info
-    } else {
-        all_legal
-    };
-    legal.sort_by(|&a, &b| lp[b].total_cmp(&lp[a]));
-    let dedup = filter_symmetric_trick_actions(state, &legal);
-
-    let mut out: Vec<usize> = dedup.into_iter().take(2).collect();
-    let mut maybe_push = |a: usize| {
-        if mask[a]
-            && (!is_last_ply || a != reset_act)
-            && (!filter_zero_info || !is_zero_info_check(data, state, a))
-            && !out.contains(&a)
-        {
-            out.push(a);
-        }
-    };
-
-    maybe_push(Action::EndTrickPhase.to_index());
-    // Keep core offensive combo finishers (Blessing -> Bell) while avoiding combinatorial blowup.
-    maybe_push(Action::UseBellOfConfusion.to_index());
-    if let Some(a) = best_slot_in_range(mask, lp, 12..15) {
-        maybe_push(a);
-    }
-
-    let (min_bust, max_bust) = board_bust_risk(obs);
-    if max_bust > 0.0 {
-        if let Some(a) = best_slot_in_range(mask, lp, 9..12) {
-            maybe_push(a);
-        }
-        for a in 18..21 {
-            maybe_push(a);
-        }
-    }
-    if min_bust > 0.0 {
-        if !is_last_ply {
-            maybe_push(reset_act);
-        }
-        maybe_push(Action::UsePukeyKiss.to_index());
-        if !state.cool_off_would_self_destruct(data) {
-            maybe_push(Action::UseCoolOff.to_index());
-        }
-        if let Some(a) = best_slot_in_range(mask, lp, 15..18) {
-            maybe_push(a);
-        }
-    }
-    filter_symmetric_trick_actions(state, &out)
+    hi + (lo - hi).exp().ln_1p()
 }
 
 /// Exact mandatory-discard dominance: returns all legal actions for card types with
-/// `cnt > hand_limit`, which MUST be discarded at least once on every optimal path.
+/// `cnt > hand_limit`, which must be discarded at least once on every optimal path.
 pub fn mandatory_discard_actions(state: &ChallengeState, mask: &[bool]) -> Vec<usize> {
     let keep_target = state.hand_limit as usize;
     if state.phase != Phase::DiscardExcess || state.hand.len() <= keep_target {
@@ -1126,7 +112,7 @@ pub fn mandatory_discard_actions(state: &ChallengeState, mask: &[bool]) -> Vec<u
         .filter_map(|(kind, cnt)| {
             if cnt > keep_target {
                 let act = Action::DiscardCardType(kind).to_index();
-                mask[act].then_some(act)
+                (act < mask.len() && mask[act]).then_some(act)
             } else {
                 None
             }
@@ -1134,2561 +120,1974 @@ pub fn mandatory_discard_actions(state: &ChallengeState, mask: &[bool]) -> Vec<u
         .collect()
 }
 
-fn expand_glass_decision(
-    data: &GameData,
-    st: &ChallengeState,
-    steps_taken: u8,
-    ctx: RootCtx,
-    root_idx: usize,
-    enable_turn2: bool,
-    bufs: &mut SearchTreeBufs,
-) -> SearchNode {
-    let mut mask = [false; NUM_ACTIONS];
-    st.legal_action_mask(data, &mut mask);
-    let legal: Vec<usize> = (24..=26).filter(|&a| mask[a]).collect();
-    let mut seen = Vec::with_capacity(3);
-    let mut children = Vec::with_capacity(3);
-    for act in legal {
-        let sig = slot_signature(st, act - 24);
-        if seen.contains(&sig) {
-            continue;
-        }
-        seen.push(sig);
-        children.push(expand_glass_action(
-            data,
-            st,
-            act,
-            steps_taken,
-            ctx,
-            root_idx,
-            enable_turn2,
-            bufs,
-        ));
+/// Returns `true` when `FAM_LIMIT` has positive weight in the current round's Fam table.
+pub fn fam_limit_in_round_table(data: &GameData, state: &ChallengeState) -> bool {
+    if !data.fam_skills[FAM_LIMIT].is_enabled {
+        return false;
     }
-    if children.is_empty() {
-        push_leaf(ctx, &mut bufs.leaf_states, st.clone())
-    } else {
-        SearchNode::Max(children)
-    }
+    let table = &data.fam_tables[state.effective_fam_table_level(data) - 1];
+    table
+        .skills
+        .iter()
+        .any(|s| s.skill_idx == FAM_LIMIT && s.weight > 0.0)
+        || table.combos.iter().any(|c| {
+            c.weight > 0.0 && (c.skill_a == Some(FAM_LIMIT) || c.skill_b == Some(FAM_LIMIT))
+        })
 }
 
-/// Routes a surviving same-round post-Cheer state (`SelectGlass` or `UseBreakthrough`)
-/// into Turn `t+1`'s stratified frontier queue when `enable_turn2` is active, or evaluates
-/// it directly as a Critic leaf otherwise.
-fn post_cheer_node(
-    data: &GameData,
-    next_st: ChallengeState,
-    ctx: RootCtx,
-    root_idx: usize,
-    enable_turn2: bool,
-    bufs: &mut SearchTreeBufs,
-) -> SearchNode {
-    if enable_turn2 && next_st.phase == Phase::BoardReroll {
-        let boards = next_st.deal_stratified_next_boards(data, ctx.crn ^ 0x7777, 0x7777);
-        let turn2_ctx = RootCtx {
-            turns_elapsed: ctx.turns_elapsed + 1,
-            charge_bust: false,
-            ..ctx
-        };
-        let mut ch = Vec::with_capacity(boards.len());
-        for (p2, mut b_st) in boards {
-            b_st.step(data, Action::AcceptBoard.to_index());
-            let r2 = next_st.transition_round_reward(&b_st);
-            let n2 = if let Some(term) =
-                terminal_or_outcome_node(turn2_ctx, &b_st, &mut bufs.leaf_states)
-            {
-                term
-            } else if b_st.phase == Phase::TrickPhase {
-                reserve_frontier(
-                    &mut bufs.turn2_queue,
-                    &mut bufs.frontier_nodes,
-                    root_idx,
-                    b_st,
-                )
-            } else {
-                push_leaf(turn2_ctx, &mut bufs.leaf_states, b_st)
-            };
-            ch.push((p2, r2, n2));
-        }
-        SearchNode::Chance(ch)
-    } else if enable_turn2 && next_st.phase == Phase::FamRuleSuggest {
-        let fa_br = next_st.belief_fam_accept_branches(data, ctx.crn ^ 0x7777, 0x7777);
-        let turn2_ctx = RootCtx {
-            turns_elapsed: ctx.turns_elapsed + 1,
-            charge_bust: false,
-            ..ctx
-        };
-        let mut ch = Vec::with_capacity(fa_br.len());
-        for (p2, b_st) in fa_br {
-            let (r2, n2) = advance_to_trick_frontier_into(
-                data, &next_st, b_st, turn2_ctx, root_idx, true, bufs,
-            );
-            ch.push((p2, r2, n2));
-        }
-        SearchNode::Chance(ch)
-    } else {
-        push_leaf(ctx, &mut bufs.leaf_states, next_st)
-    }
+/// Exact deterministic recommendation rule: `UseCheck` reveals zero hidden information when
+/// every intact unopened glass is already certain and `FAM_LIMIT` cannot appear in the current
+/// round's Fam rule table (so hand-thinning `Check` cannot affect a `FAM_LIMIT` lock roll).
+#[inline]
+pub fn is_zero_info_check(data: &GameData, state: &ChallengeState, action: usize) -> bool {
+    matches!(Action::from_index(action), Some(Action::UseCheck(_)))
+        && (0..3).all(|s| {
+            !state.glass_intact[s] || state.glass_opened[s] || state.belief.is_slot_certain(s)
+        })
+        && !fam_limit_in_round_table(data, state)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn expand_glass_action(
+/// Filters a legal action mask with mandatory-discard and zero-info `UseCheck` reductions.
+/// Applied identically at root and every interior node so search and policy stay aligned.
+pub fn effective_action_mask(
     data: &GameData,
-    st: &ChallengeState,
-    action: usize,
-    steps_taken: u8,
-    ctx: RootCtx,
-    root_idx: usize,
-    enable_turn2: bool,
-    bufs: &mut SearchTreeBufs,
-) -> SearchNode {
-    let branches = st.belief_select_glass_branches(data, action, ctx.crn);
-    let mut children = Vec::with_capacity(branches.len());
-    for (prob, next_st) in branches {
-        let r = st.transition_round_reward(&next_st);
-        let node =
-            if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states) {
-                term
-            } else if next_st.phase == Phase::SelectGlass && steps_taken < 2 {
-                expand_glass_decision(
-                    data,
-                    &next_st,
-                    steps_taken + 1,
-                    ctx,
-                    root_idx,
-                    enable_turn2,
-                    bufs,
-                )
-            } else {
-                post_cheer_node(data, next_st, ctx, root_idx, enable_turn2, bufs)
-            };
-        children.push((prob, r, node));
-    }
-    SearchNode::Chance(children)
-}
-
-fn close_trick_by_end(
-    data: &GameData,
-    st: &ChallengeState,
-    ctx: RootCtx,
-    root_idx: usize,
-    enable_turn2: bool,
-    bufs: &mut SearchTreeBufs,
-) -> SearchNode {
-    let end_br = st.belief_trick_branches(data, Action::EndTrickPhase.to_index(), ctx.crn, 1);
-    let (_, st_glass) = end_br.into_iter().next().expect("EndTrickPhase branch");
-    let r = st.transition_round_reward(&st_glass);
-    let inner = if let Some(term) = terminal_or_outcome_node(ctx, &st_glass, &mut bufs.leaf_states)
-    {
-        term
-    } else if st_glass.phase == Phase::SelectGlass {
-        expand_glass_decision(data, &st_glass, 1, ctx, root_idx, enable_turn2, bufs)
-    } else {
-        push_leaf(ctx, &mut bufs.leaf_states, st_glass)
-    };
-    SearchNode::Chance(vec![(1.0, r, inner)])
-}
-
-#[derive(Default)]
-struct SearchTreeBufs {
-    frontier_queue: Vec<FrontierItem>,
-    turn2_queue: Vec<FrontierItem>,
-    frontier_nodes: Vec<SearchNode>,
-    leaf_states: Vec<ChallengeState>,
-}
-
-/// Steps `next_st` past `Phase::BoardReroll` (AcceptBoard) and queues it into either
-/// `bufs.frontier_queue` or `bufs.turn2_queue` under `root_idx` if it enters `Phase::TrickPhase`.
-fn advance_to_trick_frontier_into(
-    data: &GameData,
-    parent: &ChallengeState,
-    mut next_st: ChallengeState,
-    ctx: RootCtx,
-    root_idx: usize,
-    to_turn2: bool,
-    bufs: &mut SearchTreeBufs,
-) -> (f32, SearchNode) {
-    let r1 = parent.transition_round_reward(&next_st);
-    if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states) {
-        return (r1, term);
-    }
-    if next_st.phase == Phase::BoardReroll {
-        let prev = next_st.clone();
-        next_st.step(data, Action::AcceptBoard.to_index());
-        let r2 = prev.transition_round_reward(&next_st);
-        let node =
-            if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states) {
-                term
-            } else if next_st.phase == Phase::TrickPhase {
-                let q = if to_turn2 {
-                    &mut bufs.turn2_queue
-                } else {
-                    &mut bufs.frontier_queue
-                };
-                reserve_frontier(q, &mut bufs.frontier_nodes, root_idx, next_st)
-            } else {
-                push_leaf(ctx, &mut bufs.leaf_states, next_st)
-            };
-        (r1 + r2, node)
-    } else if next_st.phase == Phase::TrickPhase {
-        let q = if to_turn2 {
-            &mut bufs.turn2_queue
-        } else {
-            &mut bufs.frontier_queue
-        };
-        (
-            r1,
-            reserve_frontier(q, &mut bufs.frontier_nodes, root_idx, next_st),
-        )
-    } else {
-        (r1, push_leaf(ctx, &mut bufs.leaf_states, next_st))
-    }
-}
-
-fn advance_to_trick_frontier(
-    data: &GameData,
-    parent: &ChallengeState,
-    next_st: ChallengeState,
-    ctx: RootCtx,
-    root_idx: usize,
-    bufs: &mut SearchTreeBufs,
-) -> (f32, SearchNode) {
-    advance_to_trick_frontier_into(data, parent, next_st, ctx, root_idx, false, bufs)
-}
-
-/// Multi-ply iterative batched `TrickPhase` frontier expander using actor-only `SearchBackend`
-/// backed by the exact `LeafCache` actor-output cache.
-#[allow(clippy::too_many_arguments)]
-fn resolve_trick_frontiers<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    ctx: RootCtx,
-    max_extra_plies: usize,
-    frontier_cap: usize,
-    enable_turn2: bool,
-    bufs: &mut SearchTreeBufs,
-    cache: &mut LeafCache,
-) {
-    let mut current_queue = std::mem::take(&mut bufs.frontier_queue);
-    for ply in 0..max_extra_plies {
-        if current_queue.is_empty() {
-            break;
-        }
-        let is_last_ply = ply + 1 == max_extra_plies;
-        let ply_turn2 = enable_turn2;
-        if current_queue.len() > frontier_cap {
-            let max_root = current_queue
-                .iter()
-                .map(|it| it.root_idx)
-                .max()
-                .unwrap_or(0);
-            let mut seen_per_root = vec![0usize; max_root + 1];
-            let mut ranked: Vec<(usize, usize, FrontierItem)> = current_queue
-                .into_iter()
-                .map(|it| {
-                    let seq = seen_per_root[it.root_idx];
-                    seen_per_root[it.root_idx] += 1;
-                    (seq, it.root_idx, it)
-                })
-                .collect();
-            ranked.sort_by_key(|&(seq, r, _)| (seq, r));
-            current_queue = ranked.into_iter().map(|(_, _, it)| it).collect();
-            for item in current_queue.drain(frontier_cap..) {
-                bufs.frontier_nodes[item.slot_id] = if ctx.charge_bust {
-                    close_trick_by_end(data, &item.state, ctx, item.root_idx, false, bufs)
-                } else {
-                    push_leaf(ctx, &mut bufs.leaf_states, item.state)
-                };
-            }
-        }
-
-        let nf = current_queue.len();
-        let mut f_obs = vec![0.0f32; nf * OBS_DIM];
-        let mut f_mask = vec![false; nf * NUM_ACTIONS];
-        let mut f_lp = vec![0.0f32; nf * NUM_ACTIONS];
-
-        cache.a_miss_obs.clear();
-        cache.a_miss_mask.clear();
-        cache.a_miss_keys.clear();
-        cache.a_miss_map.clear();
-        cache.a_miss_slot.clear();
-        cache.a_miss_slot.resize(nf, usize::MAX);
-
-        for (i, item) in current_queue.iter().enumerate() {
-            debug_assert_eq!(item.state.phase, Phase::TrickPhase);
-            let obs_dst = &mut f_obs[i * OBS_DIM..(i + 1) * OBS_DIM];
-            let mask_dst = &mut f_mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
-            item.state.write_obs(data, obs_dst);
-            item.state.legal_action_mask(data, mask_dst);
-            let key = actor_cache_key(obs_dst, mask_dst);
-            if let Some(&cached_lp) = cache.actor_map.get(&key) {
-                f_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS].copy_from_slice(&cached_lp);
-            } else if let Some(&slot) = cache.a_miss_map.get(&key) {
-                cache.a_miss_slot[i] = slot;
-            } else {
-                let slot = cache.a_miss_keys.len();
-                cache.a_miss_map.insert(key, slot);
-                cache.a_miss_keys.push(key);
-                cache.a_miss_obs.extend_from_slice(obs_dst);
-                cache.a_miss_mask.extend_from_slice(mask_dst);
-                cache.a_miss_slot[i] = slot;
-            }
-        }
-        let n_miss = cache.a_miss_keys.len();
-        if n_miss > 0 {
-            cache.a_miss_lp.resize(n_miss * NUM_ACTIONS, 0.0);
-            backend.infer_batch_actor_seq(
-                &cache.a_miss_obs,
-                &cache.a_miss_mask,
-                n_miss,
-                &mut cache.a_miss_lp,
-            );
-            for (i, &slot) in cache.a_miss_slot.iter().enumerate() {
-                if slot != usize::MAX {
-                    f_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS].copy_from_slice(
-                        &cache.a_miss_lp[slot * NUM_ACTIONS..(slot + 1) * NUM_ACTIONS],
-                    );
-                }
-            }
-            if cache.actor_map.len() + n_miss > ACTOR_CACHE_CAP {
-                cache.actor_map.clear();
-            }
-            for (slot, &key) in cache.a_miss_keys.iter().enumerate() {
-                let mut arr = [0.0f32; NUM_ACTIONS];
-                arr.copy_from_slice(&cache.a_miss_lp[slot * NUM_ACTIONS..(slot + 1) * NUM_ACTIONS]);
-                cache.actor_map.insert(key, arr);
-            }
-        }
-
-        let ply_crn = ctx.crn ^ ((ply as u64 + 1).wrapping_mul(0x1000_0000_01b3));
-        let mut next_queue: Vec<FrontierItem> = Vec::new();
-
-        for (i, item) in current_queue.into_iter().enumerate() {
-            let obs_slice = &f_obs[i * OBS_DIM..(i + 1) * OBS_DIM];
-            let lp_slice = &f_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
-            let mask_slice = &f_mask[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS];
-            let cands = trick_inner_candidates(
-                data,
-                &item.state,
-                obs_slice,
-                lp_slice,
-                mask_slice,
-                is_last_ply,
-            );
-
-            let mut max_children = Vec::with_capacity(cands.len());
-            for act in cands {
-                let branches =
-                    item.state
-                        .belief_trick_branches(data, act, ply_crn, RESETTING_SHOT_INNER_K);
-                let mut chance_children = Vec::with_capacity(branches.len());
-                for (prob, next_st) in branches {
-                    let r = item.state.transition_round_reward(&next_st);
-                    let node = if let Some(term) =
-                        terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states)
-                    {
-                        term
-                    } else if next_st.phase == Phase::SelectGlass {
-                        expand_glass_decision(
-                            data,
-                            &next_st,
-                            1,
-                            ctx,
-                            item.root_idx,
-                            ply_turn2,
-                            bufs,
-                        )
-                    } else if next_st.phase == Phase::TrickPhase {
-                        if is_last_ply {
-                            close_trick_by_end(data, &next_st, ctx, item.root_idx, ply_turn2, bufs)
-                        } else {
-                            reserve_frontier(
-                                &mut next_queue,
-                                &mut bufs.frontier_nodes,
-                                item.root_idx,
-                                next_st,
-                            )
-                        }
-                    } else {
-                        post_cheer_node(data, next_st, ctx, item.root_idx, ply_turn2, bufs)
-                    };
-                    chance_children.push((prob, r, node));
-                }
-                max_children.push(SearchNode::Chance(chance_children));
-            }
-            bufs.frontier_nodes[item.slot_id] = SearchNode::Max(max_children);
-        }
-
-        current_queue = next_queue;
-    }
-
-    for item in current_queue {
-        bufs.frontier_nodes[item.slot_id] = if ctx.charge_bust {
-            close_trick_by_end(data, &item.state, ctx, item.root_idx, false, bufs)
-        } else {
-            push_leaf(ctx, &mut bufs.leaf_states, item.state)
-        };
-    }
-}
-
-/// Resolves queued Turn `t+1` frontiers with 1 fast trick ply terminating cleanly at leaves.
-/// Sets `charge_bust = false` and `turns_elapsed = ctx.turns_elapsed + 1` so Turn `t+1` remains
-/// strictly martingale-consistent with `Leaf` nodes.
-fn resolve_turn2_frontiers<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    ctx: RootCtx,
-    bufs: &mut SearchTreeBufs,
-    cache: &mut LeafCache,
-) {
-    if bufs.turn2_queue.is_empty() {
-        return;
-    }
-    let turn2_ctx = RootCtx {
-        turns_elapsed: ctx.turns_elapsed + 1,
-        charge_bust: false,
-        crn: ctx.crn ^ 0x9e37_79b9_0000_0002,
-        ..ctx
-    };
-    bufs.frontier_queue = std::mem::take(&mut bufs.turn2_queue);
-    resolve_trick_frontiers(
-        data,
-        backend,
-        turn2_ctx,
-        MAX_TURN2_TRICK_PLIES,
-        MAX_TURN2_FRONTIER,
-        false,
-        bufs,
-        cache,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_select_glass<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
     state: &ChallengeState,
-    legal: &[usize],
-    mask: &[bool],
-    lp: &[f32],
-    cache: &mut LeafCache,
-    trace: Option<&mut SearchTrace>,
-) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(data, state);
-    let enable_turn2 = should_expand_second_turn(state);
-    let mut seen: Vec<SlotSig> = Vec::with_capacity(3);
-    let mut root_branches = Vec::with_capacity(3);
-    let mut bufs = SearchTreeBufs::default();
-    for (root_idx, &act) in legal.iter().enumerate() {
-        let sig = slot_signature(state, act - 24);
-        if seen.contains(&sig) {
-            continue;
-        }
-        seen.push(sig);
-        let node = expand_glass_action(data, state, act, 1, ctx, root_idx, enable_turn2, &mut bufs);
-        root_branches.push((act, node));
-    }
-    resolve_turn2_frontiers(data, backend, ctx, &mut bufs, cache);
-    pick_best_from_nodes(
-        data,
-        backend,
-        state,
-        ctx,
-        mask,
-        lp,
-        root_branches,
-        bufs.leaf_states,
-        &bufs.frontier_nodes,
-        cache,
-        trace,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_trick_phase<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-    obs: &[f32],
-    mask: &[bool],
-    lp: &[f32],
-    cache: &mut LeafCache,
-    trace: Option<&mut SearchTrace>,
-) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(data, state);
-    let enable_turn2 = should_expand_second_turn(state);
-    let candidates = trick_root_candidates(data, state, obs, lp, mask);
-    let mut bufs = SearchTreeBufs::default();
-    let mut root_branches = Vec::with_capacity(candidates.len());
-
-    for (root_idx, act) in candidates.into_iter().enumerate() {
-        let branches = state.belief_trick_branches(data, act, ctx.crn, RESETTING_SHOT_ROOT_K);
-        let mut children = Vec::with_capacity(branches.len());
-        for (prob, next_st) in branches {
-            let r = state.transition_round_reward(&next_st);
-            let node = if let Some(term) =
-                terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states)
-            {
-                term
-            } else if next_st.phase == Phase::TrickPhase {
-                reserve_frontier(
-                    &mut bufs.frontier_queue,
-                    &mut bufs.frontier_nodes,
-                    root_idx,
-                    next_st,
-                )
-            } else if next_st.phase == Phase::SelectGlass {
-                expand_glass_decision(data, &next_st, 1, ctx, root_idx, enable_turn2, &mut bufs)
-            } else {
-                post_cheer_node(data, next_st, ctx, root_idx, enable_turn2, &mut bufs)
-            };
-            children.push((prob, r, node));
-        }
-        root_branches.push((act, SearchNode::Chance(children)));
-    }
-
-    resolve_trick_frontiers(
-        data,
-        backend,
-        ctx,
-        MAX_TRICK_ROOT_EXTRA_PLIES,
-        MAX_TRICK_FRONTIER_PER_PLY,
-        enable_turn2,
-        &mut bufs,
-        cache,
-    );
-    resolve_turn2_frontiers(data, backend, ctx, &mut bufs, cache);
-    pick_best_from_nodes(
-        data,
-        backend,
-        state,
-        ctx,
-        mask,
-        lp,
-        root_branches,
-        bufs.leaf_states,
-        &bufs.frontier_nodes,
-        cache,
-        trace,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_board_reroll<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-    mask: &[bool],
-    lp: &[f32],
-    allow_fast_exit: bool,
-    cache: &mut LeafCache,
-    trace: Option<&mut SearchTrace>,
-) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(data, state);
-    let accept_act = Action::AcceptBoard.to_index();
-    let reroll_act = Action::RerollBoard.to_index();
-
-    // Heuristic eval-only fast-exit (disabled during distillation): skip paid reroll tree
-    // expansion when policy confidence on AcceptBoard exceeds ~80% (`exp(-0.22)`) and the
-    // accepted board has zero bust probability across all 2-ply trick escapes.
-    if allow_fast_exit && state.free_changes_left == 0 && lp[accept_act] > -0.22 {
-        let mut fast_bufs = SearchTreeBufs::default();
-        let acc_branches = state.belief_board_reroll_branches(data, accept_act, ctx.crn, 0);
-        let (_, acc_st) = acc_branches.into_iter().next().expect("AcceptBoard branch");
-        let (acc_r, acc_inner) =
-            advance_to_trick_frontier(data, state, acc_st, ctx, 0, &mut fast_bufs);
-        let acc_node = SearchNode::Chance(vec![(1.0, acc_r, acc_inner)]);
-        resolve_trick_frontiers(
-            data,
-            backend,
-            ctx,
-            MAX_LOOKAHEAD_TRICK_PLIES,
-            MAX_TRICK_FRONTIER_PER_PLY,
-            false,
-            &mut fast_bufs,
-            cache,
-        );
-        let leaves = eval_leaves_batch(data, backend, &fast_bufs.leaf_states, cache);
-        let acc_eval = eval_tree(&acc_node, &leaves, &fast_bufs.frontier_nodes, ctx.w_bust);
-        if acc_eval.bust <= BUST_EPS {
-            return (accept_act, one_hot_action(accept_act));
-        }
-    }
-
-    let mut bufs = SearchTreeBufs::default();
-
-    // Accept branch (`root_idx = 0`)
-    let acc_branches = state.belief_board_reroll_branches(data, accept_act, ctx.crn, 0);
-    let (_, acc_st) = acc_branches.into_iter().next().expect("AcceptBoard branch");
-    let (acc_r, acc_inner) = advance_to_trick_frontier(data, state, acc_st, ctx, 0, &mut bufs);
-    let acc_node = SearchNode::Chance(vec![(1.0, acc_r, acc_inner)]);
-
-    // Multi-reroll DP (`reroll_depth = 2`, `root_idx = 1 + r_idx`)
-    let rer_branches = state.belief_board_reroll_branches(data, reroll_act, ctx.crn, 0x1111);
-    let mut rer_children = Vec::with_capacity(rer_branches.len());
-    for (r_idx, (prob, next_st)) in rer_branches.into_iter().enumerate() {
-        let root_idx = 1 + r_idx;
-        let r1 = state.transition_round_reward(&next_st);
-        let mut choices = Vec::with_capacity(2);
-        let acc1_br = next_st.belief_board_reroll_branches(data, accept_act, ctx.crn, 0);
-        let (_, acc1_st) = acc1_br.into_iter().next().expect("AcceptBoard branch");
-        let (r_a1, node_a1) =
-            advance_to_trick_frontier(data, &next_st, acc1_st, ctx, root_idx, &mut bufs);
-        choices.push(SearchNode::Chance(vec![(1.0, r_a1, node_a1)]));
-
-        if next_st.phase == Phase::BoardReroll
-            && (next_st.free_changes_left > 0
-                || next_st.coins >= next_st.current_board_reroll_cost(data))
-        {
-            let rr2_branches =
-                next_st.belief_board_reroll_branches(data, reroll_act, ctx.crn, 0x2222);
-            let mut rr2_children = Vec::with_capacity(rr2_branches.len());
-            for (p2, rr2_st) in rr2_branches {
-                let (r2, node2) =
-                    advance_to_trick_frontier(data, &next_st, rr2_st, ctx, root_idx, &mut bufs);
-                rr2_children.push((p2, r2, node2));
-            }
-            choices.push(SearchNode::Chance(rr2_children));
-        }
-
-        rer_children.push((prob, r1, SearchNode::Max(choices)));
-    }
-    let rer_node = SearchNode::Chance(rer_children);
-
-    resolve_trick_frontiers(
-        data,
-        backend,
-        ctx,
-        MAX_LOOKAHEAD_TRICK_PLIES,
-        MAX_TRICK_FRONTIER_PER_PLY,
-        false,
-        &mut bufs,
-        cache,
-    );
-    pick_best_from_nodes(
-        data,
-        backend,
-        state,
-        ctx,
-        mask,
-        lp,
-        vec![(accept_act, acc_node), (reroll_act, rer_node)],
-        bufs.leaf_states,
-        &bufs.frontier_nodes,
-        cache,
-        trace,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_fam_rule_suggest<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-    mask: &[bool],
-    lp: &[f32],
-    cache: &mut LeafCache,
-    trace: Option<&mut SearchTrace>,
-) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(data, state);
-    let accept_act = Action::AcceptFamRule.to_index();
-    let change_act = Action::ChangeFamRule.to_index();
-
-    let mut bufs = SearchTreeBufs::default();
-
-    // AcceptFamRule -> 4-pattern stratified boards -> 2 trick plies -> SelectGlass (`root_idx = 0`)
-    let acc_branches = state.belief_fam_accept_branches(data, ctx.crn, 0x3333);
-    let mut acc_children = Vec::with_capacity(acc_branches.len());
-    for (prob, next_st) in acc_branches {
-        let (r, node) = advance_to_trick_frontier(data, state, next_st, ctx, 0, &mut bufs);
-        acc_children.push((prob, r, node));
-    }
-    let acc_node = SearchNode::Chance(acc_children);
-
-    // ChangeFamRule -> analytical top-6 proposals (`root_idx = 1 + p_idx`) -> SAME AcceptFamRule + 4-pattern + 2 trick plies!
-    let proposals = state.belief_fam_change_branches(data, ctx.crn, FAM_CHANGE_TOP_K);
-    let mut chg_children = Vec::with_capacity(proposals.len());
-    for (p_idx, (prob, pst)) in proposals.into_iter().enumerate() {
-        let r1 = state.transition_round_reward(&pst);
-        let sub_accept = pst.belief_fam_accept_branches(data, ctx.crn, 0x3333);
-        let mut sub_ch = Vec::with_capacity(sub_accept.len());
-        for (p2, b_st) in sub_accept {
-            let (r2, node) = advance_to_trick_frontier(data, &pst, b_st, ctx, 1 + p_idx, &mut bufs);
-            sub_ch.push((p2, r2, node));
-        }
-        chg_children.push((prob, r1, SearchNode::Chance(sub_ch)));
-    }
-    let chg_node = SearchNode::Chance(chg_children);
-
-    resolve_trick_frontiers(
-        data,
-        backend,
-        ctx,
-        MAX_LOOKAHEAD_TRICK_PLIES,
-        MAX_TRICK_FRONTIER_PER_PLY,
-        false,
-        &mut bufs,
-        cache,
-    );
-    pick_best_from_nodes(
-        data,
-        backend,
-        state,
-        ctx,
-        mask,
-        lp,
-        vec![(accept_act, acc_node), (change_act, chg_node)],
-        bufs.leaf_states,
-        &bufs.frontier_nodes,
-        cache,
-        trace,
-    )
-}
-
-fn enumerate_kept_multisets(
-    counts: &[usize],
-    target: usize,
-    cap: usize,
-) -> Option<Vec<Vec<usize>>> {
-    fn dfs(
-        idx: usize,
-        rem: usize,
-        counts: &[usize],
-        suf_sum: &[usize],
-        cur: &mut Vec<usize>,
-        out: &mut Vec<Vec<usize>>,
-        cap: usize,
-    ) -> bool {
-        if idx == counts.len() {
-            if rem == 0 {
-                if out.len() >= cap {
-                    return false;
-                }
-                out.push(cur.clone());
-            }
-            return true;
-        }
-        let max_here = counts[idx].min(rem);
-        let min_here = rem.saturating_sub(suf_sum[idx + 1]);
-        for take in min_here..=max_here {
-            cur.push(take);
-            if !dfs(idx + 1, rem - take, counts, suf_sum, cur, out, cap) {
-                return false;
-            }
-            cur.pop();
-        }
-        true
-    }
-
-    let n = counts.len();
-    let mut suf_sum = vec![0usize; n + 1];
-    for i in (0..n).rev() {
-        suf_sum[i] = suf_sum[i + 1] + counts[i];
-    }
-    if suf_sum[0] < target {
-        return None;
-    }
-    let mut cur = Vec::with_capacity(n);
-    let mut out = Vec::new();
-    if dfs(0, target, counts, &suf_sum, &mut cur, &mut out, cap) {
-        Some(out)
-    } else {
-        None
-    }
-}
-
-/// Upper bound on a single non-mirroring unlocked drink derived from `data.drinks`
-/// used to gate next-turn danger lookahead during DiscardExcess.
-fn max_unlocked_single_drink_alc(data: &GameData, state: &ChallengeState) -> i32 {
-    let mut max_drink = 0i32;
-    for d_idx in 0..NUM_DRINKS {
-        let d = data.drink(d_idx);
-        if state.is_drink_unlocked(d_idx) && !d.alcohol_follows_bartender {
-            max_drink = max_drink.max(state.preview_fam_drink_delta(d, 1, 1));
-        }
-    }
-    max_drink
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_discard_excess<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-    legal: &[usize],
-    mask: &[bool],
-    lp: &[f32],
-    cache: &mut LeafCache,
-    trace: Option<&mut SearchTrace>,
-) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(data, state);
-    let keep_target = state.hand_limit as usize;
-    if state.hand.len() <= keep_target {
-        let act = legal[0];
-        return (act, one_hot_action(act));
-    }
-
-    let mandatory = mandatory_discard_actions(state, mask);
+    legal_mask: &[bool; NUM_ACTIONS],
+) -> [bool; NUM_ACTIONS] {
+    let mut eff = *legal_mask;
+    let mandatory = mandatory_discard_actions(state, legal_mask);
     if !mandatory.is_empty() {
-        let best_act = mandatory
-            .iter()
-            .copied()
-            .max_by(|&a, &b| lp[a].total_cmp(&lp[b]))
-            .unwrap_or(mandatory[0]);
-        let mut pi = [0.0f32; NUM_ACTIONS];
-        let lps: Vec<f32> = mandatory.iter().map(|&a| lp[a]).collect();
-        let lse = logsumexp_slice(&lps);
-        for (&a, &v) in mandatory.iter().zip(lps.iter()) {
-            pi[a] = (v - lse).exp();
-        }
-        if let Some(t) = trace {
-            let w_bust = w_bust_for_lp(state.lp);
-            let mut next_states = Vec::with_capacity(mandatory.len());
-            for &act in &mandatory {
-                let mut ns = state.clone();
-                ns.rng = Rng::new(ctx.crn ^ ((act as u64) + 1));
-                ns.step(data, act);
-                next_states.push(ns);
-            }
-            let evals = eval_leaves_batch(data, backend, &next_states, cache);
-            for (idx, &act) in mandatory.iter().enumerate() {
-                let ev = TreeEval {
-                    bust: if next_states[idx].total_busts > ctx.busts {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    v_round: evals.v_round[idx],
-                    v_rounds: evals.v_rounds[idx],
-                    p_clear: evals.p_clear[idx],
-                    p_nd: evals.p_nd[idx],
-                };
-                t.candidates.push(ActionScore {
-                    action: act,
-                    utility: ev.utility(w_bust),
-                    prob: pi[act],
-                    bust: ev.bust,
-                    v_round: ev.v_round,
-                    v_rounds: ev.v_rounds,
-                    p_clear: ev.p_clear,
-                    p_nd: ev.p_nd,
-                    equiv_mask: 0,
-                });
-            }
-        }
-        return (best_act, pi);
-    }
-
-    let mut groups: Vec<(CardKind, usize)> = Vec::new();
-    for card in &state.hand {
-        if let Some(entry) = groups.iter_mut().find(|(k, _)| *k == card.kind) {
-            entry.1 += 1;
-        } else {
-            groups.push((card.kind, 1));
+        eff.fill(false);
+        for a in mandatory {
+            eff[a] = true;
         }
     }
-    groups.sort_by_key(|(k, _)| k.type_index());
-    let counts: Vec<usize> = groups.iter().map(|&(_, c)| c).collect();
-
-    if let Some(multisets) = enumerate_kept_multisets(&counts, keep_target, MAX_KEPT_MULTISETS) {
-        let max_drink = max_unlocked_single_drink_alc(data, state);
-        let bad_buzz_offset: i32 = state
-            .hand
-            .iter()
-            .map(|c| c.kind.alcohol_offset().max(0))
-            .sum();
-        let fam_rule_pending = state.fam_rule_gauge >= data.fam_rule_gauge_max;
-        let frontier_lookahead = fam_rule_pending
-            || state.player_alcohol + max_drink + bad_buzz_offset >= state.player_alcohol_max;
-
-        let mut bufs = SearchTreeBufs::default();
-        let mut subset_nodes: Vec<(Vec<usize>, SearchNode)> = Vec::with_capacity(multisets.len());
-
-        for (m_idx, kept) in multisets.into_iter().enumerate() {
-            let mut root_acts = Vec::new();
-            for (i, &(kind, cnt)) in groups.iter().enumerate() {
-                if kept[i] < cnt {
-                    let act = Action::DiscardCardType(kind).to_index();
-                    if mask[act] {
-                        root_acts.push(act);
-                    }
-                }
-            }
-
-            let mut next_st = state.clone();
-            next_st.rng = Rng::new(ctx.crn ^ 0x4444_0001);
-            for (i, &(kind, cnt)) in groups.iter().enumerate() {
-                let d_act = Action::DiscardCardType(kind).to_index();
-                for _ in 0..(cnt - kept[i]) {
-                    next_st.step(data, d_act);
-                }
-            }
-            let r1 = state.transition_round_reward(&next_st);
-
-            let inner = if let Some(term) =
-                terminal_or_outcome_node(ctx, &next_st, &mut bufs.leaf_states)
-            {
-                term
-            } else if frontier_lookahead && next_st.phase == Phase::FamRuleSuggest {
-                let fa_br = next_st.belief_fam_accept_branches(data, ctx.crn, 0x4444);
-                let mut ch = Vec::with_capacity(fa_br.len());
-                for (p2, b_st) in fa_br {
-                    let (r2, node) =
-                        advance_to_trick_frontier(data, &next_st, b_st, ctx, m_idx, &mut bufs);
-                    ch.push((p2, r2, node));
-                }
-                SearchNode::Chance(ch)
-            } else if frontier_lookahead && next_st.phase == Phase::BoardReroll {
-                let boards = next_st.deal_stratified_next_boards(data, ctx.crn, 0x4444);
-                let mut ch = Vec::with_capacity(boards.len());
-                for (p2, mut b_st) in boards {
-                    b_st.step(data, Action::AcceptBoard.to_index());
-                    let r2 = next_st.transition_round_reward(&b_st);
-                    let node = if let Some(term) =
-                        terminal_or_outcome_node(ctx, &b_st, &mut bufs.leaf_states)
-                    {
-                        term
-                    } else if b_st.phase == Phase::TrickPhase {
-                        reserve_frontier(
-                            &mut bufs.frontier_queue,
-                            &mut bufs.frontier_nodes,
-                            m_idx,
-                            b_st,
-                        )
-                    } else {
-                        push_leaf(ctx, &mut bufs.leaf_states, b_st)
-                    };
-                    ch.push((p2, r2, node));
-                }
-                SearchNode::Chance(ch)
-            } else if next_st.phase == Phase::BoardReroll {
-                let boards = next_st.deal_stratified_next_boards(data, ctx.crn, 0x4444);
-                let mut ch = Vec::with_capacity(boards.len());
-                for (p2, b_st) in boards {
-                    ch.push((p2, 0.0, push_leaf(ctx, &mut bufs.leaf_states, b_st)));
-                }
-                SearchNode::Chance(ch)
-            } else {
-                push_leaf(ctx, &mut bufs.leaf_states, next_st)
-            };
-
-            subset_nodes.push((root_acts, SearchNode::Chance(vec![(1.0, r1, inner)])));
-        }
-
-        resolve_trick_frontiers(
-            data,
-            backend,
-            ctx,
-            MAX_LOOKAHEAD_TRICK_PLIES,
-            MAX_TRICK_FRONTIER_PER_PLY,
-            false,
-            &mut bufs,
-            cache,
-        );
-        let leaves = eval_leaves_batch(data, backend, &bufs.leaf_states, cache);
-
-        let subset_evals: Vec<(Vec<usize>, TreeEval)> = subset_nodes
-            .into_iter()
-            .map(|(acts, node)| {
-                (
-                    acts,
-                    eval_tree(&node, &leaves, &bufs.frontier_nodes, ctx.w_bust),
-                )
-            })
-            .collect();
-
-        let mut scored = Vec::with_capacity(legal.len());
-        for &act in legal {
-            let matching: Vec<TreeEval> = subset_evals
-                .iter()
-                .filter_map(|(acts, ev)| acts.contains(&act).then_some(*ev))
-                .collect();
-            if !matching.is_empty() {
-                scored.push((act, pick_best_eval(&matching, ctx.w_bust)));
-            }
-        }
-        if !scored.is_empty() {
-            return build_search_policy_traced(state, mask, lp, &scored, ctx.w_bust, trace);
-        }
-    }
-
-    let mut leaf_states = Vec::with_capacity(legal.len());
-    let mut root_branches = Vec::with_capacity(legal.len());
-    for &act in legal {
-        let mut next_st = state.clone();
-        next_st.rng = Rng::new(ctx.crn);
-        next_st.step(data, act);
-        let r = state.transition_round_reward(&next_st);
-        let node = if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut leaf_states) {
-            term
-        } else {
-            push_leaf(ctx, &mut leaf_states, next_st)
-        };
-        root_branches.push((act, SearchNode::Chance(vec![(1.0, r, node)])));
-    }
-    pick_best_from_nodes(
-        data,
-        backend,
-        state,
-        ctx,
-        mask,
-        lp,
-        root_branches,
-        leaf_states,
-        &[],
-        cache,
-        trace,
-    )
-}
-
-/// Enumerates all affordable `SoulShop` purchase subset bitmasks `0..8` respecting
-/// `shop_searches_left` (buying souls does not consume search count) and current `coins`.
-fn valid_shop_subsets(data: &GameData, state: &ChallengeState) -> Vec<usize> {
-    let can_buy = state.shop_searches_left > 0;
-    let mut valid_subsets = Vec::with_capacity(8);
-    for sub_mask in 0..8usize {
-        if !can_buy && sub_mask != 0 {
-            continue;
-        }
-        let mut valid = true;
-        let mut total_cost = 0i32;
-        for (slot, offer) in state.shop_offers.iter().enumerate() {
-            if (sub_mask & (1 << slot)) != 0 {
-                if let Some(s_idx) = offer {
-                    total_cost += data.souls[*s_idx].required_coin;
-                } else {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if valid && total_cost <= state.coins {
-            valid_subsets.push(sub_mask);
-        }
-    }
-    valid_subsets
-}
-
-/// Uniform SoulShop search across all rounds `1..=99` and all offer categories: enumerates all
-/// valid purchase subsets (`<= 8`), evaluates post-shop states via the full-horizon Outer/Inner
-/// Critic (`v_rounds`, `v_round`, `p_clear`, `p_nd`), and assigns Pareto-undominated action credit.
-#[allow(clippy::too_many_arguments)]
-fn search_soul_shop<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-    root_mask: &[bool],
-    lp: &[f32],
-    cache: &mut LeafCache,
-    trace: Option<&mut SearchTrace>,
-) -> (usize, [f32; NUM_ACTIONS]) {
-    let ctx = RootCtx::from_state(data, state);
-    let leave_act = Action::LeaveSoulShop.to_index();
-    let valid_subsets = valid_shop_subsets(data, state);
-
-    if valid_subsets.is_empty() {
-        let act = select_greedy_action(state, lp, root_mask);
-        return (act, one_hot_action(act));
-    }
-
-    let trip_pending = state.shop_is_lose && state.trip_death_pending;
-    let p_td = if trip_pending {
-        ctx.trip_death_chance
-    } else {
-        0.0
-    };
-    let mut leaf_states = Vec::with_capacity(32);
-    let mut subset_nodes: Vec<(usize, SearchNode)> = Vec::with_capacity(valid_subsets.len());
-    for &sub_mask in &valid_subsets {
-        let mut next_st = state.clone();
-        next_st.trip_death_pending = false;
-        next_st.rng = Rng::new(ctx.crn);
-        for slot in 0..3 {
-            if (sub_mask & (1 << slot)) != 0 {
-                next_st.step(data, Action::BuySoulOffer(slot).to_index());
-            }
-        }
-        if next_st.phase == Phase::SoulShop {
-            next_st.step(data, leave_act);
-        }
-        let r1 = state.transition_round_reward(&next_st);
-        let inner = if let Some(term) = terminal_or_outcome_node(ctx, &next_st, &mut leaf_states) {
-            term
-        } else if next_st.phase == Phase::BoardReroll {
-            let boards = next_st.deal_stratified_next_boards(data, ctx.crn, 0x5555);
-            let mut ch = Vec::with_capacity(boards.len());
-            for (p2, b_st) in boards {
-                ch.push((p2, 0.0, push_leaf(ctx, &mut leaf_states, b_st)));
-            }
-            SearchNode::Chance(ch)
-        } else {
-            push_leaf(ctx, &mut leaf_states, next_st)
-        };
-        let death_eval = TreeEval {
-            bust: 0.0,
-            v_round: 0.0,
-            v_rounds: 0.0,
-            p_clear: 0.0,
-            p_nd: 0.0,
-        };
-        let node = if p_td >= 1.0 {
-            SearchNode::Terminal(death_eval)
-        } else if p_td > 0.0 {
-            SearchNode::Chance(vec![
-                (p_td, 0.0, SearchNode::Terminal(death_eval)),
-                (1.0 - p_td, r1, inner),
-            ])
-        } else {
-            SearchNode::Chance(vec![(1.0, r1, inner)])
-        };
-        subset_nodes.push((sub_mask, node));
-    }
-    let leaves = eval_leaves_batch(data, backend, &leaf_states, cache);
-    let subset_evals: Vec<(usize, TreeEval)> = subset_nodes
-        .into_iter()
-        .map(|(sub_mask, node)| (sub_mask, eval_tree(&node, &leaves, &[], ctx.w_bust)))
-        .collect();
-
-    let best_for_action = assign_undominated_shop_credits(&subset_evals, ctx.w_bust);
-
-    let mut scored = Vec::with_capacity(4);
-    for (k, ev_opt) in best_for_action.iter().enumerate() {
-        let act = 44 + k;
-        if root_mask[act]
-            && let Some(ev) = *ev_opt
-        {
-            scored.push((act, ev));
-        }
-    }
-    if scored.is_empty() {
-        let act = select_greedy_action(state, lp, root_mask);
-        return (act, one_hot_action(act));
-    }
-    if let Some(tr) = trace {
-        tr.shop_subsets = subset_evals.iter().map(|&(m, ev)| (m as u8, ev)).collect();
-        return build_search_policy_traced(state, root_mask, lp, &scored, ctx.w_bust, Some(tr));
-    }
-    build_search_policy_traced(state, root_mask, lp, &scored, ctx.w_bust, None)
-}
-
-/// Assigns per-action SoulShop credit (`[Buy0, Buy1, Buy2, Leave]`) from all valid evaluated
-/// purchase subsets without parasitic credit-stealing:
-/// - `Leave` (`0`) and singletons (`|S| == 1`) always score on their exact standalone utility.
-/// - Multi-buy subsets (`|S| >= 2`) only credit member slots when `S` strictly beats EVERY proper
-///   subset `T ⊂ S`, preventing negative-marginal trash offers from piggybacking on a strong
-///   Unique offer in the same shop and poisoning soft KL distillation targets.
-pub(crate) fn assign_undominated_shop_credits(
-    subset_evals: &[(usize, TreeEval)],
-    w_bust: f32,
-) -> [Option<TreeEval>; 4] {
-    let mut best_for_action: [Option<TreeEval>; 4] = [None; 4];
-    let mut mask_u = [f32::NEG_INFINITY; 8];
-    for &(sub_mask, ev) in subset_evals {
-        mask_u[sub_mask] = ev.utility(w_bust);
-    }
-    for &(sub_mask, ev) in subset_evals {
-        if sub_mask == 0 {
-            update_max_eval(&mut best_for_action[3], ev, w_bust);
-        } else if sub_mask.count_ones() == 1 {
-            let slot = sub_mask.trailing_zeros() as usize;
-            update_max_eval(&mut best_for_action[slot], ev, w_bust);
-        } else {
-            let u_s = ev.utility(w_bust);
-            let dominated = mask_u
-                .iter()
-                .enumerate()
-                .take(sub_mask)
-                .any(|(t, &ut)| (t & sub_mask) == t && ut >= u_s);
-            if !dominated {
-                for (slot, dst) in best_for_action.iter_mut().take(3).enumerate() {
-                    if (sub_mask & (1 << slot)) != 0 {
-                        update_max_eval(dst, ev, w_bust);
-                    }
-                }
+    let has_non_zero_check = eff
+        .iter()
+        .enumerate()
+        .any(|(a, &ok)| ok && !is_zero_info_check(data, state, a));
+    if has_non_zero_check {
+        for (a, ok) in eff.iter_mut().enumerate() {
+            if *ok && is_zero_info_check(data, state, a) {
+                *ok = false;
             }
         }
     }
-    best_for_action
+    eff
 }
 
 #[inline]
-fn update_max_eval(slot: &mut Option<TreeEval>, ev: TreeEval, w_bust: f32) {
-    match slot {
-        Some(cur) if cur.utility(w_bust) >= ev.utility(w_bust) => {}
-        _ => *slot = Some(ev),
-    }
+pub fn is_toast_action(parent: &ChallengeState, act: usize) -> bool {
+    matches!(Action::from_index(act), Some(Action::UseBreakthrough(_)))
+        || (parent.phase == Phase::SelectGlass && parent.double_fist_remaining != 2)
 }
 
-fn pick_best_eval(evals: &[TreeEval], w_bust: f32) -> TreeEval {
-    let mut best = evals[0];
-    let mut best_u = best.utility(w_bust);
-    for &ev in &evals[1..] {
-        let u = ev.utility(w_bust);
-        if u > best_u {
-            best_u = u;
-            best = ev;
-        }
-    }
-    best
-}
-
-fn logsumexp_slice(vals: &[f32]) -> f32 {
-    let mut max_v = f32::NEG_INFINITY;
-    for &v in vals {
-        if v > max_v {
-            max_v = v;
-        }
-    }
-    if !max_v.is_finite() {
-        return -1.0e9;
-    }
-    let sum: f32 = vals.iter().map(|&v| (v - max_v).exp()).sum();
-    max_v + sum.ln()
-}
-
-/// True KL policy improvement: `pi*(a) prop_to pi_0(a) * exp(U(a) / KL_TAU)`,
-/// using `logsumexp` class priors across symmetry equivalence classes and equal within-class splits.
-#[cfg(test)]
-pub(crate) fn build_search_policy(
-    state: &ChallengeState,
-    mask: &[bool],
-    root_lp: &[f32],
-    scored: &[(usize, TreeEval)],
-    w_bust: f32,
-) -> (usize, [f32; NUM_ACTIONS]) {
-    build_search_policy_traced(state, mask, root_lp, scored, w_bust, None)
-}
-
-fn build_search_policy_traced(
-    state: &ChallengeState,
-    mask: &[bool],
-    root_lp: &[f32],
-    scored: &[(usize, TreeEval)],
-    w_bust: f32,
-    trace: Option<&mut SearchTrace>,
-) -> (usize, [f32; NUM_ACTIONS]) {
-    debug_assert!(
-        !scored.is_empty(),
-        "build_search_policy called with empty scored actions"
+fn validate_branches(branches: Vec<(f64, f64, ChallengeState)>) -> Vec<(f64, f64, ChallengeState)> {
+    let out: Vec<(f64, f64, ChallengeState)> = branches
+        .into_iter()
+        .filter(|(w, w_lo, _)| w.is_finite() && *w > 0.0 && w_lo.is_finite())
+        .collect();
+    assert!(
+        !out.is_empty(),
+        "chance expansion produced zero valid positive-weight branches"
     );
-    let mut dedup: Vec<(usize, TreeEval)> = Vec::with_capacity(scored.len());
-    for &(act, ev) in scored {
-        if let Some(pos) = dedup.iter().position(|(a, _)| *a == act) {
-            if ev.utility(w_bust) > dedup[pos].1.utility(w_bust) {
-                dedup[pos].1 = ev;
-            }
-        } else {
-            dedup.push((act, ev));
-        }
-    }
-
-    let tau = phase_kl_tau(state.phase);
-    let mut classes: Vec<(usize, TreeEval, Vec<usize>, f32)> = Vec::with_capacity(dedup.len());
-    let mut best_act = dedup[0].0;
-    let mut best_logit = f32::NEG_INFINITY;
-    let mut best_u = f32::NEG_INFINITY;
-
-    for (act, ev) in dedup {
-        let equiv = symmetric_equiv_actions(state, mask, act);
-        let lps: Vec<f32> = equiv.iter().map(|&a| root_lp[a]).collect();
-        let class_lp = logsumexp_slice(&lps);
-        let u = ev.utility(w_bust);
-        let logit = u / tau + class_lp;
-        if logit > best_logit + 1e-6 || ((logit - best_logit).abs() <= 1e-6 && u > best_u) {
-            best_logit = logit;
-            best_u = u;
-            best_act = act;
-        }
-        classes.push((act, ev, equiv, logit));
-    }
-
-    let max_logit = best_logit;
-
-    let mut weights = Vec::with_capacity(classes.len());
-    let mut weight_sum = 0.0f32;
-    for &(_, _, _, logit) in &classes {
-        let w = (logit - max_logit).exp();
-        weights.push(w);
-        weight_sum += w;
-    }
-    if weight_sum <= 0.0 || !weight_sum.is_finite() {
-        let mut pi = [0.0f32; NUM_ACTIONS];
-        let best_equiv = classes
-            .iter()
-            .find(|(a, ..)| *a == best_act)
-            .map(|(_, _, eq, _)| eq.as_slice());
-        if let Some(equiv) = best_equiv {
-            let share = 1.0 / (equiv.len().max(1) as f32);
-            for &a2 in equiv {
-                pi[a2] += share;
-            }
-        } else {
-            pi[best_act] = 1.0;
-        }
-        if let Some(tr) = trace {
-            for (act, ev, equiv, _) in classes {
-                tr.candidates.push(ActionScore {
-                    action: act,
-                    utility: ev.utility(w_bust),
-                    prob: if act == best_act { 1.0 } else { 0.0 },
-                    bust: ev.bust,
-                    v_round: ev.v_round,
-                    v_rounds: ev.v_rounds,
-                    p_clear: ev.p_clear,
-                    p_nd: ev.p_nd,
-                    equiv_mask: slot_equiv_mask(&equiv),
-                });
-            }
-        }
-        return (best_act, pi);
-    }
-
-    let mut pi = [0.0f32; NUM_ACTIONS];
-    let mut trace = trace;
-    for ((act, ev, equiv, _), w) in classes.into_iter().zip(weights) {
-        let prob = w / weight_sum;
-        let equiv_mask = slot_equiv_mask(&equiv);
-        let share = prob / (equiv.len().max(1) as f32);
-        for a2 in equiv {
-            pi[a2] += share;
-        }
-        if let Some(ref mut tr) = trace {
-            tr.candidates.push(ActionScore {
-                action: act,
-                utility: ev.utility(w_bust),
-                prob,
-                bust: ev.bust,
-                v_round: ev.v_round,
-                v_rounds: ev.v_rounds,
-                p_clear: ev.p_clear,
-                p_nd: ev.p_nd,
-                equiv_mask,
-            });
-        }
-    }
-    (best_act, pi)
+    let sum: f64 = out.iter().map(|(w, _, _)| *w).sum();
+    assert!(
+        sum.is_finite() && sum > 0.0,
+        "chance expansion weight sum invalid: {sum}"
+    );
+    out
 }
 
-fn eval_tree(
-    node: &SearchNode,
-    leaves: &LeafEvals,
-    frontiers: &[SearchNode],
-    w_bust: f32,
-) -> TreeEval {
-    match node {
-        SearchNode::Placeholder => unreachable!("unexpanded frontier placeholder in eval_tree"),
-        SearchNode::Terminal(ev) => *ev,
-        SearchNode::BustLeaf(idx, bust_flag) => TreeEval {
-            bust: *bust_flag,
-            v_round: 0.0,
-            v_rounds: leaves.v_rounds[*idx],
-            p_clear: leaves.p_clear[*idx],
-            p_nd: 0.0,
-        },
-        SearchNode::RoundWinLeaf(idx, turn_disc) => TreeEval {
-            bust: 0.0,
-            v_round: *turn_disc,
-            v_rounds: leaves.v_rounds[*idx],
-            p_clear: leaves.p_clear[*idx],
-            p_nd: leaves.p_nd[*idx],
-        },
-        SearchNode::Leaf(idx, turn_disc) => TreeEval {
-            bust: 0.0,
-            v_round: *turn_disc * leaves.v_round[*idx],
-            v_rounds: leaves.v_rounds[*idx],
-            p_clear: leaves.p_clear[*idx],
-            p_nd: leaves.p_nd[*idx],
-        },
-        SearchNode::Frontier(idx) => eval_tree(&frontiers[*idx], leaves, frontiers, w_bust),
-        SearchNode::Chance(children) => {
-            let mut sum_bust = 0.0f32;
-            let mut sum_vrnd = 0.0f32;
-            let mut sum_vrds = 0.0f32;
-            let mut sum_pc = 0.0f32;
-            let mut sum_pnd = 0.0f32;
-            for (w, edge_r, child) in children {
-                let cev = eval_tree(child, leaves, frontiers, w_bust);
-                sum_bust += w * cev.bust;
-                sum_vrnd += w * cev.v_round;
-                sum_vrds += w * (edge_r + cev.v_rounds);
-                sum_pc += w * cev.p_clear;
-                sum_pnd += w * cev.p_nd;
-            }
-            TreeEval {
-                bust: sum_bust,
-                v_round: sum_vrnd,
-                v_rounds: sum_vrds,
-                p_clear: sum_pc,
-                p_nd: sum_pnd,
+fn expand_chance_outcomes(
+    data: &GameData,
+    st: &ChallengeState,
+    act: usize,
+    root_crn: u64,
+    depth: usize,
+) -> Vec<(f64, f64, ChallengeState)> {
+    let lift = |v: Vec<(f64, ChallengeState)>| -> Vec<(f64, f64, ChallengeState)> {
+        v.into_iter().map(|(w, s)| (w, 0.0, s)).collect()
+    };
+    let raw = match st.phase {
+        Phase::BoardReroll => {
+            let crn = event_crn(root_crn, st, depth, TAG_REROLL);
+            lift(st.belief_board_reroll_branches(data, act, crn, TAG_REROLL))
+        }
+        Phase::TrickPhase => {
+            let crn = event_crn(root_crn, st, depth, TAG_TRICK);
+            lift(st.belief_trick_branches(data, act, crn, RESETTING_SHOT_K))
+        }
+        Phase::SelectGlass => {
+            let crn = event_crn(root_crn, st, depth, TAG_SELECT);
+            lift(st.belief_select_glass_branches(data, act, crn))
+        }
+        Phase::DiscardExcess => {
+            let mut next = st.clone();
+            let crn = event_crn(root_crn, st, depth, TAG_DISCARD_DEAL);
+            next.rng = Rng::new(crn);
+            next.step(data, act);
+            if next.phase == Phase::BoardReroll {
+                lift(next.deal_stratified_next_boards(data, crn, TAG_DISCARD_DEAL))
+            } else {
+                vec![(1.0, 0.0, next)]
             }
         }
-        SearchNode::Max(children) => {
-            if children.is_empty() {
-                return TreeEval::default();
+        Phase::FamRuleSuggest => match Action::from_index(act) {
+            Some(Action::AcceptFamRule) => {
+                let crn = event_crn(root_crn, st, depth, TAG_FAM_ACCEPT);
+                lift(st.belief_fam_accept_branches(data, crn, TAG_FAM_ACCEPT))
             }
-            let mut best = eval_tree(&children[0], leaves, frontiers, w_bust);
-            let mut best_u = best.utility(w_bust);
-            for c in &children[1..] {
-                let ev = eval_tree(c, leaves, frontiers, w_bust);
-                let u = ev.utility(w_bust);
-                if u > best_u {
-                    best_u = u;
-                    best = ev;
+            Some(Action::ChangeFamRule) => {
+                let crn = event_crn(root_crn, st, depth, TAG_FAM_CHANGE);
+                st.belief_fam_change_branches(data, crn)
+            }
+            _ => Vec::new(),
+        },
+        Phase::SoulShop => {
+            let Some(action) = Action::from_index(act) else {
+                panic!("invalid SoulShop action index {act}");
+            };
+            let crn = event_crn(root_crn, st, depth, TAG_SHOP_DEAL);
+            let remaining_offers = st.shop_offers.iter().filter(|o| o.is_some()).count();
+            let exits_shop = matches!(action, Action::LeaveSoulShop)
+                || (matches!(action, Action::BuySoulOffer(_)) && remaining_offers == 1);
+            if exits_shop && st.trip_death_pending {
+                let p_td = f64::from(data.trip_death_chance.clamp(0.0, 1.0));
+                let mut dead = st.clone();
+                dead.trip_death_pending = false;
+                dead.shop_is_lose = false;
+                dead.shop_searches_left = 0;
+                dead.phase = Phase::Terminal { cleared: false };
+                if p_td >= 1.0 {
+                    vec![(1.0, 0.0, dead)]
+                } else {
+                    let mut out = Vec::new();
+                    let mut surv = st.clone();
+                    surv.trip_death_pending = false;
+                    surv.rng = Rng::new(crn);
+                    surv.step(data, act);
+                    if surv.phase == Phase::BoardReroll {
+                        let boards = surv.deal_stratified_next_boards(data, crn, TAG_SHOP_DEAL);
+                        let board_sum: f64 = boards.iter().map(|(w, _)| *w).sum();
+                        if p_td > 0.0 {
+                            out.push((p_td * board_sum, 0.0, dead));
+                        }
+                        for (w_b, b_st) in boards {
+                            out.push(((1.0 - p_td) * w_b, 0.0, b_st));
+                        }
+                    } else {
+                        if p_td > 0.0 {
+                            out.push((p_td, 0.0, dead));
+                        }
+                        out.push((1.0 - p_td, 0.0, surv));
+                    }
+                    out
+                }
+            } else {
+                let mut next = st.clone();
+                next.rng = Rng::new(crn);
+                next.step(data, act);
+                if next.phase == Phase::BoardReroll {
+                    lift(next.deal_stratified_next_boards(data, crn, TAG_SHOP_DEAL))
+                } else {
+                    vec![(1.0, 0.0, next)]
                 }
             }
-            best
+        }
+        Phase::Terminal { .. } => Vec::new(),
+    };
+    validate_branches(raw)
+}
+
+/// Root equivalence class summary returned by `Gumbel-CBMCTS`.
+#[derive(Clone, Debug)]
+pub struct ActionCandidate {
+    pub action: usize,
+    pub equiv_mask: u8,
+    pub prior: f32,
+    pub prob: f32,
+    pub q_vec: Val4,
+    pub visits: u32,
+}
+
+/// Complete output of a single pure-tree `Gumbel-CBMCTS` decision.
+#[derive(Clone, Debug)]
+pub struct SearchResult {
+    pub action: usize,
+    /// Clean `g = 0` improved policy over all 48 actions (sums to 1.0 on legal actions).
+    pub pi_imp: [f32; NUM_ACTIONS],
+    pub root_lp: [f32; NUM_ACTIONS],
+    pub root_eval: Val4,
+    /// All surviving root equivalence classes with `candidates[0].action == action`.
+    pub candidates: Vec<ActionCandidate>,
+    /// Deterministic sequential `SoulShop` offer slots starting from `action`; empty otherwise.
+    pub shop_buy_plan: Vec<usize>,
+    /// `true` iff more than one surviving equivalence class was available at root.
+    pub is_choice: bool,
+}
+
+/// Deduplicated wave-level neural network evaluation batch shared by CPU and cross-env GPU search.
+///
+/// Critic inputs deduplicate by exact `obs` f32 bit patterns; actor inputs deduplicate by exact
+/// `(obs_bits, mask)` pairs because `BoardReroll` cost saturates in `obs` above 600 coins.
+#[derive(Default)]
+pub struct WaveBatch {
+    critic_obs: Vec<f32>,
+    critic_map: HashMap<u64, Vec<usize>>,
+    actor_obs: Vec<f32>,
+    actor_masks: Vec<bool>,
+    actor_map: HashMap<u64, Vec<usize>>,
+}
+
+impl WaveBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.critic_obs.clear();
+        self.critic_map.clear();
+        self.actor_obs.clear();
+        self.actor_masks.clear();
+        self.actor_map.clear();
+    }
+
+    #[inline]
+    pub fn critic_rows(&self) -> usize {
+        self.critic_obs.len() / OBS_DIM
+    }
+
+    #[inline]
+    pub fn actor_rows(&self) -> usize {
+        self.actor_masks.len() / NUM_ACTIONS
+    }
+
+    #[inline]
+    pub fn critic_obs(&self) -> &[f32] {
+        &self.critic_obs
+    }
+
+    #[inline]
+    pub fn actor_obs(&self) -> &[f32] {
+        &self.actor_obs
+    }
+
+    #[inline]
+    pub fn actor_masks(&self) -> &[bool] {
+        &self.actor_masks
+    }
+
+    pub(crate) fn push_critic(&mut self, obs: &[f32; OBS_DIM]) -> usize {
+        let h = hash_obs_bits(obs);
+        if let Some(bucket) = self.critic_map.get(&h) {
+            for &idx in bucket {
+                let start = idx * OBS_DIM;
+                if obs_bits_eq(obs, &self.critic_obs[start..start + OBS_DIM]) {
+                    return idx;
+                }
+            }
+        }
+        let idx = self.critic_rows();
+        self.critic_obs.extend_from_slice(obs);
+        self.critic_map.entry(h).or_default().push(idx);
+        idx
+    }
+
+    pub(crate) fn push_actor(&mut self, obs: &[f32; OBS_DIM], mask: &[bool; NUM_ACTIONS]) -> usize {
+        let h = hash_obs_mask_bits(obs, mask);
+        if let Some(bucket) = self.actor_map.get(&h) {
+            for &idx in bucket {
+                let os = idx * OBS_DIM;
+                let ms = idx * NUM_ACTIONS;
+                if self.actor_masks[ms..ms + NUM_ACTIONS] == mask[..]
+                    && obs_bits_eq(obs, &self.actor_obs[os..os + OBS_DIM])
+                {
+                    return idx;
+                }
+            }
+        }
+        let idx = self.actor_rows();
+        self.actor_obs.extend_from_slice(obs);
+        self.actor_masks.extend_from_slice(mask);
+        self.actor_map.entry(h).or_default().push(idx);
+        idx
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutcomeKind {
+    Fixed,
+    BustLeaf,
+    WinLeaf,
+    Continuing,
+}
+
+struct GOutcome {
+    weight: f64,
+    weight_lo: f64,
+    toast_d: f32,
+    kind: OutcomeKind,
+    child_node: Option<usize>,
+    val: Val4,
+    visits: u32,
+    in_flight: u32,
+    resolved: bool,
+}
+
+struct GEdge {
+    action: usize,
+    members: [usize; 3],
+    members_len: u8,
+    equiv_mask: u8,
+    prior: f32,
+    prior_logit: f32,
+    gumbel: f32,
+    expanded: bool,
+    expanding_in_wave: bool,
+    fully_resolved: bool,
+    q_vec: Val4,
+    q: f32,
+    visits: u32,
+    in_flight: u32,
+    outcomes: Vec<GOutcome>,
+}
+
+struct GNode {
+    state: ChallengeState,
+    v_init_vec: Val4,
+    v_mix_vec: Val4,
+    actor_expanded: bool,
+    actor_expanding_in_wave: bool,
+    fully_resolved: bool,
+    total_visits: u32,
+    in_flight: u32,
+    edges: Vec<GEdge>,
+}
+
+enum OutcomeSpec {
+    Fixed {
+        weight: f64,
+        weight_lo: f64,
+        val: Val4,
+    },
+    CriticLeaf {
+        weight: f64,
+        weight_lo: f64,
+        toast_d: f32,
+        kind: OutcomeKind,
+        c_idx: usize,
+    },
+    NewChild {
+        weight: f64,
+        weight_lo: f64,
+        toast_d: f32,
+        state: Box<ChallengeState>,
+        c_idx: usize,
+        a_idx: Option<usize>,
+        mask: Option<[bool; NUM_ACTIONS]>,
+    },
+}
+
+enum WaveJob {
+    InitRoot {
+        c_idx: usize,
+        a_idx: Option<usize>,
+    },
+    ExpandEdge {
+        path: Vec<(usize, usize, usize)>,
+        node_id: usize,
+        edge_idx: usize,
+        specs: Vec<OutcomeSpec>,
+    },
+    ExpandNodeActor {
+        path: Vec<(usize, usize, usize)>,
+        child_id: usize,
+        a_idx: usize,
+        mask: [bool; NUM_ACTIONS],
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchPhase {
+    InitRoot,
+    PreExpand,
+    Halving,
+    Done,
+}
+
+fn build_edges(
+    data: &GameData,
+    st: &ChallengeState,
+    legal_mask: &[bool; NUM_ACTIONS],
+    lp: &[f32; NUM_ACTIONS],
+) -> Vec<GEdge> {
+    let eff_mask = effective_action_mask(data, st, legal_mask);
+    let mut class_members: Vec<([usize; 3], u8, f32)> = Vec::with_capacity(16);
+    for act in 0..NUM_ACTIONS {
+        if !eff_mask[act] {
+            continue;
+        }
+        let act_lp = sanitize_lp(lp[act]);
+        if (9..27).contains(&act) {
+            let base = 9 + ((act - 9) / 3) * 3;
+            let slot = act - base;
+            let mut matched = false;
+            for entry in &mut class_members {
+                let rep = entry.0[0];
+                if (9..27).contains(&rep) && 9 + ((rep - 9) / 3) * 3 == base {
+                    let rep_slot = rep - base;
+                    if are_slots_symmetric(st, rep_slot, slot) {
+                        let pos = entry.1 as usize;
+                        if pos < 3 {
+                            entry.0[pos] = act;
+                            entry.1 += 1;
+                        }
+                        entry.2 = logaddexp(entry.2, act_lp);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                class_members.push(([act, 0, 0], 1, act_lp));
+            }
+        } else {
+            class_members.push(([act, 0, 0], 1, act_lp));
+        }
+    }
+
+    if class_members.is_empty() {
+        return Vec::new();
+    }
+
+    let mut max_lp = f32::NEG_INFINITY;
+    for &(_, _, clp) in &class_members {
+        if clp > max_lp {
+            max_lp = clp;
+        }
+    }
+    let mut sum_e = 0.0f32;
+    let mut priors = Vec::with_capacity(class_members.len());
+    for &(_, _, clp) in &class_members {
+        let e = if max_lp.is_finite() {
+            (clp - max_lp).exp()
+        } else {
+            1.0
+        };
+        priors.push(e);
+        sum_e += e;
+    }
+    if !sum_e.is_finite() || sum_e <= 0.0 {
+        let u = 1.0 / (class_members.len() as f32);
+        priors.fill(u);
+    } else {
+        let inv = 1.0 / sum_e;
+        for p in &mut priors {
+            *p *= inv;
+        }
+    }
+
+    class_members
+        .into_iter()
+        .zip(priors)
+        .map(|((members, members_len, _), prior)| {
+            let p_clamped = prior.max(1.0e-12);
+            GEdge {
+                action: members[0],
+                members,
+                members_len,
+                equiv_mask: slot_equiv_mask(&members[..members_len as usize]),
+                prior,
+                prior_logit: p_clamped.ln(),
+                gumbel: 0.0,
+                expanded: false,
+                expanding_in_wave: false,
+                fully_resolved: false,
+                q_vec: Val4::ZERO,
+                q: 0.0,
+                visits: 0,
+                in_flight: 0,
+                outcomes: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+fn sample_gumbel_open(rng: &mut Rng) -> f32 {
+    let u = ((rng.next_u64() >> 12) as f64 + 0.5) * (1.0 / ((1u64 << 52) as f64));
+    (-(-u.ln()).ln()) as f32
+}
+
+fn softmax_into(scores: &[f32], out: &mut Vec<f32>) {
+    out.clear();
+    if scores.is_empty() {
+        return;
+    }
+    let mut m = f32::NEG_INFINITY;
+    for &s in scores {
+        if s > m {
+            m = s;
+        }
+    }
+    let mut sum = 0.0f32;
+    for &s in scores {
+        let e = if m.is_finite() && s.is_finite() {
+            (s - m).exp()
+        } else {
+            0.0
+        };
+        out.push(e);
+        sum += e;
+    }
+    if sum > 0.0 && sum.is_finite() {
+        let inv = 1.0 / sum;
+        for p in out.iter_mut() {
+            *p *= inv;
+        }
+    } else {
+        let u = 1.0 / (scores.len() as f32);
+        out.fill(u);
+    }
+}
+
+/// Computes Danihelka et al. (ICLR 2022) `prior_logit + sigma(completedQ)` scores and clean
+/// `g = 0` improved policy `pi_imp` over all surviving equivalence classes at `node`.
+fn improved_policy(node: &GNode) -> (Vec<f32>, Vec<f32>) {
+    let n = node.edges.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let v_mix_u = node.v_mix_vec.utility();
+    let mut cq = Vec::with_capacity(n);
+    let mut q_max = f32::NEG_INFINITY;
+    let mut max_n = 0u32;
+    for e in &node.edges {
+        let val = if e.visits > 0 { e.q } else { v_mix_u };
+        cq.push(val);
+        if val > q_max {
+            q_max = val;
+        }
+        if e.visits > max_n {
+            max_n = e.visits;
+        }
+    }
+    if !cq.iter().all(|v| v.is_finite()) {
+        let scores: Vec<f32> = node.edges.iter().map(|e| e.prior_logit).collect();
+        let mut pi = Vec::with_capacity(n);
+        softmax_into(&scores, &mut pi);
+        return (pi, scores);
+    }
+    let q_floor = q_max - Q_SPAN_CAP;
+    let mut q_min = f32::INFINITY;
+    for &val in &cq {
+        let c = val.max(q_floor);
+        if c < q_min {
+            q_min = c;
+        }
+    }
+    let span = (q_max - q_min).clamp(Q_SPAN_FLOOR, Q_SPAN_CAP);
+    let scale = (C_VISIT + max_n as f32) * C_SCALE / span;
+
+    let mut scores = Vec::with_capacity(n);
+    for (i, e) in node.edges.iter().enumerate() {
+        let sigma = scale * (cq[i].max(q_floor) - q_min);
+        scores.push(e.prior_logit + sigma);
+    }
+    let mut pi = Vec::with_capacity(n);
+    softmax_into(&scores, &mut pi);
+    (pi, scores)
+}
+
+/// Exact Mctx raw-prior-weighted mixed value over visited actions (never uses `improved_policy`).
+fn recompute_node_v_mix(node: &mut GNode) {
+    let mut sum_p = 0.0f32;
+    let mut weighted = Val4::ZERO;
+    let mut n_tot = 0u32;
+    for e in &node.edges {
+        if e.visits > 0 {
+            sum_p += e.prior;
+            weighted = weighted.add_scaled(e.prior, e.q_vec);
+            n_tot += e.visits;
+        }
+    }
+    node.v_mix_vec = if n_tot == 0 || sum_p <= 1.0e-12 {
+        node.v_init_vec
+    } else {
+        let inv_p = 1.0 / sum_p;
+        let q_bar = Val4 {
+            c: weighted.c * inv_p,
+            n: weighted.n * inv_p,
+            w: weighted.w * inv_p,
+            m: weighted.m * inv_p,
+        };
+        let nf = n_tot as f32;
+        let inv = 1.0 / (1.0 + nf);
+        Val4 {
+            c: (node.v_init_vec.c + nf * q_bar.c) * inv,
+            n: (node.v_init_vec.n + nf * q_bar.n) * inv,
+            w: (node.v_init_vec.w + nf * q_bar.w) * inv,
+            m: (node.v_init_vec.m + nf * q_bar.m) * inv,
+        }
+    };
+}
+
+/// Returns the best resolved action index once every legal action of `node` is fully resolved.
+fn best_resolved_edge_idx(node: &GNode) -> Option<usize> {
+    if !node.fully_resolved
+        || node.edges.is_empty()
+        || !node
+            .edges
+            .iter()
+            .all(|e| e.q.is_finite() && e.q_vec.is_finite())
+    {
+        return None;
+    }
+    (0..node.edges.len()).max_by(|&a, &b| {
+        node.edges[a]
+            .q
+            .total_cmp(&node.edges[b].q)
+            .then_with(|| {
+                node.edges[a]
+                    .prior_logit
+                    .total_cmp(&node.edges[b].prior_logit)
+            })
+            .then_with(|| node.edges[b].action.cmp(&node.edges[a].action))
+    })
+}
+
+/// Optimal tie-set policy over a fully resolved node (prior-softmax strictly across max-Q actions).
+fn resolved_policy(node: &GNode, best_idx: usize) -> Vec<f32> {
+    let max_q = node.edges[best_idx].q;
+    let mut opt_indices = Vec::new();
+    let mut opt_logits = Vec::new();
+    for (i, e) in node.edges.iter().enumerate() {
+        if e.q == max_q {
+            opt_indices.push(i);
+            opt_logits.push(e.prior_logit);
+        }
+    }
+    let mut opt_probs = Vec::with_capacity(opt_indices.len());
+    softmax_into(&opt_logits, &mut opt_probs);
+    let mut pi = vec![0.0f32; node.edges.len()];
+    for (idx, p) in opt_indices.into_iter().zip(opt_probs) {
+        pi[idx] = p;
+    }
+    pi
+}
+
+/// Returns the value propagated from a child node to its parent during Bellman backup.
+/// Once every legal action of a node is fully resolved, propagate the exact best action Q instead
+/// of the stale critic-blended `v_mix_vec` (which remains strictly for unvisited Q completion).
+fn node_backup_val(node: &GNode) -> Val4 {
+    best_resolved_edge_idx(node).map_or(node.v_mix_vec, |i| node.edges[i].q_vec)
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+#[inline]
+fn pow2_scale(max_w: f64) -> f64 {
+    debug_assert!(max_w.is_finite() && max_w > 0.0);
+    let exp = ((max_w.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    let shift = (-exp).clamp(-1022, 1023);
+    f64::from_bits(((shift + 1023) as u64) << 52)
+}
+
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    (s, e)
+}
+
+fn neumaier_sum_pair(vals: &mut [f64]) -> (f64, f64) {
+    vals.sort_unstable_by(|a, b| a.abs().total_cmp(&b.abs()).then_with(|| a.total_cmp(b)));
+    let mut sum = 0.0f64;
+    let mut comp = 0.0f64;
+    for &x in vals.iter() {
+        let t = sum + x;
+        if sum.abs() >= x.abs() {
+            comp += (sum - t) + x;
+        } else {
+            comp += (x - t) + sum;
+        }
+        sum = t;
+    }
+    two_sum(sum, comp)
+}
+
+fn weighted_mean_f32(outcomes: &[GOutcome], field: fn(Val4) -> f32) -> f32 {
+    let mut terms: Vec<(u32, f32, f64, f64)> = Vec::with_capacity(outcomes.len());
+    let mut non_finite = false;
+    for o in outcomes {
+        let v = field(o.val);
+        if !v.is_finite() {
+            non_finite = true;
+            break;
+        }
+        let key = if v == 0.0 { 0u32 } else { v.to_bits() };
+        terms.push((key, v, o.weight, o.weight_lo));
+    }
+    if non_finite {
+        let mut sum_w = 0.0f64;
+        let mut acc = 0.0f64;
+        for o in outcomes {
+            sum_w += o.weight;
+            acc += o.weight * f64::from(field(o.val));
+        }
+        return if sum_w > 0.0 && sum_w.is_finite() {
+            (acc / sum_w) as f32
+        } else {
+            acc as f32
+        };
+    }
+    if terms.is_empty() {
+        return 0.0;
+    }
+    terms.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| a.3.total_cmp(&b.3))
+    });
+    let mut groups: Vec<(u32, f32, f64, f64)> = Vec::with_capacity(terms.len());
+    let mut idx = 0usize;
+    while idx < terms.len() {
+        let key = terms[idx].0;
+        let v = if terms[idx].1 == 0.0 {
+            0.0
+        } else {
+            terms[idx].1
+        };
+        let mut weights = Vec::new();
+        while idx < terms.len() && terms[idx].0 == key {
+            weights.push(terms[idx].2);
+            if terms[idx].3 != 0.0 {
+                weights.push(terms[idx].3);
+            }
+            idx += 1;
+        }
+        let (wh, wl) = neumaier_sum_pair(&mut weights);
+        groups.push((key, v, wh, wl));
+    }
+    if groups.len() == 1 {
+        return groups[0].1;
+    }
+    let max_exact_int = (1u64 << 53) as f64;
+    if groups
+        .iter()
+        .all(|g| g.3 == 0.0 && g.2 > 0.0 && g.2 < max_exact_int && g.2.fract() == 0.0)
+    {
+        let g = groups.iter().fold(0u64, |acc, e| gcd_u64(acc, e.2 as u64));
+        if g > 1 {
+            let gf = g as f64;
+            for entry in &mut groups {
+                entry.2 /= gf;
+            }
+        }
+    }
+    let max_wt = groups.iter().map(|g| g.2).fold(0.0f64, f64::max);
+    let sc = if max_wt > 0.0 {
+        pow2_scale(max_wt)
+    } else {
+        1.0
+    };
+    let anchor = groups
+        .iter()
+        .max_by(|a, b| {
+            a.2.total_cmp(&b.2)
+                .then_with(|| a.3.total_cmp(&b.3))
+                .then_with(|| a.0.cmp(&b.0))
+        })
+        .expect("non-empty groups");
+    let v0 = f64::from(anchor.1);
+    let mut ws: Vec<f64> = Vec::with_capacity(groups.len() * 2);
+    let mut dprods: Vec<f64> = Vec::with_capacity(groups.len() * 4);
+    for &(_, v, wh, wl) in &groups {
+        let whs = wh * sc;
+        let wls = wl * sc;
+        ws.push(whs);
+        if wls != 0.0 {
+            ws.push(wls);
+        }
+        let vf = f64::from(v);
+        if vf != v0 {
+            let (dv_hi, dv_lo) = two_sum(vf, -v0);
+            let p = whs * dv_hi;
+            let e = whs.mul_add(dv_hi, -p);
+            dprods.push(p);
+            if e != 0.0 {
+                dprods.push(e);
+            }
+            if dv_lo != 0.0 {
+                dprods.push(whs * dv_lo);
+            }
+            if wls != 0.0 {
+                dprods.push(wls * dv_hi);
+            }
+        }
+    }
+    let (sw_hi, sw_lo) = neumaier_sum_pair(&mut ws);
+    let (da_hi, da_lo) = neumaier_sum_pair(&mut dprods);
+    if sw_hi > 0.0 && sw_hi.is_finite() {
+        let q1 = da_hi / sw_hi;
+        let r = (-q1).mul_add(sw_hi, da_hi) + da_lo - q1 * sw_lo;
+        let (s_hi, s_lo) = two_sum(v0, q1);
+        (s_hi + (s_lo + r / sw_hi)) as f32
+    } else {
+        (v0 + da_hi) as f32
+    }
+}
+
+fn recompute_edge_q(edge: &mut GEdge) {
+    if !edge.expanded || edge.outcomes.is_empty() {
+        return;
+    }
+    let q = Val4 {
+        c: weighted_mean_f32(&edge.outcomes, |v| v.c),
+        n: weighted_mean_f32(&edge.outcomes, |v| v.n),
+        w: weighted_mean_f32(&edge.outcomes, |v| v.w),
+        m: weighted_mean_f32(&edge.outcomes, |v| v.m),
+    };
+    edge.q_vec = q;
+    edge.q = q.utility();
+}
+
+/// Interior deterministic Eq. 14 action selection matching `pi_imp`, skipping fully resolved arms.
+fn select_interior_edge_eq14(node: &GNode) -> Option<usize> {
+    let (pi_imp, _) = improved_policy(node);
+    let denom = 1.0 + (node.total_visits + node.in_flight) as f32;
+    let mut best_idx: Option<usize> = None;
+    let mut best_score = f32::NEG_INFINITY;
+    for (i, e) in node.edges.iter().enumerate() {
+        if e.fully_resolved {
+            continue;
+        }
+        let score = pi_imp[i] - ((e.visits + e.in_flight) as f32) / denom;
+        if score > best_score {
+            best_score = score;
+            best_idx = Some(i);
+        }
+    }
+    best_idx
+}
+
+/// Conditional probability-matching selector restricted strictly to unresolved continuing outcomes.
+fn select_chance_outcome(nodes: &[GNode], edge: &GEdge) -> Option<usize> {
+    let mut w_cont_sum = 0.0f64;
+    let mut cont_visits_sum = 0u32;
+    for o in &edge.outcomes {
+        if !o.resolved
+            && let Some(cid) = o.child_node
+            && !nodes[cid].fully_resolved
+        {
+            w_cont_sum += o.weight;
+            cont_visits_sum += o.visits + o.in_flight;
+        }
+    }
+    if w_cont_sum <= 0.0 {
+        return None;
+    }
+    let denom = 1.0 + cont_visits_sum as f64;
+    let mut best_idx: Option<usize> = None;
+    let mut best_score = f64::NEG_INFINITY;
+    for (i, o) in edge.outcomes.iter().enumerate() {
+        if o.resolved {
+            continue;
+        }
+        let Some(cid) = o.child_node else {
+            continue;
+        };
+        if nodes[cid].fully_resolved {
+            continue;
+        }
+        let p_cond = o.weight / w_cont_sum;
+        let score = p_cond - ((o.visits + o.in_flight) as f64) / denom;
+        if score > best_score {
+            best_score = score;
+            best_idx = Some(i);
+        }
+    }
+    best_idx
+}
+
+#[inline]
+fn backup_continuing_val(child: Val4, toast_d: f32) -> Val4 {
+    Val4 {
+        c: child.c,
+        n: child.n,
+        w: child.w,
+        m: child.m + toast_d * child.w,
+    }
+}
+
+fn unwind_in_flight(nodes: &mut [GNode], path: &[(usize, usize, usize)]) {
+    for &(n_id, e_idx, o_idx) in path {
+        let n = &mut nodes[n_id];
+        debug_assert!(n.in_flight > 0);
+        n.in_flight -= 1;
+        let e = &mut n.edges[e_idx];
+        debug_assert!(e.in_flight > 0);
+        e.in_flight -= 1;
+        if o_idx != usize::MAX {
+            let o = &mut e.outcomes[o_idx];
+            debug_assert!(o.in_flight > 0);
+            o.in_flight -= 1;
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pick_best_from_nodes<B: SearchBackend>(
+fn build_expand_edge_job(
     data: &GameData,
-    backend: B,
-    state: &ChallengeState,
-    ctx: RootCtx,
-    mask: &[bool],
-    root_lp: &[f32],
-    branches: Vec<(usize, SearchNode)>,
-    leaf_states: Vec<ChallengeState>,
-    frontiers: &[SearchNode],
-    cache: &mut LeafCache,
-    trace: Option<&mut SearchTrace>,
-) -> (usize, [f32; NUM_ACTIONS]) {
-    let leaves = eval_leaves_batch(data, backend, &leaf_states, cache);
-    let scored: Vec<(usize, TreeEval)> = branches
-        .into_iter()
-        .map(|(act, node)| (act, eval_tree(&node, &leaves, frontiers, ctx.w_bust)))
-        .collect();
-    build_search_policy_traced(state, mask, root_lp, &scored, ctx.w_bust, trace)
+    nodes: &mut [GNode],
+    root_crn: u64,
+    node_id: usize,
+    edge_idx: usize,
+    next_depth: usize,
+    path: Vec<(usize, usize, usize)>,
+    batch: &mut WaveBatch,
+) -> WaveJob {
+    let parent_st = nodes[node_id].state.clone();
+    let act = nodes[node_id].edges[edge_idx].action;
+    let toast_d = if is_toast_action(&parent_st, act) {
+        1.0f32
+    } else {
+        0.0f32
+    };
+    let branches = expand_chance_outcomes(data, &parent_st, act, root_crn, next_depth);
+    let is_det = branches.len() == 1;
+    let mut specs = Vec::with_capacity(branches.len());
+    let mut obs = [0.0f32; OBS_DIM];
+    let mut sim_mask = [false; NUM_ACTIONS];
+
+    for (weight, weight_lo, next_st) in branches {
+        if matches!(next_st.phase, Phase::Terminal { cleared: true }) {
+            specs.push(OutcomeSpec::Fixed {
+                weight,
+                weight_lo,
+                val: Val4 {
+                    c: 1.0,
+                    n: 1.0,
+                    w: 1.0,
+                    m: toast_d,
+                },
+            });
+            continue;
+        }
+        if matches!(next_st.phase, Phase::Terminal { cleared: false }) {
+            specs.push(OutcomeSpec::Fixed {
+                weight,
+                weight_lo,
+                val: Val4::ZERO,
+            });
+            continue;
+        }
+        if next_st.total_busts > parent_st.total_busts {
+            next_st.write_obs(data, &mut obs);
+            let c_idx = batch.push_critic(&obs);
+            specs.push(OutcomeSpec::CriticLeaf {
+                weight,
+                weight_lo,
+                toast_d,
+                kind: OutcomeKind::BustLeaf,
+                c_idx,
+            });
+            continue;
+        }
+        if parent_st.transition_round_reward(&next_st) > 0.0 {
+            next_st.write_obs(data, &mut obs);
+            let c_idx = batch.push_critic(&obs);
+            specs.push(OutcomeSpec::CriticLeaf {
+                weight,
+                weight_lo,
+                toast_d,
+                kind: OutcomeKind::WinLeaf,
+                c_idx,
+            });
+            continue;
+        }
+        next_st.write_obs(data, &mut obs);
+        let c_idx = batch.push_critic(&obs);
+        if next_depth >= MAX_DEPTH {
+            specs.push(OutcomeSpec::CriticLeaf {
+                weight,
+                weight_lo,
+                toast_d,
+                kind: OutcomeKind::Continuing,
+                c_idx,
+            });
+            continue;
+        }
+        let (a_idx, mask_opt) = if is_det {
+            next_st.legal_action_mask(data, &mut sim_mask);
+            let a_idx = batch.push_actor(&obs, &sim_mask);
+            (Some(a_idx), Some(sim_mask))
+        } else {
+            (None, None)
+        };
+        specs.push(OutcomeSpec::NewChild {
+            weight,
+            weight_lo,
+            toast_d,
+            state: Box::new(next_st),
+            c_idx,
+            a_idx,
+            mask: mask_opt,
+        });
+    }
+
+    nodes[node_id].edges[edge_idx].expanding_in_wave = true;
+    WaveJob::ExpandEdge {
+        path,
+        node_id,
+        edge_idx,
+        specs,
+    }
 }
 
-fn eval_leaves_batch<B: SearchBackend>(
-    data: &GameData,
-    backend: B,
-    leaves: &[ChallengeState],
-    cache: &mut LeafCache,
-) -> LeafEvals {
-    if leaves.is_empty() {
-        return LeafEvals {
-            v_rounds: Vec::new(),
-            v_round: Vec::new(),
-            p_clear: Vec::new(),
-            p_nd: Vec::new(),
-        };
-    }
-    let n = leaves.len();
-    cache.total += n;
-    let mut v_rounds = vec![0.0f32; n];
-    let mut v_round = vec![0.0f32; n];
-    let mut p_clear = vec![0.0f32; n];
-    let mut p_nd = vec![0.0f32; n];
+/// Pure-tree step-by-step `Gumbel-CBMCTS` state machine driven by explicit `prepare_wave` /
+/// `apply_wave` calls (shared identically by CPU search and cross-env batched GPU search).
+pub struct TreeSearch {
+    root_state: ChallengeState,
+    root_mask: [bool; NUM_ACTIONS],
+    root_lp: [f32; NUM_ACTIONS],
+    root_crn: u64,
+    root_gumbels: Vec<f32>,
+    has_gumbel: bool,
+    sims: usize,
+    spent: usize,
+    phase: SearchPhase,
+    nodes: Vec<GNode>,
+    active: Vec<usize>,
+    num_rounds: usize,
+    round_idx: usize,
+    targets: Vec<usize>,
+    done: Vec<usize>,
+    rr_cursor: usize,
+    pending_jobs: Vec<WaveJob>,
+    forced_action: Option<usize>,
+}
 
-    let mut obs_one = [0.0f32; OBS_DIM];
-    cache.miss_obs.clear();
-    cache.miss_keys.clear();
-    cache.miss_map.clear();
-    cache.leaf_miss_slot.clear();
-    cache.leaf_miss_slot.resize(n, usize::MAX);
-
-    for (i, st) in leaves.iter().enumerate() {
-        st.write_obs(data, &mut obs_one);
-        let key = obs_hash128(&obs_one);
-        if let Some(&cached) = cache.map.get(&key) {
-            v_rounds[i] = cached[0];
-            v_round[i] = cached[1];
-            p_clear[i] = cached[2];
-            p_nd[i] = cached[3];
-            cache.hits += 1;
-        } else if let Some(&slot) = cache.miss_map.get(&key) {
-            cache.leaf_miss_slot[i] = slot;
-            cache.hits += 1;
-        } else {
-            let slot = cache.miss_keys.len();
-            cache.miss_map.insert(key, slot);
-            cache.miss_keys.push(key);
-            cache.miss_obs.extend_from_slice(&obs_one);
-            cache.leaf_miss_slot[i] = slot;
-        }
-    }
-
-    let n_miss = cache.miss_keys.len();
-    if n_miss > 0 {
-        cache.mv.resize(n_miss, 0.0);
-        cache.mr.resize(n_miss, 0.0);
-        cache.mc.resize(n_miss, 0.0);
-        cache.mnd.resize(n_miss, 0.0);
-        backend.infer_batch_critic_seq(
-            &cache.miss_obs,
-            n_miss,
-            &mut cache.mv,
-            &mut cache.mr,
-            &mut cache.mc,
-            &mut cache.mnd,
-        );
-        for (i, &slot) in cache.leaf_miss_slot.iter().enumerate() {
-            if slot != usize::MAX {
-                v_rounds[i] = cache.mv[slot];
-                v_round[i] = cache.mr[slot];
-                p_clear[i] = cache.mc[slot];
-                p_nd[i] = cache.mnd[slot];
+impl TreeSearch {
+    /// Creates a brand-new pure tree for a single decision.
+    /// Pass `gumbel_rng = Some(rng)` only during training exploration; pass `None` for
+    /// deterministic evaluation and live helper recommendations.
+    pub fn new(
+        data: &GameData,
+        state: &ChallengeState,
+        sims: usize,
+        mut gumbel_rng: Option<&mut Rng>,
+    ) -> Self {
+        let mut root_mask = [false; NUM_ACTIONS];
+        state.legal_action_mask(data, &mut root_mask);
+        let eff_mask = effective_action_mask(data, state, &root_mask);
+        let mut root_gumbels = Vec::new();
+        let has_gumbel = gumbel_rng.is_some();
+        let mut class_reps: Vec<usize> = Vec::with_capacity(16);
+        for (act, &ok) in eff_mask.iter().enumerate() {
+            if !ok {
+                continue;
+            }
+            if (9..27).contains(&act) {
+                let base = 9 + ((act - 9) / 3) * 3;
+                let slot = act - base;
+                let dup = class_reps.iter().any(|&rep| {
+                    (9..27).contains(&rep)
+                        && 9 + ((rep - 9) / 3) * 3 == base
+                        && are_slots_symmetric(state, rep - base, slot)
+                });
+                if dup {
+                    continue;
+                }
+            }
+            class_reps.push(act);
+            if let Some(rng) = gumbel_rng.as_mut() {
+                root_gumbels.push(sample_gumbel_open(rng));
             }
         }
-        if cache.map.len() + n_miss > LEAF_CACHE_CAP {
-            cache.map.clear();
-        }
-        for (slot, &key) in cache.miss_keys.iter().enumerate() {
-            cache.map.insert(
-                key,
-                [
-                    cache.mv[slot],
-                    cache.mr[slot],
-                    cache.mc[slot],
-                    cache.mnd[slot],
-                ],
-            );
+        let num_classes = class_reps.len();
+        let forced_action = (num_classes == 1).then(|| class_reps[0]);
+
+        let phase = if num_classes == 0 {
+            SearchPhase::Done
+        } else {
+            SearchPhase::InitRoot
+        };
+
+        Self {
+            root_state: state.clone(),
+            root_mask,
+            root_lp: [-1.0e9; NUM_ACTIONS],
+            root_crn: state.root_crn_seed(),
+            root_gumbels,
+            has_gumbel,
+            sims,
+            spent: 0,
+            phase,
+            nodes: Vec::new(),
+            active: Vec::new(),
+            num_rounds: 0,
+            round_idx: 0,
+            targets: Vec::new(),
+            done: Vec::new(),
+            rr_cursor: 0,
+            pending_jobs: Vec::new(),
+            forced_action,
         }
     }
 
-    LeafEvals {
-        v_rounds,
-        v_round,
-        p_clear,
-        p_nd,
+    #[inline]
+    pub fn is_done(&self) -> bool {
+        self.phase == SearchPhase::Done
     }
+
+    fn init_halving_round(&mut self) {
+        if self.active.len() <= 1 || self.spent >= self.sims {
+            self.phase = SearchPhase::Done;
+            return;
+        }
+        let unresolved_pos: Vec<usize> = (0..self.active.len())
+            .filter(|&pos| !self.nodes[0].edges[self.active[pos]].fully_resolved)
+            .collect();
+        if unresolved_pos.is_empty() {
+            self.phase = SearchPhase::Done;
+            return;
+        }
+        let rem_sims = self.sims - self.spent;
+        let is_last = self.round_idx + 1 >= self.num_rounds || self.active.len() == 2;
+        let rounds_left = self.num_rounds.saturating_sub(self.round_idx).max(1);
+        let round_budget = if is_last {
+            rem_sims
+        } else {
+            (rem_sims / rounds_left).max(1)
+        };
+        let per_arm = round_budget / unresolved_pos.len();
+        let rem = round_budget % unresolved_pos.len();
+        self.targets = vec![0; self.active.len()];
+        for (idx, &pos) in unresolved_pos.iter().enumerate() {
+            self.targets[pos] = per_arm + usize::from(idx < rem);
+        }
+        self.done = vec![0; self.active.len()];
+        self.rr_cursor = 0;
+        self.phase = SearchPhase::Halving;
+    }
+
+    fn finish_halving_round(&mut self) {
+        let is_last = self.round_idx + 1 >= self.num_rounds || self.active.len() == 2;
+        if is_last || self.active.len() <= 1 || self.spent >= self.sims {
+            self.phase = SearchPhase::Done;
+            return;
+        }
+        let (_, scores) = improved_policy(&self.nodes[0]);
+        let root = &self.nodes[0];
+        self.active.sort_by(|&a, &b| {
+            let sa = root.edges[a].gumbel + scores[a];
+            let sb = root.edges[b].gumbel + scores[b];
+            sb.total_cmp(&sa)
+                .then_with(|| root.edges[b].q.total_cmp(&root.edges[a].q))
+                .then_with(|| {
+                    root.edges[b]
+                        .prior_logit
+                        .total_cmp(&root.edges[a].prior_logit)
+                })
+                .then_with(|| root.edges[a].action.cmp(&root.edges[b].action))
+        });
+        let keep = self.active.len().div_ceil(2).max(1);
+        self.active.truncate(keep);
+        self.round_idx += 1;
+        self.init_halving_round();
+    }
+
+    /// Appends all NN requests needed for the next wave of this tree into `batch`.
+    pub fn prepare_wave(&mut self, data: &GameData, batch: &mut WaveBatch) {
+        debug_assert!(self.pending_jobs.is_empty());
+        if self.phase == SearchPhase::Done {
+            return;
+        }
+        let mut obs = [0.0f32; OBS_DIM];
+        let mut sim_mask = [false; NUM_ACTIONS];
+
+        match self.phase {
+            SearchPhase::InitRoot => {
+                self.root_state.write_obs(data, &mut obs);
+                let c_idx = batch.push_critic(&obs);
+                let a_idx = if self.forced_action.is_none() {
+                    Some(batch.push_actor(&obs, &self.root_mask))
+                } else {
+                    None
+                };
+                self.pending_jobs.push(WaveJob::InitRoot { c_idx, a_idx });
+            }
+            SearchPhase::PreExpand => {
+                let mut jobs = Vec::with_capacity(self.active.len());
+                for &arm_idx in &self.active.clone() {
+                    if !self.nodes[0].edges[arm_idx].expanded && self.spent < self.sims {
+                        self.nodes[0].in_flight += 1;
+                        self.nodes[0].edges[arm_idx].in_flight += 1;
+                        self.spent += 1;
+                        let job = build_expand_edge_job(
+                            data,
+                            &mut self.nodes,
+                            self.root_crn,
+                            0,
+                            arm_idx,
+                            1,
+                            vec![(0, arm_idx, usize::MAX)],
+                            batch,
+                        );
+                        jobs.push(job);
+                    }
+                }
+                if jobs.is_empty() {
+                    self.init_halving_round();
+                    if self.phase == SearchPhase::Halving {
+                        self.prepare_wave(data, batch);
+                    }
+                } else {
+                    self.pending_jobs = jobs;
+                }
+            }
+            SearchPhase::Halving => {
+                let mut leftover = 0usize;
+                let mut open_pos = Vec::with_capacity(self.active.len());
+                for pos in 0..self.active.len() {
+                    if self.nodes[0].edges[self.active[pos]].fully_resolved {
+                        leftover += self.targets[pos].saturating_sub(self.done[pos]);
+                        self.targets[pos] = self.done[pos];
+                    } else {
+                        open_pos.push(pos);
+                    }
+                }
+                if leftover > 0 && !open_pos.is_empty() {
+                    for k in 0..leftover {
+                        self.targets[open_pos[k % open_pos.len()]] += 1;
+                    }
+                }
+                if !self
+                    .done
+                    .iter()
+                    .zip(self.targets.iter())
+                    .any(|(&d, &t)| d < t)
+                    || self.spent >= self.sims
+                {
+                    self.finish_halving_round();
+                    if self.phase == SearchPhase::Halving {
+                        self.prepare_wave(data, batch);
+                    }
+                    return;
+                }
+
+                let mut jobs = Vec::with_capacity(WAVE_WIDTH);
+                let mut spins = 0usize;
+                let mut hit_wave_conflict = false;
+
+                while jobs.len() < WAVE_WIDTH
+                    && self.spent < self.sims
+                    && spins < self.active.len()
+                    && !hit_wave_conflict
+                {
+                    let pos = self.rr_cursor % self.active.len();
+                    self.rr_cursor += 1;
+                    let arm_idx = self.active[pos];
+                    if self.nodes[0].edges[arm_idx].fully_resolved {
+                        let extra = self.targets[pos].saturating_sub(self.done[pos]);
+                        self.targets[pos] = self.done[pos];
+                        if extra > 0 {
+                            let rem_open: Vec<usize> = (0..self.active.len())
+                                .filter(|&p| !self.nodes[0].edges[self.active[p]].fully_resolved)
+                                .collect();
+                            for k in 0..extra {
+                                if rem_open.is_empty() {
+                                    break;
+                                }
+                                self.targets[rem_open[k % rem_open.len()]] += 1;
+                            }
+                        }
+                        spins += 1;
+                        continue;
+                    }
+                    if self.done[pos] >= self.targets[pos] {
+                        spins += 1;
+                        continue;
+                    }
+                    spins = 0;
+
+                    let mut path: Vec<(usize, usize, usize)> = Vec::with_capacity(MAX_DEPTH);
+                    let mut cur_node = 0usize;
+                    let mut cur_edge = arm_idx;
+                    let mut depth = 0usize;
+
+                    let maybe_job = loop {
+                        self.nodes[cur_node].in_flight += 1;
+                        self.nodes[cur_node].edges[cur_edge].in_flight += 1;
+
+                        if !self.nodes[cur_node].edges[cur_edge].expanded {
+                            if self.nodes[cur_node].edges[cur_edge].expanding_in_wave {
+                                path.push((cur_node, cur_edge, usize::MAX));
+                                unwind_in_flight(&mut self.nodes, &path);
+                                hit_wave_conflict = true;
+                                break None;
+                            }
+                            path.push((cur_node, cur_edge, usize::MAX));
+                            let job = build_expand_edge_job(
+                                data,
+                                &mut self.nodes,
+                                self.root_crn,
+                                cur_node,
+                                cur_edge,
+                                depth + 1,
+                                path,
+                                batch,
+                            );
+                            break Some(job);
+                        }
+
+                        depth += 1;
+                        let Some(o_idx) = select_chance_outcome(
+                            &self.nodes,
+                            &self.nodes[cur_node].edges[cur_edge],
+                        ) else {
+                            path.push((cur_node, cur_edge, usize::MAX));
+                            unwind_in_flight(&mut self.nodes, &path);
+                            self.nodes[cur_node].edges[cur_edge].fully_resolved = true;
+                            break None;
+                        };
+                        self.nodes[cur_node].edges[cur_edge].outcomes[o_idx].in_flight += 1;
+                        path.push((cur_node, cur_edge, o_idx));
+
+                        let child_id = self.nodes[cur_node].edges[cur_edge].outcomes[o_idx]
+                            .child_node
+                            .expect("continuing outcome must have child_node");
+                        if !self.nodes[child_id].actor_expanded {
+                            if self.nodes[child_id].actor_expanding_in_wave {
+                                unwind_in_flight(&mut self.nodes, &path);
+                                hit_wave_conflict = true;
+                                break None;
+                            }
+                            self.nodes[child_id].actor_expanding_in_wave = true;
+                            self.nodes[child_id].state.write_obs(data, &mut obs);
+                            self.nodes[child_id]
+                                .state
+                                .legal_action_mask(data, &mut sim_mask);
+                            let a_idx = batch.push_actor(&obs, &sim_mask);
+                            break Some(WaveJob::ExpandNodeActor {
+                                path,
+                                child_id,
+                                a_idx,
+                                mask: sim_mask,
+                            });
+                        }
+                        let Some(next_edge) = select_interior_edge_eq14(&self.nodes[child_id])
+                        else {
+                            unwind_in_flight(&mut self.nodes, &path);
+                            self.nodes[child_id].fully_resolved = true;
+                            break None;
+                        };
+                        cur_node = child_id;
+                        cur_edge = next_edge;
+                    };
+
+                    if let Some(job) = maybe_job {
+                        self.done[pos] += 1;
+                        self.spent += 1;
+                        jobs.push(job);
+                    }
+                }
+
+                if jobs.is_empty() {
+                    debug_assert!(!hit_wave_conflict, "empty wave cannot conflict with itself");
+                    self.finish_halving_round();
+                    if self.phase == SearchPhase::Halving {
+                        self.prepare_wave(data, batch);
+                    }
+                } else {
+                    self.pending_jobs = jobs;
+                }
+            }
+            SearchPhase::Done => {}
+        }
+        debug_assert!(!self.pending_jobs.is_empty() || self.phase == SearchPhase::Done);
+    }
+
+    /// Applies NN outputs for the previously prepared wave and performs exact bottom-up backups.
+    pub fn apply_wave(&mut self, data: &GameData, critic_out: &[Val4], actor_out: &[f32]) {
+        if self.pending_jobs.is_empty() {
+            return;
+        }
+        let jobs = std::mem::take(&mut self.pending_jobs);
+        let read_actor = |a_idx: usize| -> [f32; NUM_ACTIONS] {
+            let start = a_idx * NUM_ACTIONS;
+            let mut lp = [0.0f32; NUM_ACTIONS];
+            lp.copy_from_slice(&actor_out[start..start + NUM_ACTIONS]);
+            lp
+        };
+
+        let mut backup_paths: Vec<Vec<(usize, usize, usize)>> = Vec::with_capacity(jobs.len());
+
+        for job in jobs {
+            match job {
+                WaveJob::InitRoot { c_idx, a_idx } => {
+                    let root_v = critic_out[c_idx];
+                    let (actor_expanded, edges) = if let Some(ai) = a_idx {
+                        let lp = read_actor(ai);
+                        self.root_lp = lp;
+                        let mut edges = build_edges(data, &self.root_state, &self.root_mask, &lp);
+                        if self.has_gumbel {
+                            debug_assert_eq!(edges.len(), self.root_gumbels.len());
+                            for (e, &g) in edges.iter_mut().zip(self.root_gumbels.iter()) {
+                                e.gumbel = g;
+                            }
+                        }
+                        (true, edges)
+                    } else {
+                        let mut forced_lp = [-1.0e9f32; NUM_ACTIONS];
+                        let eff_mask =
+                            effective_action_mask(data, &self.root_state, &self.root_mask);
+                        let eff_cnt = eff_mask.iter().filter(|&&ok| ok).count();
+                        if eff_cnt > 0 {
+                            let lp_val = -(eff_cnt as f32).ln();
+                            for (act, &ok) in eff_mask.iter().enumerate() {
+                                if ok {
+                                    forced_lp[act] = lp_val;
+                                }
+                            }
+                        }
+                        self.root_lp = forced_lp;
+                        let edges =
+                            build_edges(data, &self.root_state, &self.root_mask, &forced_lp);
+                        (true, edges)
+                    };
+                    let fully_resolved = edges.is_empty();
+                    self.nodes.push(GNode {
+                        state: self.root_state.clone(),
+                        v_init_vec: root_v,
+                        v_mix_vec: root_v,
+                        actor_expanded,
+                        actor_expanding_in_wave: false,
+                        fully_resolved,
+                        total_visits: 0,
+                        in_flight: 0,
+                        edges,
+                    });
+
+                    if self.nodes[0].edges.is_empty() || self.sims == 0 {
+                        self.active = Vec::new();
+                        self.phase = SearchPhase::Done;
+                        return;
+                    }
+                    if self.nodes[0].edges.len() == 1 {
+                        self.active = vec![0];
+                        self.num_rounds = 1;
+                        self.round_idx = 0;
+                        self.phase = SearchPhase::PreExpand;
+                        return;
+                    }
+
+                    let mut order: Vec<usize> = (0..self.nodes[0].edges.len()).collect();
+                    order.sort_by(|&a, &b| {
+                        let ea = &self.nodes[0].edges[a];
+                        let eb = &self.nodes[0].edges[b];
+                        (eb.gumbel + eb.prior_logit)
+                            .total_cmp(&(ea.gumbel + ea.prior_logit))
+                            .then_with(|| ea.action.cmp(&eb.action))
+                    });
+                    let k_cap = order.len().min(ROOT_TOP_K).min(self.sims);
+                    let active = order[..k_cap].to_vec();
+                    self.num_rounds = (active.len() as f32).log2().ceil().max(1.0) as usize;
+                    self.round_idx = 0;
+                    self.active = active;
+                    self.phase = SearchPhase::PreExpand;
+                    return;
+                }
+                WaveJob::ExpandEdge {
+                    path,
+                    node_id,
+                    edge_idx,
+                    specs,
+                } => {
+                    self.nodes[node_id].edges[edge_idx].expanding_in_wave = false;
+                    let mut outcomes = Vec::with_capacity(specs.len());
+                    for spec in specs {
+                        match spec {
+                            OutcomeSpec::Fixed {
+                                weight,
+                                weight_lo,
+                                val,
+                            } => {
+                                outcomes.push(GOutcome {
+                                    weight,
+                                    weight_lo,
+                                    toast_d: 0.0,
+                                    kind: OutcomeKind::Fixed,
+                                    child_node: None,
+                                    val,
+                                    visits: 0,
+                                    in_flight: 0,
+                                    resolved: true,
+                                });
+                            }
+                            OutcomeSpec::CriticLeaf {
+                                weight,
+                                weight_lo,
+                                toast_d,
+                                kind,
+                                c_idx,
+                            } => {
+                                let cv = critic_out[c_idx];
+                                let val = match kind {
+                                    OutcomeKind::BustLeaf => Val4 {
+                                        c: cv.c,
+                                        n: 0.0,
+                                        w: 0.0,
+                                        m: 0.0,
+                                    },
+                                    OutcomeKind::WinLeaf => Val4 {
+                                        c: cv.c,
+                                        n: cv.n,
+                                        w: 1.0,
+                                        m: toast_d,
+                                    },
+                                    OutcomeKind::Continuing => backup_continuing_val(cv, toast_d),
+                                    OutcomeKind::Fixed => cv,
+                                };
+                                outcomes.push(GOutcome {
+                                    weight,
+                                    weight_lo,
+                                    toast_d,
+                                    kind,
+                                    child_node: None,
+                                    val,
+                                    visits: 0,
+                                    in_flight: 0,
+                                    resolved: true,
+                                });
+                            }
+                            OutcomeSpec::NewChild {
+                                weight,
+                                weight_lo,
+                                toast_d,
+                                state,
+                                c_idx,
+                                a_idx,
+                                mask,
+                            } => {
+                                let cv = critic_out[c_idx];
+                                let (actor_expanded, edges) = match (a_idx, mask) {
+                                    (Some(ai), Some(mk)) => {
+                                        let lp = read_actor(ai);
+                                        (true, build_edges(data, &state, &mk, &lp))
+                                    }
+                                    _ => (false, Vec::new()),
+                                };
+                                let resolved = actor_expanded && edges.is_empty();
+                                let cid = self.nodes.len();
+                                self.nodes.push(GNode {
+                                    state: *state,
+                                    v_init_vec: cv,
+                                    v_mix_vec: cv,
+                                    actor_expanded,
+                                    actor_expanding_in_wave: false,
+                                    fully_resolved: resolved,
+                                    total_visits: 0,
+                                    in_flight: 0,
+                                    edges,
+                                });
+                                outcomes.push(GOutcome {
+                                    weight,
+                                    weight_lo,
+                                    toast_d,
+                                    kind: OutcomeKind::Continuing,
+                                    child_node: Some(cid),
+                                    val: backup_continuing_val(cv, toast_d),
+                                    visits: 0,
+                                    in_flight: 0,
+                                    resolved,
+                                });
+                            }
+                        }
+                    }
+                    let edge = &mut self.nodes[node_id].edges[edge_idx];
+                    edge.outcomes = outcomes;
+                    edge.expanded = true;
+                    edge.fully_resolved = edge.outcomes.iter().all(|o| o.resolved);
+                    recompute_edge_q(edge);
+                    backup_paths.push(path);
+                }
+                WaveJob::ExpandNodeActor {
+                    path,
+                    child_id,
+                    a_idx,
+                    mask,
+                } => {
+                    self.nodes[child_id].actor_expanding_in_wave = false;
+                    let lp = read_actor(a_idx);
+                    let edges = build_edges(data, &self.nodes[child_id].state, &mask, &lp);
+                    let fully_resolved = edges.is_empty();
+                    self.nodes[child_id].edges = edges;
+                    self.nodes[child_id].actor_expanded = true;
+                    self.nodes[child_id].fully_resolved = fully_resolved;
+                    backup_paths.push(path);
+                }
+            }
+        }
+
+        // Clear all virtual in_flight reservations before exact bottom-up backup.
+        for path in &backup_paths {
+            unwind_in_flight(&mut self.nodes, path);
+        }
+        debug_assert_eq!(self.nodes[0].in_flight, 0);
+
+        // Exact pure-tree Bellman backup bottom-up along every completed path.
+        for path in &backup_paths {
+            for &(n_id, e_idx, o_idx) in path.iter().rev() {
+                if o_idx != usize::MAX {
+                    let (child_vmix, child_resolved) =
+                        match self.nodes[n_id].edges[e_idx].outcomes[o_idx].child_node {
+                            Some(cid) => (
+                                Some(node_backup_val(&self.nodes[cid])),
+                                self.nodes[cid].fully_resolved,
+                            ),
+                            None => (None, true),
+                        };
+                    let o = &mut self.nodes[n_id].edges[e_idx].outcomes[o_idx];
+                    if let Some(vm) = child_vmix
+                        && o.kind == OutcomeKind::Continuing
+                    {
+                        o.val = backup_continuing_val(vm, o.toast_d);
+                    }
+                    o.resolved = child_resolved;
+                    o.visits += 1;
+                }
+                let e = &mut self.nodes[n_id].edges[e_idx];
+                recompute_edge_q(e);
+                e.visits += 1;
+                e.fully_resolved = e.expanded && e.outcomes.iter().all(|o| o.resolved);
+                let all_edges_resolved = self.nodes[n_id].edges.iter().all(|ed| ed.fully_resolved);
+                let n = &mut self.nodes[n_id];
+                n.total_visits += 1;
+                n.fully_resolved = n.actor_expanded && all_edges_resolved;
+                recompute_node_v_mix(n);
+            }
+        }
+
+        if self.phase == SearchPhase::PreExpand {
+            self.init_halving_round();
+        } else if self.phase == SearchPhase::Halving
+            && (!self
+                .done
+                .iter()
+                .zip(self.targets.iter())
+                .any(|(&d, &t)| d < t)
+                || self.spent >= self.sims)
+        {
+            self.finish_halving_round();
+        }
+    }
+
+    fn build_shop_buy_plan(&self, best_action: usize) -> Vec<usize> {
+        if self.root_state.phase != Phase::SoulShop || self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let mut plan = Vec::new();
+        let mut cur_node = 0usize;
+        let mut cur_action = best_action;
+        while let Some(Action::BuySoulOffer(slot)) = Action::from_index(cur_action) {
+            plan.push(slot);
+            let Some(edge) = self.nodes[cur_node]
+                .edges
+                .iter()
+                .find(|e| e.action == cur_action)
+            else {
+                break;
+            };
+            if !edge.expanded || edge.outcomes.len() != 1 {
+                break;
+            }
+            let Some(cid) = edge.outcomes[0].child_node else {
+                break;
+            };
+            let child = &self.nodes[cid];
+            if child.state.phase != Phase::SoulShop
+                || !child.actor_expanded
+                || child.edges.is_empty()
+            {
+                break;
+            }
+            let best_idx = best_resolved_edge_idx(child).unwrap_or_else(|| {
+                let (_, scores) = improved_policy(child);
+                (0..child.edges.len())
+                    .max_by(|&a, &b| {
+                        scores[a]
+                            .total_cmp(&scores[b])
+                            .then_with(|| child.edges[a].q.total_cmp(&child.edges[b].q))
+                            .then_with(|| {
+                                child.edges[a]
+                                    .prior_logit
+                                    .total_cmp(&child.edges[b].prior_logit)
+                            })
+                            .then_with(|| child.edges[b].action.cmp(&child.edges[a].action))
+                    })
+                    .unwrap()
+            });
+            cur_action = child.edges[best_idx].action;
+            cur_node = cid;
+        }
+        plan
+    }
+
+    /// Consumes the completed search and produces the final action, clean `pi_imp`, and candidates.
+    pub fn finish(self) -> SearchResult {
+        debug_assert!(self.pending_jobs.is_empty());
+        if self.nodes.is_empty() || self.nodes[0].edges.is_empty() {
+            let root_eval = if matches!(self.root_state.phase, Phase::Terminal { cleared: true }) {
+                Val4 {
+                    c: 1.0,
+                    n: 1.0,
+                    w: 1.0,
+                    m: 0.0,
+                }
+            } else {
+                self.nodes.first().map_or(Val4::ZERO, |n| n.v_init_vec)
+            };
+            return SearchResult {
+                action: 0,
+                pi_imp: [0.0; NUM_ACTIONS],
+                root_lp: self.root_lp,
+                root_eval,
+                candidates: Vec::new(),
+                shop_buy_plan: Vec::new(),
+                is_choice: false,
+            };
+        }
+
+        let root = &self.nodes[0];
+        let (imp_pi_cls, scores) = improved_policy(root);
+        let resolved_best = best_resolved_edge_idx(root);
+        let pi_cls = if let Some(best_res) = resolved_best {
+            resolved_policy(root, best_res)
+        } else {
+            imp_pi_cls
+        };
+        let is_choice = root.edges.len() > 1;
+
+        let mut pi_imp = [0.0f32; NUM_ACTIONS];
+        for (i, e) in root.edges.iter().enumerate() {
+            let share = pi_cls[i] / (e.members_len.max(1) as f32);
+            for &m in &e.members[..e.members_len as usize] {
+                pi_imp[m] = share;
+            }
+        }
+
+        let best_idx = if !is_choice {
+            0
+        } else if !self.has_gumbel
+            && let Some(best_res) = resolved_best
+        {
+            best_res
+        } else {
+            let pool: Vec<usize> = if self.active.is_empty() {
+                (0..root.edges.len()).collect()
+            } else {
+                self.active.clone()
+            };
+            pool.into_iter()
+                .max_by(|&a, &b| {
+                    let sa = root.edges[a].gumbel + scores[a];
+                    let sb = root.edges[b].gumbel + scores[b];
+                    sa.total_cmp(&sb)
+                        .then_with(|| root.edges[a].q.total_cmp(&root.edges[b].q))
+                        .then_with(|| {
+                            root.edges[a]
+                                .prior_logit
+                                .total_cmp(&root.edges[b].prior_logit)
+                        })
+                        .then_with(|| root.edges[b].action.cmp(&root.edges[a].action))
+                })
+                .unwrap_or(0)
+        };
+
+        let best_action = root.edges[best_idx].action;
+        let shop_buy_plan = self.build_shop_buy_plan(best_action);
+
+        let mut candidates: Vec<ActionCandidate> = root
+            .edges
+            .iter()
+            .enumerate()
+            .map(|(i, e)| ActionCandidate {
+                action: e.action,
+                equiv_mask: e.equiv_mask,
+                prior: e.prior,
+                prob: pi_cls[i],
+                q_vec: if e.visits > 0 {
+                    e.q_vec
+                } else {
+                    root.v_mix_vec
+                },
+                visits: e.visits,
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            (b.action == best_action)
+                .cmp(&(a.action == best_action))
+                .then_with(|| b.prob.total_cmp(&a.prob))
+                .then_with(|| b.q_vec.utility().total_cmp(&a.q_vec.utility()))
+                .then_with(|| b.prior.total_cmp(&a.prior))
+                .then_with(|| a.action.cmp(&b.action))
+        });
+
+        let root_eval = if root.edges[best_idx].visits > 0 {
+            root.edges[best_idx].q_vec
+        } else {
+            root.v_mix_vec
+        };
+
+        SearchResult {
+            action: best_action,
+            pi_imp,
+            root_lp: self.root_lp,
+            root_eval,
+            candidates,
+            shop_buy_plan,
+            is_choice,
+        }
+    }
+}
+
+/// Runs a complete pure-tree `Gumbel-CBMCTS` search with custom batched critic/actor callbacks.
+pub fn run_search_with<FC, FA>(
+    data: &GameData,
+    state: &ChallengeState,
+    sims: usize,
+    gumbel_rng: Option<&mut Rng>,
+    mut eval_critic: FC,
+    mut eval_actor: FA,
+) -> SearchResult
+where
+    FC: FnMut(&[f32], usize, &mut [Val4]),
+    FA: FnMut(&[f32], &[bool], usize, &mut [f32]),
+{
+    let mut tree = TreeSearch::new(data, state, sims, gumbel_rng);
+    let mut batch = WaveBatch::new();
+    let mut critic_out = Vec::new();
+    let mut actor_out = Vec::new();
+
+    while !tree.is_done() {
+        batch.clear();
+        tree.prepare_wave(data, &mut batch);
+        if tree.is_done() {
+            break;
+        }
+        let nc = batch.critic_rows();
+        let na = batch.actor_rows();
+        critic_out.resize(nc, Val4::ZERO);
+        actor_out.resize(na * NUM_ACTIONS, 0.0);
+        if nc > 0 {
+            eval_critic(batch.critic_obs(), nc, &mut critic_out[..nc]);
+        }
+        if na > 0 {
+            eval_actor(
+                batch.actor_obs(),
+                batch.actor_masks(),
+                na,
+                &mut actor_out[..na * NUM_ACTIONS],
+            );
+        }
+        tree.apply_wave(data, &critic_out[..nc], &actor_out[..na * NUM_ACTIONS]);
+    }
+    tree.finish()
+}
+
+/// Runs a complete pure-tree `Gumbel-CBMCTS` search on a pure-Rust [`CpuNet`].
+pub fn run_search_cpu(
+    data: &GameData,
+    net: &CpuNet,
+    state: &ChallengeState,
+    sims: usize,
+    gumbel_rng: Option<&mut Rng>,
+) -> SearchResult {
+    run_search_with(
+        data,
+        state,
+        sims,
+        gumbel_rng,
+        |obs, n, out| net.infer_batch_critic_seq(obs, n, out),
+        |obs, mask, n, out| net.infer_batch_actor_seq(obs, mask, n, out),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pukey_sim::belief::BoardBelief;
-
-    #[test]
-    fn kl_policy_improvement_preserves_prior_on_uniform_utility() {
-        let data = GameData::load_default().unwrap();
-        let mut st = ChallengeState::new(&data, 1);
-        st.phase = Phase::TrickPhase;
-        st.glass_intact = [true, true, true];
-        st.glass_opened = [false, false, false];
-        st.belief = BoardBelief::from_dealt([0, 1, 1]);
-
-        let mut mask = [false; NUM_ACTIONS];
-        mask[2] = true; // EndTrickPhase (singleton)
-        mask[9] = true; // UseCheck(0)
-        mask[10] = true; // UseCheck(1)  (slots 0,1,2 symmetric)
-        mask[11] = true; // UseCheck(2)
-        mask[6] = true; // UseDoping (singleton)
-
-        // Arbitrary non-uniform prior (symmetric across equivalent Check slots 9,10,11).
-        let p_end = 0.25f32;
-        let p_doping = 0.15f32;
-        let p_check_slot = 0.20f32; // sum = 0.60
-        let mut root_lp = [-1.0e9f32; NUM_ACTIONS];
-        root_lp[2] = p_end.ln();
-        root_lp[6] = p_doping.ln();
-        root_lp[9] = p_check_slot.ln();
-        root_lp[10] = p_check_slot.ln();
-        root_lp[11] = p_check_slot.ln();
-
-        let same_eval = TreeEval {
-            bust: 0.0,
-            v_round: 0.90,
-            v_rounds: 60.0,
-            p_clear: 0.85,
-            p_nd: 0.50,
-        };
-        let scored = [(2, same_eval), (6, same_eval), (9, same_eval)];
-        let (act, pi) = build_search_policy(&st, &mask, &root_lp, &scored, W_BUST_NONFATAL);
-        assert_eq!(act, 9); // Check family has total prior 0.60 > 0.25 > 0.15
-        assert!((pi[2] - p_end).abs() < 1e-5);
-        assert!((pi[6] - p_doping).abs() < 1e-5);
-        assert!((pi[9] - p_check_slot).abs() < 1e-5);
-        assert!((pi[10] - p_check_slot).abs() < 1e-5);
-        assert!((pi[11] - p_check_slot).abs() < 1e-5);
-    }
-
-    #[test]
-    fn non_fatal_bust_uses_bust_leaf_value_and_kl_policy_improvement() {
-        use pukey_sim::state::{FAM_DOUBLE, HandBuf, HandCard, TRICK_BELL_OF_CONFUSION};
-
-        let data = GameData::load_default().unwrap();
-        let mut st = ChallengeState::new(&data, 200);
-        st.lp = 1;
-        st.max_lp = 1;
-        st.round = 10;
-        st.player_alcohol = 14;
-        st.player_alcohol_max = 15;
-        st.fam_alcohol = 0;
-        st.fam_alcohol_max = 50;
-        st.phase = Phase::SelectGlass;
-        let hell = data.hellspirytus_idx as u8;
-        st.glass_drinks = [hell, hell, hell];
-        st.glass_opened = [true, true, true];
-        st.glass_intact = [true, true, true];
-
-        let mut retry_st = st.clone();
-        retry_st.step(&data, Action::SelectGlass(0).to_index());
-        assert_eq!(retry_st.total_busts, 1);
-        assert!(!retry_st.is_terminal());
-
-        let r = st.transition_round_reward(&retry_st);
-        assert!(r.abs() < 1e-6);
-
-        let ctx = RootCtx::from_state(&data, &st);
-        let mut leaf_states = Vec::new();
-        let node = terminal_or_outcome_node(ctx, &retry_st, &mut leaf_states)
-            .expect("expected BustLeaf on continuing retry");
-        assert_eq!(leaf_states.len(), 1);
-        let chance = SearchNode::Chance(vec![(1.0, r, node)]);
-        let leaves = LeafEvals {
-            v_rounds: vec![52.0],
-            v_round: vec![0.75],
-            p_clear: vec![0.65],
-            p_nd: vec![0.40],
-        };
-        let ev = eval_tree(&chance, &leaves, &[], ctx.w_bust);
-        assert!((ev.bust - 1.0).abs() < 1e-6);
-        assert_eq!(ev.v_round, 0.0);
-        assert_eq!(ev.p_nd, 0.0);
-        assert!((ev.p_clear - 0.65).abs() < 1e-6);
-        assert!((ev.v_rounds - 52.0).abs() < 1e-4);
-
-        // build_search_policy overrides a 99.99% wrong prior on fatal bust avoidance (`lp == 0`),
-        // while resisting small critic noise that falls within KL regularization.
-        let mut st_tr = ChallengeState::new(&data, 201);
-        st_tr.lp = 0;
-        st_tr.phase = Phase::TrickPhase;
-        st_tr.hand = HandBuf::from_slice(&[HandCard {
-            kind: CardKind::Active(TRICK_BELL_OF_CONFUSION as u8),
-            remain_turns: -1,
-            sealed: false,
-        }]);
-        st_tr.add_active_fam_rule(FAM_DOUBLE);
-        let mut mask = [false; NUM_ACTIONS];
-        mask[2] = true; // EndTrickPhase
-        mask[5] = true; // UseBellOfConfusion
-        let mut root_lp = [-1.0e9f32; NUM_ACTIONS];
-        root_lp[2] = 0.9999f32.ln();
-        root_lp[5] = 0.0001f32.ln();
-        let ev_noisy_end = TreeEval {
-            bust: 0.0,
-            v_round: 0.80,
-            v_rounds: 50.0,
-            p_clear: 0.80,
-            p_nd: 0.45,
-        };
-        let ev_noisy_bell = TreeEval {
-            bust: 0.0,
-            v_round: 0.82,
-            v_rounds: 50.0,
-            p_clear: 0.82,
-            p_nd: 0.46,
-        };
-        let (act_noise, _) = build_search_policy(
-            &st_tr,
-            &mask,
-            &root_lp,
-            &[(2, ev_noisy_end), (5, ev_noisy_bell)],
-            W_BUST_FATAL,
-        );
-        assert_eq!(
-            act_noise, 2,
-            "tiny critic noise must not override 99.99% prior"
-        );
-
-        let ev_risky_end = TreeEval {
-            bust: 0.25,
-            v_round: 0.60,
-            v_rounds: 35.0,
-            p_clear: 0.60,
-            p_nd: 0.25,
-        };
-        let ev_safe_bell = TreeEval {
-            bust: 0.0,
-            v_round: 0.85,
-            v_rounds: 55.0,
-            p_clear: 0.85,
-            p_nd: 0.50,
-        };
-        let (act_safe, _) = build_search_policy(
-            &st_tr,
-            &mask,
-            &root_lp,
-            &[(2, ev_risky_end), (5, ev_safe_bell)],
-            W_BUST_FATAL,
-        );
-        assert_eq!(
-            act_safe, 5,
-            "fatal bust avoidance must override 99.99% prior"
-        );
-    }
-
-    #[test]
-    fn enumerate_kept_multisets_accepts_exact_cap() {
-        let exact = enumerate_kept_multisets(&[1, 1, 1], 2, 3);
-        assert_eq!(exact.as_ref().map(|v| v.len()), Some(3));
-        let over = enumerate_kept_multisets(&[1, 1, 1], 2, 2);
-        assert!(over.is_none());
-    }
-
-    #[test]
-    fn trick_candidates_include_offensive_combo_tricks() {
-        use pukey_sim::belief::BoardBelief;
-        use pukey_sim::state::{
-            HandBuf, HandCard, TRICK_BELL_OF_CONFUSION, TRICK_DEMONS_BLESSING, TRICK_DOUBLE_FIST,
-            TRICK_HEAVEN_OR_HELL,
-        };
-
-        let data = GameData::load_default().unwrap();
-        let mut st = ChallengeState::new(&data, 202);
-        st.phase = Phase::TrickPhase;
-        st.player_alcohol = 40;
-        st.player_alcohol_max = 80;
-        st.fam_alcohol = 10;
-        st.fam_alcohol_max = 100;
-        st.skill_ranks = [2; pukey_sim::data::NUM_ACTIVE_TRICKS];
-        let mouth = 0u8; // +1 (0% bust risk on safe pl=40/80)
-        st.glass_drinks = [mouth, mouth, mouth];
-        st.glass_intact = [true; 3];
-        st.glass_opened = [true, false, false];
-        st.belief = BoardBelief::from_dealt([mouth, mouth, mouth]);
-        st.belief.observe_original_slot(0, mouth);
-        st.hand = HandBuf::from_slice(&[
-            HandCard {
-                kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::Active(TRICK_BELL_OF_CONFUSION as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::Active(TRICK_DEMONS_BLESSING as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::Active(TRICK_HEAVEN_OR_HELL as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-        ]);
-
-        let mut mask = [false; NUM_ACTIONS];
-        st.legal_action_mask(&data, &mut mask);
-        let mut obs = [0.0f32; OBS_DIM];
-        st.write_obs(&data, &mut obs);
-        let mut lp = [-1.0e9f32; NUM_ACTIONS];
-        for (i, &ok) in mask.iter().enumerate() {
-            if ok {
-                lp[i] = -5.0;
-            }
-        }
-        lp[Action::EndTrickPhase.to_index()] = -0.1;
-
-        let cands = trick_root_candidates(&data, &st, &obs, &lp, &mask);
-        assert!(cands.contains(&Action::UseDoubleFist.to_index()));
-        assert!(cands.contains(&Action::UseBellOfConfusion.to_index()));
-        assert!(cands.iter().any(|&a| (12..15).contains(&a))); // UseDemonsBlessing
-        assert!(cands.iter().any(|&a| (21..24).contains(&a))); // UseHeavenOrHell(want_hell=true)
-    }
-
-    #[test]
-    fn round99_after_prior_bust_terminal_clear_scores_ones() {
-        let data = GameData::load_default().unwrap();
-        let mut st_win = ChallengeState::new(&data, 203);
-        st_win.round = 99;
-        st_win.total_busts = 1;
-        st_win.phase = Phase::Terminal { cleared: true };
-        let ctx = RootCtx {
-            round: 99,
-            root_turn: 1,
-            turns_elapsed: 0,
-            busts: 1,
-            is_win_shop: false,
-            w_bust: W_BUST_NONFATAL,
-            charge_bust: true,
-            trip_death_chance: data.trip_death_chance,
-            crn: 1,
-        };
-        let mut leaf_states = Vec::new();
-        let node = terminal_or_outcome_node(ctx, &st_win, &mut leaf_states).expect("terminal node");
-        let empty = LeafEvals {
-            v_rounds: Vec::new(),
-            v_round: Vec::new(),
-            p_clear: Vec::new(),
-            p_nd: Vec::new(),
-        };
-        let ev = eval_tree(&node, &empty, &[], ctx.w_bust);
-        assert_eq!(ev.bust, 0.0);
-        assert_eq!(ev.v_round, 1.0);
-        assert_eq!(ev.p_clear, 1.0);
-        assert_eq!(ev.p_nd, 1.0);
-    }
-
-    #[test]
-    fn two_turn_lookahead_expands_doping_demons_liver_next_turn() {
-        use pukey_sim::state::{HandBuf, HandCard};
-
-        let data = GameData::load_default().unwrap();
-        let mouth = 0u8;
-        let mut st = ChallengeState::new(&data, 205);
-        st.round = 30;
-        st.phase = Phase::TrickPhase;
-        st.player_alcohol = 18;
-        st.player_alcohol_max = 30;
-        st.fam_alcohol = 10;
-        st.fam_alcohol_max = 100;
-        st.hand_limit = 5;
-        st.glass_drinks = [mouth, mouth, mouth];
-        st.glass_opened = [true; 3];
-        st.glass_intact = [true; 3];
-        st.belief = BoardBelief::from_dealt([mouth, mouth, mouth]);
-        st.hand = HandBuf::from_slice(&[HandCard {
-            kind: CardKind::Active(TRICK_DOPING as u8),
-            remain_turns: -1,
-            sealed: false,
-        }]);
-        assert!(should_expand_second_turn(&st));
-
-        // Expanding UseDoping -> EndTrickPhase -> SelectGlass queues Turn t+1 boards with one Demon's Liver.
-        let ctx = RootCtx::from_state(&data, &st);
-        let mut bufs = SearchTreeBufs::default();
-        let (_, mut doping_st) = st
-            .belief_trick_branches(&data, Action::UseDoping.to_index(), ctx.crn, 1)
-            .into_iter()
-            .next()
-            .unwrap();
-        doping_st.step(&data, Action::EndTrickPhase.to_index());
-        let _ = expand_glass_decision(&data, &doping_st, 1, ctx, 0, true, &mut bufs);
-        assert!(
-            !bufs.turn2_queue.is_empty(),
-            "Turn t+1 frontier must be queued after Turn t Cheer"
-        );
-        assert!(
-            bufs.turn2_queue.iter().all(|it| it
-                .state
-                .hand
-                .iter()
-                .filter(|c| matches!(c.kind, CardKind::DemonsLiver(_)))
-                .count()
-                == 1),
-            "Doping grants one Demon's Liver for one drink"
-        );
-    }
-
-    #[test]
-    fn symmetric_slots_do_not_trigger_spurious_disagreement() {
-        use crate::cpu_infer::CpuNet;
-
-        let data = GameData::load_default().unwrap();
-        let cpu_net = CpuNet::new_deterministic_for_test();
-        let mut st = ChallengeState::new(&data, 204);
-        st.phase = Phase::SelectGlass;
-        st.player_alcohol = 0;
-        st.player_alcohol_max = 20;
-        st.fam_alcohol = 0;
-        st.fam_alcohol_max = 20;
-        let water = data.water_idx as u8;
-        st.glass_drinks = [water, water, water];
-        st.glass_intact = [true; 3];
-        st.glass_opened = [false; 3];
-        st.belief = BoardBelief::from_dealt([water, water, water]);
-
-        let dec = select_action_for_distill(&data, &cpu_net, &st);
-        assert!(!dec.disagreed, "symmetric slot choice must not disagree");
-        assert!(
-            !dec.low_conf,
-            "full symmetry class probability == 1.0 must not be marked low_conf"
-        );
-    }
-
-    #[test]
-    fn turn1_frontier_overflow_pays_bust_penalty_consistently() {
-        use crate::cpu_infer::CpuNet;
-
-        let data = GameData::load_default().unwrap();
-        let cpu_net = CpuNet::new_deterministic_for_test();
-        let strong = data
-            .drinks
-            .iter()
-            .position(|d| d.alcohol >= 4)
-            .expect("high-ABV drink") as u8;
-
-        let mut base = ChallengeState::new(&data, 303);
-        base.round = 15;
-        base.lp = 0;
-        base.phase = Phase::TrickPhase;
-        base.player_alcohol = 14;
-        base.player_alcohol_max = 15;
-        base.fam_alcohol = 0;
-        base.fam_alcohol_max = 80;
-        base.glass_drinks = [strong, strong, strong];
-        base.glass_opened = [true; 3];
-        base.glass_intact = [true; 3];
-        base.belief = BoardBelief::from_dealt([strong, strong, strong]);
-        base.hand.clear();
-
-        // Turn 1 (`charge_bust = true`): all 60 frontiers (including 12 overflowing frontier_cap=48)
-        // must resolve SelectGlass -> Cheer and pay `bust == 1.0` with no fake `bust == 0.0` escape.
-        let ctx_t1 = RootCtx::from_state(&data, &base);
-        assert!(ctx_t1.charge_bust);
-        let mut bufs_t1 = SearchTreeBufs::default();
-        let mut slots_t1 = Vec::new();
-        for root_idx in 0..60 {
-            let slot = reserve_frontier(
-                &mut bufs_t1.frontier_queue,
-                &mut bufs_t1.frontier_nodes,
-                root_idx,
-                base.clone(),
-            );
-            slots_t1.push(slot);
-        }
-        let mut cache = LeafCache::new();
-        resolve_trick_frontiers(
-            &data,
-            &cpu_net,
-            ctx_t1,
-            MAX_LOOKAHEAD_TRICK_PLIES,
-            MAX_TRICK_FRONTIER_PER_PLY,
-            false,
-            &mut bufs_t1,
-            &mut cache,
-        );
-        let leaves_t1 = eval_leaves_batch(&data, &cpu_net, &bufs_t1.leaf_states, &mut cache);
-        for (idx, node) in slots_t1.iter().enumerate() {
-            let ev = eval_tree(node, &leaves_t1, &bufs_t1.frontier_nodes, ctx_t1.w_bust);
-            assert!(
-                (ev.bust - 1.0).abs() < 1e-6,
-                "Turn-1 frontier slot {idx} escaped bust penalty: bust={}",
-                ev.bust
-            );
-        }
-
-        // Turn 2 (`charge_bust = false`): overflowing slots keep martingale-consistent `Leaf(bust=0)`.
-        let ctx_t2 = RootCtx {
-            charge_bust: false,
-            ..ctx_t1
-        };
-        let mut bufs_t2 = SearchTreeBufs::default();
-        let mut slots_t2 = Vec::new();
-        for root_idx in 0..60 {
-            let slot = reserve_frontier(
-                &mut bufs_t2.frontier_queue,
-                &mut bufs_t2.frontier_nodes,
-                root_idx,
-                base.clone(),
-            );
-            slots_t2.push(slot);
-        }
-        resolve_trick_frontiers(
-            &data,
-            &cpu_net,
-            ctx_t2,
-            MAX_TURN2_TRICK_PLIES,
-            MAX_TURN2_FRONTIER,
-            false,
-            &mut bufs_t2,
-            &mut cache,
-        );
-        let leaves_t2 = eval_leaves_batch(&data, &cpu_net, &bufs_t2.leaf_states, &mut cache);
-        for (idx, node) in slots_t2.iter().enumerate().skip(MAX_TURN2_FRONTIER) {
-            let SearchNode::Frontier(slot_id) = *node else {
-                panic!("expected Frontier node");
-            };
-            assert!(
-                matches!(bufs_t2.frontier_nodes[slot_id], SearchNode::Leaf(_, _)),
-                "Turn-2 overflow slot {idx} must become SearchNode::Leaf, not close_trick_by_end"
-            );
-            let ev = eval_tree(node, &leaves_t2, &bufs_t2.frontier_nodes, ctx_t2.w_bust);
-            assert_eq!(
-                ev.bust, 0.0,
-                "Turn-2 overflow slot {idx} should stay Leaf(bust=0.0)"
-            );
-        }
-    }
-
-    #[test]
-    fn undominated_shop_credits_block_parasitic_piggybacking_and_preserve_synergy() {
-        let mk = |vr: f32| TreeEval {
-            bust: 0.0,
-            v_round: 0.0,
-            v_rounds: vr,
-            p_clear: 0.0,
-            p_nd: 0.0,
-        };
-        let wb = W_BUST_NONFATAL;
-
-        // Case 1: Strong slot 0 (+3.0) + two negative-marginal trash commons (-0.2 each).
-        // Dominated supersets {0,1} (+2.8), {0,2} (+2.8), {0,1,2} (+2.6) must NOT leak credit to 1 or 2.
-        let c1 = assign_undominated_shop_credits(
-            &[
-                (0b000, mk(0.0)),
-                (0b001, mk(3.0)),
-                (0b010, mk(-0.2)),
-                (0b100, mk(-0.2)),
-                (0b011, mk(2.8)),
-                (0b101, mk(2.8)),
-                (0b110, mk(-0.4)),
-                (0b111, mk(2.6)),
-            ],
-            wb,
-        );
-        assert!((c1[0].unwrap().v_rounds - 3.0).abs() < 1e-6);
-        assert!((c1[1].unwrap().v_rounds - (-0.2)).abs() < 1e-6);
-        assert!((c1[2].unwrap().v_rounds - (-0.2)).abs() < 1e-6);
-        assert!((c1[3].unwrap().v_rounds - 0.0).abs() < 1e-6);
-
-        // Case 2: Both slots 0 and 1 are genuinely good ({0,1} = +5.0), slot 2 is trash (-0.2).
-        let c2 = assign_undominated_shop_credits(
-            &[
-                (0b000, mk(0.0)),
-                (0b001, mk(3.0)),
-                (0b010, mk(2.0)),
-                (0b100, mk(-0.2)),
-                (0b011, mk(5.0)),
-                (0b101, mk(2.8)),
-                (0b110, mk(1.8)),
-                (0b111, mk(4.8)),
-            ],
-            wb,
-        );
-        assert!((c2[0].unwrap().v_rounds - 5.0).abs() < 1e-6);
-        assert!((c2[1].unwrap().v_rounds - 5.0).abs() < 1e-6);
-        assert!((c2[2].unwrap().v_rounds - (-0.2)).abs() < 1e-6);
-
-        // Case 3: Pure synergy ({0}=-0.1, {1}=-0.1, {0,1}=+4.0 > all proper subsets).
-        let c3 = assign_undominated_shop_credits(
-            &[
-                (0b000, mk(0.0)),
-                (0b001, mk(-0.1)),
-                (0b010, mk(-0.1)),
-                (0b011, mk(4.0)),
-            ],
-            wb,
-        );
-        assert!((c3[0].unwrap().v_rounds - 4.0).abs() < 1e-6);
-        assert!((c3[1].unwrap().v_rounds - 4.0).abs() < 1e-6);
-    }
-
-    #[derive(Clone, Copy)]
-    struct UnitRoundBackend;
-
-    impl SearchBackend for UnitRoundBackend {
-        fn infer_actor_one_tls(self, _obs: &[f32], mask: &[bool], out_lp: &mut [f32]) {
-            let n = mask.iter().filter(|&&b| b).count().max(1) as f32;
-            let lp = -(n.ln());
-            for (&ok, dst) in mask.iter().zip(out_lp.iter_mut()) {
-                *dst = if ok { lp } else { -1.0e9 };
-            }
-        }
-
-        fn infer_batch_actor_seq(
-            self,
-            _obs_flat: &[f32],
-            mask_flat: &[bool],
-            batch: usize,
-            out_lp: &mut [f32],
-        ) {
-            for i in 0..batch {
-                self.infer_actor_one_tls(
-                    &[],
-                    &mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
-                    &mut out_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
-                );
-            }
-        }
-
-        fn infer_batch_critic_seq(
-            self,
-            _obs_flat: &[f32],
-            batch: usize,
-            out_v: &mut [f32],
-            out_pr: &mut [f32],
-            out_pc: &mut [f32],
-            out_pnd: &mut [f32],
-        ) {
-            out_v[..batch].fill(10.0);
-            out_pr[..batch].fill(1.0);
-            out_pc[..batch].fill(0.5);
-            out_pnd[..batch].fill(0.5);
-        }
-    }
-
-    #[test]
-    fn win_shop_lose_shop_and_same_turn_combat_win_match_gamma_exponents() {
-        let data = GameData::load_default().unwrap();
-        let offer_idx = data
-            .souls
-            .iter()
-            .position(|s| s.is_enabled && !s.has_grant_key_items && s.required_souls.is_empty())
-            .expect("enabled soul offer");
-        let leave_act = Action::LeaveSoulShop.to_index();
-
-        // 1. Win-shop (effective turn 0) -> LeaveSoulShop -> Round r+1 Turn 1 applies ROUND_TURN_GAMMA^1.
-        let mut win_shop = ChallengeState::new(&data, 404);
-        win_shop.round = 3;
-        win_shop.turn_in_round = 0;
-        win_shop.phase = Phase::SoulShop;
-        win_shop.shop_is_lose = false;
-        win_shop.shop_searches_left = 1;
-        win_shop.coins = data.souls[offer_idx].required_coin + 100;
-        win_shop.shop_offers = [Some(offer_idx), None, None];
-
-        let mut win_next = win_shop.clone();
-        win_next.step(&data, leave_act);
-        assert_eq!(win_next.round, 4);
-        assert_eq!(win_next.turn_in_round, 1);
-        let win_ctx = RootCtx::from_state(&data, &win_shop);
-        assert!((win_ctx.leaf_turn_disc(&win_next) - ROUND_TURN_GAMMA.powi(1)).abs() < 1e-6);
-
-        let mut cache = LeafCache::new();
-        let win_adv = advise_cached(&data, UnitRoundBackend, &win_shop, &mut cache);
-        let win_leave = win_adv
-            .candidates
-            .iter()
-            .find(|c| c.action == leave_act)
-            .expect("LeaveSoulShop candidate in win-shop");
-        assert!(
-            (win_leave.v_round - ROUND_TURN_GAMMA.powi(1)).abs() < 1e-6,
-            "win-shop Leave v_round={} expected {}",
-            win_leave.v_round,
-            ROUND_TURN_GAMMA.powi(1)
-        );
-
-        // 2. Lose-shop (turn 0 after StartFromLose reset) -> LeaveSoulShop -> Round r Turn 1 applies ROUND_TURN_GAMMA^1.
-        let mut lose_shop = ChallengeState::new(&data, 405);
-        lose_shop.round = 3;
-        lose_shop.turn_in_round = 0;
-        lose_shop.lp = 1;
-        lose_shop.max_lp = 1;
-        lose_shop.phase = Phase::SoulShop;
-        lose_shop.shop_is_lose = true;
-        lose_shop.shop_searches_left = 1;
-        lose_shop.coins = data.souls[offer_idx].required_coin + 100;
-        lose_shop.shop_offers = [Some(offer_idx), None, None];
-
-        let mut lose_next = lose_shop.clone();
-        lose_next.step(&data, leave_act);
-        assert_eq!(lose_next.round, 3);
-        assert_eq!(lose_next.turn_in_round, 1);
-        let lose_ctx = RootCtx::from_state(&data, &lose_shop);
-        assert!((lose_ctx.leaf_turn_disc(&lose_next) - ROUND_TURN_GAMMA.powi(1)).abs() < 1e-6);
-
-        let lose_adv = advise_cached(&data, UnitRoundBackend, &lose_shop, &mut cache);
-        let lose_leave = lose_adv
-            .candidates
-            .iter()
-            .find(|c| c.action == leave_act)
-            .expect("LeaveSoulShop candidate in lose-shop");
-        assert!(
-            (lose_leave.v_round - ROUND_TURN_GAMMA.powi(1)).abs() < 1e-6,
-            "lose-shop Leave v_round={} expected {}",
-            lose_leave.v_round,
-            ROUND_TURN_GAMMA.powi(1)
-        );
-
-        // 3. Same-turn combat win (SelectGlass at Turn 2) applies ROUND_TURN_GAMMA^0 = 1.0.
-        let drink_idx = data
-            .drinks
-            .iter()
-            .position(|d| d.alcohol >= 1 && d.alcohol < 50)
-            .expect("moderate drink") as u8;
-        let mut combat = ChallengeState::new(&data, 406);
-        combat.round = 3;
-        combat.turn_in_round = 2;
-        combat.phase = Phase::SelectGlass;
-        combat.player_alcohol = 0;
-        combat.player_alcohol_max = 100;
-        combat.fam_alcohol = combat.fam_alcohol_max - 1;
-        combat.glass_drinks = [drink_idx, drink_idx, drink_idx];
-        combat.glass_opened = [true; 3];
-        combat.glass_intact = [true; 3];
-        combat.belief = BoardBelief::from_dealt([drink_idx, drink_idx, drink_idx]);
-
-        let mut combat_next = combat.clone();
-        combat_next.step(&data, Action::SelectGlass(0).to_index());
-        let combat_ctx = RootCtx::from_state(&data, &combat);
-        assert!(is_round_won(
-            combat_ctx.round,
-            combat_ctx.is_win_shop,
-            &combat_next
-        ));
-        assert!((combat_ctx.win_turn_disc(&combat_next) - ROUND_TURN_GAMMA.powi(0)).abs() < 1e-6);
-
-        let combat_adv = advise_cached(&data, UnitRoundBackend, &combat, &mut cache);
-        let glass0 = combat_adv
-            .candidates
-            .iter()
-            .find(|c| c.action == Action::SelectGlass(0).to_index())
-            .expect("SelectGlass(0) candidate");
-        assert!(
-            (glass0.v_round - ROUND_TURN_GAMMA.powi(0)).abs() < 1e-6,
-            "same-turn win v_round={} expected 1.0",
-            glass0.v_round
-        );
-    }
-
-    #[test]
-    fn search_prices_trip_death_and_cool_off_zero_max_filter() {
-        use pukey_sim::data::SoulAppearOn;
-        use pukey_sim::state::{
-            HandBuf, HandCard, TRICK_BELL_OF_CONFUSION, TRICK_COOL_OFF, TRICK_DOUBLE_FIST,
-            TRICK_PUKEY_KISS,
-        };
-
-        let data = GameData::load_default().unwrap();
-        let hell = data.hellspirytus_idx as u8;
-        let mouth = 0u8;
-
-        // 1. terminal_or_outcome_node splits overkill bust 50/50 into Terminal death vs BustLeaf.
-        let mut st = ChallengeState::new(&data, 501);
-        st.round = 5;
-        st.lp = 2;
-        st.max_lp = 2;
-        st.fam_alcohol = 0;
-        st.fam_alcohol_max = 100;
-        st.player_alcohol = st.player_alcohol_max + data.overkill_alcohol_margin - 9; // +9 -> overkill
-        st.phase = Phase::SelectGlass;
-        st.glass_drinks = [hell, mouth, mouth];
-        st.glass_opened = [true; 3];
-        st.glass_intact = [true; 3];
-        let mut overkill_st = st.clone();
-        overkill_st.step(&data, Action::SelectGlass(0).to_index());
-        assert!(overkill_st.trip_death_pending);
-        let ctx = RootCtx::from_state(&data, &st);
-        let mut leaf_states = Vec::new();
-        let node = terminal_or_outcome_node(ctx, &overkill_st, &mut leaf_states)
-            .expect("TripDeath Chance node");
-        assert_eq!(leaf_states.len(), 1);
-        assert!(!leaf_states[0].trip_death_pending);
-        let leaves = LeafEvals {
-            v_rounds: vec![40.0],
-            v_round: vec![0.8],
-            p_clear: vec![0.6],
-            p_nd: vec![0.0],
-        };
-        let ev = eval_tree(&node, &leaves, &[], ctx.w_bust);
-        assert!((ev.v_rounds - 20.0).abs() < 1e-5);
-        assert!((ev.p_clear - 0.3).abs() < 1e-5);
-        assert!((ev.bust - 1.0).abs() < 1e-5);
-
-        // 2. search_soul_shop discounts Lose-shop utility by (1 - trip_death_chance).
-        let offer_idx = data
-            .souls
-            .iter()
-            .position(|s| s.is_enabled && s.appear_on == SoulAppearOn::Lose)
-            .expect("lose soul");
-        let leave_act = Action::LeaveSoulShop.to_index();
-        let mut lose_shop = ChallengeState::new(&data, 502);
-        lose_shop.round = 3;
-        lose_shop.turn_in_round = 0;
-        lose_shop.lp = 1;
-        lose_shop.max_lp = 1;
-        lose_shop.phase = Phase::SoulShop;
-        lose_shop.shop_is_lose = true;
-        lose_shop.trip_death_pending = true;
-        lose_shop.shop_searches_left = 1;
-        lose_shop.coins = 100;
-        lose_shop.shop_offers = [Some(offer_idx), None, None];
-        let mut cache = LeafCache::new();
-        let td_adv = advise_cached(&data, UnitRoundBackend, &lose_shop, &mut cache);
-        let td_leave = td_adv
-            .candidates
-            .iter()
-            .find(|c| c.action == leave_act)
-            .expect("leave candidate");
-        assert!((td_leave.p_clear - 0.25).abs() < 1e-5);
-
-        // 3. trick_root_candidates skips force-adding UseCoolOff only when it drives alcohol_max <= 0.
-        let mut cool_st = ChallengeState::new(&data, 503);
-        cool_st.phase = Phase::TrickPhase;
-        cool_st.player_alcohol = 12;
-        cool_st.fam_alcohol_max = 100;
-        cool_st.hand = HandBuf::from_slice(&[
-            HandCard {
-                kind: CardKind::Active(TRICK_COOL_OFF as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::Active(TRICK_BELL_OF_CONFUSION as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::Active(TRICK_DOPING as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::Active(TRICK_PUKEY_KISS as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-        ]);
-        cool_st.glass_drinks = [hell, hell, hell];
-        cool_st.belief = BoardBelief::from_dealt([hell, hell, hell]);
-        let mut obs = [0.0f32; OBS_DIM];
-        let mut mask = [false; NUM_ACTIONS];
-        let mut lp = [0.0f32; NUM_ACTIONS];
-        // Push UseCoolOff below the top-4 prior slice so inclusion tests the defensive branch.
-        lp[Action::UseCoolOff.to_index()] = -10.0;
-        cool_st.write_obs(&data, &mut obs);
-        cool_st.legal_action_mask(&data, &mut mask);
-        assert!(mask[Action::UseCoolOff.to_index()]);
-        assert!(board_bust_risk(&obs).1 > 0.0);
-        let cands_safe = trick_root_candidates(&data, &cool_st, &obs, &lp, &mask);
-        assert!(cands_safe.contains(&Action::UseCoolOff.to_index()));
-
-        cool_st.persistent_alcohol_max_bonus = -12; // 15 - 12 = 3 -> Cool Off drives to 0
-        cool_st.recompute_player_alcohol_max(&data);
-        cool_st.write_obs(&data, &mut obs);
-        cool_st.legal_action_mask(&data, &mut mask);
-        assert!(mask[Action::UseCoolOff.to_index()]);
-        assert!(board_bust_risk(&obs).1 > 0.0);
-        let cands_fatal = trick_root_candidates(&data, &cool_st, &obs, &lp, &mask);
-        assert!(!cands_fatal.contains(&Action::UseCoolOff.to_index()));
-    }
+    use pukey_sim::BoardBelief;
+    use pukey_sim::state::{
+        FAM_DOUBLE, HandBuf, HandCard, TRICK_BREAKTHROUGH, TRICK_CHECK, TRICK_COOL_OFF,
+        TRICK_DEMONS_BLESSING,
+    };
 
     #[test]
     fn symmetric_equiv_actions_rejects_oob_and_truncated_masks() {
+        use crate::symmetric_equiv_actions;
         let data = GameData::load_default().unwrap();
-        let st = ChallengeState::new(&data, 7);
+        let st = ChallengeState::new(&data, 1);
         assert!(symmetric_equiv_actions(&st, &[true; NUM_ACTIONS], NUM_ACTIONS).is_empty());
-        assert!(symmetric_equiv_actions(&st, &[true; 10], 24).is_empty());
-        let short_mask = [true; 11];
-        let eq = symmetric_equiv_actions(&st, &short_mask, 9);
-        assert!(!eq.contains(&11));
-        assert!(eq.contains(&9));
+        assert!(symmetric_equiv_actions(&st, &[false; NUM_ACTIONS], 24).is_empty());
+        assert!(symmetric_equiv_actions(&st, &[true; 10], 10).is_empty());
+        assert_eq!(symmetric_equiv_actions(&st, &[true; 12], 9).len(), 3);
     }
 
     #[test]
-    fn valid_shop_subsets_allows_multi_buy_with_single_search_left() {
+    fn are_slots_symmetric_checks_rule_mult_and_exact_world_counts() {
         let data = GameData::load_default().unwrap();
-        let common_idx = data
-            .souls
-            .iter()
-            .position(|s| s.category == pukey_sim::data::SoulCategory::Common)
-            .expect("common soul exists");
-        let mut st = ChallengeState::new(&data, 7);
-        st.phase = Phase::SoulShop;
-        st.shop_is_lose = false;
-        st.shop_searches_left = 1;
-        st.coins = 500;
-        st.shop_offers = [Some(common_idx), Some(common_idx), Some(common_idx)];
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d20 = data.find_drink_index_by_id(20).unwrap() as u8;
+        let d80 = data.find_drink_index_by_id(80).unwrap() as u8;
+        let water = data.water_idx as u8;
 
-        let subsets = valid_shop_subsets(&data, &st);
-        assert_eq!(subsets, vec![0, 1, 2, 3, 4, 5, 6, 7]);
-
-        st.shop_searches_left = 0;
-        assert_eq!(valid_shop_subsets(&data, &st), vec![0]);
-    }
-
-    #[test]
-    fn slot_signature_distinguishes_dealt_vs_hoh_water_under_double() {
-        let data = GameData::load_default().unwrap();
-        let water_idx = data.water_idx as u8;
-        let mut st = ChallengeState::new(&data, 7);
+        // Under FAM_DOUBLE, dealt Water (slot_rule_mult=2) is NOT symmetric to HoH override Water (1).
+        let mut st = ChallengeState::new(&data, 1);
         st.phase = Phase::SelectGlass;
-        st.add_active_fam_rule(pukey_sim::state::FAM_DOUBLE);
-        st.glass_drinks = [0, water_idx, water_idx];
-        st.glass_intact = [true; 3];
-        st.glass_opened = [true; 3];
-        st.glass_mult = [1; 3];
-        let mut belief = pukey_sim::belief::BoardBelief::from_dealt([0, water_idx, water_idx]);
-        for (s, &d) in st.glass_drinks.iter().enumerate() {
-            belief.observe_original_slot(s, d);
-        }
-        belief.set_override(2, water_idx);
-        st.belief = belief;
+        st.add_active_fam_rule(FAM_DOUBLE);
+        st.glass_intact = [true, true, true];
+        st.glass_opened = [true, true, true];
+        st.glass_mult = [1, 1, 1];
+        st.glass_drinks = [water, water, d10];
+        st.belief = BoardBelief::from_dealt([water, d10, d10]);
+        st.belief.observe_original_slot(0, water);
+        st.belief.set_override(1, water);
+        assert!(!are_slots_symmetric(&st, 0, 1));
 
-        let mask = [true; NUM_ACTIONS];
-        let eq = symmetric_equiv_actions(&st, &mask, Action::SelectGlass(1).to_index());
-        assert_eq!(eq, vec![Action::SelectGlass(1).to_index()]);
-    }
-
-    #[test]
-    fn advise_cached_sets_equiv_mask_for_symmetric_unrevealed_glasses() {
-        let data = GameData::load_default().unwrap();
-        let net = crate::cpu_infer::CpuNet::new_deterministic_for_test();
-        let mut cache = LeafCache::new();
-        let mut st = ChallengeState::new(&data, 7);
-        let d0 = data.find_drink_index_by_id(10).unwrap() as u8;
-        let d1 = data.find_drink_index_by_id(20).unwrap() as u8;
-        st.glass_drinks = [d0, d1, d1];
-        st.glass_intact = [true; 3];
-        st.glass_opened = [false; 3];
-        st.glass_mult = [1; 3];
-        st.belief = pukey_sim::belief::BoardBelief::from_dealt([d0, d1, d1]);
-
-        st.phase = Phase::SelectGlass;
-        let sel_adv = advise_cached(&data, &net, &st, &mut cache);
-        assert_eq!(sel_adv.candidates.len(), 1);
-        assert_eq!(sel_adv.candidates[0].equiv_mask, 0b111);
-
-        st.phase = Phase::TrickPhase;
-        st.player_alcohol = 2;
-        st.hand.push(pukey_sim::state::HandCard {
-            kind: CardKind::Active(pukey_sim::state::TRICK_CHECK as u8),
-            remain_turns: -1,
-            sealed: false,
-        });
-        let check_adv = advise_cached(&data, &net, &st, &mut cache);
-        let check_cand = check_adv
-            .candidates
-            .iter()
-            .find(|c| matches!(Action::from_index(c.action), Some(Action::UseCheck(_))))
-            .expect("UseCheck candidate present");
-        assert_eq!(check_cand.equiv_mask, 0b111);
-
-        // Revealing slot 1 leaves slots 0 and 2 symmetric (`0b101`).
-        st.glass_opened[1] = true;
-        st.belief.observe_original_slot(1, d1);
-        let partial_adv = advise_cached(&data, &net, &st, &mut cache);
-        let partial_check = partial_adv
-            .candidates
-            .iter()
-            .find(|c| matches!(Action::from_index(c.action), Some(Action::UseCheck(0 | 2))))
-            .expect("unrevealed UseCheck candidate present");
-        assert_eq!(partial_check.equiv_mask, 0b101);
-    }
-
-    #[test]
-    fn advise_cached_deduplicates_symmetric_group_on_nan_backend() {
-        #[derive(Clone, Copy)]
-        struct NanBackend;
-        impl SearchBackend for NanBackend {
-            fn infer_actor_one_tls(self, _obs: &[f32], _mask: &[bool], out_lp: &mut [f32]) {
-                out_lp.fill(f32::NAN);
-            }
-            fn infer_batch_actor_seq(
-                self,
-                _obs_flat: &[f32],
-                _mask_flat: &[bool],
-                _batch: usize,
-                out_lp: &mut [f32],
-            ) {
-                out_lp.fill(f32::NAN);
-            }
-            fn infer_batch_critic_seq(
-                self,
-                _obs_flat: &[f32],
-                _batch: usize,
-                out_v: &mut [f32],
-                out_pr: &mut [f32],
-                out_pc: &mut [f32],
-                out_pnd: &mut [f32],
-            ) {
-                out_v.fill(f32::NAN);
-                out_pr.fill(f32::NAN);
-                out_pc.fill(f32::NAN);
-                out_pnd.fill(f32::NAN);
-            }
-        }
-
-        let data = GameData::load_default().unwrap();
-        let mut cache = LeafCache::new();
-        let mut st = ChallengeState::new(&data, 7);
-        let d0 = data.find_drink_index_by_id(10).unwrap() as u8;
-        let d1 = data.find_drink_index_by_id(20).unwrap() as u8;
-        st.glass_drinks = [d0, d1, d1];
-        st.glass_intact = [true; 3];
-        st.glass_opened = [false; 3];
-        st.glass_mult = [1; 3];
-        st.belief = pukey_sim::belief::BoardBelief::from_dealt([d0, d1, d1]);
-        st.phase = Phase::SelectGlass;
-
-        let adv = advise_cached(&data, NanBackend, &st, &mut cache);
-        assert_eq!(adv.candidates.len(), 1);
-        assert_eq!(adv.candidates[0].equiv_mask, 0b111);
-        assert!((adv.candidates[0].prob - 1.0).abs() < 1e-5);
-        let sum: f32 = adv.decision.pi[24..=26].iter().sum();
-        assert!((sum - 1.0).abs() < 1e-5);
-        for &p in &adv.decision.pi[24..=26] {
-            assert!((p - 1.0 / 3.0).abs() < 1e-5);
-        }
+        // Cyclic 3-world belief {ABC, BCA, CAB} has uniform marginals on all 3 slots,
+        // yet is NOT swap-symmetric between slots 0 and 1.
+        let mut st_cyc = ChallengeState::new(&data, 2);
+        st_cyc.phase = Phase::SelectGlass;
+        st_cyc.glass_intact = [true, true, true];
+        st_cyc.glass_opened = [false, false, false];
+        st_cyc.glass_mult = [1, 1, 1];
+        st_cyc.belief = BoardBelief {
+            multiset_drinks: [d10, d20, d80],
+            // PERMS[0]=[0,1,2], PERMS[3]=[1,2,0], PERMS[4]=[2,0,1]
+            valid_mask: (1 << 0) | (1 << 3) | (1 << 4),
+            overridden: [None; 3],
+        };
+        assert!(!are_slots_symmetric(&st_cyc, 0, 1));
+        assert!(!are_slots_symmetric(&st_cyc, 1, 2));
+        assert!(!are_slots_symmetric(&st_cyc, 0, 2));
     }
 
     #[test]
     fn zero_info_check_dominance_excludes_certain_boards_and_keeps_uncertain() {
-        use pukey_sim::state::{
-            HandBuf, HandCard, TRICK_BREAKTHROUGH, TRICK_CHECK, TRICK_COOL_OFF,
-            TRICK_DEMONS_BLESSING,
-        };
-
-        #[derive(Clone, Copy)]
-        struct HighCheckPriorBackend;
-
-        impl SearchBackend for HighCheckPriorBackend {
-            fn infer_actor_one_tls(self, _obs: &[f32], mask: &[bool], out_lp: &mut [f32]) {
-                out_lp.fill(-1.0e9);
-                let end_act = Action::EndTrickPhase.to_index();
-                let mut weights = [0.0f32; NUM_ACTIONS];
-                let mut sum = 0.0f32;
-                for (i, &ok) in mask.iter().enumerate() {
-                    if !ok {
-                        continue;
-                    }
-                    let w = if (9..=11).contains(&i) {
-                        30.0
-                    } else if i == end_act {
-                        8.0
-                    } else {
-                        0.5
-                    };
-                    weights[i] = w;
-                    sum += w;
-                }
-                for (i, &ok) in mask.iter().enumerate() {
-                    if ok {
-                        out_lp[i] = (weights[i] / sum).ln();
-                    }
-                }
-            }
-
-            fn infer_batch_actor_seq(
-                self,
-                _obs_flat: &[f32],
-                mask_flat: &[bool],
-                batch: usize,
-                out_lp: &mut [f32],
-            ) {
-                for i in 0..batch {
-                    self.infer_actor_one_tls(
-                        &[],
-                        &mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
-                        &mut out_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
-                    );
-                }
-            }
-
-            fn infer_batch_critic_seq(
-                self,
-                _obs_flat: &[f32],
-                batch: usize,
-                out_v: &mut [f32],
-                out_pr: &mut [f32],
-                out_pc: &mut [f32],
-                out_pnd: &mut [f32],
-            ) {
-                out_v[..batch].fill(50.0);
-                out_pr[..batch].fill(0.90);
-                out_pc[..batch].fill(0.80);
-                out_pnd[..batch].fill(0.50);
-            }
-        }
-
         let data = GameData::load_default().unwrap();
         let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
         let d20 = data.find_drink_index_by_id(20).unwrap() as u8;
+        let d80 = data.find_drink_index_by_id(80).unwrap() as u8;
         let water = data.water_idx as u8;
         let end_act = Action::EndTrickPhase.to_index();
 
@@ -3727,110 +2126,89 @@ mod tests {
             st
         };
 
-        let eval_cands = |st: &ChallengeState| {
-            let mut obs = [0.0f32; OBS_DIM];
-            let mut mask = [false; NUM_ACTIONS];
-            let mut lp = [-1.0e9f32; NUM_ACTIONS];
-            st.write_obs(&data, &mut obs);
-            st.legal_action_mask(&data, &mut mask);
-            HighCheckPriorBackend.infer_actor_one_tls(&obs, &mask, &mut lp);
-            let root = trick_root_candidates(&data, st, &obs, &lp, &mask);
-            let inner = trick_inner_candidates(&data, st, &obs, &lp, &mask, false);
-            (mask, root, inner)
+        let high_check_actor = |_obs: &[f32], mask: &[bool], n: usize, out: &mut [f32]| {
+            for row in 0..n {
+                let m = &mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                o.fill(-1.0e9);
+                let mut sum = 0.0f32;
+                let mut ws = [0.0f32; NUM_ACTIONS];
+                for (i, &ok) in m.iter().enumerate() {
+                    if !ok {
+                        continue;
+                    }
+                    let w = if (9..=11).contains(&i) {
+                        30.0
+                    } else if i == end_act {
+                        8.0
+                    } else {
+                        0.5
+                    };
+                    ws[i] = w;
+                    sum += w;
+                }
+                for (i, &ok) in m.iter().enumerate() {
+                    if ok {
+                        o[i] = (ws[i] / sum).ln();
+                    }
+                }
+            }
+        };
+        let const_critic = |_obs: &[f32], n: usize, out: &mut [Val4]| {
+            out[..n].fill(Val4 {
+                c: 0.80,
+                n: 0.50,
+                w: 0.90,
+                m: 2.0,
+            });
         };
 
-        // 1. 1/1/1 board (dealt=[10,10,10]): UseCheck is legal but strictly zero-info.
-        // Even with huge prior mass on UseCheck, advise_cached excludes it, assigns pi[9..=11] == 0.0,
-        // and selects EndTrickPhase. trick_inner_candidates also excludes it.
-        let st_all_same = mk_state(
+        // 1. 1/1/1 board: zero-info Check excluded from effective_action_mask and search pi_imp.
+        let st_same = mk_state(
             [d10, d10, d10],
             [false; 3],
             BoardBelief::from_dealt([d10, d10, d10]),
         );
-        let (mask_same, root_same, inner_same) = eval_cands(&st_all_same);
+        let mut mask_same = [false; NUM_ACTIONS];
+        st_same.legal_action_mask(&data, &mut mask_same);
         assert!(mask_same[Action::UseCheck(0).to_index()]);
+        let eff_same = effective_action_mask(&data, &st_same, &mask_same);
+        assert!(!eff_same[9] && !eff_same[10] && !eff_same[11]);
+        let res_same = run_search_with(&data, &st_same, 16, None, const_critic, high_check_actor);
+        assert_eq!(res_same.pi_imp[9..=11], [0.0, 0.0, 0.0]);
         assert!(
-            !root_same
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
-        );
-        assert!(
-            !inner_same
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
-        );
-        let mut cache = LeafCache::new();
-        let adv_same = advise_cached(&data, HighCheckPriorBackend, &st_all_same, &mut cache);
-        assert_eq!(adv_same.decision.action, end_act);
-        assert_eq!(adv_same.decision.pi[9..=11], [0.0, 0.0, 0.0]);
-        assert!(
-            !adv_same
+            !res_same
                 .candidates
                 .iter()
                 .any(|c| matches!(Action::from_index(c.action), Some(Action::UseCheck(_))))
         );
 
-        // 2. [10, 10, 20] after slot 0 is revealed as 20: unopened slots 1 and 2 are certain 10.
-        let mut belief_det = BoardBelief::from_dealt([d10, d10, d20]);
-        belief_det.observe_original_slot(0, d20);
-        let st_det = mk_state([d20, d10, d10], [true, false, false], belief_det);
-        let (mask_det, root_det, inner_det) = eval_cands(&st_det);
-        assert!(mask_det[Action::UseCheck(1).to_index()]);
-        assert!(mask_det[Action::UseCheck(2).to_index()]);
-        assert!(
-            !root_det
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
-        );
-        assert!(
-            !inner_det
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
-        );
-        let adv_det = advise_cached(&data, HighCheckPriorBackend, &st_det, &mut cache);
-        assert_eq!(adv_det.decision.action, end_act);
-        assert_eq!(adv_det.decision.pi[9..=11], [0.0, 0.0, 0.0]);
+        // 2. [10, 10, 20] with slot 0 revealed as 20: remaining slots certain 10 -> Check excluded.
+        let mut b_det = BoardBelief::from_dealt([d10, d10, d20]);
+        b_det.observe_original_slot(0, d20);
+        let st_det = mk_state([d20, d10, d10], [true, false, false], b_det);
+        let res_det = run_search_with(&data, &st_det, 16, None, const_critic, high_check_actor);
+        assert_eq!(res_det.pi_imp[9..=11], [0.0, 0.0, 0.0]);
 
-        // 3. Unopened uncertain [10, 10, 20]: UseCheck remains in both root and inner candidates.
+        // 3. Unopened uncertain [10, 10, 20]: Check kept.
         let st_unc = mk_state(
             [d10, d10, d20],
             [false; 3],
             BoardBelief::from_dealt([d10, d10, d20]),
         );
-        let (_, root_unc, inner_unc) = eval_cands(&st_unc);
-        assert!(
-            root_unc
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
-        );
-        assert!(
-            inner_unc
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
-        );
+        let mut mask_unc = [false; NUM_ACTIONS];
+        st_unc.legal_action_mask(&data, &mut mask_unc);
+        assert!(effective_action_mask(&data, &st_unc, &mask_unc)[9]);
 
-        // 4. [10, 10, 20] with slot 0 overridden by Heaven or Hell while unopened slots 1 and 2
-        // remain uncertain: UseCheck still reveals information and stays in both candidate sets.
-        let mut belief_hoh = BoardBelief::from_dealt([d10, d10, d20]);
-        belief_hoh.set_override(0, water);
-        let st_hoh = mk_state([water, d10, d20], [true, false, false], belief_hoh);
-        let (_, root_hoh, inner_hoh) = eval_cands(&st_hoh);
-        assert!(
-            root_hoh
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
-        );
-        assert!(
-            inner_hoh
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_))))
-        );
+        // 4. HoH override on slot 0 leaves slots 1/2 uncertain -> Check kept.
+        let mut b_hoh = BoardBelief::from_dealt([d10, d10, d20]);
+        b_hoh.set_override(0, water);
+        let st_hoh = mk_state([water, d10, d20], [true, false, false], b_hoh);
+        let mut mask_hoh = [false; NUM_ACTIONS];
+        st_hoh.legal_action_mask(&data, &mut mask_hoh);
+        assert!(effective_action_mask(&data, &st_hoh, &mask_hoh)[10]);
 
-        // 5. FAM_LIMIT hand-thinning counterexample (Round 55, unlocked IDs 10/20/80, [20,20,20],
-        // fam_rule_gauge=2, 1 from player bust, 6 from Fam bust, <200 coins, hand=[Check, BT, BT]):
-        // burning Check before Breakthrough prevents FAM_LIMIT from locking Check and sealing the
-        // second Breakthrough, turning a next-turn simultaneous bust into a round win.
-        let d80 = data.find_drink_index_by_id(80).unwrap() as u8;
+        // 5. Single-turn FAM_LIMIT hand-thinning counterexample.
         let mut st_lim = ChallengeState::new(&data, 602);
         st_lim.round = 55;
         st_lim.phase = Phase::TrickPhase;
@@ -3868,64 +2246,31 @@ mod tests {
             },
         ]);
         st_lim.rng = Rng::new(3);
+        let mut m_lim = [false; NUM_ACTIONS];
+        st_lim.legal_action_mask(&data, &mut m_lim);
+        assert!(effective_action_mask(&data, &st_lim, &m_lim)[9]);
 
-        let (_, root_lim, inner_lim) = eval_cands(&st_lim);
-        assert!(
-            root_lim
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_)))),
-            "UseCheck must stay in root candidates when FAM_LIMIT can trigger"
-        );
-        assert!(
-            inner_lim
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_)))),
-            "UseCheck must stay in inner candidates when FAM_LIMIT can trigger"
-        );
-
-        // Verify the counterexample outcome directly via ChallengeState::step:
-        // Without Check: Breakthrough -> FAM_LIMIT locks Check and seals the 2nd Breakthrough.
         let mut without_check = st_lim.clone();
         without_check.step(&data, Action::UseBreakthrough(0).to_index());
-        assert_eq!(without_check.phase, Phase::FamRuleSuggest);
         without_check.step(&data, Action::AcceptFamRule.to_index());
         assert!(without_check.has_active_fam_rule(FAM_LIMIT));
         assert_eq!(without_check.locked_trick_type, Some(TRICK_CHECK as u8));
-        assert!(
-            without_check
-                .hand
-                .iter()
-                .any(|c| c.kind == CardKind::Active(TRICK_BREAKTHROUGH as u8) && c.sealed)
-        );
         without_check.step(&data, Action::AcceptBoard.to_index());
         without_check.step(&data, Action::EndTrickPhase.to_index());
-        without_check.step(&data, Action::SelectGlass(0).to_index());
-        assert!(
-            !is_round_won(55, false, &without_check),
-            "direct Breakthrough path cannot win after FAM_LIMIT seals 2nd Breakthrough"
-        );
+        let res_no = without_check.step(&data, Action::SelectGlass(0).to_index());
+        assert!(!res_no.round_cleared);
 
-        // With Check first: Check -> Breakthrough -> FAM_LIMIT locks Breakthrough -> 2nd Breakthrough wins.
         let mut with_check = st_lim.clone();
         with_check.step(&data, Action::UseCheck(0).to_index());
         with_check.step(&data, Action::UseBreakthrough(0).to_index());
-        assert_eq!(with_check.phase, Phase::FamRuleSuggest);
         with_check.step(&data, Action::AcceptFamRule.to_index());
         assert!(with_check.has_active_fam_rule(FAM_LIMIT));
         assert_eq!(with_check.locked_trick_type, Some(TRICK_BREAKTHROUGH as u8));
         with_check.step(&data, Action::AcceptBoard.to_index());
-        with_check.step(&data, Action::UseBreakthrough(0).to_index());
-        assert!(
-            is_round_won(55, false, &with_check),
-            "burning Check first lets 2nd Breakthrough win next turn under FAM_LIMIT"
-        );
+        let res_yes = with_check.step(&data, Action::UseBreakthrough(0).to_index());
+        assert!(res_yes.round_cleared);
 
-        // 6. Multi-turn FAM_LIMIT hand-thinning counterexample (fam_rule_gauge=1, fam_alcohol=89/100,
-        // hand_limit=7, hand=[Check x 4, Breakthrough x 3], rng=Rng::new(5124)):
-        // Even though FAM_LIMIT cannot fire at the end of turn t, turn t+1 only has 3 glasses so at
-        // most 3 Checks can be burned then. Keeping all 4 Checks leaves 1 Check when FAM_LIMIT fires
-        // after the 2nd Breakthrough, sealing the 3rd Breakthrough -> simultaneous bust; burning 1
-        // Check on turn t lets turn t+1 burn the remaining 3 Checks and win with the 3rd Breakthrough.
+        // 6. Multi-turn FAM_LIMIT hand-thinning counterexample.
         let mut st_lim2 = st_lim.clone();
         st_lim2.fam_rule_gauge = 1;
         st_lim2.fam_alcohol = 89;
@@ -3968,39 +2313,24 @@ mod tests {
             },
         ]);
         st_lim2.rng = Rng::new(5124);
-
-        let (_, root_lim2, inner_lim2) = eval_cands(&st_lim2);
-        assert!(
-            root_lim2
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_)))),
-            "UseCheck must stay in root candidates across multi-turn FAM_LIMIT rounds"
-        );
-        assert!(
-            inner_lim2
-                .iter()
-                .any(|&a| matches!(Action::from_index(a), Some(Action::UseCheck(_)))),
-            "UseCheck must stay in inner candidates across multi-turn FAM_LIMIT rounds"
-        );
+        let mut m_lim2 = [false; NUM_ACTIONS];
+        st_lim2.legal_action_mask(&data, &mut m_lim2);
+        assert!(effective_action_mask(&data, &st_lim2, &m_lim2)[9]);
 
         let mut no_burn = st_lim2.clone();
         no_burn.step(&data, Action::UseBreakthrough(0).to_index());
         no_burn.step(&data, Action::AcceptBoard.to_index());
-        assert_eq!(no_burn.glass_drinks, [d20, d20, d20]);
         for s in 0..3 {
             no_burn.step(&data, Action::UseCheck(s).to_index());
         }
         no_burn.step(&data, Action::UseBreakthrough(0).to_index());
-        assert_eq!(no_burn.phase, Phase::FamRuleSuggest);
         no_burn.step(&data, Action::AcceptFamRule.to_index());
-        assert!(no_burn.has_active_fam_rule(FAM_LIMIT));
-        assert_eq!(no_burn.locked_trick_type, Some(TRICK_CHECK as u8));
         no_burn.step(&data, Action::AcceptBoard.to_index());
         no_burn.step(&data, Action::EndTrickPhase.to_index());
-        no_burn.step(&data, Action::SelectGlass(0).to_index());
         assert!(
-            !is_round_won(55, false, &no_burn),
-            "skipping Check on turn t leaves 1 Check on turn t+1 and loses to FAM_LIMIT"
+            !no_burn
+                .step(&data, Action::SelectGlass(0).to_index())
+                .round_cleared
         );
 
         let mut burn_one = st_lim2.clone();
@@ -4011,15 +2341,1636 @@ mod tests {
             burn_one.step(&data, Action::UseCheck(s).to_index());
         }
         burn_one.step(&data, Action::UseBreakthrough(0).to_index());
-        assert_eq!(burn_one.phase, Phase::FamRuleSuggest);
         burn_one.step(&data, Action::AcceptFamRule.to_index());
-        assert!(burn_one.has_active_fam_rule(FAM_LIMIT));
-        assert_eq!(burn_one.locked_trick_type, Some(TRICK_BREAKTHROUGH as u8));
         burn_one.step(&data, Action::AcceptBoard.to_index());
-        burn_one.step(&data, Action::UseBreakthrough(0).to_index());
         assert!(
-            is_round_won(55, false, &burn_one),
-            "burning 1 Check on turn t lets turn t+1 clear remaining 3 Checks and win under FAM_LIMIT"
+            burn_one
+                .step(&data, Action::UseBreakthrough(0).to_index())
+                .round_cleared
         );
+    }
+
+    #[test]
+    fn mctx_v_mix_uses_raw_priors_not_improved_policy() {
+        let data = GameData::load_default().unwrap();
+        let st = ChallengeState::new(&data, 1);
+        let mk_edge = |action: usize, prior: f32, q: f32, visits: u32| GEdge {
+            action,
+            members: [action, 0, 0],
+            members_len: 1,
+            equiv_mask: 0,
+            prior,
+            prior_logit: prior.ln(),
+            gumbel: 0.0,
+            expanded: true,
+            expanding_in_wave: false,
+            fully_resolved: false,
+            q_vec: Val4 {
+                c: q,
+                n: 0.0,
+                w: 0.0,
+                m: 0.0,
+            },
+            q,
+            visits,
+            in_flight: 0,
+            outcomes: Vec::new(),
+        };
+        let mut node = GNode {
+            state: st,
+            v_init_vec: Val4::ZERO,
+            v_mix_vec: Val4::ZERO,
+            actor_expanded: true,
+            actor_expanding_in_wave: false,
+            fully_resolved: false,
+            total_visits: 2,
+            in_flight: 0,
+            edges: vec![mk_edge(0, 0.5, 0.0, 1), mk_edge(1, 0.5, 3.0, 1)],
+        };
+        recompute_node_v_mix(&mut node);
+        assert!(
+            (node.v_mix_vec.c - 1.0).abs() < 1e-6,
+            "expected Mctx v_mix=1.0, got {}",
+            node.v_mix_vec.c
+        );
+    }
+
+    #[test]
+    fn chance_selection_renormalizes_over_continuing_outcomes_only() {
+        let data = GameData::load_default().unwrap();
+        let st = ChallengeState::new(&data, 1);
+        let mk_node = || GNode {
+            state: st.clone(),
+            v_init_vec: Val4::ZERO,
+            v_mix_vec: Val4::ZERO,
+            actor_expanded: true,
+            actor_expanding_in_wave: false,
+            fully_resolved: false,
+            total_visits: 0,
+            in_flight: 0,
+            edges: Vec::new(),
+        };
+        let nodes = vec![mk_node(), mk_node(), mk_node()];
+        let mut edge = GEdge {
+            action: 0,
+            members: [0, 0, 0],
+            members_len: 1,
+            equiv_mask: 0,
+            prior: 1.0,
+            prior_logit: 0.0,
+            gumbel: 0.0,
+            expanded: true,
+            expanding_in_wave: false,
+            fully_resolved: false,
+            q_vec: Val4::ZERO,
+            q: 0.0,
+            visits: 0,
+            in_flight: 0,
+            outcomes: vec![
+                GOutcome {
+                    weight: 0.6,
+                    weight_lo: 0.0,
+                    toast_d: 0.0,
+                    kind: OutcomeKind::Fixed,
+                    child_node: None,
+                    val: Val4::ZERO,
+                    visits: 0,
+                    in_flight: 0,
+                    resolved: true,
+                },
+                GOutcome {
+                    weight: 0.3,
+                    weight_lo: 0.0,
+                    toast_d: 0.0,
+                    kind: OutcomeKind::Continuing,
+                    child_node: Some(1),
+                    val: Val4 {
+                        c: 1.0,
+                        n: 0.0,
+                        w: 0.0,
+                        m: 0.0,
+                    },
+                    visits: 0,
+                    in_flight: 0,
+                    resolved: false,
+                },
+                GOutcome {
+                    weight: 0.1,
+                    weight_lo: 0.0,
+                    toast_d: 0.0,
+                    kind: OutcomeKind::Continuing,
+                    child_node: Some(2),
+                    val: Val4::ZERO,
+                    visits: 0,
+                    in_flight: 0,
+                    resolved: false,
+                },
+            ],
+        };
+        let mut c1 = 0usize;
+        let mut c2 = 0usize;
+        for _ in 0..400 {
+            let idx = select_chance_outcome(&nodes, &edge).unwrap();
+            edge.outcomes[idx].visits += 1;
+            if idx == 1 {
+                c1 += 1;
+            } else if idx == 2 {
+                c2 += 1;
+            } else {
+                panic!("fixed outcome must not be selected");
+            }
+        }
+        assert!(
+            (295..=305).contains(&c1) && (95..=105).contains(&c2),
+            "expected ~300/100 (75%/25%), got {c1}/{c2}"
+        );
+        recompute_edge_q(&mut edge);
+        // Original unrenormalized probabilities must be used for Q backup: 0.3 * 1.0 = 0.3.
+        assert!((edge.q_vec.c - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn budget_strictly_bounded_and_consecutive_rerolls_differ() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 701);
+        st.phase = Phase::BoardReroll;
+        st.coins = 500;
+        st.free_changes_left = 0;
+        st.reroll_count = 0;
+        let crn = st.root_crn_seed();
+        let b1 = expand_chance_outcomes(&data, &st, Action::RerollBoard.to_index(), crn, 1);
+        let mut st2 = st.clone();
+        st2.coins = 400;
+        st2.reroll_count = 1;
+        let b2 = expand_chance_outcomes(&data, &st2, Action::RerollBoard.to_index(), crn, 2);
+        let drinks1: Vec<[u8; 3]> = b1.iter().map(|(_, _, s)| s.glass_drinks).collect();
+        let drinks2: Vec<[u8; 3]> = b2.iter().map(|(_, _, s)| s.glass_drinks).collect();
+        assert_ne!(
+            drinks1, drinks2,
+            "consecutive rerolls must not repeat identical CRN samples"
+        );
+
+        // Exact budget test on sims < ROOT_TOP_K (TrickPhase with many legal cards).
+        let mut st_tr = ChallengeState::new(&data, 702);
+        st_tr.phase = Phase::TrickPhase;
+        st_tr.player_alcohol = 50;
+        st_tr.player_alcohol_max = 100;
+        st_tr.glass_intact = [true; 3];
+        st_tr.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_COOL_OFF as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_DEMONS_BLESSING as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BREAKTHROUGH as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+        let mut tree = TreeSearch::new(&data, &st_tr, 3, None);
+        let mut batch = WaveBatch::new();
+        while !tree.is_done() {
+            batch.clear();
+            tree.prepare_wave(&data, &mut batch);
+            if tree.is_done() {
+                break;
+            }
+            let nc = batch.critic_rows();
+            let na = batch.actor_rows();
+            let c_out = vec![
+                Val4 {
+                    c: 0.5,
+                    n: 0.3,
+                    w: 0.6,
+                    m: 1.5,
+                };
+                nc
+            ];
+            let a_out = vec![0.0f32; na * NUM_ACTIONS];
+            tree.apply_wave(&data, &c_out, &a_out);
+        }
+        assert!(tree.spent <= 3, "tree spent {} > sims 3", tree.spent);
+        assert_eq!(tree.nodes[0].in_flight, 0);
+        let res = tree.finish();
+        let sum_pi: f32 = res.pi_imp.iter().sum();
+        assert!((sum_pi - 1.0).abs() < 1e-5, "sum_pi={sum_pi}");
+    }
+
+    #[test]
+    fn val4_backups_cover_lethal_nonfatal_win_r99_draw_and_trip_death() {
+        let data = GameData::load_default().unwrap();
+        let water = data.water_idx as u8;
+        let hell = data.hellspirytus_idx as u8;
+
+        // 1. Safe Water vs lethal Hell at lp=0 -> picks Water (0).
+        let mut st_lethal = ChallengeState::new(&data, 801);
+        st_lethal.phase = Phase::SelectGlass;
+        st_lethal.lp = 0;
+        st_lethal.max_lp = 1;
+        st_lethal.player_alcohol = 10;
+        st_lethal.player_alcohol_max = 12;
+        st_lethal.glass_drinks = [water, hell, hell];
+        st_lethal.glass_intact = [true; 3];
+        st_lethal.glass_opened = [true; 3];
+        st_lethal.glass_mult = [1; 3];
+        st_lethal.belief = BoardBelief::from_dealt([water, hell, hell]);
+        st_lethal.belief.observe_original_slot(0, water);
+        st_lethal.belief.observe_original_slot(1, hell);
+        let res = run_search_with(
+            &data,
+            &st_lethal,
+            16,
+            None,
+            |_obs, n, out| {
+                out[..n].fill(Val4 {
+                    c: 0.7,
+                    n: 0.5,
+                    w: 0.8,
+                    m: 1.0,
+                });
+            },
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    let m = &mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    if m[24] {
+                        o[24] = -5.0;
+                    }
+                    if m[25] {
+                        o[25] = 0.0;
+                    }
+                    if m[26] {
+                        o[26] = 0.0;
+                    }
+                }
+            },
+        );
+        assert_eq!(res.action, Action::SelectGlass(0).to_index());
+
+        // 2. Round 99 clear after prior bust still evaluates to (1, 1, 1, d=1).
+        let mut st_r99 = ChallengeState::new(&data, 802);
+        st_r99.round = 99;
+        st_r99.total_busts = 2;
+        st_r99.phase = Phase::SelectGlass;
+        st_r99.player_alcohol = 0;
+        st_r99.player_alcohol_max = 100;
+        st_r99.fam_alcohol = st_r99.fam_alcohol_max;
+        st_r99.glass_drinks = [water, hell, hell];
+        st_r99.glass_intact = [true, true, true];
+        st_r99.glass_opened = [true, true, true];
+        st_r99.glass_mult = [1, 1, 1];
+        st_r99.belief = BoardBelief::from_dealt([water, hell, hell]);
+        st_r99.belief.observe_original_slot(0, water);
+        st_r99.belief.observe_original_slot(1, hell);
+        let res_r99 = run_search_with(
+            &data,
+            &st_r99,
+            16,
+            None,
+            |_obs, n, out| out[..n].fill(Val4::ZERO),
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    let m = &mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    for (i, &ok) in m.iter().enumerate() {
+                        if ok {
+                            o[i] = 0.0;
+                        }
+                    }
+                }
+            },
+        );
+        assert!((res_r99.root_eval.c - 1.0).abs() < 1e-6);
+        assert!((res_r99.root_eval.n - 1.0).abs() < 1e-6);
+        assert!((res_r99.root_eval.w - 1.0).abs() < 1e-6);
+        assert!((res_r99.root_eval.m - 1.0).abs() < 1e-6);
+
+        // 3. Continuing backup formula: Draw rematch adds d * child.w to m.
+        let drawn = backup_continuing_val(
+            Val4 {
+                c: 0.8,
+                n: 0.5,
+                w: 0.6,
+                m: 1.2,
+            },
+            1.0,
+        );
+        assert!((drawn.m - 1.8).abs() < 1e-6);
+
+        // 4. Lose-Shop TripDeath exit splits exactly once (p_td=0.5 => c = 0.5 * 0.8 = 0.4).
+        let mut td_data = data.clone();
+        td_data.trip_death_chance = 0.5;
+        let mut st_shop = ChallengeState::new(&td_data, 803);
+        st_shop.phase = Phase::SoulShop;
+        st_shop.shop_is_lose = true;
+        st_shop.trip_death_pending = true;
+        st_shop.shop_searches_left = 1;
+        st_shop.shop_offers = [None, None, None];
+        let res_td = run_search_with(
+            &td_data,
+            &st_shop,
+            8,
+            None,
+            |_obs, n, out| {
+                out[..n].fill(Val4 {
+                    c: 0.8,
+                    n: 0.0,
+                    w: 0.6,
+                    m: 1.0,
+                });
+            },
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                        .iter()
+                        .enumerate()
+                    {
+                        if ok {
+                            o[i] = 0.0;
+                        }
+                    }
+                }
+            },
+        );
+        assert!(
+            (res_td.root_eval.c - 0.4).abs() < 1e-6,
+            "expected single TripDeath discount 0.4, got {}",
+            res_td.root_eval.c
+        );
+    }
+
+    #[test]
+    fn wave_batch_dedup_distinguishes_masked_board_reroll_at_clamped_cost() {
+        let data = GameData::load_default().unwrap();
+        let mut st_can = ChallengeState::new(&data, 901);
+        st_can.round = 96;
+        st_can.phase = Phase::BoardReroll;
+        st_can.coins = 800;
+        st_can.free_changes_left = 0;
+        st_can.reroll_count = 3; // 60 * 3 * 4 = 720 (clamped at 600 in obs)
+        st_can.add_active_fam_rule(pukey_sim::state::FAM_TRIPLE);
+
+        let mut st_cant = st_can.clone();
+        st_cant.reroll_count = 4; // 60 * 3 * 5 = 900 (also clamped at 600 in obs)
+
+        let mut obs1 = [0.0f32; OBS_DIM];
+        let mut obs2 = [0.0f32; OBS_DIM];
+        let mut mask1 = [false; NUM_ACTIONS];
+        let mut mask2 = [false; NUM_ACTIONS];
+        st_can.write_obs(&data, &mut obs1);
+        st_cant.write_obs(&data, &mut obs2);
+        st_can.legal_action_mask(&data, &mut mask1);
+        st_cant.legal_action_mask(&data, &mut mask2);
+        assert_eq!(obs1.map(f32::to_bits), obs2.map(f32::to_bits));
+        assert!(mask1[Action::RerollBoard.to_index()]);
+        assert!(!mask2[Action::RerollBoard.to_index()]);
+
+        let mut batch = WaveBatch::new();
+        assert_eq!(batch.push_critic(&obs1), batch.push_critic(&obs2));
+        assert_eq!(batch.critic_rows(), 1);
+        let a1 = batch.push_actor(&obs1, &mask1);
+        let a2 = batch.push_actor(&obs2, &mask2);
+        assert_ne!(
+            a1, a2,
+            "actor dedup must distinguish mask even when obs bits match"
+        );
+        assert_eq!(batch.actor_rows(), 2);
+    }
+
+    #[test]
+    fn gumbel_rng_explores_and_pi_imp_stays_valid_and_clean() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 902);
+        st.phase = Phase::BoardReroll;
+        st.coins = 500;
+        st.free_changes_left = 0;
+        st.reroll_count = 0;
+        let mut seen = [false; 2];
+        for seed in 1..40u64 {
+            let mut rng = Rng::new(seed);
+            let res = run_search_with(
+                &data,
+                &st,
+                2,
+                Some(&mut rng),
+                |_obs, n, out| {
+                    out[..n].fill(Val4 {
+                        c: 0.5,
+                        n: 0.4,
+                        w: 0.6,
+                        m: 1.0,
+                    });
+                },
+                |_obs, mask, n, out| {
+                    for row in 0..n {
+                        let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                        o.fill(-1.0e9);
+                        for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                            .iter()
+                            .enumerate()
+                        {
+                            if ok {
+                                o[i] = 0.0;
+                            }
+                        }
+                    }
+                },
+            );
+            assert!(res.action < 2);
+            seen[res.action] = true;
+            let sum: f32 = res.pi_imp.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
+            assert!(
+                (res.pi_imp[0] - 0.5).abs() < 1e-5,
+                "clean pi_imp must ignore gumbel noise"
+            );
+        }
+        assert!(
+            seen[0] && seen[1],
+            "expected gumbel noise to explore both actions at sims=2"
+        );
+
+        let mut seen8 = [false; 2];
+        for seed in 1..40u64 {
+            let mut rng = Rng::new(seed);
+            let res = run_search_with(
+                &data,
+                &st,
+                8,
+                Some(&mut rng),
+                |_obs, n, out| {
+                    out[..n].fill(Val4 {
+                        c: 0.5,
+                        n: 0.4,
+                        w: 0.6,
+                        m: 1.0,
+                    });
+                },
+                |_obs, mask, n, out| {
+                    for row in 0..n {
+                        let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                        o.fill(-1.0e9);
+                        for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                            .iter()
+                            .enumerate()
+                        {
+                            if ok {
+                                o[i] = 0.0;
+                            }
+                        }
+                    }
+                },
+            );
+            assert!(res.action < 2);
+            seen8[res.action] = true;
+            let sum: f32 = res.pi_imp.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
+            assert!(res.pi_imp.iter().all(|&p| p >= 0.0 && p.is_finite()));
+        }
+        assert!(
+            seen8[0] && seen8[1],
+            "expected gumbel noise to explore both actions at sims=8"
+        );
+    }
+
+    #[test]
+    fn soul_shop_buy_plan_matches_expanded_chain() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 903);
+        st.phase = Phase::SoulShop;
+        st.shop_is_lose = false;
+        st.shop_searches_left = 2;
+        st.coins = 999;
+        let s0 = (0..data.souls.len())
+            .find(|&i| data.souls[i].required_coin > 0 && data.souls[i].required_coin <= 200)
+            .unwrap();
+        let s1 = (0..data.souls.len())
+            .find(|&i| {
+                i != s0 && data.souls[i].required_coin > 0 && data.souls[i].required_coin <= 200
+            })
+            .unwrap();
+        st.shop_offers = [Some(s0), Some(s1), None];
+        let res = run_search_with(
+            &data,
+            &st,
+            16,
+            None,
+            |obs, n, out| {
+                for row in 0..n {
+                    let coins = obs[row * OBS_DIM + 25];
+                    // Favor spending coins on offers so buying both beats leaving.
+                    let c = (1.0 - coins).clamp(0.1, 0.9);
+                    out[row] = Val4 {
+                        c,
+                        n: c * 0.5,
+                        w: 0.7,
+                        m: 1.0,
+                    };
+                }
+            },
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                        .iter()
+                        .enumerate()
+                    {
+                        if ok {
+                            o[i] = 0.0;
+                        }
+                    }
+                }
+            },
+        );
+        assert_eq!(
+            res.shop_buy_plan.len(),
+            2,
+            "expected 2-step buy plan, got {:?}",
+            res.shop_buy_plan
+        );
+        assert!(res.shop_buy_plan.contains(&0) && res.shop_buy_plan.contains(&1));
+        assert_eq!(
+            Action::from_index(res.action),
+            Some(Action::BuySoulOffer(res.shop_buy_plan[0]))
+        );
+    }
+
+    #[test]
+    fn fixed_outcome_only_wave_still_applies_and_drains_pending_jobs() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 999);
+        st.round = 99;
+        st.phase = Phase::SelectGlass;
+        st.lp = 0;
+        st.max_lp = 0;
+        st.player_alcohol = 14;
+        st.player_alcohol_max = 15;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 100;
+        st.hand.clear();
+        let hell = data.hellspirytus_idx as u8;
+        st.glass_drinks = [hell, hell, hell];
+        st.glass_mult = [1, 2, 3];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [true; 3];
+        st.belief = BoardBelief::from_dealt([hell, hell, hell]);
+        st.belief.observe_original_slot(0, hell);
+        st.belief.observe_original_slot(1, hell);
+
+        let mut critic_calls = 0usize;
+        let res = run_search_with(
+            &data,
+            &st,
+            4,
+            None,
+            |_obs, n, out| {
+                critic_calls += n;
+                out.fill(Val4 {
+                    c: 0.5,
+                    n: 0.25,
+                    w: 0.5,
+                    m: 2.0,
+                });
+            },
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                        .iter()
+                        .enumerate()
+                    {
+                        if ok {
+                            o[i] = 0.0;
+                        }
+                    }
+                }
+            },
+        );
+        assert_eq!(
+            critic_calls, 1,
+            "only root InitRoot should invoke critic when PreExpand emits Fixed-only outcomes"
+        );
+        assert_eq!(res.root_eval, Val4::ZERO);
+        assert_eq!(res.candidates.len(), 3);
+        assert!(res.candidates.iter().all(|c| c.visits >= 1));
+        let pi_sum: f32 = res.pi_imp.iter().sum();
+        assert!((pi_sum - 1.0).abs() < 1e-5, "pi_imp sum={pi_sum}");
+    }
+
+    #[test]
+    fn resolved_subtree_backup_ignores_stale_v_init_for_forced_loss_and_forced_win() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d20 = data.find_drink_index_by_id(20).unwrap() as u8;
+
+        // 1. Forced Double-Fist loss at R1 with optimistic critic V=(0.8,0.6,0.9,1.0) -> exact ZERO.
+        let mut st_loss = ChallengeState::new(&data, 1);
+        st_loss.round = 1;
+        st_loss.phase = Phase::SelectGlass;
+        st_loss.player_alcohol = 14;
+        st_loss.player_alcohol_max = 15;
+        st_loss.lp = 0;
+        st_loss.max_lp = 0;
+        st_loss.fam_alcohol = 0;
+        st_loss.fam_alcohol_max = 9;
+        st_loss.double_fist_remaining = 2;
+        st_loss.double_fist_proc_pct = 0;
+        st_loss.first_player_pick = None;
+        st_loss.glass_drinks = [d10, d10, d20];
+        st_loss.glass_intact = [true; 3];
+        st_loss.glass_opened = [true; 3];
+        st_loss.glass_mult = [1; 3];
+        st_loss.belief = BoardBelief::from_dealt([d10, d10, d20]);
+        st_loss.belief.observe_original_slot(0, d10);
+        st_loss.belief.observe_original_slot(1, d10);
+
+        let loss_res = run_search_with(
+            &data,
+            &st_loss,
+            32,
+            None,
+            |_obs, n, out| {
+                out[..n].fill(Val4 {
+                    c: 0.8,
+                    n: 0.6,
+                    w: 0.9,
+                    m: 1.0,
+                });
+            },
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                        .iter()
+                        .enumerate()
+                    {
+                        if ok {
+                            o[i] = 0.0;
+                        }
+                    }
+                }
+            },
+        );
+        assert_eq!(loss_res.root_eval, Val4::ZERO);
+
+        // 2. Forced R99 Double-Fist win with pessimistic critic V=(0.1,0.05,0.1,5.0) -> exact WIN.
+        let mut st_win = st_loss;
+        st_win.round = 99;
+        st_win.player_alcohol = 0;
+        st_win.player_alcohol_max = 100;
+        st_win.fam_alcohol = 9;
+        st_win.fam_alcohol_max = 10;
+        let win_res = run_search_with(
+            &data,
+            &st_win,
+            32,
+            None,
+            |_obs, n, out| {
+                out[..n].fill(Val4 {
+                    c: 0.1,
+                    n: 0.05,
+                    w: 0.1,
+                    m: 5.0,
+                });
+            },
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                        .iter()
+                        .enumerate()
+                    {
+                        if ok {
+                            o[i] = 0.0;
+                        }
+                    }
+                }
+            },
+        );
+        assert_eq!(
+            win_res.root_eval,
+            Val4 {
+                c: 1.0,
+                n: 1.0,
+                w: 1.0,
+                m: 1.0,
+            }
+        );
+    }
+
+    #[test]
+    fn sims_one_trick_phase_preserves_top_prior_action() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 1;
+        st.phase = Phase::TrickPhase;
+        st.player_alcohol = 14;
+        st.player_alcohol_max = 15;
+        st.lp = 0;
+        st.max_lp = 0;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 9;
+        st.glass_drinks = [d10, d10, d10];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [true; 3];
+        st.glass_mult = [1; 3];
+        st.belief = BoardBelief::from_dealt([d10, d10, d10]);
+        st.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(TRICK_COOL_OFF as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+
+        let cool_act = Action::UseCoolOff.to_index();
+        let end_act = Action::EndTrickPhase.to_index();
+        let res = run_search_with(
+            &data,
+            &st,
+            1,
+            None,
+            |_obs, n, out| out[..n].fill(Val4::ZERO),
+            |_obs, _mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    o[cool_act] = 0.99f32.ln();
+                    o[end_act] = 0.01f32.ln();
+                }
+            },
+        );
+        assert_eq!(res.action, cool_act);
+    }
+
+    #[test]
+    fn halving_uses_full_budget_on_small_sims_and_resolved_arm_reallocation() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let hell = data.hellspirytus_idx as u8;
+
+        // Case 1: sims=4, 3 non-terminal classes -> spends all 4 sims (not 3).
+        let mut st4 = ChallengeState::new(&data, 1);
+        st4.phase = Phase::SelectGlass;
+        st4.player_alcohol = 0;
+        st4.player_alcohol_max = 100;
+        st4.fam_alcohol = 0;
+        st4.fam_alcohol_max = 100;
+        st4.glass_drinks = [d10, d10, d10];
+        st4.glass_intact = [true; 3];
+        st4.glass_opened = [true; 3];
+        st4.glass_mult = [1, 2, 3];
+        st4.belief = BoardBelief::from_dealt([d10, d10, d10]);
+        let mut tree4 = TreeSearch::new(&data, &st4, 4, None);
+        let mut batch = WaveBatch::new();
+        while !tree4.is_done() {
+            batch.clear();
+            tree4.prepare_wave(&data, &mut batch);
+            if tree4.is_done() {
+                break;
+            }
+            let c_out = vec![
+                Val4 {
+                    c: 0.5,
+                    n: 0.3,
+                    w: 0.6,
+                    m: 1.5,
+                };
+                batch.critic_rows()
+            ];
+            let a_out = vec![0.0f32; batch.actor_rows() * NUM_ACTIONS];
+            tree4.apply_wave(&data, &c_out, &a_out);
+        }
+        assert_eq!(tree4.spent, 4, "expected full budget 4 spent");
+
+        // Case 2: sims=32, 1 lethal resolved arm + 1 unresolved arm -> reallocates past 17 sims.
+        let mut st32 = ChallengeState::new(&data, 2);
+        st32.phase = Phase::SelectGlass;
+        st32.round = 99;
+        st32.lp = 0;
+        st32.max_lp = 0;
+        st32.player_alcohol = 12;
+        st32.player_alcohol_max = 15;
+        st32.fam_alcohol = 0;
+        st32.fam_alcohol_max = 100;
+        st32.glass_drinks = [hell, d10, d10];
+        st32.glass_intact = [true; 3];
+        st32.glass_opened = [true; 3];
+        st32.glass_mult = [1, 1, 1];
+        st32.belief = BoardBelief::from_dealt([hell, d10, d10]);
+        st32.belief.observe_original_slot(0, hell);
+        let mut tree32 = TreeSearch::new(&data, &st32, 32, None);
+        while !tree32.is_done() {
+            batch.clear();
+            tree32.prepare_wave(&data, &mut batch);
+            if tree32.is_done() {
+                break;
+            }
+            let c_out = vec![
+                Val4 {
+                    c: 0.5,
+                    n: 0.3,
+                    w: 0.6,
+                    m: 1.5,
+                };
+                batch.critic_rows()
+            ];
+            let a_out = vec![0.0f32; batch.actor_rows() * NUM_ACTIONS];
+            tree32.apply_wave(&data, &c_out, &a_out);
+        }
+        assert!(
+            tree32.spent > 17,
+            "expected resolved arm budget reallocated to unresolved arm, got spent={}",
+            tree32.spent
+        );
+    }
+
+    #[test]
+    fn terminal_states_do_not_panic_in_tree_search() {
+        let data = GameData::load_default().unwrap();
+        for cleared in [false, true] {
+            let mut st = ChallengeState::new(&data, 1);
+            st.phase = Phase::Terminal { cleared };
+            let tree = TreeSearch::new(&data, &st, 32, None);
+            assert!(tree.is_done());
+            let res = tree.finish();
+            assert!(!res.is_choice);
+            let expected = if cleared {
+                Val4 {
+                    c: 1.0,
+                    n: 1.0,
+                    w: 1.0,
+                    m: 0.0,
+                }
+            } else {
+                Val4::ZERO
+            };
+            assert_eq!(res.root_eval, expected);
+        }
+    }
+
+    #[test]
+    fn resolved_mixed_win_loss_root_matches_backup_across_consecutive_searches() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d20 = data.find_drink_index_by_id(20).unwrap() as u8;
+
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 99;
+        st.player_level = 20;
+        st.player_alcohol = 31;
+        st.player_alcohol_max = 34;
+        st.lp = 0;
+        st.max_lp = 3;
+        st.total_busts = 3;
+        st.fam_alcohol = 384;
+        st.fam_alcohol_max = 387;
+        st.active_fam_rules = 0;
+        st.glass_drinks = [d10, d10, d20];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [true; 3];
+        st.glass_mult = [1; 3];
+        st.belief = BoardBelief::from_dealt([d10, d10, d20]);
+        st.belief.observe_original_slot(0, d10);
+        st.belief.observe_original_slot(1, d10);
+        st.phase = Phase::SelectGlass;
+        st.double_fist_remaining = 2;
+        st.double_fist_proc_pct = 0;
+        st.first_player_pick = None;
+
+        let eval_actor = |_obs: &[f32], mask: &[bool], n: usize, out: &mut [f32]| {
+            for row in 0..n {
+                let m = &mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                o.fill(-1.0e9);
+                if m[24] && m[25] && m[26] {
+                    o[24] = 0.0;
+                    o[25] = 0.0;
+                    o[26] = 0.0;
+                } else if m[26] && (m[24] || m[25]) {
+                    let safe = if m[24] { 24 } else { 25 };
+                    o[safe] = 0.001f32.ln();
+                    o[26] = 0.999f32.ln();
+                } else {
+                    for (i, &ok) in m.iter().enumerate() {
+                        if ok {
+                            o[i] = 0.0;
+                        }
+                    }
+                }
+            }
+        };
+
+        let win_val = Val4 {
+            c: 1.0,
+            n: 1.0,
+            w: 1.0,
+            m: 1.0,
+        };
+        let res1 = run_search_with(
+            &data,
+            &st,
+            32,
+            None,
+            |_obs, n, out| out[..n].fill(Val4::ZERO),
+            eval_actor,
+        );
+        assert_eq!(res1.action, Action::SelectGlass(0).to_index());
+        assert_eq!(res1.root_eval, win_val);
+
+        st.step(&data, res1.action);
+        let res2 = run_search_with(
+            &data,
+            &st,
+            32,
+            None,
+            |_obs, n, out| out[..n].fill(Val4::ZERO),
+            eval_actor,
+        );
+        assert_eq!(res2.action, Action::SelectGlass(1).to_index());
+        assert_eq!(res2.root_eval, win_val);
+        assert!((res2.pi_imp[Action::SelectGlass(1).to_index()] - 1.0).abs() < 1e-6);
+        assert_eq!(res2.pi_imp[Action::SelectGlass(2).to_index()], 0.0);
+
+        st.step(&data, res2.action);
+        assert_eq!(st.phase, Phase::Terminal { cleared: true });
+    }
+
+    #[test]
+    fn sample_gumbel_open_stays_finite_on_max_u64_output() {
+        let mut rng = Rng::new(0xaf55f34f046b4dbe);
+        let g = sample_gumbel_open(&mut rng);
+        assert!(g.is_finite(), "expected finite gumbel sample, got {g}");
+    }
+
+    #[test]
+    fn resolved_equal_wins_with_different_branch_merge_orders_preserve_tie_and_unit_clear() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d20 = data.find_drink_index_by_id(20).unwrap() as u8;
+        let hell = data.hellspirytus_idx as u8;
+
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 99;
+        st.player_level = 20;
+        st.player_alcohol = 34;
+        st.player_alcohol_max = 47;
+        st.lp = 1;
+        st.max_lp = 3;
+        st.total_busts = 2;
+        st.fam_alcohol = 386;
+        st.fam_alcohol_max = 387;
+        st.active_fam_rules = 0;
+        st.hand = HandBuf::new();
+        st.glass_intact = [true; 3];
+        st.glass_mult = [1; 3];
+        st.double_fist_remaining = 0;
+        st.first_player_pick = None;
+        st.bell_of_confusion_active = true;
+        st.bell_proc_pct = 90;
+        st.phase = Phase::SelectGlass;
+        st.glass_drinks = [d10, hell, d20];
+        st.glass_opened = [false, true, false];
+        st.belief = BoardBelief::from_dealt([d10, d20, d20]);
+        st.belief.set_override(1, hell);
+
+        let res = run_search_with(
+            &data,
+            &st,
+            32,
+            None,
+            |_obs, n, out| out[..n].fill(Val4::ZERO),
+            |_obs, _mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    o[24] = 0.005f32.ln();
+                    o[25] = 0.99f32.ln();
+                    o[26] = 0.005f32.ln();
+                }
+            },
+        );
+        let win_val = Val4 {
+            c: 1.0,
+            n: 1.0,
+            w: 1.0,
+            m: 1.0,
+        };
+        assert_eq!(res.action, Action::SelectGlass(1).to_index());
+        assert_eq!(res.root_eval, win_val);
+        assert!(
+            (res.pi_imp[25] - 0.99).abs() < 1e-5,
+            "pi_1={}",
+            res.pi_imp[25]
+        );
+        assert!(
+            (res.pi_imp[24] - 0.005).abs() < 1e-5,
+            "pi_0={}",
+            res.pi_imp[24]
+        );
+        assert!(
+            (res.pi_imp[26] - 0.005).abs() < 1e-5,
+            "pi_2={}",
+            res.pi_imp[26]
+        );
+    }
+
+    #[test]
+    fn resolved_all_nan_critic_root_preserves_valid_pi_imp_and_exposes_non_finite_q() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 1;
+        st.phase = Phase::SelectGlass;
+        st.player_alcohol = 0;
+        st.player_alcohol_max = 100;
+        st.fam_alcohol = 9;
+        st.fam_alcohol_max = 10;
+        st.active_fam_rules = 0;
+        st.hand = HandBuf::new();
+        st.glass_drinks = [d10, d10, d10];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [true; 3];
+        st.glass_mult = [1, 2, 3];
+        st.belief = BoardBelief::from_dealt([d10, d10, d10]);
+
+        let res = run_search_with(
+            &data,
+            &st,
+            3,
+            None,
+            |_obs, n, out| {
+                out[..n].fill(Val4 {
+                    c: f32::NAN,
+                    n: 0.0,
+                    w: 0.0,
+                    m: 0.0,
+                });
+            },
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                        .iter()
+                        .enumerate()
+                    {
+                        if ok {
+                            o[i] = 0.0;
+                        }
+                    }
+                }
+            },
+        );
+        assert!(res.is_choice);
+        let sum: f32 = res.pi_imp.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "pi_imp sum={sum}");
+        assert!(res.pi_imp.iter().all(|&p| p.is_finite() && p >= 0.0));
+        assert!(!res.root_eval.is_finite());
+    }
+
+    #[test]
+    fn resolved_mixed_win_leaves_preserve_exact_tie_across_cheer_group_merge_orders() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d50 = data.find_drink_index_by_id(50).unwrap() as u8;
+        let d60 = data.find_drink_index_by_id(60).unwrap() as u8;
+        let hell = data.hellspirytus_idx as u8;
+
+        let make_state = |player_alcohol: i32, bell_proc_pct: u8| {
+            let mut st = ChallengeState::new(&data, 1);
+            st.round = 98;
+            st.player_level = 20;
+            st.max_lp = 3;
+            st.lp = 3;
+            st.player_alcohol = player_alcohol;
+            st.player_alcohol_max = 34;
+            st.fam_alcohol = 356;
+            st.fam_alcohol_max = 357;
+            st.coins = 100;
+            st.round_coin_multiplier = 1.0;
+            st.active_fam_rules = 0;
+            st.hand = HandBuf::new();
+            st.glass_intact = [true; 3];
+            st.glass_mult = [1; 3];
+            st.double_fist_remaining = 0;
+            st.first_player_pick = None;
+            st.bell_of_confusion_active = true;
+            st.bell_proc_pct = bell_proc_pct;
+            st.set_drink_unlocked(d50 as usize);
+            st.set_drink_unlocked(d60 as usize);
+            st.phase = Phase::SelectGlass;
+            st.glass_drinks = [d10, hell, d60];
+            st.glass_opened = [false, true, false];
+            st.belief = BoardBelief::from_dealt([d10, d50, d60]);
+            st.belief.set_override(1, hell);
+            st.validate(&data).unwrap();
+            st
+        };
+
+        let run_case = |st: &ChallengeState,
+                        coin_thresh: f32,
+                        c_hi: f32,
+                        c_lo: f32,
+                        priors: [f32; 3],
+                        expected_c: f32,
+                        expected_q_bits: u32,
+                        expected_slot: usize,
+                        label: &str| {
+            let res = run_search_with(
+                &data,
+                st,
+                32,
+                None,
+                |obs, n, out| {
+                    for row in 0..n {
+                        let coins = obs[row * OBS_DIM + 25] * 999.0;
+                        let c = if coins > coin_thresh { c_hi } else { c_lo };
+                        out[row] = Val4 {
+                            c,
+                            n: 0.0,
+                            w: 0.0,
+                            m: 0.0,
+                        };
+                    }
+                },
+                |_obs, _mask, n, out| {
+                    for row in 0..n {
+                        let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                        o.fill(-1.0e9);
+                        o[24] = priors[0].ln();
+                        o[25] = priors[1].ln();
+                        o[26] = priors[2].ln();
+                    }
+                },
+            );
+            assert_eq!(res.candidates.len(), 2, "{label}");
+            assert_eq!(
+                res.candidates[0].q_vec.c, res.candidates[1].q_vec.c,
+                "{label}: c0={} c1={}",
+                res.candidates[0].q_vec.c, res.candidates[1].q_vec.c
+            );
+            assert_eq!(res.candidates[0].q_vec.c, expected_c, "{label}");
+            assert_eq!(
+                res.candidates[0].q_vec.utility().to_bits(),
+                expected_q_bits,
+                "{label}"
+            );
+            assert_eq!(
+                res.candidates[0].q_vec.utility().to_bits(),
+                res.candidates[1].q_vec.utility().to_bits(),
+                "{label}"
+            );
+            assert_eq!(
+                res.action,
+                Action::SelectGlass(expected_slot).to_index(),
+                "{label}"
+            );
+            for s in 0..3 {
+                assert!(
+                    (res.pi_imp[24 + s] - priors[s]).abs() < 1e-5,
+                    "{label} pi_{s}={}",
+                    res.pi_imp[24 + s]
+                );
+            }
+        };
+
+        // Case 1: Bell 50% (R4-01).
+        let st_50 = make_state(10, 50);
+        run_case(
+            &st_50,
+            853.0,
+            1.0,
+            0.0,
+            [0.45, 0.10, 0.45],
+            0.5,
+            0x3f0c_bfb2,
+            0,
+            "bell50_1_0",
+        );
+
+        // Case 2: Bell 50% exact f32 midpoint (R6-01 Repro 1).
+        run_case(
+            &st_50,
+            853.0,
+            0.65f32,
+            0.35f32,
+            [0.45, 0.10, 0.45],
+            0.5,
+            0x3f0c_bfb2,
+            0,
+            "bell50_065_035",
+        );
+
+        // Case 3: Bell 70% (R5-01).
+        let st_70 = make_state(22, 70);
+        run_case(
+            &st_70,
+            877.0,
+            0.625,
+            0.0625,
+            [0.05, 0.90, 0.05],
+            0.45625f32,
+            0x3f01_8c7f,
+            1,
+            "bell70_0625_00625",
+        );
+
+        // Case 4: Bell 90% (R6-01 Repro 2).
+        let mut st_90 = make_state(34, 90);
+        st_90.player_alcohol_max = 47;
+        st_90.persistent_alcohol_max_bonus = 13;
+        st_90.lp = 1;
+        st_90.total_busts = 2;
+        let ice1 = data.find_soul_index_by_id("SOULS_UNIQUE_ICE01").unwrap();
+        let ice2 = data.find_soul_index_by_id("SOULS_UNIQUE_ICE02").unwrap();
+        st_90.insert_owned_soul(ice1);
+        st_90.insert_owned_soul(ice2);
+        st_90.validate(&data).unwrap();
+        run_case(
+            &st_90,
+            901.0,
+            0.30f32,
+            0.15f32,
+            [0.45, 0.10, 0.45],
+            f32::from_bits(0x3e91_eb86),
+            0x3eab_6ae9,
+            0,
+            "bell90_030_015",
+        );
+    }
+
+    #[test]
+    fn fam_change_exact_f64_weights_preserve_root_eval_c_bits() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = data.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[0]);
+        st.pending_fam_base_cost = 100;
+        st.validate(&data).unwrap();
+
+        let res = run_search_with(
+            &data,
+            &st,
+            1,
+            None,
+            |obs, n, out| {
+                for (row, dst) in out.iter_mut().enumerate().take(n) {
+                    let base = row * OBS_DIM;
+                    let c = if obs[base + 139] > 0.5 || obs[base + 141] > 0.5 {
+                        0.5f32
+                    } else {
+                        0.05f32
+                    };
+                    *dst = Val4 {
+                        c,
+                        n: 0.0,
+                        w: 0.0,
+                        m: 0.0,
+                    };
+                }
+            },
+            |_obs, _mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    o[42] = 0.1f32.ln();
+                    o[43] = 0.9f32.ln();
+                }
+            },
+        );
+        assert_eq!(res.root_eval.c.to_bits(), 0x3e26_6666);
+
+        // R7-03: single-only Fam change preserves raw weights and canonical grouping order so
+        // default [1,3,8,19,9], moved ID 3 [1,8,19,9,3], and reversed order all round identically
+        // to the exact midpoint tie-to-even 0x3ecccccc.
+        let eval_midpoint = |d: &GameData| -> u32 {
+            let r = run_search_with(
+                d,
+                &st,
+                1,
+                None,
+                |obs, n, out| {
+                    for (row, dst) in out.iter_mut().enumerate().take(n) {
+                        let base = row * OBS_DIM;
+                        let c = if obs[base + 139] > 0.5 {
+                            0.65f32
+                        } else {
+                            0.35f32
+                        };
+                        *dst = Val4 {
+                            c,
+                            n: 0.0,
+                            w: 0.0,
+                            m: 0.0,
+                        };
+                    }
+                },
+                |_obs, _mask, n, out| {
+                    for row in 0..n {
+                        let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                        o.fill(-1.0e9);
+                        o[42] = 0.1f32.ln();
+                        o[43] = 0.9f32.ln();
+                    }
+                },
+            );
+            r.root_eval.c.to_bits()
+        };
+        assert_eq!(eval_midpoint(&data), 0x3ecccccc);
+
+        let mut moved = data.clone();
+        let pos_id3 = moved.fam_tables[1]
+            .skills
+            .iter()
+            .position(|s| s.skill_idx == 2)
+            .unwrap();
+        let id3 = moved.fam_tables[1].skills.remove(pos_id3);
+        moved.fam_tables[1].skills.push(id3);
+        assert_eq!(eval_midpoint(&moved), 0x3ecccccc);
+
+        let mut reversed = data;
+        reversed.fam_tables[1].skills.reverse();
+        assert_eq!(eval_midpoint(&reversed), 0x3ecccccc);
+    }
+
+    #[test]
+    fn fam_change_mixed_and_duplicate_tables_are_permutation_invariant() {
+        use pukey_sim::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        fn for_each_perm<T>(items: &mut [T], k: usize, f: &mut impl FnMut(&[T])) {
+            if k == 1 {
+                f(items);
+                return;
+            }
+            for_each_perm(items, k - 1, f);
+            for i in 0..k - 1 {
+                if k.is_multiple_of(2) {
+                    items.swap(i, k - 1);
+                } else {
+                    items.swap(0, k - 1);
+                }
+                for_each_perm(items, k - 1, f);
+            }
+        }
+
+        let eval_c_bits = |d: &GameData,
+                           st: &ChallengeState,
+                           is_hi: fn(&[f32]) -> bool,
+                           hi: f32,
+                           lo: f32|
+         -> u32 {
+            let res = run_search_with(
+                d,
+                st,
+                1,
+                None,
+                |obs, n, out| {
+                    for (row, dst) in out.iter_mut().enumerate().take(n) {
+                        let base = row * OBS_DIM;
+                        let c = if is_hi(&obs[base..base + OBS_DIM]) {
+                            hi
+                        } else {
+                            lo
+                        };
+                        *dst = Val4 {
+                            c,
+                            n: 0.0,
+                            w: 0.0,
+                            m: 0.0,
+                        };
+                    }
+                },
+                |_obs, _mask, n, out| {
+                    for row in 0..n {
+                        let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                        o.fill(-1.0e9);
+                        o[42] = 0.1f32.ln();
+                        o[43] = 0.9f32.ln();
+                    }
+                },
+            );
+            res.root_eval.c.to_bits()
+        };
+
+        // Case A: default Round 28 L2 mixed forced combo across all 120 permutations of the
+        // 5 eligible singles [0, 2, 7, 18, 8] -> exact midpoint tie-to-even 0x3eeccccc.
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = data.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[7, 0]);
+        st.pending_fam_base_cost = 140;
+        st.validate(&data).unwrap();
+
+        let is_pair_89_or_13 = |obs: &[f32]| -> bool {
+            (obs[146] > 0.5 && obs[147] > 0.5) || (obs[139] > 0.5 && obs[141] > 0.5)
+        };
+        assert_eq!(
+            eval_c_bits(&data, &st, is_pair_89_or_13, 0.5f32, 0.45f32),
+            0x3eeccccc
+        );
+
+        let elig_indices = [0usize, 2, 7, 18, 8];
+        let mut elig_rows: Vec<FamTableEntry> = elig_indices
+            .iter()
+            .map(|&sk| {
+                data.fam_tables[1]
+                    .skills
+                    .iter()
+                    .find(|s| s.skill_idx == sk)
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        let rest_rows: Vec<FamTableEntry> = data.fam_tables[1]
+            .skills
+            .iter()
+            .filter(|s| !elig_indices.contains(&s.skill_idx))
+            .cloned()
+            .collect();
+        let mut perm_count = 0usize;
+        let len = elig_rows.len();
+        for_each_perm(&mut elig_rows, len, &mut |perm| {
+            let mut d = data.clone();
+            d.fam_tables[1].skills = perm
+                .iter()
+                .cloned()
+                .chain(rest_rows.iter().cloned())
+                .collect();
+            assert_eq!(
+                eval_c_bits(&d, &st, is_pair_89_or_13, 0.5f32, 0.45f32),
+                0x3eeccccc,
+                "permutation {perm_count} drifted"
+            );
+            perm_count += 1;
+        });
+        assert_eq!(perm_count, 120);
+
+        // Case B: duplicate fixed combo rows [1.0, 2^-53, 2^-53] for [0, 18] + [1.0] for [7, 8]
+        // across all 24 permutations. With (0.45, 0.35), faithful f64 division yields 0x3ecccccc;
+        // with (0x3f7ffffc, 0x33000000), all 24 yield 0x3efffffd (vs 0x3efffffc when dropping 2^-52).
+        let mut dup_rows = vec![
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(18),
+                random_pair: false,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(18),
+                random_pair: false,
+                weight: 2.0f32.powi(-53),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(18),
+                random_pair: false,
+                weight: 2.0f32.powi(-53),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(7),
+                skill_b: Some(8),
+                random_pair: false,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+        ];
+        let is_pair_1_19 = |obs: &[f32]| -> bool { obs[139] > 0.5 && obs[157] > 0.5 };
+        let mut dup_count = 0usize;
+        let dlen = dup_rows.len();
+        for_each_perm(&mut dup_rows, dlen, &mut |perm| {
+            let mut d = data.clone();
+            d.fam_tables[1].combos = perm.to_vec();
+            assert_eq!(
+                eval_c_bits(&d, &st, is_pair_1_19, 0.45f32, 0.35f32),
+                0x3ecccccc,
+                "dup permutation {dup_count} drifted"
+            );
+            assert_eq!(
+                eval_c_bits(
+                    &d,
+                    &st,
+                    is_pair_1_19,
+                    f32::from_bits(0x3f7ffffc),
+                    f32::from_bits(0x33000000),
+                ),
+                0x3efffffd,
+                "distinguishing dup permutation {dup_count} drifted"
+            );
+            dup_count += 1;
+        });
+        assert_eq!(dup_count, 24);
+    }
+
+    #[test]
+    fn fam_change_nonforced_equal_expectation_critics_match_exact_midpoint() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol_max = data.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[0]);
+        st.pending_fam_base_cost = 100;
+
+        let eval_critic = |alc: i32, critic_b: bool, hi: f32, lo: f32| -> u32 {
+            let mut s = st.clone();
+            s.fam_alcohol = alc;
+            let res = run_search_with(
+                &data,
+                &s,
+                1,
+                None,
+                |obs, n, out| {
+                    for (row, dst) in out.iter_mut().enumerate().take(n) {
+                        let base = row * OBS_DIM;
+                        let sl = &obs[base..base + OBS_DIM];
+                        let active = (139..158).filter(|&i| sl[i] > 0.5).count();
+                        let pair_hit =
+                            (sl[146] > 0.5 && sl[147] > 0.5) || (sl[139] > 0.5 && sl[141] > 0.5);
+                        let single_hit = if critic_b {
+                            active == 1 && sl[146] > 0.5
+                        } else {
+                            active == 1 && (sl[139] > 0.5 || sl[141] > 0.5)
+                        };
+                        *dst = Val4 {
+                            c: if pair_hit || single_hit { hi } else { lo },
+                            n: 0.0,
+                            w: 0.0,
+                            m: 0.0,
+                        };
+                    }
+                },
+                |_obs, _mask, n, out| {
+                    for row in 0..n {
+                        let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                        o.fill(-1.0e9);
+                        o[42] = 0.1f32.ln();
+                        o[43] = 0.9f32.ln();
+                    }
+                },
+            );
+            res.root_eval.c.to_bits()
+        };
+
+        for alc in 1..=93 {
+            let a = eval_critic(alc, false, 0.5f32, 0.45f32);
+            let b = eval_critic(alc, true, 0.5f32, 0.45f32);
+            assert_eq!(a, 0x3eeccccc, "alc={alc} critic A got {a:#x}");
+            assert_eq!(b, 0x3eeccccc, "alc={alc} critic B got {b:#x}");
+            let ra = eval_critic(
+                alc,
+                false,
+                f32::from_bits(0x3f7ffffc),
+                f32::from_bits(0x33000000),
+            );
+            let rb = eval_critic(
+                alc,
+                true,
+                f32::from_bits(0x3f7ffffc),
+                f32::from_bits(0x33000000),
+            );
+            assert_eq!(ra, 0x3e7ffffe, "alc={alc} R10-01 critic A got {ra:#x}");
+            assert_eq!(rb, 0x3e7ffffe, "alc={alc} R10-01 critic B got {rb:#x}");
+        }
+        for alc in [34, 59] {
+            assert_eq!(eval_critic(alc, false, 0.45f32, 0.5f32), 0x3ef9999a);
+            assert_eq!(eval_critic(alc, true, 0.45f32, 0.5f32), 0x3ef9999a);
+        }
     }
 }

@@ -1,16 +1,15 @@
-mod distill;
 mod eval;
 mod gpu_eval;
-mod mcts;
 mod model;
 mod optim;
-mod perturb;
 mod snapshot_bank;
 mod train;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use pukey_engine::Val4;
 use pukey_engine::cpu_infer::CpuNet;
+use pukey_engine::search::DEFAULT_SEARCH_SIMS;
 use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Rng};
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -18,16 +17,14 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 use tch::{Device, Tensor};
 
-use crate::distill::{DistillConfig, run_distillation, validate_crn_config};
 use crate::eval::{
     AgentMode, diagnose_model, eval_agent, eval_cliff_snapshots, format_cliff_summary,
 };
 use crate::model::{
     ModelArch, PolicyValueNet, cpu_net_from_model, select_device, select_greedy_action,
 };
-use crate::perturb::{probe_start_distributions, validate_probe_args};
 use crate::snapshot_bank::{
-    SnapshotMode, generate_explore_random, load_cliff_bench_jsonl, save_cliff_bench_jsonl,
+    generate_explore_random, load_cliff_bench_jsonl, save_cliff_bench_jsonl,
 };
 use crate::train::{TrainConfig, run_training};
 
@@ -48,36 +45,35 @@ enum EvalModeArg {
     Random,
     Policy,
     Search,
-    Mcts,
     All,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Benchmark simulator speed and CPU vs MPS network inference throughput.
+    /// Benchmark simulator speed and CPU vs GPU network inference throughput.
     Bench {
         #[arg(long, default_value_t = 500)]
         episodes: usize,
     },
-    /// Train the PPO policy+value network in 99-round Challenge Mode (starting Lv.1).
+    /// Train the Gumbel-PVI policy+value network in 99-round Challenge Mode (starting Lv.1).
     Train {
-        #[arg(long, default_value_t = 12_000_000)]
-        steps: usize,
-        #[arg(long, default_value_t = 64)]
-        envs: usize,
-        #[arg(long, default_value_t = 512)]
-        rollout_steps: usize,
+        #[arg(long, default_value_t = 200)]
+        iters: usize,
+        #[arg(long, default_value_t = 256)]
+        episodes_per_iter: usize,
+        #[arg(long, default_value_t = DEFAULT_SEARCH_SIMS)]
+        sims: usize,
+        #[arg(long, default_value_t = 4)]
+        epochs: usize,
         #[arg(long, default_value_t = 2048)]
         minibatch_size: usize,
         #[arg(long, default_value = "auto")]
         device: String,
-        #[arg(long, default_value_t = 3e-4)]
-        lr: f64,
-        #[arg(long, default_value_t = 0.015)]
-        ent_start: f64,
-        #[arg(long, default_value_t = 0.002)]
-        ent_end: f64,
-        #[arg(long, default_value_t = 15)]
+        #[arg(long, default_value_t = 2e-4)]
+        lr_actor: f64,
+        #[arg(long, default_value_t = 2e-4)]
+        lr_critic: f64,
+        #[arg(long, default_value_t = 5)]
         eval_every: usize,
         #[arg(long, default_value_t = 128)]
         eval_episodes: usize,
@@ -87,47 +83,10 @@ enum Command {
         resume: Option<PathBuf>,
         #[arg(long, default_value = "checkpoints/challenge")]
         out_dir: PathBuf,
-        #[arg(long, value_enum, default_value_t = SnapshotMode::V9)]
-        snapshot_mode: SnapshotMode,
-        #[arg(long)]
-        snapshot_bank: Option<PathBuf>,
         #[arg(long)]
         cliff_bench: Option<PathBuf>,
     },
-    /// Distill Belief Expectimax Search oracle via AlphaZero Policy+Value Iteration (PVI).
-    Distill {
-        #[arg(long, default_value_t = 4)]
-        iters: usize,
-        #[arg(long, default_value_t = 600)]
-        policy_episodes: usize,
-        #[arg(long, default_value_t = 16)]
-        anchor_episodes: usize,
-        #[arg(long, default_value_t = 4)]
-        epochs: usize,
-        #[arg(long, default_value_t = 2048)]
-        batch_size: usize,
-        #[arg(long, default_value = "auto")]
-        device: String,
-        #[arg(long, default_value_t = 2e-4)]
-        lr: f64,
-        #[arg(long, default_value_t = 512)]
-        eval_episodes: usize,
-        #[arg(long, default_value_t = 500_000)]
-        seed: u64,
-        #[arg(long)]
-        resume: PathBuf,
-        #[arg(long, default_value = "checkpoints/challenge_dagger")]
-        out_dir: PathBuf,
-        #[arg(long, default_value_t = 192)]
-        crn_roots: usize,
-        #[arg(long, default_value_t = 8)]
-        crn_seeds: usize,
-        #[arg(long)]
-        snapshot_bank: Option<PathBuf>,
-        #[arg(long)]
-        cliff_bench: Option<PathBuf>,
-    },
-    /// Evaluate Random, Policy, Belief Expectimax Search, and/or Belief MCTS agents over fixed seeds.
+    /// Evaluate Random, Policy, and/or Gumbel-CBMCTS Search agents over fixed seeds.
     Eval {
         #[arg(long, value_enum, default_value_t = EvalModeArg::All)]
         mode: EvalModeArg,
@@ -135,7 +94,7 @@ enum Command {
         model: Option<PathBuf>,
         #[arg(long, default_value_t = 100)]
         episodes: usize,
-        #[arg(long, default_value_t = 256)]
+        #[arg(long, default_value_t = DEFAULT_SEARCH_SIMS)]
         sims: usize,
         #[arg(long, default_value = "auto")]
         device: String,
@@ -148,7 +107,7 @@ enum Command {
         #[arg(long)]
         cliff_bench: Option<PathBuf>,
     },
-    /// Run Critic calibration and Policy-vs-Search disagreement diagnostics.
+    /// Run Val4 Critic calibration and Policy-vs-Search disagreement diagnostics.
     Diagnose {
         #[arg(long)]
         model: PathBuf,
@@ -156,6 +115,8 @@ enum Command {
         episodes: usize,
         #[arg(long, default_value_t = 20)]
         search_episodes: usize,
+        #[arg(long, default_value_t = DEFAULT_SEARCH_SIMS)]
+        sims: usize,
         #[arg(long, default_value = "cpu")]
         device: String,
         #[arg(long, default_value_t = 20_000)]
@@ -181,23 +142,18 @@ enum Command {
         #[arg(long, default_value = "auto")]
         device: String,
     },
-    /// Empirically benchmark start-state distributions (RawBank vs UniformRandom vs PolicyAnchored).
-    ProbeStarts {
-        #[arg(long)]
-        model: PathBuf,
-        #[arg(long)]
-        snapshot_bank: PathBuf,
-        #[arg(long, default_value_t = 256)]
-        count: usize,
-        #[arg(long, default_value_t = 128)]
-        search_sample: usize,
-        #[arg(long, default_value_t = 120)]
-        max_uniform_k: usize,
-        #[arg(long, default_value = "cpu")]
-        device: String,
-        #[arg(long, default_value_t = 20_000)]
-        seed: u64,
-    },
+}
+
+fn validate_eval_args(mode: EvalModeArg, has_model: bool, sims: usize) -> Result<()> {
+    if matches!(mode, EvalModeArg::Policy | EvalModeArg::Search) && !has_model {
+        bail!("--model is required when --mode is policy or search");
+    }
+    if sims == 0
+        && (matches!(mode, EvalModeArg::Search) || (matches!(mode, EvalModeArg::All) && has_model))
+    {
+        bail!("--sims must be >= 1 when search evaluation is enabled");
+    }
+    Ok(())
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -465,10 +421,6 @@ fn configure_rayon_pool_from_cgroup() {
     }
 }
 
-fn validate_distill_cli_args(crn_roots: usize, crn_seeds: usize) -> Result<()> {
-    validate_crn_config(crn_roots, crn_seeds)
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
     configure_rayon_pool_from_cgroup();
@@ -489,8 +441,7 @@ fn main() -> Result<()> {
                     let mut rng = Rng::new(1000 + ep as u64);
                     let mut mask = [false; NUM_ACTIONS];
                     let mut steps = 0usize;
-                    while !st.is_terminal() && st.turn_in_round < eval::MAX_ROLLOUT_TURNS_PER_ROUND
-                    {
+                    while !st.is_terminal() && steps < eval::MAX_EPISODE_STEPS_SAFETY {
                         st.legal_action_mask(&data, &mut mask);
                         let legal: Vec<usize> = mask
                             .iter()
@@ -511,7 +462,7 @@ fn main() -> Result<()> {
                 (total_steps as f64) / elapsed
             );
 
-            // Compare CpuNet, tch Cpu, and tch Mps 51.2k-step inference batch throughput (200 x 256).
+            // Compare CpuNet, tch Cpu, and tch GPU 51.2k-step inference batch throughput (200 x 256).
             let batch = 256usize;
             let iters = 200usize;
             let total_samples = (iters * batch) as f64;
@@ -540,20 +491,8 @@ fn main() -> Result<()> {
                 let net = PolicyValueNet::new_with_arch(Device::Cpu, model_arch);
                 let cpu_net = cpu_net_from_model(&net);
                 let mut lp_out = vec![0.0f32; batch * NUM_ACTIONS];
-                let mut v_out = vec![0.0f32; batch];
-                let mut pr_out = vec![0.0f32; batch];
-                let mut pc_out = vec![0.0f32; batch];
-                let mut pnd_out = vec![0.0f32; batch];
-                cpu_net.infer_batch_full(
-                    &bench_obs,
-                    &bench_mask,
-                    batch,
-                    &mut lp_out,
-                    &mut v_out,
-                    &mut pr_out,
-                    &mut pc_out,
-                    &mut pnd_out,
-                );
+                let mut v_out = vec![Val4::default(); batch];
+                cpu_net.infer_batch_full(&bench_obs, &bench_mask, batch, &mut lp_out, &mut v_out);
                 let t0 = Instant::now();
                 for _ in 0..iters {
                     cpu_net.infer_batch_full(
@@ -562,9 +501,6 @@ fn main() -> Result<()> {
                         batch,
                         &mut lp_out,
                         &mut v_out,
-                        &mut pr_out,
-                        &mut pc_out,
-                        &mut pnd_out,
                     );
                 }
                 let dt = t0.elapsed().as_secs_f64().max(1e-6);
@@ -585,14 +521,7 @@ fn main() -> Result<()> {
 
                 let t2 = Instant::now();
                 for _ in 0..iters {
-                    cpu_net.infer_batch_critic(
-                        &bench_obs,
-                        batch,
-                        &mut v_out,
-                        &mut pr_out,
-                        &mut pc_out,
-                        &mut pnd_out,
-                    );
+                    cpu_net.infer_batch_critic(&bench_obs, batch, &mut v_out);
                 }
                 let dt_c = t2.elapsed().as_secs_f64().max(1e-6);
                 println!(
@@ -611,14 +540,7 @@ fn main() -> Result<()> {
                     let seq_a = n_tot / ts_a.elapsed().as_secs_f64().max(1e-6);
                     let ts_c = Instant::now();
                     for _ in 0..reps {
-                        cpu_net.infer_batch_critic_seq(
-                            &bench_obs,
-                            bs,
-                            &mut v_out,
-                            &mut pr_out,
-                            &mut pc_out,
-                            &mut pnd_out,
-                        );
+                        cpu_net.infer_batch_critic_seq(&bench_obs, bs, &mut v_out);
                     }
                     let seq_c = n_tot / ts_c.elapsed().as_secs_f64().max(1e-6);
                     let tp_a = Instant::now();
@@ -650,8 +572,8 @@ fn main() -> Result<()> {
                 let t0 = Instant::now();
                 tch::no_grad(|| {
                     for _ in 0..iters {
-                        let (lp, _, v, rnd_l, clr_l, nd_l) = net.forward_all(&obs, &mask);
-                        let _ = f64::try_from((v + rnd_l + clr_l + nd_l).sum(tch::Kind::Float));
+                        let (lp, _logits, val4) = net.forward_all(&obs, &mask);
+                        let _ = f64::try_from(val4.sum(tch::Kind::Float));
                         let _ = lp;
                     }
                 });
@@ -661,49 +583,43 @@ fn main() -> Result<()> {
                     total_samples / dt
                 );
 
-                // Realistic GPU training-step throughput (Critic fwd+bwd+FlatAdamW at B=2048 & 4096).
+                // Realistic GPU training-step throughput (Val4 Critic fwd+bwd+FlatAdamW at B=2048 & 4096).
                 if dev != Device::Cpu {
-                    let mut opt = crate::optim::FlatAdamW::new(&net.critic_vs, 1.0e-4);
-                    let edges = crate::model::make_value_bin_edges(dev);
+                    let mut opt = crate::optim::FlatAdamW::new(&net.critic_vs, 1.0e-2);
                     for &tb in &[2048usize, 4096] {
                         let t_obs =
                             Tensor::randn([tb as i64, OBS_DIM as i64], (tch::Kind::Float, dev));
-                        let t_ret = Tensor::zeros([tb as i64], (tch::Kind::Float, dev));
-                        let t_y = Tensor::full([tb as i64], 0.5, (tch::Kind::Float, dev));
+                        let t_yc = Tensor::full([tb as i64], 0.5, (tch::Kind::Float, dev));
+                        let t_yn = Tensor::full([tb as i64], 0.25, (tch::Kind::Float, dev));
+                        let t_yw = Tensor::full([tb as i64], 0.5, (tch::Kind::Float, dev));
+                        let t_yt = Tensor::full([tb as i64], 3.0, (tch::Kind::Float, dev));
+                        let t_valid = Tensor::ones([tb as i64], (tch::Kind::Float, dev));
                         // Warmup
                         for _ in 0..3 {
-                            let (vl, rl, cl, nl) = net.forward_critic_logits(&t_obs);
-                            let tp = crate::model::hl_gauss_targets(&t_ret, &edges);
-                            let loss = -(tp * vl.log_softmax(-1, tch::Kind::Float))
-                                .sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float)
-                                .mean(tch::Kind::Float)
-                                + (rl - &t_y).square().mean(tch::Kind::Float)
-                                + (cl - &t_y).square().mean(tch::Kind::Float)
-                                + (nl - &t_y).square().mean(tch::Kind::Float);
-                            opt.backward_step(&loss, 1e-4, 0.5);
+                            let logits = net.forward_critic_logits(&t_obs);
+                            let loss = crate::train::masked_critic_loss(
+                                &logits, &t_yc, &t_yn, &t_yw, &t_yt, &t_valid,
+                            );
+                            opt.backward_step(&loss, 2e-4, 0.5);
                         }
                         if matches!(dev, Device::Cuda(_)) {
                             tch::Cuda::synchronize(0);
                         } else {
-                            let _ = f64::try_from(t_ret.sum(tch::Kind::Float));
+                            let _ = f64::try_from(t_yc.sum(tch::Kind::Float));
                         }
                         let steps = 20usize;
                         let ts = Instant::now();
                         for _ in 0..steps {
-                            let (vl, rl, cl, nl) = net.forward_critic_logits(&t_obs);
-                            let tp = crate::model::hl_gauss_targets(&t_ret, &edges);
-                            let loss = -(tp * vl.log_softmax(-1, tch::Kind::Float))
-                                .sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float)
-                                .mean(tch::Kind::Float)
-                                + (rl - &t_y).square().mean(tch::Kind::Float)
-                                + (cl - &t_y).square().mean(tch::Kind::Float)
-                                + (nl - &t_y).square().mean(tch::Kind::Float);
-                            opt.backward_step(&loss, 1e-4, 0.5);
+                            let logits = net.forward_critic_logits(&t_obs);
+                            let loss = crate::train::masked_critic_loss(
+                                &logits, &t_yc, &t_yn, &t_yw, &t_yt, &t_valid,
+                            );
+                            opt.backward_step(&loss, 2e-4, 0.5);
                         }
                         if matches!(dev, Device::Cuda(_)) {
                             tch::Cuda::synchronize(0);
                         } else {
-                            let _ = f64::try_from(t_ret.sum(tch::Kind::Float));
+                            let _ = f64::try_from(t_yc.sum(tch::Kind::Float));
                         }
                         let ms = ts.elapsed().as_secs_f64() * 1000.0 / (steps as f64);
                         println!(
@@ -715,107 +631,46 @@ fn main() -> Result<()> {
             }
         }
         Command::Train {
-            steps,
-            envs,
-            rollout_steps,
+            iters,
+            episodes_per_iter,
+            sims,
+            epochs,
             minibatch_size,
             device,
-            lr,
-            ent_start,
-            ent_end,
+            lr_actor,
+            lr_critic,
             eval_every,
             eval_episodes,
             seed,
             resume,
             out_dir,
-            snapshot_mode,
-            snapshot_bank,
             cliff_bench,
         } => {
             let dev = select_device(&device)?;
             let cliff_states = match cliff_bench {
-                Some(ref p) => crate::snapshot_bank::load_cliff_bench_jsonl(p, &data)?,
+                Some(ref p) => load_cliff_bench_jsonl(p, &data)?,
                 None => Vec::new(),
             };
             println!(
-                "Starting PPO training on {dev:?}: Challenge Lv.1->20, steps={steps}, envs={envs}, rollout={rollout_steps}, mb={minibatch_size}, snapshot_mode={snapshot_mode:?}, cliff_bench={}",
+                "Starting Gumbel-PVI training on {dev:?}: Challenge Lv.1->20, iters={iters}, episodes_per_iter={episodes_per_iter}, sims={sims}, epochs={epochs}, mb={minibatch_size}, cliff_bench={}",
                 cliff_states.len()
             );
             let cfg = TrainConfig {
-                total_steps: steps,
-                num_envs: envs,
-                rollout_steps,
-                device: dev,
-                lr,
-                gae_lambda: 0.95,
-                epochs: 3,
+                iters,
+                episodes_per_iter,
+                sims,
+                epochs,
                 minibatch_size,
-                clip_eps: 0.2,
-                value_coef: 1.0,
-                clear_coef: 1.0,
-                ent_start,
-                ent_end,
-                eval_every_updates: eval_every,
+                device: dev,
+                lr_actor,
+                lr_critic,
+                eval_every,
                 eval_episodes,
                 seed,
                 out_dir,
-                snapshot_mode,
-                snapshot_bank_path: snapshot_bank,
                 cliff_states,
             };
             run_training(&data, &cfg, resume.as_deref())?;
-        }
-        Command::Distill {
-            iters,
-            policy_episodes,
-            anchor_episodes,
-            epochs,
-            batch_size,
-            device,
-            lr,
-            eval_episodes,
-            seed,
-            resume,
-            out_dir,
-            crn_roots,
-            crn_seeds,
-            snapshot_bank,
-            cliff_bench,
-        } => {
-            validate_distill_cli_args(crn_roots, crn_seeds)?;
-            let dev = select_device(&device)?;
-            let cliff_states = if let Some(ref p) = cliff_bench {
-                let states = load_cliff_bench_jsonl(p, &data)?;
-                println!(
-                    "Loaded {} Track-B cliff bench states from {}",
-                    states.len(),
-                    p.display()
-                );
-                states
-            } else {
-                Vec::new()
-            };
-            println!(
-                "Starting AlphaZero PVI distillation on {dev:?}: Challenge Lv.1->20, iters={iters}, pol_eps={policy_episodes}, anchor_eps={anchor_episodes}, epochs={epochs}, crn_roots={crn_roots}, crn_seeds={crn_seeds}, resume={}",
-                resume.display()
-            );
-            let cfg = DistillConfig {
-                iters,
-                policy_episodes,
-                anchor_episodes,
-                epochs,
-                batch_size,
-                device: dev,
-                lr,
-                eval_episodes,
-                seed,
-                out_dir,
-                crn_roots,
-                crn_seeds,
-                snapshot_bank_path: snapshot_bank,
-                cliff_states,
-            };
-            run_distillation(&data, &cfg, &resume)?;
         }
         Command::Eval {
             mode,
@@ -828,6 +683,7 @@ fn main() -> Result<()> {
             trace_from_round,
             cliff_bench,
         } => {
+            validate_eval_args(mode, model.is_some(), sims)?;
             let dev = select_device(&device)?;
             let net_opt = if let Some(path) = &model {
                 let net = PolicyValueNet::load_from_path(path, dev, None)?;
@@ -851,13 +707,12 @@ fn main() -> Result<()> {
             let modes = match mode {
                 EvalModeArg::Random => vec![AgentMode::Random],
                 EvalModeArg::Policy => vec![AgentMode::Policy],
-                EvalModeArg::Search => vec![AgentMode::Search],
-                EvalModeArg::Mcts => vec![AgentMode::Mcts(sims)],
+                EvalModeArg::Search => vec![AgentMode::Search(sims)],
                 EvalModeArg::All => {
                     let mut v = vec![AgentMode::Random];
                     if net_opt.is_some() {
                         v.push(AgentMode::Policy);
-                        v.push(AgentMode::Search);
+                        v.push(AgentMode::Search(sims));
                     }
                     v
                 }
@@ -885,13 +740,17 @@ fn main() -> Result<()> {
             model,
             episodes,
             search_episodes,
+            sims,
             device,
             seed,
         } => {
+            if search_episodes > 0 && sims == 0 {
+                bail!("--sims must be >= 1 when --search-episodes > 0");
+            }
             let dev = select_device(&device)?;
             let net = PolicyValueNet::load_from_path(&model, dev, None)?;
             println!("Loaded {} ({:?})", model.display(), net.arch());
-            diagnose_model(&data, &net, episodes, search_episodes, seed);
+            diagnose_model(&data, &net, episodes, search_episodes, sims, seed);
         }
         Command::ExportWeights { model, out } => {
             let net = PolicyValueNet::load_from_path(&model, Device::Cpu, None)?;
@@ -910,29 +769,6 @@ fn main() -> Result<()> {
             device,
         } => {
             build_cliff_bench(&data, &out, count, seed, model.as_deref(), &device)?;
-        }
-        Command::ProbeStarts {
-            model,
-            snapshot_bank,
-            count,
-            search_sample,
-            max_uniform_k,
-            device,
-            seed,
-        } => {
-            validate_probe_args(count, max_uniform_k)?;
-            let dev = select_device(&device)?;
-            let net = PolicyValueNet::load_from_path(&model, dev, None)?;
-            let bank = crate::snapshot_bank::SnapshotBank::load_jsonl(&snapshot_bank, &data)?;
-            probe_start_distributions(
-                &data,
-                &net,
-                &bank,
-                count,
-                search_sample,
-                max_uniform_k,
-                seed,
-            )?;
         }
     }
     Ok(())
@@ -1029,17 +865,17 @@ pub(crate) fn export_and_verify_pukey(
     cpu_net.infer_actor_one_tls(&obs, &mask, &mut lp_orig);
     reloaded.infer_actor_one_tls(&obs, &mask, &mut lp_reloaded);
 
-    let (mut v0, mut r0, mut c0, mut n0) = ([0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1]);
-    let (mut v1, mut r1, mut c1, mut n1) = ([0.0f32; 1], [0.0f32; 1], [0.0f32; 1], [0.0f32; 1]);
-    cpu_net.infer_batch_critic_seq(&obs, 1, &mut v0, &mut r0, &mut c0, &mut n0);
-    reloaded.infer_batch_critic_seq(&obs, 1, &mut v1, &mut r1, &mut c1, &mut n1);
+    let mut v0 = [Val4::default(); 1];
+    let mut v1 = [Val4::default(); 1];
+    cpu_net.infer_batch_critic_seq(&obs, 1, &mut v0);
+    reloaded.infer_batch_critic_seq(&obs, 1, &mut v1);
 
     let max_diff = check_pukey_parity(
         &mask,
         &lp_orig,
         &lp_reloaded,
-        [v0[0], r0[0], c0[0], n0[0]],
-        [v1[0], r1[0], c1[0], n1[0]],
+        v0[0].to_array(),
+        v1[0].to_array(),
     )?;
     Ok((std::fs::metadata(out)?.len(), max_diff))
 }
@@ -1126,29 +962,18 @@ where
                     let mut mask = [false; NUM_ACTIONS];
                     let mut lp = [0.0f32; NUM_ACTIONS];
 
-                    while !st.is_terminal() && st.turn_in_round < eval::MAX_ROLLOUT_TURNS_PER_ROUND
-                    {
+                    let mut steps = 0usize;
+                    while !st.is_terminal() && steps < eval::MAX_EPISODE_STEPS_SAFETY {
+                        steps += 1;
                         st.legal_action_mask(data, &mut mask);
-                        let mut legal_cnt = 0usize;
-                        let mut first_act = 0usize;
-                        for (i, &ok) in mask.iter().enumerate() {
-                            if ok {
-                                if legal_cnt == 0 {
-                                    first_act = i;
-                                }
-                                legal_cnt += 1;
-                                if legal_cnt > 1 {
-                                    break;
-                                }
-                            }
-                        }
-                        let act = if legal_cnt <= 1 {
-                            first_act
-                        } else {
-                            st.write_obs(data, &mut obs);
-                            cpu_net.infer_actor_one_tls(&obs, &mask, &mut lp);
-                            select_greedy_action(&st, &lp, &mask)
-                        };
+                        let act =
+                            if let Some(forced) = eval::sole_equiv_class_action(data, &st, &mask) {
+                                forced
+                            } else {
+                                st.write_obs(data, &mut obs);
+                                cpu_net.infer_actor_one_tls(&obs, &mask, &mut lp);
+                                select_greedy_action(&st, &lp, &mask)
+                            };
                         let cur_round = st.round;
                         let res = st.step(data, act);
                         if res.player_busted {
@@ -1248,18 +1073,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu_eval::WaveEvaluator;
     use pukey_engine::cpu_infer::CpuScratch;
-    use pukey_engine::search;
     use pukey_sim::action::{Action, CardKind};
-    use pukey_sim::belief::BoardBelief;
     use pukey_sim::state::{
         FAM_DOUBLE, HandBuf, HandCard, Phase, TRICK_CHECK, TRICK_COOL_OFF, TRICK_DOUBLE_FIST,
-        TRICK_HEAVEN_OR_HELL, TRICK_PUKEY_KISS,
     };
+
+    fn assert_val4_close(a: Val4, b: Val4, tol: f32, ctx: &str) {
+        for (i, (x, y)) in a.to_array().into_iter().zip(b.to_array()).enumerate() {
+            assert!(
+                (x - y).abs() < tol,
+                "{ctx} head {i} mismatch: {x} vs {y} (tol={tol})"
+            );
+        }
+    }
 
     #[test]
     fn model_forward_shapes_and_masking() {
-        use crate::model::NUM_VALUE_BINS;
         use pukey_sim::{
             GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET,
         };
@@ -1272,14 +1103,10 @@ mod tests {
         mask_raw[2 * NUM_ACTIONS + Action::LeaveSoulShop.to_index()] = true;
         mask_raw[3 * NUM_ACTIONS + 24] = true;
         let mask_t = Tensor::from_slice(&mask_raw).view([4, NUM_ACTIONS as i64]);
-        let (lp, v_logits, vals, rnd_l, clr_l, nd_l) =
-            tch::no_grad(|| net.forward_all(&obs, &mask_t));
+        let (lp, crit_logits, val4) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
         assert_eq!(lp.size(), [4, NUM_ACTIONS as i64]);
-        assert_eq!(v_logits.size(), [4, NUM_VALUE_BINS]);
-        assert_eq!(vals.size(), [4]);
-        assert_eq!(rnd_l.size(), [4]);
-        assert_eq!(clr_l.size(), [4]);
-        assert_eq!(nd_l.size(), [4]);
+        assert_eq!(crit_logits.size(), [4, 4]);
+        assert_eq!(val4.size(), [4, 4]);
         let probs = lp.exp();
         let row_sums =
             Vec::<f32>::try_from(&probs.sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float))
@@ -1333,32 +1160,15 @@ mod tests {
         tri_obs.extend_from_slice(&obs_vec);
         tri_obs.extend_from_slice(&swapped_slot);
         tri_obs.extend_from_slice(&swapped_offer);
-        let (tri_lp, tri_v, tri_r, tri_c, tri_nd) = net.infer_batch_full(&tri_obs, &all_legal, 3);
+        let (tri_lp, tri_v) = net.infer_batch_full(&tri_obs, &all_legal, 3);
         let cpu_net = cpu_net_from_model(&net);
         let mut cpu_lp = vec![0.0f32; NUM_ACTIONS * 3];
-        let mut cpu_v = [0.0f32; 3];
-        let mut cpu_r = [0.0f32; 3];
-        let mut cpu_c = [0.0f32; 3];
-        let mut cpu_nd = [0.0f32; 3];
-        cpu_net.infer_batch_full(
-            &tri_obs,
-            &all_legal,
-            3,
-            &mut cpu_lp,
-            &mut cpu_v,
-            &mut cpu_r,
-            &mut cpu_c,
-            &mut cpu_nd,
-        );
+        let mut cpu_v = [Val4::default(); 3];
+        cpu_net.infer_batch_full(&tri_obs, &all_legal, 3, &mut cpu_lp, &mut cpu_v);
 
-        for (lp, v, r, c, nd) in [
-            (&tri_lp[..], &tri_v[..], &tri_r[..], &tri_c[..], &tri_nd[..]),
-            (&cpu_lp[..], &cpu_v[..], &cpu_r[..], &cpu_c[..], &cpu_nd[..]),
-        ] {
-            assert!((v[0] - v[1]).abs() < 1e-4 && (v[0] - v[2]).abs() < 1e-4);
-            assert!((r[0] - r[1]).abs() < 1e-4 && (r[0] - r[2]).abs() < 1e-4);
-            assert!((c[0] - c[1]).abs() < 1e-4 && (c[0] - c[2]).abs() < 1e-4);
-            assert!((nd[0] - nd[1]).abs() < 1e-4 && (nd[0] - nd[2]).abs() < 1e-4);
+        for (lp, v) in [(&tri_lp[..], &tri_v[..]), (&cpu_lp[..], &cpu_v[..])] {
+            assert_val4_close(v[0], v[1], 1e-4, "equiv slot");
+            assert_val4_close(v[0], v[2], 1e-4, "equiv offer");
             for action_type in 0..6 {
                 let a0 = 9 + action_type * 3;
                 let a2 = 9 + action_type * 3 + 2;
@@ -1405,412 +1215,45 @@ mod tests {
     }
 
     #[test]
-    fn ppo_smoke_training_step() {
+    fn gumbel_pvi_smoke_training_cliff_and_resume() {
         let data = GameData::load_default().unwrap();
-        let tmp_dir = UniqueTempDir::new("pukey_ppo_smoke");
+        let tmp_dir = UniqueTempDir::new("pukey_gumbel_pvi_smoke");
+        let cliff_states = generate_explore_random(&data, 4, 999);
+        assert_eq!(cliff_states.len(), 4);
+
         let cfg = TrainConfig {
-            total_steps: 512,
-            num_envs: 8,
-            rollout_steps: 32,
+            iters: 1,
+            episodes_per_iter: 2,
+            sims: 4,
+            epochs: 1,
+            minibatch_size: 32,
             device: Device::Cpu,
-            lr: 3e-4,
-            gae_lambda: 0.95,
-            epochs: 2,
-            minibatch_size: 128,
-            clip_eps: 0.2,
-            value_coef: 1.0,
-            clear_coef: 1.0,
-            ent_start: 0.01,
-            ent_end: 0.01,
-            eval_every_updates: 1,
+            lr_actor: 2e-4,
+            lr_critic: 2e-4,
+            eval_every: 1,
             eval_episodes: 2,
             seed: 77,
             out_dir: tmp_dir.path().to_path_buf(),
-            snapshot_mode: SnapshotMode::Baseline,
-            snapshot_bank_path: None,
-            cliff_states: Vec::new(),
+            cliff_states,
         };
-        run_training(&data, &cfg, None).expect("ppo smoke training completes");
-        let ckpt = tmp_dir.path().join("best.ot");
-        assert!(ckpt.exists());
-        run_training(&data, &cfg, Some(&ckpt)).expect("ppo resume training completes");
-    }
-
-    #[test]
-    fn ppo_v9_snapshot_bank_twins_and_cliff_eval_smoke() {
-        let data = GameData::load_default().unwrap();
-        let tmp_dir = UniqueTempDir::new("pukey_ppo_v9_smoke");
-        let cliff_states = crate::snapshot_bank::generate_explore_random(&data, 8, 999);
-        assert!(!cliff_states.is_empty());
-        let expected_cliff_n = cliff_states.len();
-
-        let cfg = TrainConfig {
-            total_steps: 1024,
-            num_envs: 8,
-            rollout_steps: 64,
-            device: Device::Cpu,
-            lr: 3e-4,
-            gae_lambda: 0.95,
-            epochs: 2,
-            minibatch_size: 128,
-            clip_eps: 0.2,
-            value_coef: 1.0,
-            clear_coef: 1.0,
-            ent_start: 0.01,
-            ent_end: 0.01,
-            eval_every_updates: 1,
-            eval_episodes: 2,
-            seed: 88,
-            out_dir: tmp_dir.path().to_path_buf(),
-            snapshot_mode: SnapshotMode::V9,
-            snapshot_bank_path: None,
-            cliff_states: cliff_states.clone(),
-        };
-        run_training(&data, &cfg, None).expect("v9 ppo smoke training completes");
-
-        let bank_path = tmp_dir.path().join("snapshot_bank.jsonl");
+        run_training(&data, &cfg, None).expect("gumbel-pvi smoke training completes");
         let best_ot = tmp_dir.path().join("best.ot");
+        let latest_ot = tmp_dir.path().join("latest.ot");
+        let metrics_path = tmp_dir.path().join("metrics.json");
         let cliff_metrics_path = tmp_dir.path().join("cliff_metrics.json");
-        let latest_cliff_metrics_path = tmp_dir.path().join("latest_cliff_metrics.json");
+        let latest_cliff_path = tmp_dir.path().join("latest_cliff_metrics.json");
         assert!(best_ot.exists());
-        assert!(bank_path.exists());
+        assert!(latest_ot.exists());
+        assert!(metrics_path.exists());
         assert!(cliff_metrics_path.exists());
-        assert!(latest_cliff_metrics_path.exists());
-
-        let reloaded_bank =
-            crate::snapshot_bank::SnapshotBank::load_jsonl(&bank_path, &data).unwrap();
-        assert_eq!(reloaded_bank.explore_random_len(), 256);
+        assert!(latest_cliff_path.exists());
 
         let cliff_json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&cliff_metrics_path).unwrap()).unwrap();
-        assert_eq!(
-            cliff_json["snapshots"].as_u64().unwrap() as usize,
-            expected_cliff_n
-        );
+        assert_eq!(cliff_json["snapshots"].as_u64(), Some(4));
+        assert_eq!(cliff_json["agent"].as_str(), Some("search-4"));
 
-        let resume_cfg = TrainConfig {
-            total_steps: 512,
-            snapshot_bank_path: Some(bank_path),
-            ..cfg
-        };
-        run_training(&data, &resume_cfg, Some(&best_ot))
-            .expect("v9 ppo training with preloaded snapshot_bank completes");
-    }
-
-    #[test]
-    fn belief_search_picks_lethal_guaranteed_glass() {
-        let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
-            Device::Cpu,
-            crate::model::TEST_SMALL_ARCH,
-        ));
-
-        // Round 99 (final round, lp = 0): Slot 0 is guaranteed suicide -> P_clear = 0.0.
-        // Slot 1 (Water) or Slot 2 (Hellmouth) gives Fam 50% chance to drink Slot 0 and win
-        // (1.0) plus 50% surviving leaf P_clear >> 0.0.
-        let mut st = ChallengeState::new(&data, 1);
-        st.round = 99;
-        st.phase = Phase::SelectGlass;
-        st.lp = 0;
-        st.player_alcohol = 0;
-        st.player_alcohol_max = 15;
-        st.fam_alcohol = 2;
-        st.fam_alcohol_max = 6;
-        let hell = data.hellspirytus_idx as u8;
-        let water = data.water_idx as u8;
-        let mouth = 0u8;
-        st.glass_drinks = [hell, water, mouth];
-        st.glass_mult = [2, 1, 1];
-        st.glass_opened = [true, true, true];
-        st.belief = BoardBelief::from_dealt([hell, water, mouth]);
-        st.belief.observe_original_slot(0, hell);
-        st.belief.observe_original_slot(1, water);
-
-        let chosen = search::select_best_action(&data, &cpu_net, &st);
-        assert_ne!(chosen, Action::SelectGlass(0).to_index());
-        assert!(
-            chosen == Action::SelectGlass(1).to_index()
-                || chosen == Action::SelectGlass(2).to_index()
-        );
-    }
-
-    #[test]
-    fn search_trick_phase_avoids_double_fist_suicide_with_pukey_kiss() {
-        let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
-            Device::Cpu,
-            crate::model::TEST_SMALL_ARCH,
-        ));
-
-        // Reproduce guaranteed bust without Pukey Kiss: pl=64/69 with 3x +5 drinks.
-        // Double-Fist (+5 halved or +10 full) and EndTrickPhase (+5) all >= 69 bust;
-        // only UsePukeyKiss redirects turn intoxication to Fam and avoids the bust.
-        let mut st = ChallengeState::new(&data, 20007);
-        st.round = 60;
-        st.phase = Phase::TrickPhase;
-        st.player_level = 20;
-        st.max_lp = 3;
-        st.lp = 3;
-        st.player_alcohol = 65;
-        st.player_alcohol_max = 69;
-        st.fam_alcohol = 102;
-        st.fam_alcohol_max = 134;
-        st.skill_ranks = [3; pukey_sim::data::NUM_ACTIVE_TRICKS];
-        let beelz = 7u8; // ID 110 Beelzebourbon (+5)
-        st.glass_drinks = [beelz, beelz, beelz];
-        st.glass_opened = [true, false, false];
-        st.belief = BoardBelief::from_dealt([beelz, beelz, beelz]);
-        st.belief.observe_original_slot(0, beelz);
-        st.hand = HandBuf::from_slice(&[
-            HandCard {
-                kind: CardKind::Active(TRICK_PUKEY_KISS as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-        ]);
-
-        let chosen = search::select_best_action(&data, &cpu_net, &st);
-        assert_ne!(chosen, Action::UseDoubleFist.to_index());
-        assert_eq!(chosen, Action::UsePukeyKiss.to_index());
-    }
-
-    #[test]
-    fn search_select_glass_never_sacrifices_lp_when_safe_glass_exists() {
-        let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
-            Device::Cpu,
-            crate::model::TEST_SMALL_ARCH,
-        ));
-
-        // Even with lp=3 (full lives), Zero-Death search marks any bust branch p_nd=0.0,
-        // never picking the lethal Hellspirytus glass when a safe Water/Hellmouth glass exists.
-        let mut st = ChallengeState::new(&data, 1);
-        st.round = 50;
-        st.phase = Phase::SelectGlass;
-        st.player_level = 20;
-        st.max_lp = 3;
-        st.lp = 3;
-        st.player_alcohol = 30;
-        st.player_alcohol_max = 34;
-        st.fam_alcohol = 10;
-        st.fam_alcohol_max = 100;
-        let hell = data.hellspirytus_idx as u8;
-        let water = data.water_idx as u8;
-        let mouth = 0u8;
-        st.glass_drinks = [hell, water, mouth];
-        st.glass_opened = [true, true, true];
-        st.belief = BoardBelief::from_dealt([hell, water, mouth]);
-        st.belief.observe_original_slot(0, hell);
-        st.belief.observe_original_slot(1, water);
-
-        let chosen = search::select_best_action(&data, &cpu_net, &st);
-        assert_ne!(chosen, Action::SelectGlass(0).to_index());
-    }
-
-    #[test]
-    fn search_all_phases_return_legal_actions() {
-        let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
-            Device::Cpu,
-            crate::model::TEST_SMALL_ARCH,
-        ));
-        let mut mask = [false; NUM_ACTIONS];
-
-        let check_legal = |st: &ChallengeState, mask: &mut [bool]| {
-            st.legal_action_mask(&data, mask);
-            let act = search::select_best_action(&data, &cpu_net, st);
-            assert!(
-                mask[act],
-                "illegal action {act} chosen in phase {:?}",
-                st.phase
-            );
-        };
-
-        // 1. BoardReroll
-        let st_br = ChallengeState::new(&data, 10);
-        check_legal(&st_br, &mut mask);
-
-        // 2. TrickPhase
-        let mut st_tr = st_br.clone();
-        st_tr.phase = Phase::TrickPhase;
-        check_legal(&st_tr, &mut mask);
-
-        // 3. SelectGlass
-        let mut st_sg = st_br.clone();
-        st_sg.phase = Phase::SelectGlass;
-        check_legal(&st_sg, &mut mask);
-
-        // 4. DiscardExcess
-        let mut st_de = st_br.clone();
-        st_de.phase = Phase::DiscardExcess;
-        while st_de.hand.len() <= st_de.hand_limit as usize {
-            st_de.hand.push(HandCard {
-                kind: CardKind::Active(TRICK_COOL_OFF as u8),
-                remain_turns: -1,
-                sealed: false,
-            });
-        }
-        check_legal(&st_de, &mut mask);
-
-        // 5. FamRuleSuggest
-        let mut st_fr = st_br.clone();
-        st_fr.phase = Phase::FamRuleSuggest;
-        st_fr.set_pending_fam_rules(&[FAM_DOUBLE]);
-        st_fr.pending_fam_base_cost = 50;
-        check_legal(&st_fr, &mut mask);
-
-        // 6. SoulShop
-        let mut st_ss = st_br;
-        st_ss.phase = Phase::SoulShop;
-        st_ss.shop_searches_left = 2;
-        st_ss.coins = 300;
-        st_ss.shop_offers = [Some(0), Some(1), Some(2)];
-        check_legal(&st_ss, &mut mask);
-    }
-
-    #[test]
-    fn search_board_reroll_and_fam_rule_evaluate_nonzero_branches() {
-        let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
-            Device::Cpu,
-            crate::model::TEST_SMALL_ARCH,
-        ));
-        let mut mask = [false; NUM_ACTIONS];
-
-        let mut st_br = ChallengeState::new(&data, 77);
-        st_br.round = 85;
-        st_br.free_changes_left = 1;
-        st_br.phase = Phase::BoardReroll;
-        st_br.legal_action_mask(&data, &mut mask);
-        let dec_br = search::select_action_for_distill(&data, &cpu_net, &st_br);
-        assert!(mask[dec_br.action]);
-        let sum_br: f32 = dec_br.pi.iter().sum();
-        assert!((sum_br - 1.0).abs() < 1e-4, "BoardReroll pi sum={sum_br}");
-        for (i, &p) in dec_br.pi.iter().enumerate() {
-            assert!(p == 0.0 || mask[i], "illegal pi mass at {i}");
-        }
-
-        let mut st_fr = ChallengeState::new(&data, 88);
-        st_fr.round = 85;
-        st_fr.phase = Phase::FamRuleSuggest;
-        st_fr.set_pending_fam_rules(&[FAM_DOUBLE]);
-        st_fr.pending_fam_base_cost = 50;
-        st_fr.legal_action_mask(&data, &mut mask);
-        let dec_fr = search::select_action_for_distill(&data, &cpu_net, &st_fr);
-        assert!(mask[dec_fr.action]);
-        let sum_fr: f32 = dec_fr.pi.iter().sum();
-        assert!(
-            (sum_fr - 1.0).abs() < 1e-4,
-            "FamRuleSuggest pi sum={sum_fr}"
-        );
-        for (i, &p) in dec_fr.pi.iter().enumerate() {
-            assert!(p == 0.0 || mask[i], "illegal pi mass at {i}");
-        }
-    }
-
-    #[test]
-    fn distill_smoke_iteration() {
-        let data = GameData::load_default().unwrap();
-        let tmp = UniqueTempDir::new("pukey_distill_smoke");
-
-        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
-        let probe = Tensor::zeros([1, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
-        let mask_probe = Tensor::ones([1, NUM_ACTIONS as i64], (tch::Kind::Bool, Device::Cpu));
-        let resume = tmp.path().join("init.ot");
-        init_net.save(&resume).unwrap();
-
-        let cfg = DistillConfig {
-            iters: 1,
-            policy_episodes: 4,
-            anchor_episodes: 1,
-            epochs: 1,
-            batch_size: 64,
-            device: Device::Cpu,
-            lr: 1.5e-4,
-            eval_episodes: 2,
-            seed: 42,
-            out_dir: tmp.path().to_path_buf(),
-            crn_roots: 4,
-            crn_seeds: 2,
-            snapshot_bank_path: None,
-            cliff_states: Vec::new(),
-        };
-        run_distillation(&data, &cfg, &resume).unwrap();
-        assert!(tmp.path().join("latest.ot").exists());
-        assert!(tmp.path().join("best.ot").exists());
-        assert!(tmp.path().join("best_metrics.json").exists());
-        assert!(tmp.path().join("snapshot_bank.jsonl").exists());
-
-        let mut after_net =
-            PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
-        after_net.load(&tmp.path().join("latest.ot")).unwrap();
-        let (lp, vl, v, r, c, nd) = tch::no_grad(|| after_net.forward_all(&probe, &mask_probe));
-        assert!(bool::try_from(&lp.isfinite().all()).unwrap());
-        assert!(bool::try_from(&vl.isfinite().all()).unwrap());
-        assert!(bool::try_from(&v.isfinite().all()).unwrap());
-        assert!(bool::try_from(&r.isfinite().all()).unwrap());
-        assert!(bool::try_from(&c.isfinite().all()).unwrap());
-        assert!(bool::try_from(&nd.isfinite().all()).unwrap());
-    }
-
-    #[test]
-    fn distill_v9_snapshot_bank_crn_and_cliff_eval() {
-        let data = GameData::load_default().unwrap();
-        let tmp = UniqueTempDir::new("pukey_distill_v9_cliff_smoke");
-
-        let init_net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
-        let resume = tmp.path().join("init.ot");
-        init_net.save(&resume).unwrap();
-
-        let cliff_states = generate_explore_random(&data, 4, 777_001);
-        assert_eq!(cliff_states.len(), 4);
-
-        let cfg = DistillConfig {
-            iters: 1,
-            policy_episodes: 4,
-            anchor_episodes: 1,
-            epochs: 1,
-            batch_size: 64,
-            device: Device::Cpu,
-            lr: 1.5e-4,
-            eval_episodes: 2,
-            seed: 99,
-            out_dir: tmp.path().to_path_buf(),
-            crn_roots: 0,
-            crn_seeds: 8,
-            snapshot_bank_path: None,
-            cliff_states,
-        };
-        run_distillation(&data, &cfg, &resume).unwrap();
-
-        let bank_path = tmp.path().join("snapshot_bank.jsonl");
-        assert!(bank_path.exists());
-        let loaded_bank =
-            crate::snapshot_bank::SnapshotBank::load_jsonl(&bank_path, &data).unwrap();
-        assert!(loaded_bank.explore_random_len() >= 128);
-
-        let cliff_metrics_path = tmp.path().join("cliff_metrics.json");
-        assert!(cliff_metrics_path.exists());
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&cliff_metrics_path).unwrap()).unwrap();
-        assert_eq!(json["agent"].as_str(), Some("policy"));
-        assert_eq!(json["snapshots"].as_u64(), Some(4));
-        for key in [
-            "rescue_clear_rate",
-            "clean_rescue_rate",
-            "round_survival_rate",
-            "mean_rounds_gained",
-            "mean_turns_per_round",
-            "wall_secs",
-        ] {
-            let val = json[key].as_f64().unwrap();
-            assert!(val.is_finite(), "cliff metric {key} is not finite: {val}");
-        }
+        run_training(&data, &cfg, Some(&best_ot)).expect("gumbel-pvi resume training completes");
     }
 
     #[test]
@@ -1911,337 +1354,6 @@ mod tests {
         );
         assert!(err_with_model.is_err());
         assert!(!shortfall_model_out.exists());
-    }
-
-    #[test]
-    fn search_discard_excess_keeps_survival_tricks_at_lv1_danger() {
-        let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
-            Device::Cpu,
-            crate::model::TEST_SMALL_ARCH,
-        ));
-
-        // Reproduce R9 T4 danger DiscardExcess: lv=1, pl=13/15, lp=0, hand_limit=2,
-        // hand=[HoH, DL1 x4, Check]. Keeping DL1x2 (-2) still loses if dealt +5 next turn,
-        // while keeping [Check, HoH] enables 2-ply Check -> HoH(Water) escape on T5.
-        let mut st = ChallengeState::new(&data, 20034);
-        st.round = 9;
-        st.turn_in_round = 4;
-        st.phase = Phase::DiscardExcess;
-        st.player_level = 1;
-        st.hand_limit = 2;
-        st.max_lp = 0;
-        st.lp = 0;
-        st.player_alcohol = 13;
-        st.player_alcohol_max = 15;
-        st.fam_alcohol = 16;
-        st.fam_alcohol_max = 23;
-        st.coins = 280;
-        st.fam_rule_gauge = 0;
-        st.hand = HandBuf::from_slice(&[
-            HandCard {
-                kind: CardKind::Active(TRICK_HEAVEN_OR_HELL as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::DemonsLiver(1),
-                remain_turns: 2,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::DemonsLiver(1),
-                remain_turns: 2,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::DemonsLiver(1),
-                remain_turns: 2,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::DemonsLiver(1),
-                remain_turns: 2,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::Active(TRICK_CHECK as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-        ]);
-
-        let chosen = search::select_best_action(&data, &cpu_net, &st);
-        assert_eq!(
-            chosen,
-            Action::DiscardCardType(CardKind::DemonsLiver(1)).to_index(),
-            "must discard Demon's Liver Lv.1 instead of Check/HoH in R9* danger zone"
-        );
-    }
-
-    #[test]
-    fn search_board_reroll_rerolls_lethal_majority_strong_board() {
-        let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
-            Device::Cpu,
-            crate::model::TEST_SMALL_ARCH,
-        ));
-
-        // Reproduce R9 T5 lethal BoardReroll: lv=1, pl=13/15, lp=0, coins=310,
-        // hand=[DL1, DL1], glasses=[+5, +5, +1] (AcceptBoard has 66.7% instant bust,
-        // while exact 4-pattern stratified Expectimax reroll drops expected bust to 50.0%).
-        let mut st = ChallengeState::new(&data, 20034);
-        st.round = 9;
-        st.turn_in_round = 5;
-        st.phase = Phase::BoardReroll;
-        st.player_level = 1;
-        st.hand_limit = 2;
-        st.max_lp = 0;
-        st.lp = 0;
-        st.player_alcohol = 13;
-        st.player_alcohol_max = 15;
-        st.fam_alcohol = 16;
-        st.fam_alcohol_max = 23;
-        st.coins = 310;
-        st.free_changes_left = 0;
-        st.reroll_count = 1;
-        st.hand = HandBuf::from_slice(&[
-            HandCard {
-                kind: CardKind::DemonsLiver(1),
-                remain_turns: 1,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::DemonsLiver(1),
-                remain_turns: 1,
-                sealed: false,
-            },
-        ]);
-        let strong = 7u8; // +5 Beelzebourbon
-        let weak = 0u8; // +1 Hellmouth
-        st.glass_drinks = [strong, strong, weak];
-        st.glass_intact = [true; 3];
-        st.glass_opened = [false; 3];
-        st.glass_mult = [1; 3];
-        st.belief = BoardBelief::from_dealt([strong, strong, weak]);
-
-        let chosen = search::select_best_action(&data, &cpu_net, &st);
-        assert_eq!(chosen, Action::RerollBoard.to_index());
-    }
-
-    #[test]
-    fn search_board_reroll_rerolls_r1_two_strong_suicide_board() {
-        let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
-            Device::Cpu,
-            crate::model::TEST_SMALL_ARCH,
-        ));
-
-        // Reproduce seed=20038 R1 T3: lv=1, pl=10/15, lp=0, coins=300,
-        // hand=[Double-Fist], glasses=[+1, +5, +5] (AcceptBoard has 66.7% instant bust;
-        // stratified 4-pattern Expectimax deterministically gives 50.0% < 66.7% -> RerollBoard).
-        let mut st = ChallengeState::new(&data, 20038);
-        st.round = 1;
-        st.turn_in_round = 3;
-        st.phase = Phase::BoardReroll;
-        st.player_level = 1;
-        st.hand_limit = 2;
-        st.max_lp = 0;
-        st.lp = 0;
-        st.player_alcohol = 10;
-        st.player_alcohol_max = 15;
-        st.fam_alcohol = 2;
-        st.fam_alcohol_max = 6;
-        st.coins = 300;
-        st.free_changes_left = 0;
-        st.reroll_count = 0;
-        st.hand = HandBuf::from_slice(&[HandCard {
-            kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
-            remain_turns: -1,
-            sealed: false,
-        }]);
-        let strong = 1u8; // +5 Hellquila
-        let weak = 0u8; // +1 Hellmouth
-        st.glass_drinks = [weak, strong, strong];
-        st.glass_intact = [true; 3];
-        st.glass_opened = [false; 3];
-        st.glass_mult = [1; 3];
-        st.belief = BoardBelief::from_dealt([weak, strong, strong]);
-
-        let chosen = search::select_best_action(&data, &cpu_net, &st);
-        assert_eq!(chosen, Action::RerollBoard.to_index());
-    }
-
-    #[test]
-    fn kl_policy_improvement_preserves_prior_on_uniform_utility() {
-        let data = GameData::load_default().unwrap();
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
-            Device::Cpu,
-            crate::model::TEST_SMALL_ARCH,
-        ));
-
-        // Three unopened identical Water glasses have exact equal utility and identical class
-        // signature, so KL policy improvement must assign uniform 1/3 probability across all 3.
-        let mut st = ChallengeState::new(&data, 11);
-        st.phase = Phase::SelectGlass;
-        st.player_alcohol = 0;
-        st.player_alcohol_max = 20;
-        st.fam_alcohol = 0;
-        st.fam_alcohol_max = 20;
-        let water = data.water_idx as u8;
-        st.glass_drinks = [water, water, water];
-        st.glass_intact = [true; 3];
-        st.glass_opened = [false; 3];
-        st.belief = BoardBelief::from_dealt([water, water, water]);
-
-        let dec = search::select_action_for_distill(&data, &cpu_net, &st);
-        for s in 24..=26 {
-            assert!(
-                (dec.pi[s] - (1.0 / 3.0)).abs() < 1e-4,
-                "expected uniform 1/3 symmetry on identical slots, got {:?}",
-                &dec.pi[24..27]
-            );
-        }
-    }
-
-    #[test]
-    fn trick_phase_finds_two_ply_check_then_hoh_water_escape() {
-        let data = GameData::load_default().unwrap();
-        tch::manual_seed(777);
-        let cpu_net = cpu_net_from_model(&PolicyValueNet::new_with_arch(
-            Device::Cpu,
-            crate::model::TEST_SMALL_ARCH,
-        ));
-
-        // pl=14/15, lp=0, fam=253/258 (R99), board=[Water(-3), +1, +5] all unopened,
-        // hand=[Check, HoH(Lv.3: 100% water)].
-        // Checking first guarantees 0% bust (2-ply Check -> HoH(Water) on a non-+5 slot) AND
-        // preserves the sole lethal +5 glass in 100% of worlds (50.0% immediate R99 clear),
-        // strictly dominating blind HoH(Water) (which destroys the +5 glass 1/3 of the time ->
-        // only 33.3% R99 clear) and EndTrickPhase (66.7% fatal bust).
-        let mut st = ChallengeState::new(&data, 22);
-        st.round = 99;
-        st.phase = Phase::TrickPhase;
-        st.player_level = 20;
-        st.lp = 0;
-        st.max_lp = 0;
-        st.player_alcohol = 14;
-        st.player_alcohol_max = 15;
-        st.fam_alcohol = 253;
-        st.fam_alcohol_max = 258;
-        st.coins = 300;
-        st.skill_ranks = [3; pukey_sim::data::NUM_ACTIVE_TRICKS];
-        let water = data.water_idx as u8; // -3
-        let mouth = 0u8; // +1
-        let beelz = 7u8; // +5
-        st.glass_drinks = [water, mouth, beelz];
-        st.glass_intact = [true; 3];
-        st.glass_opened = [false; 3];
-        st.belief = BoardBelief::from_dealt([water, mouth, beelz]);
-        st.hand = HandBuf::from_slice(&[
-            HandCard {
-                kind: CardKind::Active(TRICK_CHECK as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-            HandCard {
-                kind: CardKind::Active(TRICK_HEAVEN_OR_HELL as u8),
-                remain_turns: -1,
-                sealed: false,
-            },
-        ]);
-
-        let chosen = search::select_best_action(&data, &cpu_net, &st);
-        assert!(
-            matches!(chosen, 9..=11),
-            "expected Check first before blind HoH in 2-ply danger board, got {chosen}"
-        );
-    }
-
-    #[test]
-    fn fam_rule_suggest_no_fake_zero_bust_exploit() {
-        let data = GameData::load_default().unwrap();
-        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
-        // Slightly bias AcceptFamRule over ChangeFamRule when both outcomes have equal bust=1.0.
-        tch::no_grad(|| {
-            if let Some(bs) = &mut net.actor_fam_rule.bs {
-                bs.copy_(&Tensor::from_slice(&[1.0f32, 0.0]));
-            }
-        });
-        let cpu_net = cpu_net_from_model(&net);
-
-        // Direction A: pl=13/15, FAM_DOUBLE makes even +1 deal +2 (100% bust on all patterns),
-        // whereas ChangeFamRule can replace FAM_DOUBLE with non-doubling rules (<100% bust).
-        let mut st_escape = ChallengeState::new(&data, 33);
-        st_escape.round = 10;
-        st_escape.phase = Phase::FamRuleSuggest;
-        st_escape.lp = 0;
-        st_escape.player_alcohol = 13;
-        st_escape.player_alcohol_max = 15;
-        st_escape.fam_alcohol = 10;
-        st_escape.fam_alcohol_max = 30;
-        st_escape.coins = 500;
-        st_escape.set_pending_fam_rules(&[FAM_DOUBLE]);
-        st_escape.pending_fam_base_cost = 50;
-        st_escape.hand.clear();
-        assert_eq!(
-            search::select_action_for_distill(&data, &cpu_net, &st_escape).action,
-            Action::ChangeFamRule.to_index()
-        );
-
-        // Direction B (anti-exploit): pl=14/15, lp=0, fam=0/999, +4 BadBuzz -> even Water
-        // (-3 + 4 = +1) deals >= 15 (100% bust on BOTH AcceptFamRule and EVERY ChangeFamRule
-        // proposal). Without fake Leaf(bust=0.0), search never wastes coins on ChangeFamRule!
-        let mut st_doomed = st_escape;
-        st_doomed.player_alcohol = 14;
-        st_doomed.fam_alcohol = 0;
-        st_doomed.fam_alcohol_max = 999;
-        st_doomed.hand_limit = 4;
-        st_doomed.hand.clear();
-        for _ in 0..4 {
-            st_doomed.hand.push(HandCard {
-                kind: CardKind::BadBuzz,
-                remain_turns: 2,
-                sealed: false,
-            });
-        }
-        assert_eq!(
-            search::select_action_for_distill(&data, &cpu_net, &st_doomed).action,
-            Action::AcceptFamRule.to_index()
-        );
-    }
-
-    #[test]
-    fn soul_shop_credits_all_slots_and_no_log_gap_pruning() {
-        let data = GameData::load_default().unwrap();
-        let mut net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
-        // Heavily bias actor toward LeaveSoulShop (-0.03 vs Buy -4.2) — far beyond old 2.3 gap.
-        tch::no_grad(|| {
-            let _ = net.actor_shop_decision.ws.fill_(0.0);
-            if let Some(bs) = &mut net.actor_shop_decision.bs {
-                bs.copy_(&Tensor::from_slice(&[-3.5f32, 0.0]));
-            }
-        });
-        let cpu_net = cpu_net_from_model(&net);
-
-        let mut st = ChallengeState::new(&data, 44);
-        st.phase = Phase::SoulShop;
-        st.shop_searches_left = 2;
-        st.coins = 500;
-        st.shop_offers = [Some(0), Some(0), None]; // Identical offers in slots 0 and 1.
-
-        let dec = search::select_action_for_distill(&data, &cpu_net, &st);
-        assert!(
-            dec.pi[44] > 1e-4 && dec.pi[45] > 1e-4,
-            "Buy offers must not be pruned by log-gap heuristic (pi={:?})",
-            &dec.pi[44..48]
-        );
-        assert!(
-            (dec.pi[44] - dec.pi[45]).abs() < 1e-5,
-            "identical offers must receive equal credit (pi[44]={}, pi[45]={})",
-            dec.pi[44],
-            dec.pi[45]
-        );
     }
 
     #[test]
@@ -2349,7 +1461,7 @@ mod tests {
             opt.step();
         }
 
-        let (lp_sg, _, _, _, _) = net.infer_batch_full(&sg_pair, &sg_mask, 2);
+        let (lp_sg, _) = net.infer_batch_full(&sg_pair, &sg_mask, 2);
         let diff_a = lp_sg[24] - lp_sg[25];
         let diff_b = lp_sg[NUM_ACTIONS + 24] - lp_sg[NUM_ACTIONS + 25];
         assert!(
@@ -2357,7 +1469,7 @@ mod tests {
             "SelectGlass pairwise preference must be context-expressive (diff_a={diff_a}, diff_b={diff_b})"
         );
 
-        let (lp_ss, _, _, _, _) = net.infer_batch_full(&ss_pair, &ss_mask, 2);
+        let (lp_ss, _) = net.infer_batch_full(&ss_pair, &ss_mask, 2);
         let sdiff_a = lp_ss[44] - lp_ss[45];
         let sdiff_b = lp_ss[NUM_ACTIONS + 44] - lp_ss[NUM_ACTIONS + 45];
         assert!(
@@ -2431,31 +1543,8 @@ mod tests {
         let mut pair = Vec::with_capacity(OBS_DIM * 2);
         pair.extend_from_slice(&clean);
         pair.extend_from_slice(&dirty);
-        let (lp, v, r, c, nd) = net.infer_batch_full(&pair, &mask, 2);
-        assert!(
-            (v[0] - v[1]).abs() < 1e-5,
-            "value leaked: {} vs {}",
-            v[0],
-            v[1]
-        );
-        assert!(
-            (r[0] - r[1]).abs() < 1e-5,
-            "round prob leaked: {} vs {}",
-            r[0],
-            r[1]
-        );
-        assert!(
-            (c[0] - c[1]).abs() < 1e-5,
-            "clear leaked: {} vs {}",
-            c[0],
-            c[1]
-        );
-        assert!(
-            (nd[0] - nd[1]).abs() < 1e-5,
-            "nd leaked: {} vs {}",
-            nd[0],
-            nd[1]
-        );
+        let (lp, v) = net.infer_batch_full(&pair, &mask, 2);
+        assert_val4_close(v[0], v[1], 1e-5, "tch val4 leak");
         for a in [44, 45, 47] {
             assert!(
                 (lp[a] - lp[NUM_ACTIONS + a]).abs() < 1e-5,
@@ -2467,24 +1556,9 @@ mod tests {
 
         let cpu_net = cpu_net_from_model(&net);
         let mut cpu_lp = vec![0.0f32; NUM_ACTIONS * 2];
-        let mut cpu_v = [0.0f32; 2];
-        let mut cpu_r = [0.0f32; 2];
-        let mut cpu_c = [0.0f32; 2];
-        let mut cpu_nd = [0.0f32; 2];
-        cpu_net.infer_batch_full(
-            &pair,
-            &mask,
-            2,
-            &mut cpu_lp,
-            &mut cpu_v,
-            &mut cpu_r,
-            &mut cpu_c,
-            &mut cpu_nd,
-        );
-        assert!((cpu_v[0] - cpu_v[1]).abs() < 1e-5);
-        assert!((cpu_r[0] - cpu_r[1]).abs() < 1e-5);
-        assert!((cpu_c[0] - cpu_c[1]).abs() < 1e-5);
-        assert!((cpu_nd[0] - cpu_nd[1]).abs() < 1e-5);
+        let mut cpu_v = [Val4::default(); 2];
+        cpu_net.infer_batch_full(&pair, &mask, 2, &mut cpu_lp, &mut cpu_v);
+        assert_val4_close(cpu_v[0], cpu_v[1], 1e-5, "cpu val4 leak");
         for a in [44, 45, 47] {
             assert!((cpu_lp[a] - cpu_lp[NUM_ACTIONS + a]).abs() < 1e-5);
         }
@@ -2514,28 +1588,13 @@ mod tests {
         let mut bpair = Vec::with_capacity(OBS_DIM * 2);
         bpair.extend_from_slice(&board_clean);
         bpair.extend_from_slice(&board_dirty);
-        let (blp, bv, br, bc, bnd) = net.infer_batch_full(&bpair, &bmask, 2);
-        assert!((bv[0] - bv[1]).abs() < 1e-5);
-        assert!((br[0] - br[1]).abs() < 1e-5);
-        assert!((bc[0] - bc[1]).abs() < 1e-5);
-        assert!((bnd[0] - bnd[1]).abs() < 1e-5);
+        let (blp, bv) = net.infer_batch_full(&bpair, &bmask, 2);
+        assert_val4_close(bv[0], bv[1], 1e-5, "tch board val4 leak");
         for s in 24..27 {
             assert!((blp[s] - blp[NUM_ACTIONS + s]).abs() < 1e-5);
         }
-        cpu_net.infer_batch_full(
-            &bpair,
-            &bmask,
-            2,
-            &mut cpu_lp,
-            &mut cpu_v,
-            &mut cpu_r,
-            &mut cpu_c,
-            &mut cpu_nd,
-        );
-        assert!((cpu_v[0] - cpu_v[1]).abs() < 1e-5);
-        assert!((cpu_r[0] - cpu_r[1]).abs() < 1e-5);
-        assert!((cpu_c[0] - cpu_c[1]).abs() < 1e-5);
-        assert!((cpu_nd[0] - cpu_nd[1]).abs() < 1e-5);
+        cpu_net.infer_batch_full(&bpair, &bmask, 2, &mut cpu_lp, &mut cpu_v);
+        assert_val4_close(cpu_v[0], cpu_v[1], 1e-5, "cpu board val4 leak");
         for s in 24..27 {
             assert!((cpu_lp[s] - cpu_lp[NUM_ACTIONS + s]).abs() < 1e-5);
         }
@@ -2556,7 +1615,7 @@ mod tests {
         mask_tr[9] = true;
         mask_tr[10] = true;
         mask_tr[11] = true;
-        let (lp_tr, _, _, _, _) = net.infer_batch_full(&obs, &mask_tr, 1);
+        let (lp_tr, _) = net.infer_batch_full(&obs, &mask_tr, 1);
         let p_end = lp_tr[2].exp();
         let p_check_fam = lp_tr[9].exp() + lp_tr[10].exp() + lp_tr[11].exp();
         assert!((p_end + p_check_fam - 1.0).abs() < 1e-4);
@@ -2676,80 +1735,29 @@ mod tests {
             );
         }
 
-        let (tch_lp, tch_v, tch_r, tch_c, tch_nd) = net.infer_batch_full(&obs_flat, &mask_flat, n);
+        let (tch_lp, tch_v) = net.infer_batch_full(&obs_flat, &mask_flat, n);
         let mut cpu_lp = vec![0.0f32; n * NUM_ACTIONS];
-        let mut cpu_v = vec![0.0f32; n];
-        let mut cpu_r = vec![0.0f32; n];
-        let mut cpu_c = vec![0.0f32; n];
-        let mut cpu_nd = vec![0.0f32; n];
-        cpu_net.infer_batch_full(
-            &obs_flat,
-            &mask_flat,
-            n,
-            &mut cpu_lp,
-            &mut cpu_v,
-            &mut cpu_r,
-            &mut cpu_c,
-            &mut cpu_nd,
-        );
+        let mut cpu_v = vec![Val4::default(); n];
+        cpu_net.infer_batch_full(&obs_flat, &mask_flat, n, &mut cpu_lp, &mut cpu_v);
 
         let mut actor_lp = vec![0.0f32; n * NUM_ACTIONS];
         cpu_net.infer_batch_actor(&obs_flat, &mask_flat, n, &mut actor_lp);
-        let mut critic_v = vec![0.0f32; n];
-        let mut critic_r = vec![0.0f32; n];
-        let mut critic_c = vec![0.0f32; n];
-        let mut critic_nd = vec![0.0f32; n];
-        cpu_net.infer_batch_critic(
-            &obs_flat,
-            n,
-            &mut critic_v,
-            &mut critic_r,
-            &mut critic_c,
-            &mut critic_nd,
-        );
+        let mut critic_v = vec![Val4::default(); n];
+        cpu_net.infer_batch_critic(&obs_flat, n, &mut critic_v);
 
         let mut single_scratch = CpuScratch::new();
         let mut single_lp = vec![0.0f32; NUM_ACTIONS];
 
         for i in 0..n {
-            assert!(
-                (tch_v[i] - cpu_v[i]).abs() < 1e-4 && (tch_v[i] - critic_v[i]).abs() < 1e-4,
-                "phase {i} value mismatch: tch={} cpu={} critic={}",
-                tch_v[i],
-                cpu_v[i],
-                critic_v[i]
-            );
-            assert!(
-                (tch_r[i] - cpu_r[i]).abs() < 1e-4 && (tch_r[i] - critic_r[i]).abs() < 1e-4,
-                "phase {i} round mismatch: tch={} cpu={} critic={}",
-                tch_r[i],
-                cpu_r[i],
-                critic_r[i]
-            );
-            assert!(
-                (tch_c[i] - cpu_c[i]).abs() < 1e-4 && (tch_c[i] - critic_c[i]).abs() < 1e-4,
-                "phase {i} clear mismatch: tch={} cpu={} critic={}",
-                tch_c[i],
-                cpu_c[i],
-                critic_c[i]
-            );
-            assert!(
-                (tch_nd[i] - cpu_nd[i]).abs() < 1e-4 && (tch_nd[i] - critic_nd[i]).abs() < 1e-4,
-                "phase {i} nd mismatch: tch={} cpu={} critic={}",
-                tch_nd[i],
-                cpu_nd[i],
-                critic_nd[i]
-            );
-            let (sv, sr, sc, snd) = cpu_net.infer_full_one(
+            assert_val4_close(tch_v[i], cpu_v[i], 1e-4, "tch vs cpu full");
+            assert_val4_close(tch_v[i], critic_v[i], 1e-4, "tch vs cpu critic");
+            let sv = cpu_net.infer_full_one(
                 &obs_flat[i * OBS_DIM..(i + 1) * OBS_DIM],
                 &mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                 &mut single_lp,
                 &mut single_scratch,
             );
-            assert!((tch_v[i] - sv).abs() < 1e-4);
-            assert!((tch_r[i] - sr).abs() < 1e-4);
-            assert!((tch_c[i] - sc).abs() < 1e-4);
-            assert!((tch_nd[i] - snd).abs() < 1e-4);
+            assert_val4_close(tch_v[i], sv, 1e-4, "tch vs single");
 
             for (a, &slp) in single_lp.iter().enumerate() {
                 let idx = i * NUM_ACTIONS + a;
@@ -2772,7 +1780,7 @@ mod tests {
             }
         }
 
-        // Verify multi-chunk parallel pukey-blas M4 SME path (140 rows with partial tail) matches tch.
+        // Verify multi-chunk parallel pukey-blas path (140 rows with partial tail) matches tch.
         let blas_reps = 14;
         let blas_n = n * blas_reps;
         let mut blas_obs = Vec::with_capacity(blas_n * OBS_DIM);
@@ -2782,26 +1790,11 @@ mod tests {
             blas_mask.extend_from_slice(&mask_flat);
         }
         let mut blas_lp = vec![0.0f32; blas_n * NUM_ACTIONS];
-        let mut blas_v = vec![0.0f32; blas_n];
-        let mut blas_r = vec![0.0f32; blas_n];
-        let mut blas_c = vec![0.0f32; blas_n];
-        let mut blas_nd = vec![0.0f32; blas_n];
-        cpu_net.infer_batch_full(
-            &blas_obs,
-            &blas_mask,
-            blas_n,
-            &mut blas_lp,
-            &mut blas_v,
-            &mut blas_r,
-            &mut blas_c,
-            &mut blas_nd,
-        );
-        for i in 0..blas_n {
+        let mut blas_v = vec![Val4::default(); blas_n];
+        cpu_net.infer_batch_full(&blas_obs, &blas_mask, blas_n, &mut blas_lp, &mut blas_v);
+        for (i, &bv) in blas_v.iter().enumerate().take(blas_n) {
             let src = i % n;
-            assert!((tch_v[src] - blas_v[i]).abs() < 1e-4);
-            assert!((tch_r[src] - blas_r[i]).abs() < 1e-4);
-            assert!((tch_c[src] - blas_c[i]).abs() < 1e-4);
-            assert!((tch_nd[src] - blas_nd[i]).abs() < 1e-4);
+            assert_val4_close(tch_v[src], bv, 1e-4, "tch vs blas");
             for a in 0..NUM_ACTIONS {
                 let b_idx = i * NUM_ACTIONS + a;
                 let s_idx = src * NUM_ACTIONS + a;
@@ -2816,20 +1809,10 @@ mod tests {
         // Verify batch=0 no-ops, batch=1 path, partial TrickPhase slot subset, and Leave-only SoulShop.
         let mut empty_lp = Vec::new();
         let mut empty_v = Vec::new();
-        let mut empty_r = Vec::new();
-        let mut empty_c = Vec::new();
-        let mut empty_nd = Vec::new();
-        cpu_net.infer_batch_full(
-            &[],
-            &[],
-            0,
-            &mut empty_lp,
-            &mut empty_v,
-            &mut empty_r,
-            &mut empty_c,
-            &mut empty_nd,
-        );
-        let (ev_zero, _) = crate::eval::eval_greedy_policy(&data, (&cpu_net).into(), 0, 1, None);
+        cpu_net.infer_batch_full(&[], &[], 0, &mut empty_lp, &mut empty_v);
+        let mut ev = WaveEvaluator::Cpu(&cpu_net);
+        let (ev_zero, _) =
+            crate::eval::eval_greedy_policy_with_evaluator(&data, &mut ev, 0, 1, None);
         assert_eq!(ev_zero.episodes, 0);
 
         let mut special_masks = [false; NUM_ACTIONS * 3];
@@ -2839,47 +1822,22 @@ mod tests {
         special_masks[2 * NUM_ACTIONS + 42] = true; // Single-phase FamRuleSuggest: Accept
         special_masks[2 * NUM_ACTIONS + 43] = true; // Single-phase FamRuleSuggest: Change
         let special_obs = &obs_flat[..3 * OBS_DIM];
-        let (stch_lp, stch_v, stch_r, stch_c, stch_nd) =
-            net.infer_batch_full(special_obs, &special_masks, 3);
+        let (stch_lp, stch_v) = net.infer_batch_full(special_obs, &special_masks, 3);
         let mut scpu_lp = vec![0.0f32; 3 * NUM_ACTIONS];
-        let mut scpu_v = [0.0f32; 3];
-        let mut scpu_r = [0.0f32; 3];
-        let mut scpu_c = [0.0f32; 3];
-        let mut scpu_nd = [0.0f32; 3];
-        cpu_net.infer_batch_full(
-            special_obs,
-            &special_masks,
-            3,
-            &mut scpu_lp,
-            &mut scpu_v,
-            &mut scpu_r,
-            &mut scpu_c,
-            &mut scpu_nd,
-        );
+        let mut scpu_v = [Val4::default(); 3];
+        cpu_net.infer_batch_full(special_obs, &special_masks, 3, &mut scpu_lp, &mut scpu_v);
         let mut one_lp = vec![0.0f32; NUM_ACTIONS];
-        let mut one_v = [0.0f32; 1];
-        let mut one_r = [0.0f32; 1];
-        let mut one_c = [0.0f32; 1];
-        let mut one_nd = [0.0f32; 1];
+        let mut one_v = [Val4::default(); 1];
         cpu_net.infer_batch_full(
             &special_obs[..OBS_DIM],
             &special_masks[..NUM_ACTIONS],
             1,
             &mut one_lp,
             &mut one_v,
-            &mut one_r,
-            &mut one_c,
-            &mut one_nd,
         );
-        assert!((stch_v[0] - one_v[0]).abs() < 1e-4);
-        assert!((stch_r[0] - one_r[0]).abs() < 1e-4);
-        assert!((stch_c[0] - one_c[0]).abs() < 1e-4);
-        assert!((stch_nd[0] - one_nd[0]).abs() < 1e-4);
+        assert_val4_close(stch_v[0], one_v[0], 1e-4, "special one");
         for i in 0..3 {
-            assert!((stch_v[i] - scpu_v[i]).abs() < 1e-4);
-            assert!((stch_r[i] - scpu_r[i]).abs() < 1e-4);
-            assert!((stch_c[i] - scpu_c[i]).abs() < 1e-4);
-            assert!((stch_nd[i] - scpu_nd[i]).abs() < 1e-4);
+            assert_val4_close(stch_v[i], scpu_v[i], 1e-4, "special batch");
             for a in 0..NUM_ACTIONS {
                 let idx = i * NUM_ACTIONS + a;
                 if special_masks[idx] {
@@ -2899,13 +1857,18 @@ mod tests {
             ) < NUM_ACTIONS
         );
 
-        // Verify batched (>= 8) eval_greedy_policy matches unbatched (< 8) single-episode results.
+        // Verify batched eval_greedy_policy_with_evaluator matches single-episode results.
         let (batch_sum, batch_diags) =
-            crate::eval::eval_greedy_policy(&data, (&cpu_net).into(), 10, 500, None);
+            crate::eval::eval_greedy_policy_with_evaluator(&data, &mut ev, 10, 500, None);
         assert_eq!(batch_sum.episodes, 10);
         for (e, bdiag) in batch_diags.iter().enumerate() {
-            let (s_sum, s_diag) =
-                crate::eval::eval_greedy_policy(&data, (&cpu_net).into(), 1, 500 + e as u64, None);
+            let (s_sum, s_diag) = crate::eval::eval_greedy_policy_with_evaluator(
+                &data,
+                &mut ev,
+                1,
+                500 + e as u64,
+                None,
+            );
             assert_eq!(bdiag.coins, s_diag[0].coins);
             assert_eq!(bdiag.lp, s_diag[0].lp);
             assert_eq!(s_sum.episodes, 1);
@@ -2913,112 +1876,10 @@ mod tests {
     }
 
     #[test]
-    fn hl_gauss_targets_unbiased_expectation_and_gradients() {
-        use crate::model::{hl_gauss_targets, make_value_bin_centers, make_value_bin_edges};
-
-        let mut devices = vec![Device::Cpu];
-        if tch::Cuda::is_available() {
-            devices.push(Device::Cuda(0));
-        }
-        if tch::utils::has_mps() {
-            devices.push(Device::Mps);
-        }
-
-        for dev in devices {
-            let centers = make_value_bin_centers(dev);
-            let edges = make_value_bin_edges(dev);
-            let ys = Tensor::from_slice(&[5.0f32, 12.0, 25.0, 50.0, 75.5, 92.0]).to_device(dev);
-            let probs = hl_gauss_targets(&ys, &edges);
-            let row_sums = Vec::<f32>::try_from(
-                &probs
-                    .sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float)
-                    .to_device(Device::Cpu),
-            )
-            .unwrap();
-            for s in row_sums {
-                assert!((s - 1.0).abs() < 1e-4);
-            }
-            let exp_vals =
-                Vec::<f32>::try_from(&probs.matmul(&centers).to_device(Device::Cpu)).unwrap();
-            for (pred, &target) in exp_vals
-                .iter()
-                .zip([5.0f32, 12.0, 25.0, 50.0, 75.5, 92.0].iter())
-            {
-                assert!(
-                    (pred - target).abs() < 0.02,
-                    "HL-Gauss expectation drift on {dev:?}: pred={pred}, target={target}"
-                );
-            }
-
-            // Bimodal 80%/20% mixture should expect 0.8*85 + 0.2*10 = 70.0 (not median 85.0).
-            let bimodal =
-                hl_gauss_targets(&Tensor::from_slice(&[85.0f32, 10.0]).to_device(dev), &edges);
-            let w = Tensor::from_slice(&[0.8f32, 0.2])
-                .view([2, 1])
-                .to_device(dev);
-            let mix = (&bimodal * &w).sum_dim_intlist([0].as_slice(), false, tch::Kind::Float);
-            let mix_exp = f32::try_from(&mix.matmul(&centers).to_device(Device::Cpu)).unwrap();
-            assert!((mix_exp - 70.0).abs() < 0.05, "mix_exp={mix_exp}");
-
-            // Check backward gradients across all 6 phases + all-false empty mask row.
-            let net = PolicyValueNet::new_with_arch(dev, crate::model::TEST_SMALL_ARCH);
-            let obs = Tensor::randn([7, OBS_DIM as i64], (tch::Kind::Float, dev));
-            let mut m = [false; 7 * NUM_ACTIONS];
-            m[0] = true;
-            m[1] = true;
-            m[NUM_ACTIONS + 2] = true;
-            m[NUM_ACTIONS + 9] = true;
-            m[2 * NUM_ACTIONS + 24] = true;
-            m[2 * NUM_ACTIONS + 25] = true;
-            m[3 * NUM_ACTIONS + 27] = true;
-            m[4 * NUM_ACTIONS + 42] = true;
-            m[4 * NUM_ACTIONS + 43] = true;
-            m[5 * NUM_ACTIONS + 44] = true;
-            m[5 * NUM_ACTIONS + 47] = true;
-            // Row 6 intentionally left all-false.
-            let mask_t = Tensor::from_slice(&m)
-                .view([7, NUM_ACTIONS as i64])
-                .to_device(dev);
-
-            let lp = net.forward_actor(&obs, &mask_t);
-            let (v_logits, rnd_l, clr_l, nd_l) = net.forward_critic_logits(&obs);
-            let tgt = hl_gauss_targets(
-                &Tensor::from_slice(&[5.0f32, 15.0, 30.0, 50.0, 70.0, 90.0, 0.0]).to_device(dev),
-                &edges,
-            );
-            let zero_t = Tensor::zeros([1], (tch::Kind::Float, dev));
-            let actor_loss = -(&lp * &mask_t.to_kind(tch::Kind::Float))
-                .where_self(&mask_t, &zero_t)
-                .mean(tch::Kind::Float);
-            let critic_loss = -(tgt * v_logits.log_softmax(-1, tch::Kind::Float))
-                .sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float)
-                .mean(tch::Kind::Float)
-                + (rnd_l.clamp_min(0.0) - &rnd_l * 0.5 + (-rnd_l.abs()).exp().log1p())
-                    .mean(tch::Kind::Float)
-                + (clr_l.clamp_min(0.0) - &clr_l * 0.5 + (-clr_l.abs()).exp().log1p())
-                    .mean(tch::Kind::Float)
-                + (nd_l.clamp_min(0.0) - &nd_l * 0.5 + (-nd_l.abs()).exp().log1p())
-                    .mean(tch::Kind::Float);
-
-            actor_loss.backward();
-            critic_loss.backward();
-            for vs in [&net.actor_vs, &net.critic_vs] {
-                for v in vs.trainable_variables() {
-                    let g = v.grad();
-                    assert!(g.defined(), "expected defined grad on {dev:?}");
-                    let finite =
-                        bool::try_from(&g.isfinite().all().to_device(Device::Cpu)).unwrap();
-                    assert!(finite, "non-finite grad detected on {dev:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn save_load_roundtrip_actor_and_critic_vs() {
         tch::manual_seed(505);
-        let tmp = std::env::temp_dir().join("pukey_ckpt_roundtrip.ot");
-        let _ = std::fs::remove_file(&tmp);
+        let tmp = UniqueTempDir::new("pukey_ckpt_roundtrip");
+        let ckpt = tmp.path().join("roundtrip.ot");
 
         let net1 = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let obs = Tensor::randn([3, OBS_DIM as i64], (tch::Kind::Float, Device::Cpu));
@@ -3029,21 +1890,18 @@ mod tests {
         m[NUM_ACTIONS + 25] = true;
         m[2 * NUM_ACTIONS + 47] = true;
         let mask_t = Tensor::from_slice(&m).view([3, NUM_ACTIONS as i64]);
-        let (lp1, vl1, v1, r1, c1, nd1) = tch::no_grad(|| net1.forward_all(&obs, &mask_t));
+        let (lp1, cl1, v1) = tch::no_grad(|| net1.forward_all(&obs, &mask_t));
 
-        net1.save(&tmp).expect("save joint actor+critic checkpoint");
+        net1.save(&ckpt)
+            .expect("save joint actor+critic checkpoint");
         let mut net2 = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
-        net2.load(&tmp).expect("load joint actor+critic checkpoint");
-        let (lp2, vl2, v2, r2, c2, nd2) = tch::no_grad(|| net2.forward_all(&obs, &mask_t));
+        net2.load(&ckpt)
+            .expect("load joint actor+critic checkpoint");
+        let (lp2, cl2, v2) = tch::no_grad(|| net2.forward_all(&obs, &mask_t));
 
         assert!(f32::try_from(&(lp1 - lp2).abs().max()).unwrap() < 1e-6);
-        assert!(f32::try_from(&(vl1 - vl2).abs().max()).unwrap() < 1e-6);
+        assert!(f32::try_from(&(cl1 - cl2).abs().max()).unwrap() < 1e-6);
         assert!(f32::try_from(&(v1 - v2).abs().max()).unwrap() < 1e-6);
-        assert!(f32::try_from(&(r1 - r2).abs().max()).unwrap() < 1e-6);
-        assert!(f32::try_from(&(c1 - c2).abs().max()).unwrap() < 1e-6);
-        assert!(f32::try_from(&(nd1 - nd2).abs().max()).unwrap() < 1e-6);
-
-        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
@@ -3083,21 +1941,12 @@ mod tests {
         }
 
         // 1. ModelArch::DEFAULT CpuNet vs PolicyValueNet parity (< 1e-4).
-        let (tch_lp, tch_v, tch_r, tch_c, tch_nd) =
-            teacher.infer_batch_full(&obs_flat, &mask_flat, n);
+        let (tch_lp, tch_v) = teacher.infer_batch_full(&obs_flat, &mask_flat, n);
         let mut t_lp = vec![0.0f32; n * NUM_ACTIONS];
-        let mut t_v = vec![0.0f32; n];
-        let mut t_r = vec![0.0f32; n];
-        let mut t_c = vec![0.0f32; n];
-        let mut t_nd = vec![0.0f32; n];
-        t_cpu.infer_batch_full(
-            &obs_flat, &mask_flat, n, &mut t_lp, &mut t_v, &mut t_r, &mut t_c, &mut t_nd,
-        );
+        let mut t_v = vec![Val4::default(); n];
+        t_cpu.infer_batch_full(&obs_flat, &mask_flat, n, &mut t_lp, &mut t_v);
         for i in 0..n {
-            assert!((tch_v[i] - t_v[i]).abs() < 1e-4);
-            assert!((tch_r[i] - t_r[i]).abs() < 1e-4);
-            assert!((tch_c[i] - t_c[i]).abs() < 1e-4);
-            assert!((tch_nd[i] - t_nd[i]).abs() < 1e-4);
+            assert_val4_close(tch_v[i], t_v[i], 1e-4, "teacher tch vs cpu");
             for a in 0..NUM_ACTIONS {
                 let idx = i * NUM_ACTIONS + a;
                 if mask_flat[idx] {
@@ -3120,20 +1969,8 @@ mod tests {
 
         // 3. Isolated vs same-thread interleaved TEST_SMALL_ARCH / ModelArch::DEFAULT TLS inference parity (< 1e-5).
         let mut iso_s_lp = vec![0.0f32; n * NUM_ACTIONS];
-        let mut iso_s_v = vec![0.0f32; n];
-        let mut iso_s_r = vec![0.0f32; n];
-        let mut iso_s_c = vec![0.0f32; n];
-        let mut iso_s_nd = vec![0.0f32; n];
-        s_cpu.infer_batch_full(
-            &obs_flat,
-            &mask_flat,
-            n,
-            &mut iso_s_lp,
-            &mut iso_s_v,
-            &mut iso_s_r,
-            &mut iso_s_c,
-            &mut iso_s_nd,
-        );
+        let mut iso_s_v = vec![Val4::default(); n];
+        s_cpu.infer_batch_full(&obs_flat, &mask_flat, n, &mut iso_s_lp, &mut iso_s_v);
         let mut iso_s_one = vec![0.0f32; NUM_ACTIONS];
         let mut iso_t_one = vec![0.0f32; NUM_ACTIONS];
         s_cpu.infer_actor_one_tls(
@@ -3148,15 +1985,9 @@ mod tests {
         );
 
         let mut int_s_lp = vec![0.0f32; n * NUM_ACTIONS];
-        let mut int_s_v = vec![0.0f32; n];
-        let mut int_s_r = vec![0.0f32; n];
-        let mut int_s_c = vec![0.0f32; n];
-        let mut int_s_nd = vec![0.0f32; n];
+        let mut int_s_v = vec![Val4::default(); n];
         let mut int_t_lp = vec![0.0f32; n * NUM_ACTIONS];
-        let mut int_t_v = vec![0.0f32; n];
-        let mut int_t_r = vec![0.0f32; n];
-        let mut int_t_c = vec![0.0f32; n];
-        let mut int_t_nd = vec![0.0f32; n];
+        let mut int_t_v = vec![Val4::default(); n];
         let mut int_s_one = vec![0.0f32; NUM_ACTIONS];
         let mut int_t_one = vec![0.0f32; NUM_ACTIONS];
 
@@ -3165,26 +1996,8 @@ mod tests {
             &mask_flat[..NUM_ACTIONS],
             &mut int_s_one,
         );
-        t_reloaded.infer_batch_full(
-            &obs_flat,
-            &mask_flat,
-            n,
-            &mut int_t_lp,
-            &mut int_t_v,
-            &mut int_t_r,
-            &mut int_t_c,
-            &mut int_t_nd,
-        );
-        s_reloaded.infer_batch_full(
-            &obs_flat,
-            &mask_flat,
-            n,
-            &mut int_s_lp,
-            &mut int_s_v,
-            &mut int_s_r,
-            &mut int_s_c,
-            &mut int_s_nd,
-        );
+        t_reloaded.infer_batch_full(&obs_flat, &mask_flat, n, &mut int_t_lp, &mut int_t_v);
+        s_reloaded.infer_batch_full(&obs_flat, &mask_flat, n, &mut int_s_lp, &mut int_s_v);
         t_reloaded.infer_actor_one_tls(
             &obs_flat[..OBS_DIM],
             &mask_flat[..NUM_ACTIONS],
@@ -3202,15 +2015,11 @@ mod tests {
         check_slice(&iso_s_one, &int_s_one, "student tls one");
         check_slice(&iso_t_one, &int_t_one, "teacher tls one");
         check_slice(&iso_s_lp, &int_s_lp, "student batch lp");
-        check_slice(&iso_s_v, &int_s_v, "student batch v");
-        check_slice(&iso_s_r, &int_s_r, "student batch pr");
-        check_slice(&iso_s_c, &int_s_c, "student batch pc");
-        check_slice(&iso_s_nd, &int_s_nd, "student batch pnd");
         check_slice(&t_lp, &int_t_lp, "teacher batch lp");
-        check_slice(&t_v, &int_t_v, "teacher batch v");
-        check_slice(&t_r, &int_t_r, "teacher batch pr");
-        check_slice(&t_c, &int_t_c, "teacher batch pc");
-        check_slice(&t_nd, &int_t_nd, "teacher batch pnd");
+        for i in 0..n {
+            assert_val4_close(iso_s_v[i], int_s_v[i], 1e-5, "student batch val4");
+            assert_val4_close(t_v[i], int_t_v[i], 1e-5, "teacher batch val4");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -3557,176 +2366,107 @@ mod tests {
     }
 
     #[test]
-    fn train_cli_parses_minibatch_size_default_and_override() {
+    fn train_cli_parses_v14_defaults_and_overrides() {
         let default_cli = Cli::try_parse_from(["pukey-ai", "train"]).unwrap();
         match default_cli.cmd {
-            Command::Train { minibatch_size, .. } => assert_eq!(minibatch_size, 2048),
-            _ => panic!("expected Command::Train"),
-        }
-
-        let override_cli =
-            Cli::try_parse_from(["pukey-ai", "train", "--minibatch-size", "4096"]).unwrap();
-        match override_cli.cmd {
-            Command::Train { minibatch_size, .. } => assert_eq!(minibatch_size, 4096),
-            _ => panic!("expected Command::Train"),
-        }
-    }
-
-    #[test]
-    fn distill_rejects_crn_roots_with_zero_crn_seeds() {
-        let default_cli =
-            Cli::try_parse_from(["pukey-ai", "distill", "--resume", "init.ot"]).unwrap();
-        match default_cli.cmd {
-            Command::Distill {
-                crn_roots,
-                crn_seeds,
+            Command::Train {
+                iters,
+                episodes_per_iter,
+                sims,
+                epochs,
+                minibatch_size,
+                lr_actor,
+                lr_critic,
                 ..
             } => {
-                assert_eq!(crn_roots, 192);
-                assert_eq!(crn_seeds, 8);
+                assert_eq!(iters, 200);
+                assert_eq!(episodes_per_iter, 256);
+                assert_eq!(sims, DEFAULT_SEARCH_SIMS);
+                assert_eq!(epochs, 4);
+                assert_eq!(minibatch_size, 2048);
+                assert_eq!(lr_actor, 2e-4);
+                assert_eq!(lr_critic, 2e-4);
             }
-            _ => panic!("expected Command::Distill"),
+            _ => panic!("expected Command::Train"),
         }
 
-        let data = GameData::load_default().unwrap();
-        let tmp = UniqueTempDir::new("pukey_distill_crn_zero_seeds");
-        let cfg = DistillConfig {
-            iters: 1,
-            policy_episodes: 4,
-            anchor_episodes: 1,
-            epochs: 1,
-            batch_size: 64,
-            device: Device::Cpu,
-            lr: 1.5e-4,
-            eval_episodes: 2,
-            seed: 42,
-            out_dir: tmp.path().to_path_buf(),
-            crn_roots: 4,
-            crn_seeds: 0,
-            snapshot_bank_path: None,
-            cliff_states: Vec::new(),
-        };
-        let err = run_distillation(&data, &cfg, &tmp.path().join("missing.ot")).unwrap_err();
-        assert!(
-            err.to_string().contains("--crn-seeds"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn distill_cli_and_crn_config_validate_checked_crn_bounds() {
-        let half_plus_one = (usize::MAX / 2) + 1;
-        for (roots, seeds) in [(1usize, 0usize), (1, half_plus_one), (usize::MAX, 1)] {
-            assert!(
-                validate_crn_config(roots, seeds).is_err(),
-                "validate_crn_config should reject ({roots}, {seeds})"
-            );
-            assert!(
-                validate_distill_cli_args(roots, seeds).is_err(),
-                "validate_distill_cli_args should reject ({roots}, {seeds})"
-            );
-
-            let roots_s = roots.to_string();
-            let seeds_s = seeds.to_string();
-            let cli = Cli::try_parse_from([
-                "pukey-ai",
-                "distill",
-                "--resume",
-                "init.ot",
-                "--crn-roots",
-                &roots_s,
-                "--crn-seeds",
-                &seeds_s,
-            ])
-            .unwrap();
-            match cli.cmd {
-                Command::Distill {
-                    crn_roots,
-                    crn_seeds,
-                    ..
-                } => {
-                    assert!(
-                        validate_distill_cli_args(crn_roots, crn_seeds).is_err(),
-                        "CLI Distill validation should reject ({crn_roots}, {crn_seeds})"
-                    );
-                }
-                _ => panic!("expected Command::Distill"),
-            }
-        }
-
-        let k = (isize::MAX as usize / crate::distill::CRN_TWIN_EP_STATE_SIZE) / 2 + 1;
-        assert!(std::alloc::Layout::array::<f32>(2 * k * OBS_DIM).is_ok());
-        assert!(std::alloc::Layout::array::<bool>(2 * k * NUM_ACTIONS).is_ok());
-        assert!(
-            validate_crn_config(1, k).is_err(),
-            "validate_crn_config should reject (1, {k}) when CrnTwinEpState layout overflows"
-        );
-        assert!(
-            validate_distill_cli_args(1, k).is_err(),
-            "validate_distill_cli_args should reject (1, {k}) when CrnTwinEpState layout overflows"
-        );
-        let k_s = k.to_string();
-        let cli = Cli::try_parse_from([
+        let override_cli = Cli::try_parse_from([
             "pukey-ai",
-            "distill",
-            "--resume",
-            "init.ot",
-            "--crn-roots",
-            "1",
-            "--crn-seeds",
-            &k_s,
+            "train",
+            "--iters",
+            "5",
+            "--episodes-per-iter",
+            "16",
+            "--sims",
+            "64",
+            "--minibatch-size",
+            "4096",
         ])
         .unwrap();
-        match cli.cmd {
-            Command::Distill {
-                crn_roots,
-                crn_seeds,
+        match override_cli.cmd {
+            Command::Train {
+                iters,
+                episodes_per_iter,
+                sims,
+                minibatch_size,
                 ..
             } => {
-                assert!(
-                    validate_distill_cli_args(crn_roots, crn_seeds).is_err(),
-                    "CLI Distill validation should reject ({crn_roots}, {crn_seeds})"
-                );
+                assert_eq!(iters, 5);
+                assert_eq!(episodes_per_iter, 16);
+                assert_eq!(sims, 64);
+                assert_eq!(minibatch_size, 4096);
             }
-            _ => panic!("expected Command::Distill"),
+            _ => panic!("expected Command::Train"),
         }
 
-        for (roots, seeds) in [(0usize, 0usize), (192usize, 8usize)] {
-            assert!(
-                validate_crn_config(roots, seeds).is_ok(),
-                "validate_crn_config should accept ({roots}, {seeds})"
-            );
-            assert!(
-                validate_distill_cli_args(roots, seeds).is_ok(),
-                "validate_distill_cli_args should accept ({roots}, {seeds})"
-            );
-
-            let roots_s = roots.to_string();
-            let seeds_s = seeds.to_string();
-            let cli = Cli::try_parse_from([
+        assert!(Cli::try_parse_from(["pukey-ai", "distill", "--resume", "init.ot"]).is_err());
+        assert!(
+            Cli::try_parse_from([
                 "pukey-ai",
-                "distill",
-                "--resume",
-                "init.ot",
-                "--crn-roots",
-                &roots_s,
-                "--crn-seeds",
-                &seeds_s,
+                "probe-starts",
+                "--model",
+                "m.ot",
+                "--snapshot-bank",
+                "b.jsonl",
             ])
-            .unwrap();
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["pukey-ai", "eval", "--mode", "mcts"]).is_err());
+    }
+
+    #[test]
+    fn eval_cli_rejects_missing_model_for_policy_and_search_and_zero_sims() {
+        for mode_arg in ["policy", "search"] {
+            let cli =
+                Cli::try_parse_from(["pukey-ai", "eval", "--mode", mode_arg, "--device", "cpu"])
+                    .unwrap();
             match cli.cmd {
-                Command::Distill {
-                    crn_roots,
-                    crn_seeds,
-                    ..
-                } => {
-                    assert!(
-                        validate_distill_cli_args(crn_roots, crn_seeds).is_ok(),
-                        "CLI Distill validation should accept ({crn_roots}, {crn_seeds})"
-                    );
-                }
-                _ => panic!("expected Command::Distill"),
+                Command::Eval {
+                    mode, model, sims, ..
+                } => assert!(validate_eval_args(mode, model.is_some(), sims).is_err()),
+                _ => panic!("expected Command::Eval"),
             }
+        }
+        for mode_arg in ["random", "all"] {
+            let cli =
+                Cli::try_parse_from(["pukey-ai", "eval", "--mode", mode_arg, "--device", "cpu"])
+                    .unwrap();
+            match cli.cmd {
+                Command::Eval {
+                    mode, model, sims, ..
+                } => assert!(validate_eval_args(mode, model.is_some(), sims).is_ok()),
+                _ => panic!("expected Command::Eval"),
+            }
+        }
+        let zero_sims = Cli::try_parse_from([
+            "pukey-ai", "eval", "--mode", "search", "--model", "foo.ot", "--sims", "0",
+        ])
+        .unwrap();
+        match zero_sims.cmd {
+            Command::Eval {
+                mode, model, sims, ..
+            } => assert!(validate_eval_args(mode, model.is_some(), sims).is_err()),
+            _ => panic!("expected Command::Eval"),
         }
     }
 }

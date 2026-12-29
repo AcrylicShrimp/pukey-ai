@@ -167,18 +167,11 @@ impl BoardBelief {
         self.overridden[slot] = Some(drink_idx);
     }
 
-    /// Returns deduplicated `([slot0_drink, slot1_drink, slot2_drink], probability)` outcomes
-    /// on the stack for every consistent world.
-    pub fn consistent_worlds(&self) -> WeightedWorlds {
-        let mut out = WeightedWorlds {
-            entries: [([0u8; 3], 0.0); 6],
-            len: 0,
-        };
-        let count = self.valid_mask.count_ones();
-        if count == 0 {
-            return out;
-        }
-        let w = 1.0 / (count as f32);
+    /// Returns deduplicated `([slot0_drink, slot1_drink, slot2_drink], multiplicity)` outcomes
+    /// on the stack, where `multiplicity` is the exact count of consistent permutations in `1..=6`.
+    pub fn consistent_world_counts(&self) -> ([([u8; 3], u8); 6], usize) {
+        let mut entries = [([0u8; 3], 0u8); 6];
+        let mut len = 0usize;
         for (p, perm) in PERMS.iter().enumerate() {
             if (self.valid_mask & (1 << p)) != 0 {
                 let mut drinks = [
@@ -191,13 +184,34 @@ impl BoardBelief {
                         *drink = ov;
                     }
                 }
-                if let Some(entry) = out.entries[..out.len].iter_mut().find(|e| e.0 == drinks) {
-                    entry.1 += w;
+                if let Some(entry) = entries[..len].iter_mut().find(|e| e.0 == drinks) {
+                    entry.1 += 1;
                 } else {
-                    out.entries[out.len] = (drinks, w);
-                    out.len += 1;
+                    entries[len] = (drinks, 1);
+                    len += 1;
                 }
             }
+        }
+        (entries, len)
+    }
+
+    /// Returns deduplicated `([slot0_drink, slot1_drink, slot2_drink], probability)` outcomes
+    /// on the stack for every consistent world.
+    pub fn consistent_worlds(&self) -> WeightedWorlds {
+        let (counts, len) = self.consistent_world_counts();
+        let total: u32 = counts[..len].iter().map(|&(_, m)| u32::from(m)).sum();
+        let mut out = WeightedWorlds {
+            entries: [([0u8; 3], 0.0); 6],
+            len,
+        };
+        if total == 0 {
+            out.len = 0;
+            return out;
+        }
+        let inv = 1.0 / (total as f32);
+        for i in 0..len {
+            let (drinks, mult) = counts[i];
+            out.entries[i] = (drinks, (mult as f32) * inv);
         }
         out
     }

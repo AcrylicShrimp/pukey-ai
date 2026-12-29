@@ -1,9 +1,8 @@
 use anyhow::{Context, Result};
+#[cfg(test)]
+use pukey_engine::Val4;
 use pukey_engine::cpu_infer::{CpuNet, CpuSwiGluBlock, CpuTrunk, LayerNormW, LinearW};
-pub use pukey_engine::{
-    BIN_WIDTH, HL_GAUSS_SIGMA, ModelArch, NUM_VALUE_BINS, VALUE_MAX, VALUE_MIN,
-    select_greedy_action,
-};
+pub use pukey_engine::{ModelArch, select_greedy_action};
 use pukey_sim::{GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET};
 use std::collections::HashMap;
 use std::f64::consts::SQRT_2;
@@ -97,39 +96,6 @@ fn masked_log_softmax(logits: &Tensor, mask: &Tensor) -> Tensor {
         .log_softmax(-1, Kind::Float)
 }
 
-pub fn make_value_bin_centers(device: Device) -> Tensor {
-    let centers: Vec<f32> = (0..NUM_VALUE_BINS)
-        .map(|k| VALUE_MIN + (k as f32) * BIN_WIDTH)
-        .collect();
-    Tensor::from_slice(&centers).to_device(device)
-}
-
-/// Precomputes HL-Gauss bin edges over `[VALUE_MIN - 0.5 * BIN_WIDTH, VALUE_MAX + 0.5 * BIN_WIDTH]`
-/// (`[0.0, 99.0]`, `NUM_VALUE_BINS = 65`) of shape `[1, NUM_VALUE_BINS + 1]`.
-pub fn make_value_bin_edges(device: Device) -> Tensor {
-    let half = 0.5 * BIN_WIDTH;
-    let edges: Vec<f32> = (0..=NUM_VALUE_BINS)
-        .map(|k| (VALUE_MIN - half) + (k as f32) * BIN_WIDTH)
-        .collect();
-    Tensor::from_slice(&edges)
-        .view([1, NUM_VALUE_BINS + 1])
-        .to_device(device)
-}
-
-/// Computes normalized HL-Gauss categorical targets `[B, 65]` from scalar returns `[B]`.
-pub fn hl_gauss_targets(targets: &Tensor, bin_edges: &Tensor) -> Tensor {
-    let y = targets
-        .clamp(VALUE_MIN as f64, VALUE_MAX as f64)
-        .unsqueeze(-1);
-    let inv_scale = 1.0 / ((HL_GAUSS_SIGMA as f64) * SQRT_2);
-    let cdf = ((bin_edges - &y) * inv_scale).erf() * 0.5 + 0.5;
-    let probs = cdf.narrow(1, 1, NUM_VALUE_BINS) - cdf.narrow(1, 0, NUM_VALUE_BINS);
-    let z = probs
-        .sum_dim_intlist([-1].as_slice(), true, Kind::Float)
-        .clamp_min(1.0e-8);
-    probs / z
-}
-
 /// Numerically stable FP32 binary cross-entropy with logits (unreduced `[B]`),
 /// using PyTorch's built-in `binary_cross_entropy_with_logits` so `z = 0` has exact gradient `0.5 - y`.
 #[inline]
@@ -144,36 +110,15 @@ pub fn bce_with_logits_unreduced(logits: &Tensor, targets: &Tensor) -> Tensor {
         )
 }
 
-#[inline]
-pub fn bce_with_logits_mean(logits: &Tensor, targets: &Tensor) -> Tensor {
-    logits
-        .to_kind(Kind::Float)
-        .binary_cross_entropy_with_logits::<Tensor>(
-            &targets.to_kind(Kind::Float),
-            None,
-            None,
-            tch::Reduction::Mean,
-        )
-}
-
-/// Conditional No-Death BCE loss in FP32 (unreduced `[B]`):
-/// models `P(ND | Clear) = sigmoid(z)` so `p_nd = p_clear * sigmoid(z)`.
-/// Evaluates `-y_nd * log(sigmoid(z)) - max(y_clear - y_nd, 0) * log(1 - sigmoid(z))`
-/// `= y_nd * softplus(-z) + clamp_min(y_clear - y_nd, 0) * softplus(z)`,
-/// which is exact and smooth everywhere (including `z = 0`, gradient `0.5 * y_clear - y_nd`)
-/// for both hard `{0, 1}` MC targets (`y_clear >= y_nd`) and soft Teacher targets (`t_pc >= t_pnd`).
-#[inline]
-pub fn cond_nd_bce_unreduced(nd_logits: &Tensor, y_clear: &Tensor, y_nd: &Tensor) -> Tensor {
-    let z = nd_logits.to_kind(Kind::Float);
-    let yc = y_clear.to_kind(Kind::Float);
-    let ynd = y_nd.to_kind(Kind::Float);
-    let y_fail_nd = (&yc - &ynd).clamp_min(0.0);
-    &ynd * (-&z).softplus() + y_fail_nd * z.softplus()
-}
-
-#[inline]
-pub fn cond_nd_bce_mean(nd_logits: &Tensor, y_clear: &Tensor, y_nd: &Tensor) -> Tensor {
-    cond_nd_bce_unreduced(nd_logits, y_clear, y_nd).mean(Kind::Float)
+/// Maps raw critic logits `[B, 4]` (`[z_c, z_n, z_w, z_t]`) in FP32 to packed physical
+/// `Val4 = [C, N, W, M]` with exact structural bounds `0 <= N <= C <= 1`, `N <= W <= 1`, `M >= 0`.
+pub fn pack_val4_tensor(logits: &Tensor) -> Tensor {
+    let z = logits.to_kind(Kind::Float);
+    let c = z.select(1, 0).sigmoid();
+    let n = &c * z.select(1, 1).sigmoid();
+    let w = &n + (1.0 - &n) * z.select(1, 2).sigmoid();
+    let m = &w * z.select(1, 3).softplus();
+    Tensor::stack(&[&c, &n, &w, &m], -1)
 }
 
 /// Pre-Norm Dense SwiGLU Residual Block (`hidden_dim -> 2 * ffn_dim -> hidden_dim`).
@@ -390,8 +335,7 @@ impl EquivariantTrunk {
                 && SLOT_INTACT_OFFSET == 12
                 && OFFER_DIM == 48
                 && OFFER_PRESENT_OFFSET == 0
-                && pukey_sim::NUM_ACTIONS == 48
-                && NUM_VALUE_BINS == 65,
+                && pukey_sim::NUM_ACTIONS == 48,
             "pukey-cuda kernels.cu layout constants must match pukey-sim / model.rs"
         );
         let b = obs.size()[0];
@@ -457,12 +401,55 @@ impl EquivariantTrunk {
 }
 
 const ARCH_TENSOR_NAME: &str = "__arch__";
+const FORMAT_VERSION_TENSOR_NAME: &str = "__format_version__";
+pub const CHECKPOINT_FORMAT_VERSION: i64 = 14;
 
+/// Reads a TorchScript checkpoint archive into a CPU tensor map first (LibTorch reads the archive
+/// payload before metadata tensors can be inspected), so callers validate `__format_version__` in
+/// [`validate_checkpoint_map`] before decoding `__arch__` or allocating target device parameters.
 fn load_checkpoint_map(path: &Path) -> Result<HashMap<String, Tensor>> {
     Ok(Tensor::load_multi_with_device(path, Device::Cpu)
         .with_context(|| format!("Failed loading model checkpoint from {}", path.display()))?
         .into_iter()
         .collect())
+}
+
+fn decode_format_version_from_map(loaded: &HashMap<String, Tensor>, path: &Path) -> Result<i64> {
+    let ver_t = loaded.get(FORMAT_VERSION_TENSOR_NAME).with_context(|| {
+        format!(
+            "Missing required '{FORMAT_VERSION_TENSOR_NAME}' metadata tensor in checkpoint {} (expected {CHECKPOINT_FORMAT_VERSION})",
+            path.display()
+        )
+    })?;
+    if ver_t.kind() != Kind::Int64 {
+        anyhow::bail!(
+            "Invalid '{FORMAT_VERSION_TENSOR_NAME}' kind {:?} in checkpoint {} (expected {:?})",
+            ver_t.kind(),
+            path.display(),
+            Kind::Int64
+        );
+    }
+    let sz = ver_t.size();
+    if sz != [1] {
+        anyhow::bail!(
+            "Invalid '{FORMAT_VERSION_TENSOR_NAME}' shape {sz:?} in checkpoint {} (expected [1])",
+            path.display()
+        );
+    }
+    let vals = Vec::<i64>::try_from(ver_t).with_context(|| {
+        format!(
+            "Failed reading '{FORMAT_VERSION_TENSOR_NAME}' value from {}",
+            path.display()
+        )
+    })?;
+    let ver = vals[0];
+    if ver != CHECKPOINT_FORMAT_VERSION {
+        anyhow::bail!(
+            "Checkpoint {} '{FORMAT_VERSION_TENSOR_NAME}' mismatch: got {ver}, expected {CHECKPOINT_FORMAT_VERSION}",
+            path.display()
+        );
+    }
+    Ok(ver)
 }
 
 fn decode_arch_from_map(loaded: &HashMap<String, Tensor>, path: &Path) -> Result<ModelArch> {
@@ -562,7 +549,7 @@ fn expected_checkpoint_tensors(arch: ModelArch) -> Vec<(String, Vec<i64>)> {
     let eh = arch.entity_head_hidden;
     let ch = arch.critic_head_hidden;
     let ent_in = hd + ed;
-    let mut specs = Vec::with_capacity(82);
+    let mut specs = Vec::with_capacity(78);
 
     push_trunk_specs(&mut specs, "actor.trunk", arch);
     push_linear_specs(&mut specs, "actor.board", hd, 2);
@@ -576,18 +563,19 @@ fn expected_checkpoint_tensors(arch: ModelArch) -> Vec<(String, Vec<i64>)> {
     push_linear_specs(&mut specs, "actor.offer_fc2", eh, 1);
 
     push_trunk_specs(&mut specs, "critic.trunk", arch);
-    push_linear_specs(&mut specs, "critic.value_fc1", hd, ch);
-    push_linear_specs(&mut specs, "critic.value_fc2", ch, NUM_VALUE_BINS);
-    push_linear_specs(&mut specs, "critic.survival_fc1", hd, ch);
-    push_linear_specs(&mut specs, "critic.survival_fc2", ch, 3);
+    push_linear_specs(&mut specs, "critic.head_fc1", hd, ch);
+    push_linear_specs(&mut specs, "critic.head_fc2", ch, 4);
     specs
 }
 
+/// Validates `__format_version__ == 14` before decoding `__arch__`, checking tensor
+/// dtypes/shapes/finiteness, or allocating target device `PolicyValueNet` parameters.
 fn validate_checkpoint_map(
     loaded: &HashMap<String, Tensor>,
     path: &Path,
     expected_arch: Option<ModelArch>,
 ) -> Result<ModelArch> {
+    decode_format_version_from_map(loaded, path)?;
     let ckpt_arch = decode_arch_from_map(loaded, path)?;
     if let Some(expected) = expected_arch
         && ckpt_arch != expected
@@ -619,6 +607,13 @@ fn validate_checkpoint_map(
                 expected_shape
             );
         }
+        let all_finite = tch::no_grad(|| bool::try_from(&src.isfinite().all()).unwrap_or(false));
+        if !all_finite {
+            anyhow::bail!(
+                "Non-finite values in tensor '{name}' in checkpoint {}",
+                path.display()
+            );
+        }
     }
     Ok(ckpt_arch)
 }
@@ -642,7 +637,7 @@ fn project_entity_head(
 }
 
 /// Split Actor/Critic Network with 7-Token Masked Entity Attention, Hierarchical Factorized
-/// Policy Heads, and an Inner/Outer Critic (HL-Gauss `v_rounds` + `v_round` + `p_clear` + `p_nd`).
+/// Policy Heads, and an undiscounted 4-head physical Critic `Val4 = (C, N, W, M)`.
 #[derive(Debug)]
 pub struct PolicyValueNet {
     arch: ModelArch,
@@ -659,11 +654,8 @@ pub struct PolicyValueNet {
     pub(crate) actor_offer_fc1: nn::Linear,
     pub(crate) actor_offer_fc2: nn::Linear,
     pub(crate) critic_trunk: EquivariantTrunk,
-    pub(crate) value_fc1: nn::Linear,
-    pub(crate) value_fc2: nn::Linear,
-    pub(crate) survival_fc1: nn::Linear,
-    pub(crate) survival_fc2: nn::Linear,
-    bin_centers: Tensor,
+    pub(crate) critic_head_fc1: nn::Linear,
+    pub(crate) critic_head_fc2: nn::Linear,
 }
 
 impl PolicyValueNet {
@@ -693,11 +685,8 @@ impl PolicyValueNet {
             actor_offer_fc1: ortho_linear(&(&ar / "offer_fc1"), ent_in, eh, SQRT_2),
             actor_offer_fc2: ortho_linear(&(&ar / "offer_fc2"), eh, 1, 0.01),
             critic_trunk: EquivariantTrunk::new(&(&cr / "trunk"), arch),
-            value_fc1: ortho_linear(&(&cr / "value_fc1"), hd, ch, SQRT_2),
-            value_fc2: ortho_linear(&(&cr / "value_fc2"), ch, NUM_VALUE_BINS, 0.01),
-            survival_fc1: ortho_linear(&(&cr / "survival_fc1"), hd, ch, SQRT_2),
-            survival_fc2: ortho_linear(&(&cr / "survival_fc2"), ch, 3, 0.01),
-            bin_centers: make_value_bin_centers(device),
+            critic_head_fc1: ortho_linear(&(&cr / "head_fc1"), hd, ch, SQRT_2),
+            critic_head_fc2: ortho_linear(&(&cr / "head_fc2"), ch, 4, 0.01),
             actor_vs,
             critic_vs,
         }
@@ -712,6 +701,9 @@ impl PolicyValueNet {
         self.actor_vs.device()
     }
 
+    /// Loads a checkpoint archive onto CPU via LibTorch, then enforces `__format_version__ == 14`
+    /// before decoding `__arch__`, validating tensor dtypes/shapes/finiteness, or allocating target
+    /// device `PolicyValueNet` parameters via `Self::new_with_arch`.
     pub fn load_from_path(
         path: &Path,
         device: Device,
@@ -724,18 +716,38 @@ impl PolicyValueNet {
         Ok(net)
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
+    pub fn check_finite(&self) -> Result<()> {
+        for (name, t) in self
+            .actor_vs
+            .variables()
+            .into_iter()
+            .chain(self.critic_vs.variables())
         {
-            std::fs::create_dir_all(parent)?;
+            let all_finite = tch::no_grad(|| {
+                bool::try_from(&t.isfinite().all().to_device(Device::Cpu)).unwrap_or(false)
+            });
+            if !all_finite {
+                anyhow::bail!("Non-finite values in model tensor '{name}'");
+            }
         }
+        Ok(())
+    }
+
+    fn collect_finite_checkpoint_tensors(&self) -> Result<Vec<(String, Tensor)>> {
         let mut owned: Vec<(String, Tensor)> = Vec::new();
-        for (name, t) in self.actor_vs.variables() {
-            owned.push((name, t.to_device(Device::Cpu)));
-        }
-        for (name, t) in self.critic_vs.variables() {
-            owned.push((name, t.to_device(Device::Cpu)));
+        for (name, t) in self
+            .actor_vs
+            .variables()
+            .into_iter()
+            .chain(self.critic_vs.variables())
+        {
+            let cpu_t = t.to_device(Device::Cpu);
+            let all_finite =
+                tch::no_grad(|| bool::try_from(&cpu_t.isfinite().all()).unwrap_or(false));
+            if !all_finite {
+                anyhow::bail!("Non-finite values in model tensor '{name}'");
+            }
+            owned.push((name, cpu_t));
         }
         let arch_vals = [
             self.arch.hidden_dim,
@@ -747,10 +759,44 @@ impl PolicyValueNet {
             self.arch.ffn_dim,
         ];
         owned.push((ARCH_TENSOR_NAME.to_string(), Tensor::from_slice(&arch_vals)));
+        owned.push((
+            FORMAT_VERSION_TENSOR_NAME.to_string(),
+            Tensor::from_slice(&[CHECKPOINT_FORMAT_VERSION]),
+        ));
         owned.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(owned)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let owned = self.collect_finite_checkpoint_tensors()?;
+        crate::snapshot_bank::ensure_parent_dir(path)?;
+        let (tmp_path, file) = crate::snapshot_bank::create_unique_tmp_file(path)?;
+        let sync_file = match file.try_clone() {
+            Ok(f) => f,
+            Err(err) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+        };
         let refs: Vec<(&str, &Tensor)> = owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        Tensor::save_multi(&refs, path)
-            .with_context(|| format!("Failed saving model checkpoint to {}", path.display()))
+        let write_res = (|| -> Result<()> {
+            Tensor::save_multi_to_stream(&refs, file)
+                .with_context(|| format!("Failed saving model checkpoint to {}", path.display()))?;
+            sync_file.sync_all()?;
+            Ok(())
+        })();
+        drop(sync_file);
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("rename {} -> {}", tmp_path.display(), path.display()));
+        }
+        Ok(())
     }
 
     fn copy_weights_from_map(
@@ -940,12 +986,12 @@ impl PolicyValueNet {
     }
 
     /// Fused inference-only CUDA Critic forward writing packed `[B, 4]`
-    /// (`[v_rounds, v_round, p_clear, p_nd]`) directly into `out_crit`.
+    /// (`[C, N, W, M]`) directly into `out_crit`.
     ///
     /// Precision contract: when `self.device().is_cuda()` and `pukey_cuda::has_fused_kernels()`
     /// are true, acquires `pukey_cuda::CudaAutocastDisableGuard::enter()` so all trunk/head
-    /// projections and `fused_critic_pack` execute strictly in FP32 even inside an outer
-    /// `AutocastBf16Guard` scope. Otherwise falls back to eager `forward_critic`.
+    /// projections and `Val4` packing execute strictly in FP32 even inside an outer
+    /// `AutocastBf16Guard` scope. Otherwise falls back to eager `forward_critic_logits`.
     pub fn forward_critic_fused_into(&self, obs: &Tensor, out_crit: &Tensor) {
         let dev = self.device();
         assert_eq!(
@@ -961,82 +1007,52 @@ impl PolicyValueNet {
             out_crit.device()
         );
         if !dev.is_cuda() || !pukey_cuda::has_fused_kernels() {
-            let (_, v, rl, cl, nl) = self.forward_critic(obs);
-            let pc = cl.sigmoid();
-            let pnd = &pc * nl.sigmoid();
-            let packed = Tensor::stack(&[&v, &rl.sigmoid(), &pc, &pnd], -1);
+            let packed = pack_val4_tensor(&self.forward_critic_logits(obs));
             out_crit.shallow_clone().copy_(&packed);
             return;
         }
         let _fp32_guard = pukey_cuda::CudaAutocastDisableGuard::enter();
         let (h_c, _, _) = self.critic_trunk.forward_fused(obs);
-        let value_logits = self.value_fc2.forward(&self.value_fc1.forward(&h_c).silu());
-        let surv_logits = self
-            .survival_fc2
-            .forward(&self.survival_fc1.forward(&h_c).silu());
-        pukey_cuda::fused_critic_pack(&value_logits, &self.bin_centers, &surv_logits, out_crit);
+        let logits = self
+            .critic_head_fc2
+            .forward(&self.critic_head_fc1.forward(&h_c).silu());
+        let packed = pack_val4_tensor(&logits);
+        out_crit.shallow_clone().copy_(&packed);
     }
 
-    /// Training-oriented Critic forward returning `(value_logits: [B, 65], round_logits: [B], clear_logits: [B], nd_logits: [B])`
-    /// without computing the unused `softmax + matmul` expectation `v_rounds`.
-    pub fn forward_critic_logits(&self, obs: &Tensor) -> (Tensor, Tensor, Tensor, Tensor) {
+    /// Training-oriented Critic forward returning raw logits `[B, 4]` (`[z_c, z_n, z_w, z_t]`).
+    pub fn forward_critic_logits(&self, obs: &Tensor) -> Tensor {
         let (global, slots, offers) = Self::split_obs(obs);
         let (h_c, _, _) = self.critic_trunk.forward(&global, &slots, &offers);
-        let value_logits = self.value_fc2.forward(&self.value_fc1.forward(&h_c).silu());
-        let surv_logits = self
-            .survival_fc2
-            .forward(&self.survival_fc1.forward(&h_c).silu());
-        let round_logits = surv_logits.select(1, 0);
-        let clear_logits = surv_logits.select(1, 1);
-        let nd_logits = surv_logits.select(1, 2);
-        (value_logits, round_logits, clear_logits, nd_logits)
+        self.critic_head_fc2
+            .forward(&self.critic_head_fc1.forward(&h_c).silu())
     }
 
-    /// Returns `(value_logits: [B, 65], v_rounds: [B], round_logits: [B], clear_logits: [B], nd_logits: [B])`.
-    /// - `v_rounds`: expected remaining rounds cleared (`[0, 99]`, undiscounted `gamma = 1.0`)
-    /// - `round_logits`: logit of 1-round win * turn-speed (`ROUND_TURN_GAMMA^rem_turns = 0.99^rem_turns`, resets each round)
-    /// - `clear_logits`: logit of `P(eventually clear Round 99)`
-    /// - `nd_logits`: conditional logit of `P(zero further busts | clear Round 99)` so `p_nd = p_clear * sigmoid(nd_logits)`
-    pub fn forward_critic(&self, obs: &Tensor) -> (Tensor, Tensor, Tensor, Tensor, Tensor) {
-        let (value_logits, round_logits, clear_logits, nd_logits) = self.forward_critic_logits(obs);
-        let values = value_logits
-            .softmax(-1, Kind::Float)
-            .matmul(&self.bin_centers);
-        (value_logits, values, round_logits, clear_logits, nd_logits)
+    /// Returns `(critic_logits: [B, 4], val4: [B, 4])` where `val4` holds `[C, N, W, M]`.
+    pub fn forward_critic(&self, obs: &Tensor) -> (Tensor, Tensor) {
+        let logits = self.forward_critic_logits(obs);
+        let val4 = pack_val4_tensor(&logits);
+        (logits, val4)
     }
 
-    /// Returns `(log_probs: [B, 48], value_logits: [B, 65], v_rounds: [B], round_logits: [B], clear_logits: [B], nd_logits: [B])`.
-    pub fn forward_all(
-        &self,
-        obs: &Tensor,
-        mask_bool: &Tensor,
-    ) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor) {
+    /// Returns `(log_probs: [B, 48], critic_logits: [B, 4], val4: [B, 4])`.
+    pub fn forward_all(&self, obs: &Tensor, mask_bool: &Tensor) -> (Tensor, Tensor, Tensor) {
         let log_probs = self.forward_actor(obs, mask_bool);
-        let (value_logits, values, round_logits, clear_logits, nd_logits) =
-            self.forward_critic(obs);
-        (
-            log_probs,
-            value_logits,
-            values,
-            round_logits,
-            clear_logits,
-            nd_logits,
-        )
+        let (logits, val4) = self.forward_critic(obs);
+        (log_probs, logits, val4)
     }
 
-    /// Batched `tch` inference helper under `tch::no_grad`.
-    /// Returns `(log_probs_flat, v_rounds, round_probs, clear_probs, nd_probs)`.
+    /// Batched `tch` inference helper under `tch::no_grad`, returning `(log_probs_flat, val4_vec)`.
     #[cfg(test)]
-    #[allow(clippy::type_complexity)]
     pub fn infer_batch_full(
         &self,
         obs_flat: &[f32],
         mask_flat: &[bool],
         batch: usize,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    ) -> (Vec<f32>, Vec<Val4>) {
         use pukey_sim::{NUM_ACTIONS, OBS_DIM};
         if batch == 0 {
-            return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new());
         }
         let dev = self.device();
         tch::no_grad(|| {
@@ -1046,21 +1062,24 @@ impl PolicyValueNet {
             let mask_t = Tensor::from_slice(mask_flat)
                 .view([batch as i64, NUM_ACTIONS as i64])
                 .to_device(dev);
-            let (lp, _, v, rnd_l, clr_l, nd_l) = self.forward_all(&obs_t, &mask_t);
-            let rnd_p = rnd_l.sigmoid();
-            let clr_p = clr_l.sigmoid();
-            let nd_p = &clr_p * nd_l.sigmoid();
+            let (lp, _, val4) = self.forward_all(&obs_t, &mask_t);
             let lp_cpu = lp.to_device(Device::Cpu).flatten(0, -1).contiguous();
-            let v_cpu = v.to_device(Device::Cpu).flatten(0, -1).contiguous();
-            let rp_cpu = rnd_p.to_device(Device::Cpu).flatten(0, -1).contiguous();
-            let cp_cpu = clr_p.to_device(Device::Cpu).flatten(0, -1).contiguous();
-            let np_cpu = nd_p.to_device(Device::Cpu).flatten(0, -1).contiguous();
+            let v_cpu = val4.to_device(Device::Cpu).flatten(0, -1).contiguous();
+            let v_flat = Vec::<f32>::try_from(&v_cpu).expect("val4 to Vec<f32>");
+            let vals = v_flat
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|q| Val4 {
+                    c: q[0],
+                    n: q[1],
+                    w: q[2],
+                    m: q[3],
+                })
+                .collect();
             (
                 Vec::<f32>::try_from(&lp_cpu).expect("log_probs to Vec<f32>"),
-                Vec::<f32>::try_from(&v_cpu).expect("values to Vec<f32>"),
-                Vec::<f32>::try_from(&rp_cpu).expect("round_probs to Vec<f32>"),
-                Vec::<f32>::try_from(&cp_cpu).expect("clear_probs to Vec<f32>"),
-                Vec::<f32>::try_from(&np_cpu).expect("nd_probs to Vec<f32>"),
+                vals,
             )
         })
     }
@@ -1151,10 +1170,8 @@ pub fn cpu_net_from_model(net: &PolicyValueNet) -> CpuNet {
         linear_from_tch(&net.actor_offer_fc1),
         linear_from_tch(&net.actor_offer_fc2),
         trunk_from_tch(&net.critic_trunk),
-        linear_from_tch(&net.value_fc1),
-        linear_from_tch(&net.value_fc2),
-        linear_from_tch(&net.survival_fc1),
-        linear_from_tch(&net.survival_fc2),
+        linear_from_tch(&net.critic_head_fc1),
+        linear_from_tch(&net.critic_head_fc2),
     )
     .expect("valid PolicyValueNet shapes")
 }
@@ -1192,15 +1209,11 @@ mod tests {
         mask_raw[3 * NUM_ACTIONS + 25] = true;
         let mask_t = Tensor::from_slice(&mask_raw).view([4, NUM_ACTIONS as i64]);
 
-        let (lp, v_logits, vals, rnd_l, clr_l, nd_l) =
-            tch::no_grad(|| net.forward_all(&obs, &mask_t));
+        let (lp, c_logits, val4) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
         assert_eq!(lp.size(), [4, NUM_ACTIONS as i64]);
-        assert_eq!(v_logits.size(), [4, NUM_VALUE_BINS]);
-        assert_eq!(vals.size(), [4]);
-        assert_eq!(rnd_l.size(), [4]);
-        assert_eq!(clr_l.size(), [4]);
-        assert_eq!(nd_l.size(), [4]);
-        for t in [&lp, &v_logits, &vals, &rnd_l, &clr_l, &nd_l] {
+        assert_eq!(c_logits.size(), [4, 4]);
+        assert_eq!(val4.size(), [4, 4]);
+        for t in [&lp, &c_logits, &val4] {
             assert!(bool::try_from(&t.isfinite().all()).unwrap());
         }
         let row_sums = Vec::<f32>::try_from(&lp.exp().sum_dim_intlist(
@@ -1220,17 +1233,7 @@ mod tests {
             net.forward_critic_fused_into(&obs, &out_crit);
         });
         assert!(f32::try_from(&(&lp - &out_lp).abs().max()).unwrap() < 1e-5);
-        let expected_pc = clr_l.sigmoid();
-        let expected_crit = Tensor::stack(
-            &[
-                &vals,
-                &rnd_l.sigmoid(),
-                &expected_pc,
-                &(&expected_pc * nd_l.sigmoid()),
-            ],
-            -1,
-        );
-        assert!(f32::try_from(&(&expected_crit - &out_crit).abs().max()).unwrap() < 1e-5);
+        assert!(f32::try_from(&(&val4 - &out_crit).abs().max()).unwrap() < 1e-5);
     }
 
     #[test]
@@ -1255,17 +1258,7 @@ mod tests {
             .view([4, NUM_ACTIONS as i64])
             .to_device(dev);
 
-        let (lp, _, vals, rnd_l, clr_l, nd_l) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
-        let expected_pc = clr_l.sigmoid();
-        let expected_crit = Tensor::stack(
-            &[
-                &vals,
-                &rnd_l.sigmoid(),
-                &expected_pc,
-                &(&expected_pc * nd_l.sigmoid()),
-            ],
-            -1,
-        );
+        let (lp, _, expected_crit) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
 
         let out_lp = Tensor::zeros([4, NUM_ACTIONS as i64], (Kind::Float, dev));
         let out_crit = Tensor::zeros([4, 4], (Kind::Float, dev));
@@ -1356,7 +1349,27 @@ mod tests {
             assert_eq!(loaded_exp.arch(), arch);
             assert_params_exact(&net, &loaded_exp);
 
-            // Missing `__arch__` must be rejected even when all weights are valid.
+            // Missing `__format_version__` must be rejected cleanly.
+            let no_ver_path = tmp_dir.join(format!("{tag}_no_ver.ot"));
+            let mut no_ver_map = Tensor::load_multi_with_device(ckpt_path, Device::Cpu).unwrap();
+            assert!(
+                no_ver_map
+                    .iter()
+                    .any(|(k, _)| k == FORMAT_VERSION_TENSOR_NAME)
+            );
+            no_ver_map.retain(|(k, _)| k != FORMAT_VERSION_TENSOR_NAME);
+            let refs: Vec<(&str, &Tensor)> =
+                no_ver_map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            Tensor::save_multi(&refs, &no_ver_path).unwrap();
+            let err_no_ver = PolicyValueNet::load_from_path(&no_ver_path, Device::Cpu, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_no_ver.contains(FORMAT_VERSION_TENSOR_NAME),
+                "expected missing __format_version__ error, got: {err_no_ver}"
+            );
+
+            // Missing `__arch__` must be rejected even when all weights and version are valid.
             let no_arch_path = tmp_dir.join(format!("{tag}_no_arch.ot"));
             let mut map = Tensor::load_multi_with_device(ckpt_path, Device::Cpu).unwrap();
             assert!(map.iter().any(|(k, _)| k == ARCH_TENSOR_NAME));
@@ -1370,6 +1383,49 @@ mod tests {
             assert!(
                 err_missing.contains(ARCH_TENSOR_NAME),
                 "expected missing __arch__ error, got: {err_missing}"
+            );
+        }
+
+        // Wrong `__format_version__` (v13, float, wrong shape [2]) must be rejected without mutating in-place weights.
+        let mut student_net_ver = PolicyValueNet::new_with_arch(Device::Cpu, TEST_SMALL_ARCH);
+        let before_ver_w = tch::no_grad(|| student_net_ver.actor_board.ws.copy());
+        for (label, bad_ver) in [
+            ("v13", Tensor::from_slice(&[13i64])),
+            ("float", Tensor::from_slice(&[14.0f32])),
+            ("shape2", Tensor::from_slice(&[14i64, 0i64])),
+        ] {
+            let bad_ver_path = tmp_dir.join(format!("bad_ver_{label}.ot"));
+            let mut ver_map = Tensor::load_multi_with_device(&student_ckpt, Device::Cpu).unwrap();
+            for (k, v) in &mut ver_map {
+                if k == FORMAT_VERSION_TENSOR_NAME {
+                    *v = bad_ver.shallow_clone();
+                }
+            }
+            let refs: Vec<(&str, &Tensor)> = ver_map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            Tensor::save_multi(&refs, &bad_ver_path).unwrap();
+            assert!(
+                PolicyValueNet::load_from_path(&bad_ver_path, Device::Cpu, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(FORMAT_VERSION_TENSOR_NAME),
+                "expected __format_version__ error for {label}"
+            );
+            assert!(
+                student_net_ver
+                    .load(&bad_ver_path)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(FORMAT_VERSION_TENSOR_NAME),
+                "expected in-place __format_version__ error for {label}"
+            );
+            assert_eq!(
+                f32::try_from(
+                    &(&student_net_ver.actor_board.ws - &before_ver_w)
+                        .abs()
+                        .max()
+                )
+                .unwrap(),
+                0.0
             );
         }
 
@@ -1418,8 +1474,16 @@ mod tests {
 
         // Oversized `__arch__` in a tiny synthetic `.ot` must fail validation before allocation.
         let oversized_path = tmp_dir.join("oversized_arch.ot");
+        let ver_t = Tensor::from_slice(&[CHECKPOINT_FORMAT_VERSION]);
         let oversized_t = Tensor::from_slice(&[256i64, 64, 4, 1_000_000_000, 64, 128, 384]);
-        Tensor::save_multi(&[(ARCH_TENSOR_NAME, &oversized_t)], &oversized_path).unwrap();
+        Tensor::save_multi(
+            &[
+                (FORMAT_VERSION_TENSOR_NAME, &ver_t),
+                (ARCH_TENSOR_NAME, &oversized_t),
+            ],
+            &oversized_path,
+        )
+        .unwrap();
         let err_oversized = format!(
             "{:#}",
             PolicyValueNet::load_from_path(&oversized_path, Device::Cpu, None).unwrap_err()
@@ -1473,10 +1537,18 @@ mod tests {
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
         let bad_shape_path = tmp_dir.join("arch_shape_8.ot");
+        let ver_t = Tensor::from_slice(&[CHECKPOINT_FORMAT_VERSION]);
         let bad_arch_t = Tensor::from_slice(&[256i64, 64, 4, 128, 64, 128, 384, 64]);
         assert_eq!(bad_arch_t.kind(), Kind::Int64);
         assert_eq!(bad_arch_t.size(), [8]);
-        Tensor::save_multi(&[(ARCH_TENSOR_NAME, &bad_arch_t)], &bad_shape_path).unwrap();
+        Tensor::save_multi(
+            &[
+                (FORMAT_VERSION_TENSOR_NAME, &ver_t),
+                (ARCH_TENSOR_NAME, &bad_arch_t),
+            ],
+            &bad_shape_path,
+        )
+        .unwrap();
 
         let loaded = load_checkpoint_map(&bad_shape_path).unwrap();
         let err_validate = validate_checkpoint_map(&loaded, &bad_shape_path, None)
@@ -1530,20 +1602,16 @@ mod tests {
         let mut dst_net = PolicyValueNet::new_with_arch(Device::Cpu, TEST_SMALL_ARCH);
         let before_board_w = tch::no_grad(|| dst_net.actor_board.ws.copy());
 
-        // 1. Missing late parameter `critic.survival_fc2.bias` (while shifting an earlier weight).
-        let missing_late_path = tmp_dir.join("missing_survival_bias.ot");
+        // 1. Missing late parameter `critic.head_fc2.bias` (while shifting an earlier weight).
+        let missing_late_path = tmp_dir.join("missing_head_bias.ot");
         let mut missing_map = Tensor::load_multi_with_device(&valid_ckpt, Device::Cpu).unwrap();
-        assert!(
-            missing_map
-                .iter()
-                .any(|(k, _)| k == "critic.survival_fc2.bias")
-        );
+        assert!(missing_map.iter().any(|(k, _)| k == "critic.head_fc2.bias"));
         for (k, v) in &mut missing_map {
             if k == "actor.board.weight" {
                 *v = &*v + 1.0;
             }
         }
-        missing_map.retain(|(k, _)| k != "critic.survival_fc2.bias");
+        missing_map.retain(|(k, _)| k != "critic.head_fc2.bias");
         let missing_refs: Vec<(&str, &Tensor)> =
             missing_map.iter().map(|(k, v)| (k.as_str(), v)).collect();
         Tensor::save_multi(&missing_refs, &missing_late_path).unwrap();
@@ -1555,7 +1623,7 @@ mod tests {
         );
         assert!(
             err_val_missing.contains("Missing tensor")
-                && err_val_missing.contains("critic.survival_fc2.bias"),
+                && err_val_missing.contains("critic.head_fc2.bias"),
             "unexpected validate error for missing late weight: {err_val_missing}"
         );
 
@@ -1565,14 +1633,14 @@ mod tests {
         );
         assert!(
             err_new_missing.contains("Missing tensor")
-                && err_new_missing.contains("critic.survival_fc2.bias"),
+                && err_new_missing.contains("critic.head_fc2.bias"),
             "unexpected load_from_path error for missing late weight: {err_new_missing}"
         );
 
         let err_in_place_missing = format!("{:#}", dst_net.load(&missing_late_path).unwrap_err());
         assert!(
             err_in_place_missing.contains("Missing tensor")
-                && err_in_place_missing.contains("critic.survival_fc2.bias"),
+                && err_in_place_missing.contains("critic.head_fc2.bias"),
             "unexpected load error for missing late weight: {err_in_place_missing}"
         );
         assert_eq!(
@@ -1580,14 +1648,14 @@ mod tests {
             0.0
         );
 
-        // 2. Wrong-shaped late parameter `critic.survival_fc2.bias` (`[2]` instead of `[3]`).
-        let bad_shape_late_path = tmp_dir.join("bad_shape_survival_bias.ot");
+        // 2. Wrong-shaped late parameter `critic.head_fc2.bias` (`[3]` instead of `[4]`).
+        let bad_shape_late_path = tmp_dir.join("bad_shape_head_bias.ot");
         let mut shape_map = Tensor::load_multi_with_device(&valid_ckpt, Device::Cpu).unwrap();
         for (k, v) in &mut shape_map {
             if k == "actor.board.weight" {
                 *v = &*v + 1.0;
-            } else if k == "critic.survival_fc2.bias" {
-                *v = Tensor::zeros([2], (Kind::Float, Device::Cpu));
+            } else if k == "critic.head_fc2.bias" {
+                *v = Tensor::zeros([3], (Kind::Float, Device::Cpu));
             }
         }
         let shape_refs: Vec<(&str, &Tensor)> =
@@ -1600,7 +1668,7 @@ mod tests {
             .to_string();
         assert!(
             err_val_shape.contains("Shape mismatch")
-                && err_val_shape.contains("critic.survival_fc2.bias"),
+                && err_val_shape.contains("critic.head_fc2.bias"),
             "unexpected validate error for wrong-shaped late weight: {err_val_shape}"
         );
 
@@ -1609,14 +1677,14 @@ mod tests {
             .to_string();
         assert!(
             err_new_shape.contains("Shape mismatch")
-                && err_new_shape.contains("critic.survival_fc2.bias"),
+                && err_new_shape.contains("critic.head_fc2.bias"),
             "unexpected load_from_path error for wrong-shaped late weight: {err_new_shape}"
         );
 
         let err_in_place_shape = dst_net.load(&bad_shape_late_path).unwrap_err().to_string();
         assert!(
             err_in_place_shape.contains("Shape mismatch")
-                && err_in_place_shape.contains("critic.survival_fc2.bias"),
+                && err_in_place_shape.contains("critic.head_fc2.bias"),
             "unexpected load error for wrong-shaped late weight: {err_in_place_shape}"
         );
         assert_eq!(
@@ -1655,26 +1723,21 @@ mod tests {
             mask[3 * NUM_ACTIONS + 24] = true;
             mask[3 * NUM_ACTIONS + 25] = true;
 
-            let (t_lp, t_v, t_pr, t_pc, t_pnd) = net.infer_batch_full(&obs, &mask, b);
+            let (t_lp, t_val) = net.infer_batch_full(&obs, &mask, b);
             let mut c_lp = vec![0.0f32; NUM_ACTIONS];
             for row in 0..b {
                 let o = &obs[row * OBS_DIM..(row + 1) * OBS_DIM];
                 let m = &mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
-                let (cv, cpr, cpc, cpnd) = cpu.infer_full_one(o, m, &mut c_lp, &mut scratch);
-                assert!((cv - t_v[row]).abs() < 1e-4, "{arch:?} row {row} v diff");
-                assert!((cpr - t_pr[row]).abs() < 1e-4, "{arch:?} row {row} pr diff");
-                assert!((cpc - t_pc[row]).abs() < 1e-4, "{arch:?} row {row} pc diff");
-                assert!(
-                    (cpnd - t_pnd[row]).abs() < 1e-4,
-                    "{arch:?} row {row} pnd diff"
-                );
-                assert!(cpnd <= cpc + 1e-6, "p_nd ({cpnd}) > p_clear ({cpc})");
-                assert!(
-                    t_pnd[row] <= t_pc[row] + 1e-6,
-                    "tch p_nd ({}) > p_clear ({})",
-                    t_pnd[row],
-                    t_pc[row]
-                );
+                let cv = cpu.infer_full_one(o, m, &mut c_lp, &mut scratch);
+                let tv = t_val[row];
+                assert!((cv.c - tv.c).abs() < 1e-4, "{arch:?} row {row} c diff");
+                assert!((cv.n - tv.n).abs() < 1e-4, "{arch:?} row {row} n diff");
+                assert!((cv.w - tv.w).abs() < 1e-4, "{arch:?} row {row} w diff");
+                assert!((cv.m - tv.m).abs() < 1e-4, "{arch:?} row {row} m diff");
+                assert!(0.0 <= cv.n && cv.n <= cv.c + 1e-6 && cv.c <= 1.0 + 1e-6);
+                assert!(cv.n <= cv.w + 1e-6 && cv.w <= 1.0 + 1e-6 && cv.m >= 0.0);
+                assert!(0.0 <= tv.n && tv.n <= tv.c + 1e-6 && tv.c <= 1.0 + 1e-6);
+                assert!(tv.n <= tv.w + 1e-6 && tv.w <= 1.0 + 1e-6 && tv.m >= 0.0);
                 for a in 0..NUM_ACTIONS {
                     if m[a] {
                         assert!(
@@ -1685,41 +1748,88 @@ mod tests {
                 }
             }
 
-            let mut bv = vec![0.0f32; b];
-            let mut bpr = vec![0.0f32; b];
-            let mut bpc = vec![0.0f32; b];
-            let mut bpnd = vec![0.0f32; b];
-            cpu.infer_batch_critic(&obs, b, &mut bv, &mut bpr, &mut bpc, &mut bpnd);
+            let mut bv = vec![Val4::ZERO; b];
+            cpu.infer_batch_critic(&obs, b, &mut bv);
             for row in 0..b {
-                assert!((bv[row] - t_v[row]).abs() < 1e-4);
-                assert!((bpr[row] - t_pr[row]).abs() < 1e-4);
-                assert!((bpc[row] - t_pc[row]).abs() < 1e-4);
-                assert!((bpnd[row] - t_pnd[row]).abs() < 1e-4);
+                assert!((bv[row].c - t_val[row].c).abs() < 1e-4);
+                assert!((bv[row].n - t_val[row].n).abs() < 1e-4);
+                assert!((bv[row].w - t_val[row].w).abs() < 1e-4);
+                assert!((bv[row].m - t_val[row].m).abs() < 1e-4);
             }
         }
     }
 
     #[test]
-    fn cond_nd_bce_exact_gradient_at_zero_and_zero_clear_masking() {
-        let z = Tensor::zeros([4], (Kind::Float, Device::Cpu)).set_requires_grad(true);
-        let y_clear = Tensor::from_slice(&[1.0f32, 1.0, 0.0, 0.8]);
-        let y_nd = Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.3]);
-        let loss = cond_nd_bce_unreduced(&z, &y_clear, &y_nd).sum(Kind::Float);
+    fn bce_with_logits_exact_gradient_at_zero() {
+        let z = Tensor::zeros([3], (Kind::Float, Device::Cpu)).set_requires_grad(true);
+        let y = Tensor::from_slice(&[1.0f32, 0.0, 0.25]);
+        let loss = bce_with_logits_unreduced(&z, &y).sum(Kind::Float);
         loss.backward();
         let grads = Vec::<f32>::try_from(&z.grad()).unwrap();
-        let expected = [-0.5f32, 0.5, 0.0, 0.1];
-        for (i, (&g, &e)) in grads.iter().zip(expected.iter()).enumerate() {
-            assert!((g - e).abs() < 1e-6, "idx {i}: grad={g}, expected={e}");
-        }
-
-        let z2 = Tensor::zeros([3], (Kind::Float, Device::Cpu)).set_requires_grad(true);
-        let y = Tensor::from_slice(&[1.0f32, 0.0, 0.25]);
-        let loss2 = bce_with_logits_unreduced(&z2, &y).sum(Kind::Float);
-        loss2.backward();
-        let grads2 = Vec::<f32>::try_from(&z2.grad()).unwrap();
-        for (i, (&g, &yt)) in grads2.iter().zip([1.0f32, 0.0, 0.25].iter()).enumerate() {
+        for (i, (&g, &yt)) in grads.iter().zip([1.0f32, 0.0, 0.25].iter()).enumerate() {
             let e = 0.5 - yt;
             assert!((g - e).abs() < 1e-6, "bce idx {i}: grad={g}, expected={e}");
         }
+    }
+
+    #[test]
+    fn checkpoint_save_and_load_reject_non_finite_weights_and_preserve_existing_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "pukey_model_non_finite_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ckpt_path = dir.join("ckpt.ot");
+
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, TEST_SMALL_ARCH);
+        net.save(&ckpt_path).unwrap();
+        let orig_bytes = std::fs::read(&ckpt_path).unwrap();
+
+        {
+            let mut vars = net.actor_vs.variables_.lock().unwrap();
+            let first = vars.named_variables.values_mut().next().unwrap();
+            tch::no_grad(|| {
+                let _ = first.fill_(f64::NAN);
+            });
+        }
+        assert!(net.check_finite().is_err());
+        assert!(net.save(&ckpt_path).is_err());
+        assert_eq!(std::fs::read(&ckpt_path).unwrap(), orig_bytes);
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let nan_raw_path = dir.join("nan_raw.ot");
+        let mut owned: Vec<(String, Tensor)> = net
+            .actor_vs
+            .variables()
+            .into_iter()
+            .chain(net.critic_vs.variables())
+            .map(|(k, v)| (k, v.to_device(Device::Cpu)))
+            .collect();
+        let arch_vals = [
+            net.arch.hidden_dim,
+            net.arch.entity_dim,
+            net.arch.attn_heads,
+            net.arch.token_ffn_dim,
+            net.arch.entity_head_hidden,
+            net.arch.critic_head_hidden,
+            net.arch.ffn_dim,
+        ];
+        owned.push((ARCH_TENSOR_NAME.to_string(), Tensor::from_slice(&arch_vals)));
+        owned.push((
+            FORMAT_VERSION_TENSOR_NAME.to_string(),
+            Tensor::from_slice(&[CHECKPOINT_FORMAT_VERSION]),
+        ));
+        owned.sort_by(|a, b| a.0.cmp(&b.0));
+        let refs: Vec<(&str, &Tensor)> = owned.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        Tensor::save_multi(&refs, &nan_raw_path).unwrap();
+        assert!(PolicyValueNet::load_from_path(&nan_raw_path, Device::Cpu, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

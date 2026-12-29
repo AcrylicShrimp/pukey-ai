@@ -12,7 +12,6 @@ constexpr int kSlotIntactOff = 12;
 constexpr int kOfferDim = 48;
 constexpr int kOfferPresentOff = 0;
 constexpr int kNumActions = 48;
-constexpr int kValueBins = 65;
 constexpr int kMaxEntityDim = 512;
 constexpr int kMaxHiddenDim = 2048;
 constexpr int kMaxFfnDim = 4096;
@@ -523,40 +522,6 @@ __global__ void actor_heads_lsm_kernel(
   }
 }
 
-__global__ void critic_pack_kernel(
-    const float* __restrict__ v_logits,
-    const float* __restrict__ bin_centers,
-    const float* __restrict__ surv_logits,
-    float* __restrict__ out_crit,
-    int64_t batch) {
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
-  for (int64_t b = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-                     static_cast<int64_t>(threadIdx.x);
-       b < batch;
-       b += stride) {
-    const float* vl = v_logits + b * static_cast<int64_t>(kValueBins);
-    float mx = vl[0];
-    for (int k = 1; k < kValueBins; ++k) {
-      if (vl[k] > mx) mx = vl[k];
-    }
-    float sum = 0.0f;
-    float weighted = 0.0f;
-    for (int k = 0; k < kValueBins; ++k) {
-      float e = expf(vl[k] - mx);
-      sum += e;
-      weighted = fmaf(e, bin_centers[k], weighted);
-    }
-    const int64_t surv_base = b * 3LL;
-    const int64_t out_base = b * 4LL;
-    const float pc = 1.0f / (1.0f + expf(-surv_logits[surv_base + 1]));
-    const float pnd_cond = 1.0f / (1.0f + expf(-surv_logits[surv_base + 2]));
-    out_crit[out_base + 0] = weighted / sum;
-    out_crit[out_base + 1] = 1.0f / (1.0f + expf(-surv_logits[surv_base + 0]));
-    out_crit[out_base + 2] = pc;
-    out_crit[out_base + 3] = pc * pnd_cond;
-  }
-}
-
 }  // namespace
 
 extern "C" {
@@ -677,20 +642,6 @@ cudaError_t pukey_launch_actor_heads_lsm(
   if (batch == 0) return cudaSuccess;
   actor_heads_lsm_kernel<<<grid_x_for_blocks64(batch), 64, 0, stream>>>(
       raw_b, raw_tf, raw_slot, raw_disc, raw_fr, raw_sd, raw_off, mask, out_lp, batch);
-  return cudaGetLastError();
-}
-
-cudaError_t pukey_launch_critic_pack(
-    const float* v_logits,
-    const float* bin_centers,
-    const float* surv_logits,
-    float* out_crit,
-    int64_t batch,
-    cudaStream_t stream) {
-  if (batch < 0) return cudaErrorInvalidValue;
-  if (batch == 0) return cudaSuccess;
-  critic_pack_kernel<<<grid_x_for_blocks64(batch), 64, 0, stream>>>(
-      v_logits, bin_centers, surv_logits, out_crit, batch);
   return cudaGetLastError();
 }
 

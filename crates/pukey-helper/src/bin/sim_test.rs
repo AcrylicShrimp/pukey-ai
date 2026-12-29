@@ -2,10 +2,12 @@ use anyhow::{Result, bail};
 use clap::Parser;
 use pukey_engine::advisor::{AdvisorSession, LiveStateSnapshot, snapshot_from_challenge_state};
 use pukey_engine::cpu_infer::CpuNet;
-use pukey_engine::search::{LeafCache, select_action_for_distill_cached};
+use pukey_engine::search::{DEFAULT_SEARCH_SIMS, run_search_cpu};
 use pukey_sim::{Action, ChallengeState, GameData, Phase};
 use std::path::PathBuf;
 use std::time::Instant;
+
+const MAX_DECISIONS_SAFETY: usize = 500_000;
 
 #[derive(Parser)]
 #[command(
@@ -23,19 +25,22 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.episodes == 0 {
+        bail!("--episodes must be >= 1");
+    }
     let data = GameData::load_default()?;
     let net = CpuNet::load_pukey(&args.model)?;
 
     let mut total_decisions = 0usize;
     let mut clears = 0usize;
     let mut no_deaths = 0usize;
+    let mut turn80_entries = 0usize;
     let mut all_latencies_ms = Vec::new();
 
     for ep in 0..args.episodes {
         let ep_seed = args.seed + ep as u64;
         let mut st = ChallengeState::new(&data, ep_seed);
         let mut session = AdvisorSession::new();
-        let mut oracle_cache = LeafCache::new();
 
         let mut seq = 0u64;
         let mut board_gen = 0u64;
@@ -44,8 +49,18 @@ fn main() -> Result<()> {
         let mut prev_action: Option<Action> = None;
         let mut prev_round_turn: Option<(usize, u16)> = None;
         let mut ep_decisions = 0usize;
+        let mut in_turn80 = false;
 
-        while !st.is_terminal() && st.turn_in_round < 80 {
+        while !st.is_terminal() && ep_decisions < MAX_DECISIONS_SAFETY {
+            if st.turn_in_round >= 80 {
+                if !in_turn80 {
+                    turn80_entries += 1;
+                    in_turn80 = true;
+                }
+            } else {
+                in_turn80 = false;
+            }
+
             seq += 1;
             let is_board = st.is_board_phase();
             if is_board {
@@ -70,7 +85,7 @@ fn main() -> Result<()> {
             let out = session.process_snapshot(&data, &net, &snap_rt);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-            let oracle = select_action_for_distill_cached(&data, &net, &st, &mut oracle_cache);
+            let oracle = run_search_cpu(&data, &net, &st, DEFAULT_SEARCH_SIMS, None);
 
             if out.status != "ok" {
                 bail!(
@@ -128,6 +143,10 @@ fn main() -> Result<()> {
         );
     }
 
+    if total_decisions == 0 {
+        bail!("no decisions were verified");
+    }
+
     all_latencies_ms.sort_by(|a, b| a.total_cmp(b));
     let mean_ms = all_latencies_ms.iter().sum::<f64>() / all_latencies_ms.len().max(1) as f64;
     let p95_idx = ((all_latencies_ms.len() as f64) * 0.95)
@@ -137,7 +156,7 @@ fn main() -> Result<()> {
     let max_ms = all_latencies_ms.last().copied().unwrap_or(0.0);
 
     println!(
-        "SUMMARY: episodes={} clears={}/{} ({:.1}%) no_death={}/{} total_decisions={total_decisions} parity=100.0% latency_ms(mean={mean_ms:.2}, p95={p95_ms:.2}, max={max_ms:.2})",
+        "SUMMARY: episodes={} clears={}/{} ({:.1}%) no_death={}/{} turn80_entries={turn80_entries} total_decisions={total_decisions} parity=100.0% latency_ms(mean={mean_ms:.2}, p95={p95_ms:.2}, max={max_ms:.2})",
         args.episodes,
         clears,
         args.episodes,

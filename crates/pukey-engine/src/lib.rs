@@ -5,7 +5,7 @@ pub mod search;
 use anyhow::{Result, bail};
 use pukey_sim::{ChallengeState, GLOBAL_DIM, OFFER_DIM, SLOT_DIM};
 
-pub const MAX_PUKEY_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_PUKEY_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelArch {
@@ -112,7 +112,6 @@ impl ModelArch {
         let ch = u64::try_from(self.critic_head_hidden).ok()?;
         let ffn_d = u64::try_from(self.ffn_dim).ok()?;
         let cat_d = (GLOBAL_DIM as u64).checked_add(ed.checked_mul(5)?)?;
-        let nb = u64::try_from(NUM_VALUE_BINS).ok()?;
 
         let linear = |in_d: u64, out_d: u64| -> Option<u64> {
             let weights = in_d.checked_mul(out_d)?;
@@ -150,31 +149,185 @@ impl ModelArch {
             .checked_add(linear(ent_in, eh)?)?
             .checked_add(linear(eh, 1)?)?;
 
-        let critic_heads = linear(hd, ch)?
-            .checked_add(linear(ch, nb)?)?
-            .checked_add(linear(hd, ch)?)?
-            .checked_add(linear(ch, 3)?)?;
+        let critic_heads = linear(hd, ch)?.checked_add(linear(ch, 4)?)?;
 
-        let header_bytes = 8u64 + 4 + 13 * 4;
-        let bin_center_bytes = nb.checked_mul(4)?;
+        let header_bytes = 8u64 + 4 + 12 * 4;
         let csum_bytes = 8u64;
 
         header_bytes
             .checked_add(trunk_bytes.checked_mul(2)?)?
             .checked_add(actor_heads)?
             .checked_add(critic_heads)?
-            .checked_add(bin_center_bytes)?
             .checked_add(csum_bytes)
     }
 }
 
-pub const NUM_VALUE_BINS: i64 = 65;
-pub const VALUE_MIN: f32 = 0.0;
-pub const VALUE_MAX: f32 = 99.0;
-pub const BIN_WIDTH: f32 = (VALUE_MAX - VALUE_MIN) / ((NUM_VALUE_BINS - 1) as f32);
-pub const HL_GAUSS_SIGMA: f32 = 0.75 * BIN_WIDTH;
+pub const W_CLEAR: f32 = 1.0;
+pub const W_ND: f32 = 0.15;
+pub const W_ROUND_WIN: f32 = 0.05;
+pub const W_TOAST: f32 = 0.0002;
 
-type SlotSymClass = (search::SlotSig, f32, usize, f32);
+/// Undiscounted physical 4-component value vector `(C, N, W, M)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Val4 {
+    /// Probability of clearing Round 99.
+    pub c: f32,
+    /// Probability of clearing Round 99 with zero further busts.
+    pub n: f32,
+    /// Undiscounted probability of winning the current attempt.
+    pub w: f32,
+    /// `W * E[remaining toasts until attempt win | win]`.
+    pub m: f32,
+}
+
+impl Val4 {
+    pub const ZERO: Self = Self {
+        c: 0.0,
+        n: 0.0,
+        w: 0.0,
+        m: 0.0,
+    };
+
+    #[inline]
+    pub fn utility(self) -> f32 {
+        W_CLEAR * self.c + W_ND * self.n + W_ROUND_WIN * self.w - W_TOAST * self.m
+    }
+
+    #[inline]
+    pub fn is_finite(self) -> bool {
+        self.c.is_finite() && self.n.is_finite() && self.w.is_finite() && self.m.is_finite()
+    }
+
+    #[inline]
+    pub const fn to_array(self) -> [f32; 4] {
+        [self.c, self.n, self.w, self.m]
+    }
+
+    #[inline]
+    pub const fn from_array(a: [f32; 4]) -> Self {
+        Self {
+            c: a[0],
+            n: a[1],
+            w: a[2],
+            m: a[3],
+        }
+    }
+
+    #[inline]
+    pub fn add_scaled(self, weight: f32, other: Self) -> Self {
+        Self {
+            c: self.c + weight * other.c,
+            n: self.n + weight * other.n,
+            w: self.w + weight * other.w,
+            m: self.m + weight * other.m,
+        }
+    }
+}
+
+/// Converts raw critic logits `[z_c, z_n, z_w, z_t]` into structured `Val4`, guaranteeing
+/// `0 <= N <= min(C, W) <= 1` and `M >= 0`.
+#[inline]
+pub fn pack_val4_logits(logits: [f32; 4]) -> Val4 {
+    let sigmoid = |x: f32| 1.0f32 / (1.0f32 + (-x).exp());
+    let softplus = |x: f32| x.max(0.0) + (-x.abs()).exp().ln_1p();
+    let c = sigmoid(logits[0]);
+    let n = c * sigmoid(logits[1]);
+    let w = n + (1.0 - n) * sigmoid(logits[2]);
+    let m = w * softplus(logits[3]);
+    Val4 { c, n, w, m }
+}
+
+/// Exact swap-invariance predicate over glass slots `a` and `b` (`0..3`).
+/// Checks glass flags, multipliers, first-pick state, overrides, and exact integer world-count
+/// invariance under swapping `a` and `b` across all surviving belief permutations.
+pub fn are_slots_symmetric(st: &ChallengeState, a: usize, b: usize) -> bool {
+    if a >= 3 || b >= 3 {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    if st.glass_intact[a] != st.glass_intact[b]
+        || st.glass_opened[a] != st.glass_opened[b]
+        || st.glass_mult[a] != st.glass_mult[b]
+        || st.slot_rule_mult(a) != st.slot_rule_mult(b)
+        || (st.first_player_pick == Some(a)) != (st.first_player_pick == Some(b))
+        || st.belief.overridden[a] != st.belief.overridden[b]
+    {
+        return false;
+    }
+    let mut counts = [0u8; 6];
+    let mut triples = [[0u8; 3]; 6];
+    let mut len = 0usize;
+    for (p, perm) in pukey_sim::belief::PERMS.iter().enumerate() {
+        if (st.belief.valid_mask & (1 << p)) != 0 {
+            let mut drinks = [
+                st.belief.multiset_drinks[perm[0]],
+                st.belief.multiset_drinks[perm[1]],
+                st.belief.multiset_drinks[perm[2]],
+            ];
+            for (drink, &ov) in drinks.iter_mut().zip(st.belief.overridden.iter()) {
+                if let Some(ov) = ov {
+                    *drink = ov;
+                }
+            }
+            if let Some(idx) = triples[..len].iter().position(|&t| t == drinks) {
+                counts[idx] += 1;
+            } else {
+                triples[len] = drinks;
+                counts[len] = 1;
+                len += 1;
+            }
+        }
+    }
+    for i in 0..len {
+        let mut swapped = triples[i];
+        swapped.swap(a, b);
+        let sw_count = triples[..len]
+            .iter()
+            .position(|&t| t == swapped)
+            .map_or(0, |idx| counts[idx]);
+        if sw_count != counts[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns all legal action indices equivalent to `act` under exact slot swap symmetry.
+pub fn symmetric_equiv_actions(state: &ChallengeState, mask: &[bool], act: usize) -> Vec<usize> {
+    if act >= mask.len() || act >= pukey_sim::NUM_ACTIONS || !mask[act] {
+        return Vec::new();
+    }
+    if !(9..27).contains(&act) {
+        return vec![act];
+    }
+    let base = 9 + ((act - 9) / 3) * 3;
+    let slot = act - base;
+    let mut out = Vec::with_capacity(3);
+    for s in 0..3 {
+        let idx = base + s;
+        if idx < mask.len() && mask[idx] && are_slots_symmetric(state, slot, s) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+/// Encodes equivalent slot actions (`9..27`) as a 3-bit slot mask (`0` for non-slot actions).
+#[inline]
+pub fn slot_equiv_mask(equiv: &[usize]) -> u8 {
+    let mut bits = 0u8;
+    for &a in equiv {
+        if (9..27).contains(&a) {
+            let slot = (a - 9) % 3;
+            bits |= 1u8 << slot;
+        }
+    }
+    bits
+}
+
+type SlotSymClass = (usize, f32, usize, f32);
 
 #[inline]
 fn sanitize_lp(lp: f32) -> f32 {
@@ -199,8 +352,8 @@ fn logaddexp(a: f32, b: f32) -> f32 {
 }
 
 /// Picks the best slot action within `base..base+3`, aggregating probability mass in log-space
-/// over observationally identical slots (`search::slot_signature`) so split hidden-glass mass
-/// beats a lower-mass distinct slot without `exp()` underflow or `NaN` poisoning.
+/// over swap-symmetric slots (`are_slots_symmetric`) so split hidden-glass mass beats a
+/// lower-mass distinct slot without `exp()` underflow or `NaN` poisoning.
 fn collect_slot_sym_classes(
     state: &ChallengeState,
     log_probs: &[f32],
@@ -218,10 +371,9 @@ fn collect_slot_sym_classes(
         let lp = sanitize_lp(log_probs[idx]);
         total_lp = logaddexp(total_lp, lp);
         has_any = true;
-        let sig = search::slot_signature(state, s);
         let mut matched = false;
         for c in classes.iter_mut().flatten() {
-            if c.0 == sig {
+            if are_slots_symmetric(state, c.0, s) {
                 c.1 = logaddexp(c.1, lp);
                 if lp > c.3 {
                     c.2 = idx;
@@ -234,7 +386,7 @@ fn collect_slot_sym_classes(
         if !matched {
             for slot in &mut classes {
                 if slot.is_none() {
-                    *slot = Some((sig, lp, idx, lp));
+                    *slot = Some((s, lp, idx, lp));
                     break;
                 }
             }

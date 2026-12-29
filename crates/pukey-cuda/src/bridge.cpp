@@ -605,9 +605,6 @@ cudaError_t pukey_launch_actor_heads_lsm(
     const float* raw_b, const float* raw_tf, const float* raw_slot, const float* raw_disc,
     const float* raw_fr, const float* raw_sd, const float* raw_off, const uint8_t* mask,
     float* out_lp, int64_t batch, cudaStream_t stream);
-cudaError_t pukey_launch_critic_pack(
-    const float* v_logits, const float* bin_centers, const float* surv_logits, float* out_crit,
-    int64_t batch, cudaStream_t stream);
 
 int pukey_cuda_build_tokens(
     const float* obs, const float* tok_g, const float* tok_s, const float* tok_o,
@@ -785,31 +782,6 @@ int pukey_cuda_actor_heads_lsm(
     return 1;
   } catch (...) {
     std::fprintf(stderr, "pukey_cuda_actor_heads_lsm failed: unknown C++ exception\n");
-    return 1;
-  }
-}
-
-int pukey_cuda_critic_pack(
-    const float* v_logits, const float* bin_centers, const float* surv_logits, float* out_crit,
-    int64_t batch, int dev_idx) {
-  if (batch < 0) {
-    std::fprintf(stderr, "pukey_cuda_critic_pack invalid batch=%lld\n", static_cast<long long>(batch));
-    return 1;
-  }
-  try {
-    c10::cuda::CUDAGuard dg(static_cast<c10::DeviceIndex>(dev_idx));
-    auto st = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_idx));
-    cudaError_t err = pukey_launch_critic_pack(v_logits, bin_centers, surv_logits, out_crit, batch, st.stream());
-    if (err != cudaSuccess) {
-      std::fprintf(stderr, "pukey_launch_critic_pack failed: %s\n", cudaGetErrorString(err));
-      return 1;
-    }
-    return 0;
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "pukey_cuda_critic_pack failed: %s\n", e.what());
-    return 1;
-  } catch (...) {
-    std::fprintf(stderr, "pukey_cuda_critic_pack failed: unknown C++ exception\n");
     return 1;
   }
 }

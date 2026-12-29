@@ -1,12 +1,12 @@
 # PukeyHelper — Fair-Play AI In-Game Advisor Mod
 
-Real-time **Belief Expectimax Search** advisor for **PUKEY GODDESS SHOT TRICK** (`99-Round Challenge Mode`, UE 5.8).
+Real-time **Gumbel-CBMCTS** advisor for **PUKEY GODDESS SHOT TRICK** (`99-Round Challenge Mode`, UE 5.8).
 
 ## Highlights
 
 - **Zero separate server**: drop one mod folder into RE-UE4SS and launch the game normally via Steam.
 - **Zero system DLL proxying**: loads its pure-Rust LibTorch-free engine (`pukey_helper.dll`) cleanly inside the RE-UE4SS mod directory via standard Lua `package.loadlib` without calling unstable Lua C API symbols.
-- **Transparent Win32 HUD overlay**: displays plain-English `Round Score` (turn-speed-discounted 1-round score, `0.99^turns`) and `Run Clear` (99-round clear probability) with `±%` changes vs the previous evaluation, Top-3 action search preference weights, per-glass probabilities (grouping symmetric identical glasses), and Soul Shop bundle recommendations.
+- **Transparent Win32 HUD overlay**: displays plain-English `Round Win` (undiscounted current-round win probability) and `Run Clear` (99-round clear probability) with `±%` changes vs the previous evaluation, Top-3 action search preference weights, per-glass probabilities (grouping symmetric identical glasses), and sequential Soul Shop purchase recommendations.
 - **Strict Fair-Play**:
   - Never reads hidden post-shuffle glass identities (`DrinkData` is only read pre-shuffle as an unordered multiset, or post-shuffle after `bIsOpenedToPlayer` is true).
   - Never spoils uninspected Soul Shop spots (`0/3` -> `3/3` scan gating until you walk up to each inspectable spot, with optional `F7` partial override).
@@ -17,9 +17,9 @@ Real-time **Belief Expectimax Search** advisor for **PUKEY GODDESS SHOT TRICK** 
 2. Extract `PukeyHelper-windows.zip` (whose archive root is `ue4ss/`) directly into `<GameDir>/PUKEY_GODDESS_SHOT_TRICK/Binaries/Win64/` so that the mod resides at:
    `<GameDir>/PUKEY_GODDESS_SHOT_TRICK/Binaries/Win64/ue4ss/Mods/PukeyHelper/`
    (Verify `enabled.txt`, `config.json`, and `Scripts/{main.lua, json.lua, pukey_helper.dll}` are inside — clean numeric balance tables are embedded in `pukey_helper.dll`. If `enabled.txt` auto-discovery is disabled in your RE-UE4SS settings, also add `PukeyHelper : 1` to `ue4ss/Mods/mods.txt`.)
-3. Download **`pukey_v13.pukey`** from the **`v13`** GitHub Releases page.
+3. Download **`pukey_v14.pukey`** from the **`v14`** GitHub Releases page.
 
-   Place it in `<GameDir>/PUKEY_GODDESS_SHOT_TRICK/Binaries/Win64/ue4ss/Mods/PukeyHelper/` and either rename it to `model.pukey` or set `"model": "pukey_v13.pukey"` in `config.json` (restart the game to switch models). `.pukey` format v2 requires the matching `v13` `PukeyHelper-windows.zip`.
+   Place it in `<GameDir>/PUKEY_GODDESS_SHOT_TRICK/Binaries/Win64/ue4ss/Mods/PukeyHelper/` and either rename it to `model.pukey` or set `"model": "pukey_v14.pukey"` in `config.json` (restart the game to switch models). `.pukey` format v3 requires the matching `v14` `PukeyHelper-windows.zip`.
 4. Run the game in **Borderless Fullscreen** or **Windowed** mode (so the topmost transparent Win32 HUD overlay displays cleanly) and start **Challenge Mode**.
 
 ## Hotkeys & Configuration

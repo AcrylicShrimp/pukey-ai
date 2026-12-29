@@ -2,7 +2,7 @@ use crate::action::CardKind;
 use crate::data::{GameData, NUM_ACTIVE_TRICKS, NUM_DRINKS, NUM_FAM_SKILLS, SoulCategory};
 use crate::state::{
     ChallengeState, FAM_FEMMES_BLESSING, FAM_LAST_CALL, FEMME_BLESSING_MAX_PENALTY, Phase,
-    TRICK_BREAKTHROUGH, TRICK_DEMONS_BLESSING, TRICK_HEAVEN_OR_HELL,
+    TRICK_BREAKTHROUGH, TRICK_DEMONS_BLESSING, TRICK_DOUBLE_FIST, TRICK_HEAVEN_OR_HELL,
 };
 
 pub const GLOBAL_DIM: usize = 198;
@@ -287,6 +287,11 @@ impl ChallengeState {
         } else {
             true
         };
+        let two_intact = if is_board {
+            self.glass_intact.iter().filter(|&&x| x).count() >= 2
+        } else {
+            true
+        };
         let eff_coin_cost = if is_board { self.trick_coin_cost } else { 0 };
 
         for idx in 0..NUM_ACTIVE_TRICKS {
@@ -297,6 +302,7 @@ impl ChallengeState {
                 && self.coins >= eff_coin_cost
                 && self.player_alcohol >= self.effective_threshold(data, idx, 0)
                 && (!def.requires_unopened_glass || any_unopened)
+                && (idx != TRICK_DOUBLE_FIST || two_intact)
                 && (!matches!(
                     idx,
                     TRICK_DEMONS_BLESSING | TRICK_BREAKTHROUGH | TRICK_HEAVEN_OR_HELL

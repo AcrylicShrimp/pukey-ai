@@ -47,44 +47,63 @@ impl Rng {
     }
 
     #[inline]
-    pub fn chance_f32(&mut self, prob: f32) -> bool {
-        if prob <= 0.0 {
+    pub fn chance_f64(&mut self, prob: f64) -> bool {
+        if prob.is_nan() || prob <= 0.0 {
             return false;
         }
         if prob >= 1.0 {
             return true;
         }
-        self.next_f32() < prob
+        f64::from(self.next_f32()) < prob
     }
 
-    /// Picks an index from positive float weights; falls back to uniform `gen_range(len)` if all non-positive.
+    #[inline]
+    pub fn chance_f32(&mut self, prob: f32) -> bool {
+        self.chance_f64(f64::from(prob))
+    }
+
+    /// Picks an index from positive finite `f64` weights using `max_w` rescaling to prevent
+    /// underflow/overflow; falls back to uniform `gen_range(len)` if no weight is positive finite.
     pub fn weighted_index<F>(&mut self, len: usize, mut weight_at: F) -> usize
     where
-        F: FnMut(usize) -> f32,
+        F: FnMut(usize) -> f64,
     {
         if len <= 1 {
             return 0;
         }
-        let mut total = 0.0f32;
+        let mut max_w = 0.0f64;
         for i in 0..len {
             let w = weight_at(i);
-            if w > 0.0 {
-                total += w;
+            if w.is_finite() && w > max_w {
+                max_w = w;
             }
         }
-        if total <= 0.0 {
+        if max_w <= 0.0 {
             return self.gen_range(len);
         }
-        let mut r = self.next_f32() * total;
+        let mut total = 0.0f64;
+        for i in 0..len {
+            let w = weight_at(i);
+            if w.is_finite() && w > 0.0 {
+                total += w / max_w;
+            }
+        }
+        if !total.is_finite() || total <= 0.0 {
+            return self.gen_range(len);
+        }
+        let mut r = f64::from(self.next_f32()) * total;
         let mut last_pos = 0;
         for i in 0..len {
             let w = weight_at(i);
-            if w > 0.0 {
-                last_pos = i;
-                if r < w {
-                    return i;
+            if w.is_finite() && w > 0.0 {
+                let s = w / max_w;
+                if s > 0.0 {
+                    last_pos = i;
+                    if r < s {
+                        return i;
+                    }
+                    r -= s;
                 }
-                r -= w;
             }
         }
         last_pos

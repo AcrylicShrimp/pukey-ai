@@ -238,15 +238,6 @@ mod ffi {
             batch: i64,
             dev_idx: i32,
         ) -> i32;
-        #[cfg(has_cuda_kernels)]
-        pub fn pukey_cuda_critic_pack(
-            v_logits: *const f32,
-            bin_centers: *const f32,
-            surv_logits: *const f32,
-            out_crit: *mut f32,
-            batch: i64,
-            dev_idx: i32,
-        ) -> i32;
     }
 }
 
@@ -681,12 +672,12 @@ impl Drop for AutocastBf16Guard {
 ///
 /// # FP32 Contract for Fused Kernels
 /// All fused inference kernels (`fused_build_tokens`, `fused_attn7`, `fused_residual_mask`,
-/// `fused_entity_pool_cat`, `fused_swiglu`, `fused_actor_heads_lsm`,
-/// `fused_critic_pack`) operate exclusively on contiguous `Kind::Float` (FP32) tensors and
-/// receive raw `float*` pointers without dtype metadata. Callers entering a fused inference
-/// path from an outer BF16/FP16 autocast scope must hold `CudaAutocastDisableGuard::enter()`
-/// across all preceding linear projections and fused kernel launches so intermediate
-/// activations stay FP32, restoring the outer autocast state on drop.
+/// `fused_entity_pool_cat`, `fused_swiglu`, `fused_actor_heads_lsm`) operate exclusively on
+/// contiguous `Kind::Float` (FP32) tensors and receive raw `float*` pointers without dtype
+/// metadata. Callers entering a fused inference path from an outer BF16/FP16 autocast scope must
+/// hold `CudaAutocastDisableGuard::enter()` across all preceding linear projections and fused
+/// kernel launches so intermediate activations stay FP32, restoring the outer autocast state on
+/// drop.
 pub struct CudaAutocastDisableGuard {
     #[cfg(has_cuda_graph)]
     prev_enabled: bool,
@@ -784,6 +775,12 @@ impl Drop for SideStreamGuard {
 }
 
 /// Captured LibTorch CUDA Graph (`at::cuda::CUDAGraph`, `!Send + !Sync`).
+///
+/// # Caller Lifetime & Stream Contract
+/// Every static input, output, and parameter tensor referenced during `capture` must remain alive
+/// and un-reallocated for the entire lifetime of this `CudaGraph` (until after the last `replay`
+/// completes on the device). Callers must synchronize stream completion before mutating or freeing
+/// any buffer observed by a captured replay.
 pub struct CudaGraph {
     #[cfg(has_cuda_graph)]
     raw: *mut std::ffi::c_void,
@@ -794,6 +791,9 @@ pub struct CudaGraph {
 impl CudaGraph {
     /// Warms up `warmup_steps` times on a non-default CUDA stream, then captures `body` using
     /// `cudaStreamCaptureModeThreadLocal` into `pool`.
+    ///
+    /// Callers must ensure all tensors captured by `body` stay alive and at fixed storage
+    /// addresses for every subsequent [`Self::replay`] call.
     pub fn capture<W, B>(
         dev_idx: usize,
         pool: GraphPool,
@@ -856,6 +856,9 @@ impl CudaGraph {
     }
 
     /// Replays the captured CUDA Graph on the current CUDA stream.
+    ///
+    /// Callers must ensure all captured tensor storages remain live and synchronize stream
+    /// completion before reusing or freeing them across replays.
     #[inline]
     pub fn replay(&self) {
         #[cfg(has_cuda_graph)]
@@ -2019,90 +2022,6 @@ pub fn fused_actor_heads_lsm(
     }
 }
 
-/// Fused HL-Gauss expected remaining rounds + 3 survival sigmoids -> `out_crit [B, 4]`
-/// (`[v_rounds, v_round, p_clear, p_nd]`).
-pub fn fused_critic_pack(
-    v_logits: &Tensor,
-    bin_centers: &Tensor,
-    surv_logits: &Tensor,
-    out_crit: &Tensor,
-) {
-    #[cfg(has_cuda_kernels)]
-    {
-        let v_sz = v_logits.size();
-        assert_eq!(
-            v_sz.len(),
-            2,
-            "fused_critic_pack v_logits must be 2D, got {v_sz:?}"
-        );
-        let b_i64 = v_sz[0];
-        assert_eq!(
-            v_sz[1], 65,
-            "fused_critic_pack v_logits dim 1 must be 65, got {v_sz:?}"
-        );
-        assert_eq!(
-            surv_logits.size(),
-            [b_i64, 3],
-            "fused_critic_pack surv_logits shape mismatch: {:?} vs [{b_i64}, 3]",
-            surv_logits.size()
-        );
-        assert_eq!(
-            out_crit.size(),
-            [b_i64, 4],
-            "fused_critic_pack out_crit shape mismatch: {:?} vs [{b_i64}, 4]",
-            out_crit.size()
-        );
-        let b = usize::try_from(b_i64).expect("batch fits usize");
-        let bi = check_kernel_batch(b);
-        let Device::Cuda(dev_idx) = v_logits.device() else {
-            panic!("fused_critic_pack requires CUDA tensor");
-        };
-        let di = i32::try_from(dev_idx).expect("dev_idx fits i32");
-
-        let n65 = checked_mul_usize(b, 65, "fused_critic_pack v_logits");
-        let n3 = checked_mul_usize(b, 3, "fused_critic_pack surv_logits");
-        let n4 = checked_mul_usize(b, 4, "fused_critic_pack out_crit");
-
-        let v_ptr = cuda_f32_ptr(v_logits, n65, dev_idx);
-        let bc_ptr = cuda_f32_ptr(bin_centers, 65, dev_idx);
-        let surv_ptr = cuda_f32_ptr(surv_logits, n3, dev_idx);
-        let out_ptr = cuda_f32_mut_ptr(out_crit, n4, dev_idx);
-
-        let f32_bytes = std::mem::size_of::<f32>();
-        let out_bytes = checked_mul_usize(n4, f32_bytes, "out_crit bytes");
-        assert_no_alias(
-            out_crit,
-            out_bytes,
-            v_logits,
-            checked_mul_usize(n65, f32_bytes, "v_logits bytes"),
-            "v_logits",
-        );
-        assert_no_alias(
-            out_crit,
-            out_bytes,
-            bin_centers,
-            checked_mul_usize(65, f32_bytes, "bin_centers bytes"),
-            "bin_centers",
-        );
-        assert_no_alias(
-            out_crit,
-            out_bytes,
-            surv_logits,
-            checked_mul_usize(n3, f32_bytes, "surv_logits bytes"),
-            "surv_logits",
-        );
-
-        #[allow(unsafe_code)]
-        let rc = unsafe { ffi::pukey_cuda_critic_pack(v_ptr, bc_ptr, surv_ptr, out_ptr, bi, di) };
-        assert_eq!(rc, 0, "pukey_cuda_critic_pack failed");
-    }
-    #[cfg(not(has_cuda_kernels))]
-    {
-        let _ = (v_logits, bin_centers, surv_logits, out_crit);
-        panic!("fused_critic_pack called without CUDA kernels");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2406,7 +2325,7 @@ mod tests {
         eager_trunk_ops_parity(8, 128, 4, 512);
         // Generic attn7 fallback + >256 entity_dim pooling
         eager_trunk_ops_parity(4, 320, 10, 1024);
-        // Zero-batch no-op (all 5 trunk kernels + actor/critic heads)
+        // Zero-batch no-op (all 5 trunk kernels + actor heads)
         eager_trunk_ops_parity(0, 128, 8, 768);
 
         let dev = Device::Cuda(0);
@@ -2422,68 +2341,15 @@ mod tests {
             &Tensor::empty([0, 48], (Kind::Bool, dev)),
             &out_lp0,
         );
-        let out_crit0 = Tensor::empty([0, 4], (Kind::Float, dev));
-        fused_critic_pack(
-            &Tensor::empty([0, 65], (Kind::Float, dev)),
-            &Tensor::zeros([65], (Kind::Float, dev)),
-            &Tensor::empty([0, 3], (Kind::Float, dev)),
-            &out_crit0,
-        );
     }
 
     #[test]
-    fn critic_pack_unaligned_offset_parity() {
-        if !has_fused_kernels() {
-            return;
-        }
-        let dev = Device::Cuda(0);
-        let batch = 7i64;
-        let v_logits = Tensor::randn([batch, 65], (Kind::Float, dev));
-        let bin_centers = Tensor::linspace(0.0, 32.0, 65, (Kind::Float, dev));
-        let surv_logits = Tensor::randn([batch, 3], (Kind::Float, dev));
-        let backing = Tensor::zeros([batch * 4 + 1], (Kind::Float, dev));
-        let out_crit = backing.narrow(0, 1, batch * 4).view([batch, 4]);
-
-        fused_critic_pack(&v_logits, &bin_centers, &surv_logits, &out_crit);
-
-        let exp_v = v_logits
-            .softmax(-1, Kind::Float)
-            .matmul(&bin_centers)
-            .unsqueeze(-1);
-        let surv_probs = surv_logits.sigmoid();
-        let p_clear = surv_probs.narrow(1, 1, 1);
-        let exp_ref = Tensor::cat(
-            &[
-                &exp_v,
-                &surv_probs.narrow(1, 0, 1),
-                &p_clear,
-                &(&p_clear * surv_probs.narrow(1, 2, 1)),
-            ],
-            1,
-        );
-        let diff = (&out_crit - &exp_ref).abs().max().double_value(&[]);
-        assert!(diff < 1.0e-4, "unaligned critic_pack mismatch: {diff}");
-    }
-
-    #[test]
-    fn actor_and_critic_alias_rejection() {
+    fn actor_alias_rejection() {
         if !has_fused_kernels() {
             return;
         }
         let dev = Device::Cuda(0);
         let batch = 4i64;
-
-        let v_logits = Tensor::randn([batch, 65], (Kind::Float, dev));
-        let bin_centers = Tensor::linspace(0.0, 32.0, 65, (Kind::Float, dev));
-        let surv_logits = Tensor::randn([batch, 3], (Kind::Float, dev));
-        let alias_crit = v_logits
-            .flatten(0, -1)
-            .narrow(0, 0, batch * 4)
-            .view([batch, 4]);
-        let res_crit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fused_critic_pack(&v_logits, &bin_centers, &surv_logits, &alias_crit);
-        }));
-        assert!(res_crit.is_err(), "expected critic alias panic");
 
         let out_lp = Tensor::zeros([batch, 48], (Kind::Float, dev));
         let raw_b = Tensor::randn([batch, 2], (Kind::Float, dev));

@@ -25,11 +25,11 @@ pub struct WinRateSnapshot {
 
 impl WinRateSnapshot {
     pub fn from_eval(ev: &EvalSnapshot, round: usize) -> Option<Self> {
-        if !ev.v_round.is_finite() || !ev.p_clear.is_finite() {
+        if !ev.p_win_round.is_finite() || !ev.p_clear.is_finite() {
             return None;
         }
         Some(Self {
-            round_win: ev.v_round.clamp(0.0, 1.0),
+            round_win: ev.p_win_round.clamp(0.0, 1.0),
             clear: ev.p_clear.clamp(0.0, 1.0),
             delta_round_win: None,
             delta_clear: None,
@@ -228,7 +228,7 @@ fn hud(
             color: bar_color,
         });
         lines.push(OverlayLine::with_suffix(
-            format!("Round Score {:5.1}%", wr.round_win * 100.0),
+            format!("Round Win   {:5.1}%", wr.round_win * 100.0),
             CLR_WHITE,
             true,
             format_delta(wr.delta_round_win),
@@ -347,12 +347,6 @@ fn hud(
         };
         let raw_msg = if advice.message.is_empty() {
             advice.status.as_str()
-        } else if !discard_ready
-            && advice.phase == "DiscardExcess"
-            && advice.status == "waiting"
-            && advice.message == "Ready to confirm discard"
-        {
-            "Waiting for discard confirmation..."
         } else {
             advice.message.as_str()
         };
@@ -371,13 +365,18 @@ fn hud(
             lines.push(OverlayLine::new(note, CLR_GOLD, true));
         }
         let is_scanning = advice.status == "scanning";
+        let multi_buy = shop.offers.iter().filter(|o| o.buy_order.is_some()).count() > 1;
         for off in &shop.offers {
             let (mark, color) = if is_scanning {
-                ("[seen]", CLR_WHITE)
-            } else if off.buy_recommended {
-                ("[BUY] ", CLR_GREEN)
+                ("[seen]".to_string(), CLR_WHITE)
+            } else if let Some(ord) = off.buy_order {
+                if multi_buy {
+                    (format!("[BUY #{ord}]"), CLR_GREEN)
+                } else {
+                    ("[BUY] ".to_string(), CLR_GREEN)
+                }
             } else {
-                ("[skip]", CLR_MUTED)
+                ("[skip]".to_string(), CLR_MUTED)
             };
             lines.push(OverlayLine::new(
                 format!("{mark} {} ({}c)", truncate_chars(&off.name, 26), off.cost),
@@ -846,8 +845,26 @@ impl OverlayModel {
                         CLR_MUTED,
                         format!("BUY {p_this:.0}%"),
                     );
+                    let planned_later_buy_first = offer
+                        .is_some_and(|o| o.buy_order.is_some())
+                        .then_some(best)
+                        .and_then(|b| match b {
+                            Some(Action::BuySoulOffer(best_slot)) => {
+                                shop.offers.iter().find(|o| o.slot == best_slot)
+                            }
+                            _ => None,
+                        });
                     self.announce(
-                        if partial && offer.is_none() {
+                        if let Some(best_off) = planned_later_buy_first {
+                            if partial {
+                                format!(
+                                    "PARTIAL ({}/{}) -> BUY {} FIRST",
+                                    shop.scanned, shop.total, best_off.name
+                                )
+                            } else {
+                                format!("BUY {} FIRST -> CANCEL", best_off.name)
+                            }
+                        } else if partial && offer.is_none() {
                             format!(
                                 "PARTIAL ({}/{}) -> CANCEL & INSPECT",
                                 shop.scanned, shop.total
@@ -1434,8 +1451,8 @@ mod tests {
             eval: Some(EvalSnapshot {
                 p_clear: 0.85,
                 p_nd: 0.62,
-                v_round: 0.91,
-                v_rounds: 82.4,
+                p_win_round: 0.91,
+                expected_toasts: 1.0,
             }),
             best_action: Some(ActionRecommendation {
                 action: 25,
@@ -1443,12 +1460,10 @@ mod tests {
                 slot: Some(1),
                 equiv_slots: vec![],
                 prob: 0.9,
-                utility: 12.0,
-                delta_p_clear: 0.0,
                 p_clear: 0.85,
                 p_nd: 0.62,
-                v_round: 0.91,
-                bust: 0.01,
+                p_win_round: 0.91,
+                expected_toasts: 1.0,
             }),
             recommendations: vec![ActionRecommendation {
                 action: 25,
@@ -1456,12 +1471,10 @@ mod tests {
                 slot: Some(1),
                 equiv_slots: vec![],
                 prob: 0.9,
-                utility: 12.0,
-                delta_p_clear: 0.0,
                 p_clear: 0.85,
                 p_nd: 0.62,
-                v_round: 0.91,
-                bust: 0.01,
+                p_win_round: 0.91,
+                expected_toasts: 1.0,
             }],
             slots: vec![
                 SlotBeliefSummary {
@@ -1503,14 +1516,13 @@ mod tests {
                 scanned: 1,
                 total: 1,
                 searches_left: 1,
-                headline: "BUY Blessed Soul (50c)".to_string(),
                 offers: vec![ShopOfferSummary {
                     slot: 0,
                     soul_id: "SOULS_COMMON_BLESSED01".to_string(),
                     name: "Blessed Soul".to_string(),
                     category: "Common".to_string(),
                     cost: 50,
-                    buy_recommended: true,
+                    buy_order: Some(1),
                 }],
             }),
             search_ms: 1.2,
@@ -1548,7 +1560,7 @@ mod tests {
         assert_eq!(model.hud.title, "PUKEY AI | Round 12");
         assert_eq!(model.hud.footer, "Full  |  [F8] Cycle");
         for text in [
-            "Round Score  91.0%",
+            "Round Win    91.0%",
             "Run Clear    85.0%",
             "1) Drink Glass 2",
             "[BUY]  Blessed Soul (50c)",
@@ -1723,7 +1735,7 @@ mod tests {
             y1: 120.,
         });
         advice.status = "scanning".into();
-        advice.shop.as_mut().unwrap().offers[0].buy_recommended = false;
+        advice.shop.as_mut().unwrap().offers[0].buy_order = None;
         let scanning_3d = build(&advice, &screen, None);
         assert_eq!(scanning_3d.boxes.len(), 2);
         assert_eq!(scanning_3d.boxes[0].badge.as_deref(), Some("SCANNED"));
@@ -1752,7 +1764,7 @@ mod tests {
         advice.best_action.as_mut().unwrap().action = Action::BuySoulOffer(0).to_index();
         advice.best_action.as_mut().unwrap().prob = 0.88;
         advice.recommendations[0] = advice.best_action.clone().unwrap();
-        advice.shop.as_mut().unwrap().offers[0].buy_recommended = true;
+        advice.shop.as_mut().unwrap().offers[0].buy_order = Some(1);
         let buy_popup = build(&advice, &screen, None);
         assert!(buy_popup.boxes[0].emphasized);
         assert_eq!(buy_popup.boxes[0].badge.as_deref(), Some("BEST BUY 88%"));
@@ -1760,7 +1772,7 @@ mod tests {
 
         // Recommending a different offer or Leave emphasizes CANCEL inside the popup.
         advice.best_action.as_mut().unwrap().action = Action::LeaveSoulShop.to_index();
-        advice.shop.as_mut().unwrap().offers[0].buy_recommended = false;
+        advice.shop.as_mut().unwrap().offers[0].buy_order = None;
         let skip_popup = build(&advice, &screen, None);
         assert!(skip_popup.boxes[0].emphasized);
         assert!(
@@ -1791,7 +1803,7 @@ mod tests {
                 .any(|b| b.badge.as_deref() == Some("BUY 0%"))
         );
 
-        // Multi-buy bundle `{0, 2}` where both have `buy_recommended = true` and `best = BuySoulOffer(2)`:
+        // Multi-buy bundle `{0, 2}` where both have `buy_order = Some(_)` and `best = BuySoulOffer(2)`:
         // immediate instructions (banner, 3D best box, and popup BUY vs CANCEL) must follow `best`, not slot 0.
         let mut bundle_advice = advice.clone();
         let make_rec = |slot: usize, name: &str, prob: f32| ActionRecommendation {
@@ -1800,12 +1812,10 @@ mod tests {
             slot: Some(slot),
             equiv_slots: vec![],
             prob,
-            utility: 1.0,
-            delta_p_clear: 0.0,
             p_clear: 0.9,
             p_nd: 0.7,
-            v_round: 0.95,
-            bust: 0.0,
+            p_win_round: 0.95,
+            expected_toasts: 1.0,
         };
         bundle_advice.best_action = Some(make_rec(2, "Offer Two", 0.75));
         bundle_advice.recommendations = vec![
@@ -1816,7 +1826,6 @@ mod tests {
             scanned: 3,
             total: 3,
             searches_left: 0,
-            headline: "BUY Offer Zero + Offer Two".into(),
             offers: vec![
                 ShopOfferSummary {
                     slot: 0,
@@ -1824,7 +1833,7 @@ mod tests {
                     name: "Offer Zero".into(),
                     category: "Common".into(),
                     cost: 50,
-                    buy_recommended: true,
+                    buy_order: Some(2),
                 },
                 ShopOfferSummary {
                     slot: 2,
@@ -1832,7 +1841,7 @@ mod tests {
                     name: "Offer Two".into(),
                     category: "Common".into(),
                     cost: 50,
-                    buy_recommended: true,
+                    buy_order: Some(1),
                 },
             ],
         });
@@ -1865,9 +1874,56 @@ mod tests {
         bundle_screen.shop_interacting_point_id = Some(7);
         bundle_screen.shop_interacting_soul_id = Some("SOULS_COMMON_BLESSED01".into());
         let popup_on_0 = build(&bundle_advice, &bundle_screen, None);
-        assert_eq!(popup_on_0.banner.unwrap().headline, "SKIP OFFER -> CANCEL");
+        assert_eq!(
+            popup_on_0.banner.unwrap().headline,
+            "BUY Offer Two FIRST -> CANCEL"
+        );
         assert!(
             popup_on_0
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text.starts_with("[BUY #1] Offer Two"))
+        );
+        assert!(
+            popup_on_0
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text.starts_with("[BUY #2] Offer Zero"))
+        );
+        assert!(
+            popup_on_0
+                .boxes
+                .iter()
+                .any(|b| b.emphasized && b.badge.as_deref() == Some("BEST CANCEL 75%"))
+        );
+
+        // Partial 2/3 F7 multi-buy bundle must still tell user to buy Offer Two first (not SKIP OFFER).
+        let mut partial_bundle_advice = bundle_advice.clone();
+        partial_bundle_advice.shop.as_mut().unwrap().scanned = 2;
+        partial_bundle_advice.shop.as_mut().unwrap().searches_left = 1;
+        let partial_popup_on_0 = build(&partial_bundle_advice, &bundle_screen, None);
+        assert_eq!(
+            partial_popup_on_0.banner.unwrap().headline,
+            "PARTIAL (2/3) -> BUY Offer Two FIRST"
+        );
+        assert!(
+            partial_popup_on_0
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text.starts_with("[BUY #1] Offer Two"))
+        );
+        assert!(
+            partial_popup_on_0
+                .hud
+                .lines
+                .iter()
+                .any(|l| l.text.starts_with("[BUY #2] Offer Zero"))
+        );
+        assert!(
+            partial_popup_on_0
                 .boxes
                 .iter()
                 .any(|b| b.emphasized && b.badge.as_deref() == Some("BEST CANCEL 75%"))
@@ -1992,12 +2048,10 @@ mod tests {
             slot: None,
             equiv_slots: vec![],
             prob: 0.69,
-            utility: 1.0,
-            delta_p_clear: 0.0,
             p_clear: 0.9,
             p_nd: 0.7,
-            v_round: 0.95,
-            bust: 0.0,
+            p_win_round: 0.95,
+            expected_toasts: 1.0,
         };
         let buy_rec = ActionRecommendation {
             action: Action::BuySoulOffer(0).to_index(),
@@ -2005,12 +2059,10 @@ mod tests {
             slot: Some(0),
             equiv_slots: vec![],
             prob: 0.31,
-            utility: 0.8,
-            delta_p_clear: 0.0,
             p_clear: 0.89,
             p_nd: 0.69,
-            v_round: 0.94,
-            bust: 0.0,
+            p_win_round: 0.94,
+            expected_toasts: 1.0,
         };
         advice.status = "ok".into();
         advice.best_action = Some(leave_rec.clone());
@@ -2197,12 +2249,10 @@ mod tests {
             slot: Some(slot),
             equiv_slots: vec![],
             prob,
-            utility: 1.0,
-            delta_p_clear: 0.0,
             p_clear: 0.9,
             p_nd: 0.7,
-            v_round: 0.95,
-            bust: 0.0,
+            p_win_round: 0.95,
+            expected_toasts: 1.0,
         };
         let advice = AdviceOutput {
             seq: 10,
@@ -2288,12 +2338,10 @@ mod tests {
                 slot: None,
                 equiv_slots: vec![],
                 prob: 1.0,
-                utility: 1.0,
-                delta_p_clear: 0.0,
                 p_clear: 0.8,
                 p_nd: 0.7,
-                v_round: 0.9,
-                bust: 0.0,
+                p_win_round: 0.9,
+                expected_toasts: 1.0,
             }),
             recommendations: Vec::new(),
             slots: Vec::new(),
@@ -2301,14 +2349,13 @@ mod tests {
                 scanned: 3,
                 total: 3,
                 searches_left: 0,
-                headline: "BUY".to_string(),
                 offers: vec![ShopOfferSummary {
                     slot: 0,
                     soul_id: "SOULS_COMMON_TEST".to_string(),
                     name: "An Extraordinarily Long Soul Offer Name".to_string(),
                     category: "Common".to_string(),
                     cost: 50,
-                    buy_recommended: true,
+                    buy_order: Some(1),
                 }],
             }),
             search_ms: 0.5,
@@ -2356,7 +2403,6 @@ mod tests {
                 scanned: 2,
                 total: 3,
                 searches_left: 2,
-                headline: "Inspect room (2/3 scanned)".to_string(),
                 offers: vec![
                     ShopOfferSummary {
                         slot: 0,
@@ -2364,7 +2410,7 @@ mod tests {
                         name: "Blessed Soul".to_string(),
                         category: "Common".to_string(),
                         cost: 50,
-                        buy_recommended: false,
+                        buy_order: None,
                     },
                     ShopOfferSummary {
                         slot: 1,
@@ -2372,7 +2418,7 @@ mod tests {
                         name: "Drunkard's Soul".to_string(),
                         category: "Common".to_string(),
                         cost: 50,
-                        buy_recommended: false,
+                        buy_order: None,
                     },
                 ],
             }),
@@ -2454,7 +2500,7 @@ mod tests {
                 && !l.text.contains("Rem ")
                 && !l.text.starts_with(">> ")
         }));
-        assert_eq!(full.hud.lines[0].text, "Round Score  91.2%");
+        assert_eq!(full.hud.lines[0].text, "Round Win    91.2%");
         assert_eq!(
             full.hud.lines[0].suffix,
             Some(("+4.2%".to_string(), CLR_GREEN))
@@ -2552,12 +2598,10 @@ mod tests {
             slot: Some(0),
             equiv_slots: vec![0, 1, 2],
             prob: 1.0,
-            utility: 1.0,
-            delta_p_clear: 0.0,
             p_clear: 0.9,
             p_nd: 0.6,
-            v_round: 0.9,
-            bust: 0.0,
+            p_win_round: 0.9,
+            expected_toasts: 1.0,
         };
         advice.best_action = Some(sym3.clone());
         advice.recommendations = vec![sym3];
@@ -2579,12 +2623,10 @@ mod tests {
             slot: Some(0),
             equiv_slots: vec![0, 2],
             prob: 0.6,
-            utility: 1.0,
-            delta_p_clear: 0.0,
             p_clear: 0.9,
             p_nd: 0.6,
-            v_round: 0.9,
-            bust: 0.0,
+            p_win_round: 0.9,
+            expected_toasts: 1.0,
         };
         advice.best_action = Some(sym2.clone());
         advice.recommendations = vec![sym2];
@@ -2615,12 +2657,10 @@ mod tests {
             slot: Some(0),
             equiv_slots: vec![0, 1, 2],
             prob: 1.0,
-            utility: 2.0,
-            delta_p_clear: 0.0,
             p_clear: 0.92,
             p_nd: 0.65,
-            v_round: 0.92,
-            bust: 0.0,
+            p_win_round: 0.92,
+            expected_toasts: 1.0,
         };
         advice.best_action = Some(sym_check.clone());
         advice.recommendations = vec![sym_check];
@@ -2711,12 +2751,10 @@ mod tests {
             slot: None,
             equiv_slots: vec![],
             prob: 1.0,
-            utility: 1.0,
-            delta_p_clear: 0.0,
             p_clear: 0.8,
             p_nd: 0.5,
-            v_round: 0.8,
-            bust: 0.0,
+            p_win_round: 0.8,
+            expected_toasts: 1.0,
         };
         advice.best_action = Some(leave_rec.clone());
         advice.recommendations = vec![leave_rec];
@@ -2724,7 +2762,6 @@ mod tests {
             scanned: 0,
             total: 3,
             searches_left: 2,
-            headline: "SKIP".to_string(),
             offers: vec![],
         });
         screen.shop_spots = serde_json::from_str(&format!(
@@ -2793,7 +2830,7 @@ mod tests {
             name: "Greed".to_string(),
             cost: 100,
             category: "Unique".to_string(),
-            buy_recommended: false,
+            buy_order: None,
         }];
         let partial_exit_1 = build(&advice, &screen, None);
         assert!(
@@ -2847,8 +2884,8 @@ mod tests {
         advice.eval = Some(EvalSnapshot {
             p_clear: f32::NAN,
             p_nd: 0.5,
-            v_round: 0.8,
-            v_rounds: 80.0,
+            p_win_round: 0.8,
+            expected_toasts: 1.0,
         });
         let panel = hud(OverlayMode::WinRate, &advice, Some(prev), false);
         assert_eq!(panel.title, "PUKEY AI | Round 13");
@@ -2870,12 +2907,10 @@ mod tests {
             slot: Some(0),
             equiv_slots: vec![0, usize::MAX, 0, 2],
             prob: 0.6,
-            utility: 1.0,
-            delta_p_clear: 0.0,
             p_clear: 0.9,
             p_nd: 0.6,
-            v_round: 0.9,
-            bust: 0.0,
+            p_win_round: 0.9,
+            expected_toasts: 1.0,
         };
         advice.best_action = Some(bad.clone());
         advice.recommendations = vec![bad];
@@ -2954,10 +2989,10 @@ mod tests {
                 .all(|l| l.text != "Ready to confirm discard")
         );
 
-        // Unsynced screen (screen: None) hides Ready text for both neutral and legacy messages.
+        // Unsynced screen (screen: None) preserves current waiting messages cleanly.
         for msg in [
             "Waiting for discard confirmation...",
-            "Ready to confirm discard",
+            "Hand within limit; waiting for next phase...",
         ] {
             advice.message = msg.to_string();
             let unsynced = build_overlay_model(
@@ -2971,18 +3006,14 @@ mod tests {
                 },
             );
             assert!(unsynced.boxes.is_empty());
-            assert!(
+            let expected_lines = wrap_text(msg, 41, 3);
+            assert!(expected_lines.iter().all(|exp| {
                 unsynced
                     .hud
                     .lines
                     .iter()
-                    .all(|l| l.text != "Ready to confirm discard")
-            );
-            assert!(
-                unsynced.hud.lines.iter().any(
-                    |l| l.text == "Waiting for discard confirmation..." && l.color == CLR_MUTED
-                )
-            );
+                    .any(|l| l.text == *exp && l.color == CLR_MUTED)
+            }));
         }
 
         let wr_confirm = build_overlay_model(
@@ -3005,12 +3036,10 @@ mod tests {
             slot: None,
             equiv_slots: vec![],
             prob: 0.8,
-            utility: 1.0,
-            delta_p_clear: 0.0,
             p_clear: 0.9,
             p_nd: 0.6,
-            v_round: 0.9,
-            bust: 0.0,
+            p_win_round: 0.9,
+            expected_toasts: 1.0,
         };
         advice.best_action = Some(disc_check.clone());
         advice.recommendations = vec![disc_check];
@@ -3081,12 +3110,10 @@ mod tests {
             slot: Some(0),
             equiv_slots: vec![0, 1, 2],
             prob: 1.0,
-            utility: 2.0,
-            delta_p_clear: 0.0,
             p_clear: 0.974,
             p_nd: 0.65,
-            v_round: 0.938,
-            bust: 0.0,
+            p_win_round: 0.938,
+            expected_toasts: 1.0,
         };
         advice.best_action = Some(sym_check.clone());
         advice.recommendations = vec![sym_check];
@@ -3121,12 +3148,10 @@ mod tests {
             slot: None,
             equiv_slots: vec![],
             prob: 1.0,
-            utility: 2.0,
-            delta_p_clear: 0.0,
             p_clear: 0.974,
             p_nd: 0.65,
-            v_round: 0.938,
-            bust: 0.0,
+            p_win_round: 0.938,
+            expected_toasts: 1.0,
         };
         advice.best_action = Some(cool.clone());
         advice.recommendations = vec![cool];
@@ -3176,12 +3201,10 @@ mod tests {
             slot: None,
             equiv_slots: vec![],
             prob: 1.0,
-            utility: 2.0,
-            delta_p_clear: 0.0,
             p_clear: 0.974,
             p_nd: 0.65,
-            v_round: 0.938,
-            bust: 0.0,
+            p_win_round: 0.938,
+            expected_toasts: 1.0,
         };
         advice.best_action = Some(disc.clone());
         advice.recommendations = vec![disc];

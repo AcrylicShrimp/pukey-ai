@@ -7,7 +7,6 @@ use crate::data::{
 use crate::rng::Rng;
 use std::ops::{Index, IndexMut};
 
-pub const ROUND_TURN_GAMMA: f32 = 0.99;
 pub const MAX_SNAPSHOT_JSON_BYTES: usize = 256 * 1024;
 pub const FEMME_BLESSING_MAX_PENALTY: i32 = 10;
 
@@ -56,9 +55,16 @@ pub fn fam_rules_compatible(a: usize, b: usize) -> bool {
     a != b && fam_rule_conflict_mask(a) & fam_rule_conflict_mask(b) == 0
 }
 
+#[inline]
+fn fam_random_pair_cost(ca: i32, cb: i32, pct: i32) -> i32 {
+    let sum = i128::from(ca) + i128::from(cb);
+    let scaled = sum * i128::from(pct) / 100;
+    scaled.clamp(0, i128::from(i32::MAX)) as i32
+}
+
 fn sample_fam_pair(
     rng: &mut Rng,
-    singles: &[(usize, i32, f32)],
+    singles: &[(usize, i32, f64)],
     pct: i32,
 ) -> Option<([usize; 2], i32)> {
     if singles.len() < 2 {
@@ -69,7 +75,7 @@ fn sample_fam_pair(
         let (a, ca, _) = draw();
         let (b, cb, _) = draw();
         if fam_rules_compatible(a, b) {
-            return Some(([a, b], (ca + cb) * pct / 100));
+            return Some(([a, b], fam_random_pair_cost(ca, cb, pct)));
         }
     }
     None
@@ -766,6 +772,19 @@ impl ChallengeState {
                 {
                     return Err("invalid first_player_pick state in SelectGlass phase".into());
                 }
+                if self.double_fist_remaining == 2 {
+                    if self.first_player_pick.is_some() {
+                        return Err(
+                            "first_player_pick must be None when double_fist_remaining == 2".into(),
+                        );
+                    }
+                    let intact_cnt = self.glass_intact.iter().filter(|&&ok| ok).count();
+                    if intact_cnt < 2 {
+                        return Err(format!(
+                            "double_fist_remaining == 2 requires at least 2 intact glasses (got {intact_cnt})"
+                        ));
+                    }
+                }
             }
             Phase::DiscardExcess => {
                 if self.hand.len() <= self.hand_limit as usize {
@@ -1397,14 +1416,20 @@ impl ChallengeState {
         if !has_unsealed {
             return false;
         }
-        if data.active_tricks[trick_idx].requires_unopened_glass {
-            return (0..3).any(|s| self.glass_intact[s] && !self.glass_opened[s]);
+        if data.active_tricks[trick_idx].requires_unopened_glass
+            && !(0..3).any(|s| self.glass_intact[s] && !self.glass_opened[s])
+        {
+            return false;
+        }
+        if trick_idx == TRICK_DOUBLE_FIST && self.glass_intact.iter().filter(|&&x| x).count() < 2 {
+            return false;
         }
         if matches!(
             trick_idx,
             TRICK_DEMONS_BLESSING | TRICK_BREAKTHROUGH | TRICK_HEAVEN_OR_HELL
-        ) {
-            return self.glass_intact.iter().any(|&x| x);
+        ) && !self.glass_intact.iter().any(|&x| x)
+        {
+            return false;
         }
         true
     }
@@ -1720,7 +1745,7 @@ impl ChallengeState {
                     if (self.hand.len() as i32) >= self.hand_limit {
                         break;
                     }
-                    let w_idx = self.rng.weighted_index(cands.len(), |i| cands[i].1 as f32);
+                    let w_idx = self.rng.weighted_index(cands.len(), |i| cands[i].1 as f64);
                     self.hand.push(HandCard {
                         kind: CardKind::Active(cands[w_idx].0 as u8),
                         remain_turns: -1,
@@ -1779,7 +1804,7 @@ impl ChallengeState {
 
     fn deal_board(&mut self, data: &GameData) {
         let pat_idx = self.rng.weighted_index(data.deck_patterns.len(), |i| {
-            data.deck_patterns[i].weight as f32
+            f64::from(data.deck_patterns[i].weight)
         });
         self.deal_board_for_pattern(data, pat_idx);
     }
@@ -1845,7 +1870,7 @@ impl ChallengeState {
         let water_chaser = self.has_active_fam_rule(FAM_WATER_CHASER);
         let mut base_candidates = [0u8; 4];
         let mut base_len = 0usize;
-        let mut special_candidates = [(0u8, 0.0f32); 8];
+        let mut special_candidates = [(0u8, 0.0f64); 8];
         let mut special_len = 0usize;
         for (idx, d) in data.drinks.iter().enumerate() {
             if !d.is_enabled {
@@ -1864,12 +1889,12 @@ impl ChallengeState {
                 continue;
             }
             if d.is_special {
-                let boost = self.round_drink_boosts[idx];
-                let tier_weight = if is_strong {
+                let boost = f64::from(self.round_drink_boosts[idx]);
+                let tier_weight = f64::from(if is_strong {
                     data.strong_special_drink_weight
                 } else {
                     data.weak_special_drink_weight
-                } as f32;
+                });
                 if special_len < special_candidates.len() {
                     special_candidates[special_len] = (idx as u8, tier_weight * boost);
                     special_len += 1;
@@ -1894,12 +1919,17 @@ impl ChallengeState {
             return if is_strong { 1 } else { 0 };
         }
 
-        let base_rate = (100 - n_sp * data.special_drink_rate_per_kind)
-            .min(100)
-            .max(data.base_drink_min_rate) as f32;
-        let special_sum: f32 = special_candidates[..special_len].iter().map(|x| x.1).sum();
+        let base_rate = f64::from(
+            (100 - n_sp * data.special_drink_rate_per_kind)
+                .min(100)
+                .max(data.base_drink_min_rate),
+        );
+        let special_sum: f64 = special_candidates[..special_len]
+            .iter()
+            .filter_map(|&(_, w)| (w.is_finite() && w > 0.0).then_some(w))
+            .sum();
         let total = base_rate + special_sum;
-        if self.rng.next_f32() * total < base_rate {
+        if f64::from(self.rng.next_f32()) * total < base_rate {
             base_candidates[self.rng.gen_range(base_len)]
         } else {
             let pick = self
@@ -1974,7 +2004,7 @@ impl ChallengeState {
                 .filter(|c| c.kind == CardKind::Active(sk as u8))
                 .count() as i32;
             let decay = data.active_tricks[sk].hand_count_draw_decay.clamp(0.0, 1.0);
-            (base_w as f32) * decay.powi(count)
+            f64::from(base_w) * f64::from(decay).powi(count)
         });
         Some(pool[pick].0)
     }
@@ -2363,7 +2393,8 @@ impl ChallengeState {
         );
     }
 
-    /// Deterministic outcome resolver used both by live `step` and exact Expectimax branches.
+    /// Deterministic outcome resolver helper for unit tests.
+    #[cfg(test)]
     fn apply_cheer_outcomes(
         &mut self,
         data: &GameData,
@@ -2546,7 +2577,7 @@ impl ChallengeState {
                         let (sk, base_w) = d.additional_skills[i];
                         let count = pre_draw_counts[sk];
                         let decay = data.active_tricks[sk].hand_count_draw_decay.clamp(0.0, 1.0);
-                        (base_w as f32) * decay.powi(count)
+                        f64::from(base_w) * f64::from(decay).powi(count)
                     });
                     if drawn_len < drawn.len() {
                         drawn[drawn_len] = d.additional_skills[pick].0 as u8;
@@ -2639,22 +2670,18 @@ impl ChallengeState {
         fam_alc: i32,
         fam_max: i32,
         table: &crate::data::FamTableDef,
-    ) -> Vec<(usize, i32, f32)> {
+    ) -> Vec<(usize, i32, f64)> {
         let mut raw = Vec::with_capacity(table.skills.len());
-        let mut sum_base = 0.0f64;
-        let mut sum_mod = 0.0f64;
         for s in &table.skills {
             let base_w = eval_fam_weight(fam_alc, fam_max, s.weight, s.scaling).max(0.0);
             if base_w > 0.0 && self.fam_rule_eligible(data, s.skill_idx) {
                 let mod_w = (base_w * data.hard_fam_single_weight_mult(s.skill_idx)).max(0.0);
-                sum_base += base_w;
-                sum_mod += mod_w;
                 raw.push(((s.skill_idx, s.change_cost), base_w, mod_w));
             }
         }
-        select_and_normalize_fam_weights(raw, sum_base, sum_mod)
+        select_fam_weights(raw)
             .into_iter()
-            .map(|((skill_idx, change_cost), prob)| (skill_idx, change_cost, prob))
+            .map(|((skill_idx, change_cost), weight)| (skill_idx, change_cost, weight))
             .collect()
     }
 
@@ -2664,16 +2691,25 @@ impl ChallengeState {
         fam_alc: i32,
         fam_max: i32,
         table: &crate::data::FamTableDef,
-        singles: &[(usize, i32, f32)],
-    ) -> Vec<(usize, f32)> {
-        let has_compat_pair = singles.iter().enumerate().any(|(i, a)| {
-            singles[i + 1..]
-                .iter()
-                .any(|b| fam_rules_compatible(a.0, b.0))
-        });
+        singles: &[(usize, i32, f64)],
+    ) -> Vec<(usize, f64)> {
+        let mut present_mask = 0u32;
+        for &(skill_idx, _, _) in singles {
+            present_mask |= 1u32 << skill_idx;
+        }
+        let mut has_compat_pair = false;
+        'compat: for a in 0..NUM_FAM_SKILLS {
+            if (present_mask & (1u32 << a)) == 0 {
+                continue;
+            }
+            for b in (a + 1)..NUM_FAM_SKILLS {
+                if (present_mask & (1u32 << b)) != 0 && fam_rules_compatible(a, b) {
+                    has_compat_pair = true;
+                    break 'compat;
+                }
+            }
+        }
         let mut raw = Vec::with_capacity(table.combos.len());
-        let mut sum_base = 0.0f64;
-        let mut sum_mod = 0.0f64;
         for (c_idx, c) in table.combos.iter().enumerate() {
             let base_w = eval_fam_weight(fam_alc, fam_max, c.weight, c.scaling).max(0.0);
             if base_w <= 0.0 {
@@ -2693,12 +2729,10 @@ impl ChallengeState {
             };
             if valid {
                 let mod_w = (base_w * mult).max(0.0);
-                sum_base += base_w;
-                sum_mod += mod_w;
                 raw.push((c_idx, base_w, mod_w));
             }
         }
-        select_and_normalize_fam_weights(raw, sum_base, sum_mod)
+        select_fam_weights(raw)
     }
 
     fn roll_fam_suggestion(
@@ -2722,12 +2756,11 @@ impl ChallengeState {
         let fam_max = self.fam_alcohol_max;
         self.clear_pending_fam_rules();
         let table = &data.fam_tables[self.effective_fam_table_level(data) - 1];
-        let p_combo = table.combo_base_chance.clamp(0.0, 1.0)
-            * (fam_alc as f32 / fam_max.max(1) as f32).clamp(0.0, 1.0);
+        let p_combo = fam_combo_entry_prob(table, fam_alc, fam_max, force_combo);
 
         let singles = self.collect_eligible_fam_singles(data, fam_alc, fam_max, table);
 
-        if !table.combos.is_empty() && (force_combo || self.rng.chance_f32(p_combo)) {
+        if p_combo > 0.0 && self.rng.chance_f64(p_combo) {
             let mut valid_combos =
                 self.collect_eligible_fam_combos(data, fam_alc, fam_max, table, &singles);
             while !valid_combos.is_empty() {
@@ -2748,7 +2781,7 @@ impl ChallengeState {
                     return;
                 }
                 if force_combo {
-                    valid_combos.remove(pick);
+                    valid_combos.retain(|&(idx, _)| !table.combos[idx].random_pair);
                 } else {
                     break;
                 }
@@ -3126,7 +3159,7 @@ impl ChallengeState {
         }
         if !unique {
             let idx = self.rng.weighted_index(n_cand, |k| {
-                data.souls[candidates[k]].draw_weight.max(1) as f32
+                f64::from(data.souls[candidates[k]].draw_weight.max(1))
             });
             return Some(candidates[idx]);
         }
@@ -3148,7 +3181,9 @@ impl ChallengeState {
                 n_groups += 1;
             }
         }
-        let g_pick = self.rng.weighted_index(n_groups, |k| groups[k].1 as f32);
+        let g_pick = self
+            .rng
+            .weighted_index(n_groups, |k| f64::from(groups[k].1));
         let member_mask = groups[g_pick].2;
         let mut target = self.rng.gen_range(member_mask.count_ones() as usize);
         for &s_idx in &candidates[..n_cand] {
@@ -3340,7 +3375,7 @@ impl ChallengeState {
     /// Turn index within the upcoming/active combat round (`0` during any `SoulShop` since both
     /// Win-Shop and Lose-Shop reset to 0/0 before starting Turn 1 via `finish_shop_phase`, and
     /// monotonic `round_elapsed_turns.max(turn_in_round)` otherwise so Draw rematches never rewind
-    /// `ROUND_TURN_GAMMA` discounting).
+    /// intra-round turn tracking).
     #[inline]
     pub fn effective_turn_in_round(&self) -> u16 {
         if self.phase == Phase::SoulShop {
@@ -3361,15 +3396,17 @@ impl ChallengeState {
         next.rounds_cleared().saturating_sub(self.rounds_cleared()) as f32
     }
 
-    /// Enumerates exact belief-consistent chance outcomes `(probability, next_state)` for
+    /// Enumerates exact belief-consistent chance outcomes `(weight, next_state)` for
     /// `TrickPhase` actions using caller-provided Common Random Numbers (`root_crn`).
+    /// Weights are positive and unnormalized where exact integer mass is preserved; normalize by
+    /// the sum of branch weights to obtain probabilities.
     pub fn belief_trick_branches(
         &self,
         data: &GameData,
         action_idx: usize,
         root_crn: u64,
         resetting_shot_k: usize,
-    ) -> Vec<(f32, ChallengeState)> {
+    ) -> Vec<(f64, ChallengeState)> {
         let Some(action) = Action::from_index(action_idx) else {
             return Vec::new();
         };
@@ -3395,35 +3432,36 @@ impl ChallengeState {
                     st.apply_action(data, action, None);
                     return vec![(1.0, st)];
                 }
-                let worlds = self.belief.consistent_worlds();
-                if worlds.is_empty() {
+                let (worlds, worlds_len) = self.belief.consistent_world_counts();
+                if worlds_len == 0 {
                     return Vec::new();
                 }
                 let eff_rank = self.effective_rank(data, TRICK_DEMONS_BLESSING) as usize;
                 let mult = data.active_tricks[TRICK_DEMONS_BLESSING].primary_value[eff_rank].max(2);
-                let mut dedup: Vec<(f32, ChallengeState)> = Vec::with_capacity(6);
-                for &(drinks, world_p) in worlds.as_slice() {
+                let mut dedup: Vec<(u64, ChallengeState)> = Vec::with_capacity(6);
+                for &(drinks, world_mult) in &worlds[..worlds_len] {
                     let mut st = self.clone();
                     st.consume_active_card(TRICK_DEMONS_BLESSING);
                     st.glass_drinks = drinks;
                     st.glass_mult[slot] = st.glass_mult[slot].saturating_mul(mult).min(1_000_000);
                     st.glass_opened[slot] = true;
                     st.belief.observe_original_slot(slot, drinks[slot]);
+                    let wm = u64::from(world_mult);
                     if let Some(pos) = dedup.iter().position(|(_, x)| {
                         x.glass_opened == st.glass_opened
                             && x.belief == st.belief
                             && x.glass_mult == st.glass_mult
                     }) {
-                        dedup[pos].0 += world_p;
+                        dedup[pos].0 += wm;
                     } else {
-                        dedup.push((world_p, st));
+                        dedup.push((wm, st));
                     }
                 }
-                dedup
+                dedup.into_iter().map(|(w, st)| (w as f64, st)).collect()
             }
             Action::UseHeavenOrHell { slot, want_hell } => {
                 let eff_rank = self.effective_rank(data, TRICK_HEAVEN_OR_HELL) as usize;
-                let p_hit = data.hoh_hit_prob[eff_rank];
+                let p_hit = f64::from(data.hoh_hit_prob[eff_rank]);
                 let mut out = Vec::with_capacity(2);
                 for (hit, prob) in [(true, p_hit), (false, 1.0 - p_hit)] {
                     if prob > 0.0 {
@@ -3444,14 +3482,13 @@ impl ChallengeState {
                 out
             }
             Action::UseCheck(slot) => {
-                let worlds = self.belief.consistent_worlds();
-                if worlds.is_empty() {
+                let (worlds, worlds_len) = self.belief.consistent_world_counts();
+                if worlds_len == 0 {
                     return Vec::new();
                 }
                 let eff_rank = self.effective_rank(data, TRICK_CHECK) as usize;
-                let extra_p = (data.active_tricks[TRICK_CHECK].proc_percent[eff_rank].clamp(0, 100)
-                    as f32)
-                    * 0.01;
+                let pct =
+                    data.active_tricks[TRICK_CHECK].proc_percent[eff_rank].clamp(0, 100) as u64;
                 let mut unopened_others = [0usize; 2];
                 let mut unopened_len = 0usize;
                 for s2 in 0..3 {
@@ -3460,9 +3497,10 @@ impl ChallengeState {
                         unopened_len += 1;
                     }
                 }
+                let unopened_scale = unopened_len.max(1) as u64;
 
-                let mut dedup: Vec<(f32, ChallengeState)> = Vec::with_capacity(12);
-                let mut push_dedup = |w: f32, st: ChallengeState| {
+                let mut dedup: Vec<(u64, ChallengeState)> = Vec::with_capacity(12);
+                let mut push_dedup = |w: u64, st: ChallengeState| {
                     if let Some(pos) = dedup.iter().position(|(_, x)| {
                         x.glass_opened == st.glass_opened && x.belief == st.belief
                     }) {
@@ -3472,20 +3510,21 @@ impl ChallengeState {
                     }
                 };
 
-                for &(drinks, world_p) in worlds.as_slice() {
+                for &(drinks, world_mult) in &worlds[..worlds_len] {
+                    let wm = u64::from(world_mult);
                     let mut base = self.clone();
                     base.consume_active_card(TRICK_CHECK);
                     base.glass_drinks = drinks;
                     base.glass_opened[slot] = true;
                     base.belief.observe_original_slot(slot, drinks[slot]);
 
-                    if extra_p <= 0.0 || unopened_len == 0 {
-                        push_dedup(world_p, base);
+                    if pct == 0 || unopened_len == 0 {
+                        push_dedup(wm * 100 * unopened_scale, base);
                     } else {
-                        if 1.0 - extra_p > 0.0 {
-                            push_dedup(world_p * (1.0 - extra_p), base.clone());
+                        if pct < 100 {
+                            push_dedup(wm * (100 - pct) * unopened_scale, base.clone());
                         }
-                        let each_w = world_p * extra_p / (unopened_len as f32);
+                        let each_w = wm * pct;
                         for &s2 in &unopened_others[..unopened_len] {
                             let mut st2 = base.clone();
                             st2.glass_opened[s2] = true;
@@ -3494,11 +3533,11 @@ impl ChallengeState {
                         }
                     }
                 }
-                dedup
+                dedup.into_iter().map(|(w, st)| (w as f64, st)).collect()
             }
             Action::UseBreakthrough(slot) => {
-                let worlds = self.belief.consistent_worlds();
-                if worlds.is_empty() {
+                let (worlds, worlds_len) = self.belief.consistent_world_counts();
+                if worlds_len == 0 {
                     return Vec::new();
                 }
                 let eff_rank = self.effective_rank(data, TRICK_BREAKTHROUGH) as usize;
@@ -3513,7 +3552,7 @@ impl ChallengeState {
                         rem_len += 1;
                     }
                 }
-                let mut out = Vec::with_capacity(worlds.len * rem_len.max(1) * 2);
+                let mut out = Vec::with_capacity(worlds_len * rem_len.max(1) * 2);
                 let expand_branch =
                     |drinks: [u8; 3], fam_picks: &[usize], grant_draw: bool| -> ChallengeState {
                         let mut st = self.clone();
@@ -3525,17 +3564,27 @@ impl ChallengeState {
                         if grant_draw {
                             st.pending_draw_checks += count;
                         }
-                        st.apply_cheer_outcomes(data, fam_picks, &[], false);
+                        st.apply_cheer_outcomes_inner(data, fam_picks, &[], false, true, None);
                         st
                     };
-                let push_outcome = |out: &mut Vec<(f32, ChallengeState)>,
-                                    base_prob: f32,
+                let push_outcome = |out: &mut Vec<(f64, ChallengeState)>,
+                                    entry_weight: u64,
                                     drinks: [u8; 3],
                                     fam_picks: &[usize]| {
                     if count <= 0 || pct <= 0 {
-                        out.push((base_prob, expand_branch(drinks, fam_picks, false)));
+                        push_with_deferred_empty_lose_trip(
+                            data,
+                            (entry_weight * 100) as f64,
+                            expand_branch(drinks, fam_picks, false),
+                            out,
+                        );
                     } else if pct >= 100 {
-                        out.push((base_prob, expand_branch(drinks, fam_picks, true)));
+                        push_with_deferred_empty_lose_trip(
+                            data,
+                            (entry_weight * 100) as f64,
+                            expand_branch(drinks, fam_picks, true),
+                            out,
+                        );
                     } else {
                         let st_no = expand_branch(drinks, fam_picks, false);
                         let continuing = st_no.round == self.round
@@ -3543,11 +3592,18 @@ impl ChallengeState {
                             && !matches!(st_no.phase, Phase::SoulShop | Phase::Terminal { .. });
                         if !continuing {
                             // Win/bust wipes `pending_draw_checks`, so proc & non-proc merge.
-                            out.push((base_prob, st_no));
+                            push_with_deferred_empty_lose_trip(
+                                data,
+                                (entry_weight * 100) as f64,
+                                st_no,
+                                out,
+                            );
                         } else {
-                            let p_draw = (pct as f32) * 0.01;
-                            out.push((base_prob * p_draw, expand_branch(drinks, fam_picks, true)));
-                            out.push((base_prob * (1.0 - p_draw), st_no));
+                            out.push((
+                                (entry_weight * (pct as u64)) as f64,
+                                expand_branch(drinks, fam_picks, true),
+                            ));
+                            out.push(((entry_weight * ((100 - pct) as u64)) as f64, st_no));
                         }
                     }
                 };
@@ -3558,13 +3614,14 @@ impl ChallengeState {
                 struct GroupedBreakthrough {
                     fam_turn_raw: i32,
                     has_fam: bool,
-                    prob: f32,
+                    weight: u64,
                     drinks: [u8; 3],
                     fam_slot: usize,
                 }
+                let rem_scale = if rem_len == 2 { 2u64 } else { 1u64 };
                 let mut grouped: Vec<GroupedBreakthrough> =
-                    Vec::with_capacity(worlds.len * rem_len.max(1));
-                let mut push_fam = |drinks: [u8; 3], fam_slot: Option<usize>, prob: f32| {
+                    Vec::with_capacity(worlds_len * rem_len.max(1));
+                let mut push_fam = |drinks: [u8; 3], fam_slot: Option<usize>, weight: u64| {
                     let (fam_turn_raw, has_fam, fs_val) = match fam_slot {
                         Some(fs) => {
                             let d = data.drink(drinks[fs] as usize);
@@ -3584,45 +3641,44 @@ impl ChallengeState {
                         .iter_mut()
                         .find(|e| e.fam_turn_raw == fam_turn_raw && e.has_fam == has_fam)
                     {
-                        entry.prob += prob;
+                        entry.weight += weight;
                     } else {
                         grouped.push(GroupedBreakthrough {
                             fam_turn_raw,
                             has_fam,
-                            prob,
+                            weight,
                             drinks,
                             fam_slot: fs_val,
                         });
                     }
                 };
-                for &(drinks, world_p) in worlds.as_slice() {
+                for &(drinks, world_mult) in &worlds[..worlds_len] {
+                    let wm = u64::from(world_mult);
                     if rem_len == 0 {
-                        push_fam(drinks, None, world_p);
+                        push_fam(drinks, None, wm * rem_scale);
                     } else if rem_len == 2
                         && drinks[rem[0]] == drinks[rem[1]]
                         && self.glass_mult[rem[0]] == self.glass_mult[rem[1]]
                         && self.slot_rule_mult(rem[0]) == self.slot_rule_mult(rem[1])
                     {
-                        push_fam(drinks, Some(rem[0]), world_p);
+                        push_fam(drinks, Some(rem[0]), wm * rem_scale);
                     } else {
-                        let fam_p = world_p / (rem_len as f32);
                         for &f_pick in &rem[..rem_len] {
-                            push_fam(drinks, Some(f_pick), fam_p);
+                            push_fam(drinks, Some(f_pick), wm);
                         }
                     }
                 }
                 for entry in grouped {
                     if entry.has_fam {
-                        push_outcome(&mut out, entry.prob, entry.drinks, &[entry.fam_slot]);
+                        push_outcome(&mut out, entry.weight, entry.drinks, &[entry.fam_slot]);
                     } else {
-                        push_outcome(&mut out, entry.prob, entry.drinks, &[]);
+                        push_outcome(&mut out, entry.weight, entry.drinks, &[]);
                     }
                 }
                 out
             }
             Action::UseResettingShot => {
                 let k = resetting_shot_k.max(1);
-                let w = 1.0 / (k as f32);
                 (0..k)
                     .map(|idx| {
                         let mut st = self.clone();
@@ -3630,7 +3686,7 @@ impl ChallengeState {
                             root_crn ^ ((idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
                         );
                         st.apply_action(data, action, None);
-                        (w, st)
+                        (1.0, st)
                     })
                     .collect()
             }
@@ -3639,23 +3695,18 @@ impl ChallengeState {
     }
 
     /// Re-deals the board of a `Phase::BoardReroll` state across all active `data.deck_patterns`,
-    /// using the configured pattern weights for every rule.
+    /// returning positive unnormalized pattern weights `(weight, next_state)`.
     pub fn deal_stratified_next_boards(
         &self,
         data: &GameData,
         root_crn: u64,
         salt: u64,
-    ) -> Vec<(f32, ChallengeState)> {
+    ) -> Vec<(f64, ChallengeState)> {
         if self.phase != Phase::BoardReroll {
             return vec![(1.0, self.clone())];
         }
-        let total_w: f32 = data
-            .deck_patterns
-            .iter()
-            .map(|p| p.weight.max(0) as f32)
-            .sum();
         let active_count = data.deck_patterns.iter().filter(|p| p.weight > 0).count();
-        if total_w <= 0.0 || active_count == 0 {
+        if active_count == 0 {
             return vec![(1.0, self.clone())];
         }
 
@@ -3669,22 +3720,21 @@ impl ChallengeState {
                 root_crn ^ salt ^ ((pat_idx as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9)),
             );
             st.deal_board_for_pattern(data, pat_idx);
-            let w = pat.weight as f32 / total_w;
-
-            out.push((w, st));
+            out.push((f64::from(pat.weight), st));
         }
         out
     }
 
-    /// Enumerates exact pattern-stratified `(probability, next_state)` branches for `BoardReroll`
+    /// Enumerates exact pattern-stratified `(weight, next_state)` branches for `BoardReroll`
     /// using caller-provided Common Random Numbers (`root_crn` + `salt`).
+    /// Weights are positive and unnormalized; normalize by total weight to obtain probabilities.
     pub fn belief_board_reroll_branches(
         &self,
         data: &GameData,
         action_idx: usize,
         root_crn: u64,
         salt: u64,
-    ) -> Vec<(f32, ChallengeState)> {
+    ) -> Vec<(f64, ChallengeState)> {
         let Some(action) = Action::from_index(action_idx) else {
             return Vec::new();
         };
@@ -3712,15 +3762,17 @@ impl ChallengeState {
         }
     }
 
-    /// Accepts `pending_fam_rules` (analytically over unique slots for `FAM_HANGOVER` and via
-    /// deduplicated `K = 3` CRN samples for `FAM_PROHIBITION`/`FAM_CHAOS_TRICK`/`FAM_LIMIT`), then expands
-    /// into pattern-stratified next-turn boards via [`Self::deal_stratified_next_boards`].
+    /// Accepts `pending_fam_rules` (order-preserving analytical enumeration for `FAM_HANGOVER` and
+    /// order-preserving `K = 3` CRN samples for `FAM_PROHIBITION`/`FAM_CHAOS_TRICK`/`FAM_LIMIT`),
+    /// then expands into pattern-stratified next-turn boards via
+    /// [`Self::deal_stratified_next_boards`].
+    /// Returned `.0` values are positive unnormalized branch weights.
     pub fn belief_fam_accept_branches(
         &self,
         data: &GameData,
         root_crn: u64,
         salt: u64,
-    ) -> Vec<(f32, ChallengeState)> {
+    ) -> Vec<(f64, ChallengeState)> {
         if self.phase != Phase::FamRuleSuggest {
             return Vec::new();
         }
@@ -3736,62 +3788,62 @@ impl ChallengeState {
                 || pending.contains(&(FAM_PROHIBITION as u8))
                 || pending.contains(&(FAM_CHAOS_TRICK as u8)));
 
-        let rule_outcomes: Vec<(f32, ChallengeState)> = if has_hangover && !has_rng_hand {
-            let mut eligible_count = 0usize;
-            let mut groups: Vec<(usize, usize)> = Vec::new();
-            for (idx, c) in self.hand.iter().enumerate() {
-                if c.kind == CardKind::BadBuzz {
-                    continue;
-                }
-                eligible_count += 1;
-                if let Some(pos) = groups.iter().position(|&(s0, _)| self.hand[s0] == *c) {
-                    groups[pos].1 += 1;
-                } else {
-                    groups.push((idx, 1));
-                }
-            }
+        let ordered_hand_sig = |st: &ChallengeState| -> Vec<(usize, i8, bool)> {
+            st.hand
+                .iter()
+                .map(|c| (c.kind.type_index(), c.remain_turns, c.sealed))
+                .collect()
+        };
+        type OrderedHandEntry = (u64, Vec<(usize, i8, bool)>, ChallengeState);
+
+        let rule_outcomes: Vec<(u64, ChallengeState)> = if has_hangover && !has_rng_hand {
+            let eligible_slots: Vec<usize> = self
+                .hand
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, c)| (c.kind != CardKind::BadBuzz).then_some(idx))
+                .collect();
+            let eligible_count = eligible_slots.len();
             let non_hangover: Vec<usize> = pending
                 .iter()
                 .map(|&r| r as usize)
                 .filter(|&r| r != FAM_HANGOVER)
                 .collect();
-            groups
-                .into_iter()
-                .map(|(slot_idx, cnt)| {
-                    let mut st = self.clone();
-                    st.rng = Rng::new(root_crn ^ salt);
-                    st.set_pending_fam_rules(&non_hangover);
-                    st.activate_pending_fam_rules(data);
-                    st.add_active_fam_rule(FAM_HANGOVER);
-                    st.hand[slot_idx] = HandCard {
-                        kind: CardKind::BadBuzz,
-                        remain_turns: 2,
-                        sealed: false,
-                    };
-                    st.pending_fam_base_cost = 0;
-                    st.fam_change_count = 0;
-                    st.setup_turn_board(data, None);
-                    ((cnt as f32) / (eligible_count as f32), st)
-                })
-                .collect()
+            let mut dedup: Vec<OrderedHandEntry> = Vec::with_capacity(eligible_count);
+            for slot_idx in eligible_slots {
+                let mut st = self.clone();
+                st.rng = Rng::new(root_crn ^ salt);
+                st.set_pending_fam_rules(&non_hangover);
+                st.activate_pending_fam_rules(data);
+                st.add_active_fam_rule(FAM_HANGOVER);
+                st.hand[slot_idx] = HandCard {
+                    kind: CardKind::BadBuzz,
+                    remain_turns: 2,
+                    sealed: false,
+                };
+                st.pending_fam_base_cost = 0;
+                st.fam_change_count = 0;
+                st.setup_turn_board(data, None);
+                let sig = ordered_hand_sig(&st);
+                if let Some(entry) = dedup.iter_mut().find(|(_, s, _)| *s == sig) {
+                    entry.0 += 1;
+                } else {
+                    dedup.push((1, sig, st));
+                }
+            }
+            dedup.into_iter().map(|(w, _, st)| (w, st)).collect()
         } else if has_rng_hand {
             const K: usize = 3;
             type HandSig = (i32, u32, Option<u8>, Vec<(usize, i8, bool)>);
             let canonical_sig = |st: &ChallengeState| -> HandSig {
-                let mut cards: Vec<(usize, i8, bool)> = st
-                    .hand
-                    .iter()
-                    .map(|c| (c.kind.type_index(), c.remain_turns, c.sealed))
-                    .collect();
-                cards.sort_unstable();
                 (
                     st.fam_alcohol,
                     st.active_fam_rules,
                     st.locked_trick_type,
-                    cards,
+                    ordered_hand_sig(st),
                 )
             };
-            let mut dedup: Vec<(f32, HandSig, ChallengeState)> = Vec::with_capacity(K);
+            let mut dedup: Vec<(u64, HandSig, ChallengeState)> = Vec::with_capacity(K);
             for k in 0..K {
                 let mut st = self.clone();
                 st.rng = Rng::new(
@@ -3799,11 +3851,10 @@ impl ChallengeState {
                 );
                 st.apply_action(data, Action::AcceptFamRule, None);
                 let sig = canonical_sig(&st);
-                let w = 1.0 / (K as f32);
                 if let Some(pos) = dedup.iter().position(|(_, s, _)| *s == sig) {
-                    dedup[pos].0 += w;
+                    dedup[pos].0 += 1;
                 } else {
-                    dedup.push((w, sig, st));
+                    dedup.push((1, sig, st));
                 }
             }
             dedup.into_iter().map(|(w, _, st)| (w, st)).collect()
@@ -3811,9 +3862,20 @@ impl ChallengeState {
             let mut st = self.clone();
             st.rng = Rng::new(root_crn ^ salt);
             st.apply_action(data, Action::AcceptFamRule, None);
-            vec![(1.0, st)]
+            vec![(1, st)]
         };
 
+        let board_weight_sum: f64 = data
+            .deck_patterns
+            .iter()
+            .filter(|p| p.weight > 0)
+            .map(|p| f64::from(p.weight))
+            .sum();
+        let non_board_scale = if board_weight_sum > 0.0 {
+            board_weight_sum
+        } else {
+            1.0
+        };
         let mut out = Vec::new();
         for (w_rule, st_after) in rule_outcomes {
             if st_after.phase == Phase::BoardReroll {
@@ -3822,23 +3884,23 @@ impl ChallengeState {
                     root_crn,
                     salt ^ 0x517c_c1b7_2722_0a95,
                 ) {
-                    out.push((w_rule * w_board, b_st));
+                    out.push(((w_rule as f64) * w_board, b_st));
                 }
             } else {
-                out.push((w_rule, st_after));
+                out.push(((w_rule as f64) * non_board_scale, st_after));
             }
         }
         out
     }
 
-    /// Analytically enumerates the top `max_proposals` eligible single/combo Fam Rule proposals
-    /// for `ChangeFamRule` from `data.fam_tables`, renormalizing their weights to `1.0`.
+    /// Analytically enumerates all eligible single and combo Fam Rule proposals for
+    /// `ChangeFamRule` from `data.fam_tables`, merging identical proposals without truncation
+    /// and returning positive unnormalized double-double `(weight_hi, weight_lo)` branch weights.
     pub fn belief_fam_change_branches(
         &self,
         data: &GameData,
         root_crn: u64,
-        max_proposals: usize,
-    ) -> Vec<(f32, ChallengeState)> {
+    ) -> Vec<(f64, f64, ChallengeState)> {
         if self.phase != Phase::FamRuleSuggest {
             return Vec::new();
         }
@@ -3847,98 +3909,503 @@ impl ChallengeState {
         let fam_max = self.fam_alcohol_max;
         let table = &data.fam_tables[self.effective_fam_table_level(data) - 1];
         let force_combo = self.pending_fam_rules_len == 2;
-        let p_combo = if table.combos.is_empty() {
-            0.0
-        } else if force_combo {
-            1.0
-        } else {
-            table.combo_base_chance.clamp(0.0, 1.0)
-                * (fam_alc as f32 / fam_max.max(1) as f32).clamp(0.0, 1.0)
-        };
+        let p_combo = fam_combo_entry_prob(table, fam_alc, fam_max, force_combo);
 
-        let singles = self.collect_eligible_fam_singles(data, fam_alc, fam_max, table);
-        let sum_singles: f64 = singles.iter().map(|s| f64::from(s.2)).sum();
+        let mut raw_singles = self.collect_eligible_fam_singles(data, fam_alc, fam_max, table);
+        raw_singles.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut singles: Vec<(usize, i32, Dd)> = Vec::with_capacity(raw_singles.len());
+        let mut s_idx = 0usize;
+        while s_idx < raw_singles.len() {
+            let key = (raw_singles[s_idx].0, raw_singles[s_idx].1);
+            let mut weights = Vec::new();
+            while s_idx < raw_singles.len() && (raw_singles[s_idx].0, raw_singles[s_idx].1) == key {
+                weights.push(raw_singles[s_idx].2);
+                s_idx += 1;
+            }
+            let merged_w = dd_sum_f64s(&mut weights);
+            if merged_w.0.is_finite() && merged_w.0 > 0.0 {
+                singles.push((key.0, key.1, merged_w));
+            }
+        }
 
-        let mut combos: Vec<([usize; 2], i32, f64)> = Vec::new();
-        let mut sum_combos = 0.0f64;
+        let mut raw_fixed: Vec<([usize; 2], i32, f64)> = Vec::new();
+        let mut rand_weights: Vec<f64> = Vec::new();
         if p_combo > 0.0 {
             let combo_pool =
-                self.collect_eligible_fam_combos(data, fam_alc, fam_max, table, &singles);
+                self.collect_eligible_fam_combos(data, fam_alc, fam_max, table, &raw_singles);
             for &(c_idx, w) in &combo_pool {
-                let w64 = f64::from(w);
+                if w <= 0.0 {
+                    continue;
+                }
                 let c = &table.combos[c_idx];
                 if c.random_pair {
-                    let mut prng =
-                        Rng::new(root_crn ^ ((c_idx as u64 + 1).wrapping_mul(0x7777_1234)));
-                    if let Some((pair, pair_cost)) =
-                        sample_fam_pair(&mut prng, &singles, table.random_pair_cost_pct)
-                    {
-                        combos.push((pair, pair_cost, w64));
-                        sum_combos += w64;
-                    }
+                    rand_weights.push(w);
                 } else if let (Some(a), Some(b)) = (c.skill_a, c.skill_b) {
-                    combos.push(([a, b], c.change_cost, w64));
-                    sum_combos += w64;
+                    raw_fixed.push(([a, b], c.change_cost, w));
                 }
             }
         }
-
-        let eff_p_combo = if sum_combos > 0.0 {
-            f64::from(p_combo)
+        raw_fixed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut fixed_combos: Vec<([usize; 2], i32, Dd)> = Vec::with_capacity(raw_fixed.len());
+        let mut f_idx = 0usize;
+        while f_idx < raw_fixed.len() {
+            let key = (raw_fixed[f_idx].0, raw_fixed[f_idx].1);
+            let mut weights = Vec::new();
+            while f_idx < raw_fixed.len() && (raw_fixed[f_idx].0, raw_fixed[f_idx].1) == key {
+                weights.push(raw_fixed[f_idx].2);
+                f_idx += 1;
+            }
+            let merged_w = dd_sum_f64s(&mut weights);
+            if merged_w.0.is_finite() && merged_w.0 > 0.0 {
+                fixed_combos.push((key.0, key.1, merged_w));
+            }
+        }
+        let max_c = fixed_combos
+            .iter()
+            .map(|c| c.2.0)
+            .chain(rand_weights.iter().copied())
+            .fold(0.0f64, f64::max);
+        let (w_fix_scaled, w_rand_scaled) = if max_c > 0.0 {
+            let c_shift_boost = -f64_exp(max_c) + FAM_BRANCH_BOOST_EXP;
+            let fw: Vec<Dd> = fixed_combos
+                .iter()
+                .map(|c| dd_scale_pow2(c.2, c_shift_boost))
+                .collect();
+            let mut rw: Vec<f64> = rand_weights
+                .iter()
+                .map(|&w| scale_by_pow2(w, c_shift_boost))
+                .collect();
+            (dd_sum_slice(&fw), dd_sum_f64s(&mut rw))
         } else {
-            0.0
+            (Dd(0.0, 0.0), Dd(0.0, 0.0))
         };
-        let mut proposals: Vec<(f64, [usize; 2], usize, i32)> =
-            Vec::with_capacity(singles.len() + combos.len());
-        if sum_singles > 0.0 && eff_p_combo < 1.0 {
-            let p_single_pool = 1.0 - eff_p_combo;
-            for &(skill_idx, change_cost, w) in &singles {
-                proposals.push((
-                    p_single_pool * (f64::from(w) / sum_singles),
-                    [skill_idx, 0],
-                    1,
-                    change_cost,
-                ));
+
+        let w_combo_tot = dd_add(w_fix_scaled, w_rand_scaled);
+        let eff_p_combo = if w_combo_tot.0 > 0.0 { p_combo } else { 0.0 };
+
+        let need_rand_compat = eff_p_combo > 0.0 && w_rand_scaled.0 > 0.0 && singles.len() >= 2;
+        let (s_shift, sw, sum_s) = if need_rand_compat || (eff_p_combo < 1.0 && !singles.is_empty())
+        {
+            let max_s = singles.iter().map(|s| s.2.0).fold(0.0f64, f64::max);
+            if max_s > 0.0 {
+                let shift = -f64_exp(max_s);
+                let scaled: Vec<Dd> = singles.iter().map(|s| dd_scale_pow2(s.2, shift)).collect();
+                let total = dd_sum_slice(&scaled);
+                (shift, scaled, total)
+            } else {
+                (0, Vec::new(), Dd(0.0, 0.0))
             }
-        }
-        if sum_combos > 0.0 && eff_p_combo > 0.0 {
-            for (pair, change_cost, w) in combos {
-                proposals.push((eff_p_combo * (w / sum_combos), pair, 2, change_cost));
+        } else {
+            (0, Vec::new(), Dd(0.0, 0.0))
+        };
+
+        let (q, p_fail, compat_sum, p_succ, id_ranges) = if need_rand_compat && sum_s.0 > 0.0 {
+            // `singles` is already sorted by `(skill_idx, change_cost)`, so ID aggregation is linear
+            // and bounds `compat_terms` to at most `NUM_FAM_SKILLS * (NUM_FAM_SKILLS - 1)` entries.
+            let mut id_ranges: Vec<(usize, usize, usize, Dd)> = Vec::with_capacity(NUM_FAM_SKILLS);
+            let mut i = 0usize;
+            while i < singles.len() {
+                let sk = singles[i].0;
+                let start = i;
+                let mut bucket = Vec::new();
+                while i < singles.len() && singles[i].0 == sk {
+                    bucket.push(sw[i]);
+                    i += 1;
+                }
+                id_ranges.push((sk, start, i, dd_sum_slice(&bucket)));
             }
-        }
+            let mut compat_terms: Vec<Dd> = Vec::with_capacity(id_ranges.len() * id_ranges.len());
+            for &(u, _, _, wu) in &id_ranges {
+                for &(v, _, _, wv) in &id_ranges {
+                    if fam_rules_compatible(u, v) {
+                        compat_terms.push(dd_mul(wu, wv));
+                    }
+                }
+            }
+            let compat_sum = dd_sum_slice(&compat_terms);
+            let q_raw = dd_div(compat_sum, dd_mul(sum_s, sum_s));
+            let (q, p_fail, p_succ) = if q_raw.0 <= 0.0 {
+                (Dd(0.0, 0.0), Dd(1.0, 0.0), Dd(0.0, 0.0))
+            } else if q_raw.0 >= 1.0 {
+                (Dd(1.0, 0.0), Dd(0.0, 0.0), Dd(1.0, 0.0))
+            } else {
+                let one = Dd(1.0, 0.0);
+                let r1 = dd_add(one, Dd(-q_raw.0, -q_raw.1));
+                let r2 = dd_mul(r1, r1);
+                let r4 = dd_mul(r2, r2);
+                let r8 = dd_mul(r4, r4);
+                let r16 = dd_mul(r8, r8);
+                let r32 = dd_mul(r16, r16);
+                let soq = dd_mul(
+                    dd_mul(
+                        dd_mul(dd_add(one, r1), dd_add(one, r2)),
+                        dd_mul(dd_add(one, r4), dd_add(one, r8)),
+                    ),
+                    dd_add(one, r16),
+                );
+                (q_raw, r32, dd_mul(q_raw, soq))
+            };
+            (q, p_fail, compat_sum, p_succ, id_ranges)
+        } else {
+            (
+                Dd(0.0, 0.0),
+                Dd(1.0, 0.0),
+                Dd(0.0, 0.0),
+                Dd(0.0, 0.0),
+                Vec::new(),
+            )
+        };
+
+        let (fixed_mass_boost, single_fallthrough_boost, rand_succ_total_boost) =
+            if eff_p_combo <= 0.0 {
+                (Dd(0.0, 0.0), Dd(0.0, 0.0), Dd(0.0, 0.0))
+            } else {
+                let w_combo_norm = dd_scale_pow2(w_combo_tot, -FAM_BRANCH_BOOST_EXP);
+                let ep = Dd(eff_p_combo, 0.0);
+                let fm_boost = dd_mul(dd_div(w_fix_scaled, w_combo_norm), ep);
+                let rm_boost = dd_mul(dd_div(w_rand_scaled, w_combo_norm), ep);
+                let rand_fail_boost = dd_mul(rm_boost, p_fail);
+                let rand_succ_boost = dd_mul(rm_boost, p_succ);
+                if force_combo && !fixed_combos.is_empty() {
+                    (
+                        dd_add(fm_boost, rand_fail_boost),
+                        Dd(0.0, 0.0),
+                        rand_succ_boost,
+                    )
+                } else {
+                    (fm_boost, rand_fail_boost, rand_succ_boost)
+                }
+            };
+        let rand_active =
+            rand_succ_total_boost.0 > 0.0 && compat_sum.0 > 0.0 && q.0 > 0.0 && sum_s.0 > 0.0;
+        let force_combo_fixed = force_combo && !fixed_combos.is_empty();
+        let mut exact_ctx: Option<ExactFamContext> = None;
+        let rand_can_emit_standalone = rand_active
+            && dd_unboost_with_exact(rand_succ_total_boost, |k_lo| {
+                exact_ctx
+                    .get_or_insert_with(|| {
+                        ExactFamContext::new(
+                            &raw_singles,
+                            &raw_fixed,
+                            &rand_weights,
+                            eff_p_combo,
+                            force_combo_fixed,
+                        )
+                    })
+                    .round_rand_succ_total(k_lo)
+            })
+            .0 > 0.0;
+        let rand_overlaps_fixed = rand_active
+            && fixed_combos.iter().any(|&(pair, _, _)| {
+                fam_rules_compatible(pair[0], pair[1])
+                    && id_ranges.iter().any(|r| r.0 == pair[0])
+                    && id_ranges.iter().any(|r| r.0 == pair[1])
+            });
+        let single_mass_boost = dd_add(
+            dd_scale_pow2(two_sum(1.0, -eff_p_combo), FAM_BRANCH_BOOST_EXP),
+            single_fallthrough_boost,
+        );
+
+        let proposals: Vec<(f64, f64, [usize; 2], usize, i32)> = if fixed_mass_boost.0 == 0.0
+            && !rand_can_emit_standalone
+            && single_mass_boost.0 > 0.0
+            && !singles.is_empty()
+        {
+            singles
+                .into_iter()
+                .map(|(skill_idx, change_cost, w)| (w.0, w.1, [skill_idx, 0], 1, change_cost))
+                .collect()
+        } else if single_mass_boost.0 == 0.0
+            && !rand_can_emit_standalone
+            && !rand_overlaps_fixed
+            && fixed_mass_boost.0 > 0.0
+            && !fixed_combos.is_empty()
+        {
+            fixed_combos
+                .into_iter()
+                .map(|(pair, change_cost, w)| (w.0, w.1, pair, 2, change_cost))
+                .collect()
+        } else {
+            let pct = table.random_pair_cost_pct;
+            let mut proposals: Vec<(f64, f64, [usize; 2], usize, i32)> = Vec::new();
+            if sum_s.0 > 0.0 && single_mass_boost.0 > 0.0 {
+                for &(skill_idx, change_cost, w) in &singles {
+                    let u = dd_unboost_with_exact(
+                        emit_boosted_dd(w, s_shift, single_mass_boost, sum_s),
+                        |k_lo| {
+                            exact_ctx
+                                .get_or_insert_with(|| {
+                                    ExactFamContext::new(
+                                        &raw_singles,
+                                        &raw_fixed,
+                                        &rand_weights,
+                                        eff_p_combo,
+                                        force_combo_fixed,
+                                    )
+                                })
+                                .round_single(skill_idx, change_cost, k_lo)
+                        },
+                    );
+                    if u.0.is_finite() && u.0 > 0.0 {
+                        proposals.push((u.0, u.1, [skill_idx, 0], 1, change_cost));
+                    }
+                }
+            }
+            let mut fixed_map: std::collections::BTreeMap<([usize; 2], i32), Dd> =
+                std::collections::BTreeMap::new();
+            if fixed_mass_boost.0 > 0.0 && !fixed_combos.is_empty() {
+                let max_fix = fixed_combos.iter().map(|c| c.2.0).fold(0.0f64, f64::max);
+                if max_fix > 0.0 {
+                    let f_shift = -f64_exp(max_fix);
+                    let fw: Vec<Dd> = fixed_combos
+                        .iter()
+                        .map(|c| dd_scale_pow2(c.2, f_shift))
+                        .collect();
+                    let sum_fix = dd_sum_slice(&fw);
+                    if sum_fix.0 > 0.0 {
+                        for &(pair, change_cost, w) in &fixed_combos {
+                            let p = emit_boosted_dd(w, f_shift, fixed_mass_boost, sum_fix);
+                            if p.0.is_finite() && p.0 > 0.0 {
+                                let entry =
+                                    fixed_map.entry((pair, change_cost)).or_insert(Dd(0.0, 0.0));
+                                *entry = dd_add(*entry, p);
+                            }
+                        }
+                    }
+                }
+            }
+            if rand_active {
+                let pair_scale_boost = dd_div(rand_succ_total_boost, compat_sum);
+                for &(u, u_start, u_end, wu) in &id_ranges {
+                    for &(v, v_start, v_end, wv) in &id_ranges {
+                        if !fam_rules_compatible(u, v) {
+                            continue;
+                        }
+                        let dir_mass_boost = dd_pair_mass(pair_scale_boost, wu, wv);
+                        let (c_min, c_max) = if pct >= 0 {
+                            (
+                                fam_random_pair_cost(singles[u_start].1, singles[v_start].1, pct),
+                                fam_random_pair_cost(
+                                    singles[u_end - 1].1,
+                                    singles[v_end - 1].1,
+                                    pct,
+                                ),
+                            )
+                        } else {
+                            (
+                                fam_random_pair_cost(
+                                    singles[u_end - 1].1,
+                                    singles[v_end - 1].1,
+                                    pct,
+                                ),
+                                fam_random_pair_cost(singles[u_start].1, singles[v_start].1, pct),
+                            )
+                        };
+                        if c_min == c_max {
+                            if let Some(entry) = fixed_map.get_mut(&([u, v], c_min)) {
+                                *entry = dd_add(*entry, dir_mass_boost);
+                            } else {
+                                let un = dd_unboost_with_exact(dir_mass_boost, |k_lo| {
+                                    exact_ctx
+                                        .get_or_insert_with(|| {
+                                            ExactFamContext::new(
+                                                &raw_singles,
+                                                &raw_fixed,
+                                                &rand_weights,
+                                                eff_p_combo,
+                                                force_combo_fixed,
+                                            )
+                                        })
+                                        .round_direction_standalone(u, v, k_lo)
+                                });
+                                if un.0.is_finite() && un.0 > 0.0 {
+                                    proposals.push((un.0, un.1, [u, v], 2, c_min));
+                                }
+                            }
+                            continue;
+                        }
+                        let dir_survives = dd_unboost_with_exact(dir_mass_boost, |k_lo| {
+                            exact_ctx
+                                .get_or_insert_with(|| {
+                                    ExactFamContext::new(
+                                        &raw_singles,
+                                        &raw_fixed,
+                                        &rand_weights,
+                                        eff_p_combo,
+                                        force_combo_fixed,
+                                    )
+                                })
+                                .round_direction_standalone(u, v, k_lo)
+                        })
+                        .0 > 0.0;
+                        let n_u = u_end - u_start;
+                        let n_v = v_end - v_start;
+                        // Break ties by skill ID so `(u, v)` and `(v, u)` traverse identical
+                        // canonical `(p, q)` pairs and sum matching buckets identically.
+                        let swap = n_u > n_v || (n_u == n_v && u > v);
+                        let (a_slice, b_slice) = if swap {
+                            (
+                                (&singles[v_start..v_end], &sw[v_start..v_end]),
+                                (&singles[u_start..u_end], &sw[u_start..u_end]),
+                            )
+                        } else {
+                            (
+                                (&singles[u_start..u_end], &sw[u_start..u_end]),
+                                (&singles[v_start..v_end], &sw[v_start..v_end]),
+                            )
+                        };
+                        if !dir_survives {
+                            let fixed_costs: Vec<i32> = fixed_map
+                                .range(([u, v], c_min)..=([u, v], c_max))
+                                .map(|(&(_, c), _)| c)
+                                .collect();
+                            if fixed_costs.is_empty() {
+                                continue;
+                            }
+                            let a_len = a_slice.0.len();
+                            let b_len = b_slice.0.len();
+                            let heap_log = u128::from(usize::BITS - a_len.leading_zeros());
+                            let scan_work =
+                                (fixed_costs.len() as u128).saturating_mul((a_len + b_len) as u128);
+                            let heap_work = (a_len as u128)
+                                .saturating_mul(b_len as u128)
+                                .saturating_mul(heap_log);
+                            if a_len == 1 || scan_work > heap_work {
+                                stream_rand_pairs_by_cost(
+                                    a_slice,
+                                    b_slice,
+                                    pct,
+                                    pair_scale_boost,
+                                    Some(&fixed_costs),
+                                    |cost, acc| {
+                                        if let Some(entry) = fixed_map.get_mut(&([u, v], cost)) {
+                                            *entry = dd_add(*entry, acc);
+                                        }
+                                    },
+                                );
+                            } else {
+                                for target_cost in fixed_costs {
+                                    if let Some(acc) = fixed_map.get_mut(&([u, v], target_cost)) {
+                                        accumulate_rand_pairs_for_cost(
+                                            a_slice,
+                                            b_slice,
+                                            pct,
+                                            target_cost,
+                                            pair_scale_boost,
+                                            acc,
+                                        );
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        let mut exact_cursor: Option<ExactRandCursor> = None;
+                        stream_rand_pairs_by_cost(
+                            a_slice,
+                            b_slice,
+                            pct,
+                            pair_scale_boost,
+                            None,
+                            |cost, acc| {
+                                if let Some(entry) = fixed_map.get_mut(&([u, v], cost)) {
+                                    *entry = dd_add(*entry, acc);
+                                } else {
+                                    let un = dd_unboost_with_exact(acc, |k_lo| {
+                                        exact_ctx
+                                            .get_or_insert_with(|| {
+                                                ExactFamContext::new(
+                                                    &raw_singles,
+                                                    &raw_fixed,
+                                                    &rand_weights,
+                                                    eff_p_combo,
+                                                    force_combo_fixed,
+                                                )
+                                            })
+                                            .round_combo_standalone_cursor(
+                                                u,
+                                                v,
+                                                cost,
+                                                pct,
+                                                k_lo,
+                                                &mut exact_cursor,
+                                            )
+                                    });
+                                    if un.0.is_finite() && un.0 > 0.0 {
+                                        proposals.push((un.0, un.1, [u, v], 2, cost));
+                                    }
+                                }
+                            },
+                        );
+                    }
+                }
+            }
+            let mut cursor_pair: Option<[usize; 2]> = None;
+            let mut exact_cursor: Option<ExactRandCursor> = None;
+            for ((pair, base_cost), boosted) in fixed_map {
+                let un = dd_unboost_with_exact(boosted, |k_lo| {
+                    if cursor_pair != Some(pair) {
+                        cursor_pair = Some(pair);
+                        exact_cursor = None;
+                    }
+                    exact_ctx
+                        .get_or_insert_with(|| {
+                            ExactFamContext::new(
+                                &raw_singles,
+                                &raw_fixed,
+                                &rand_weights,
+                                eff_p_combo,
+                                force_combo_fixed,
+                            )
+                        })
+                        .round_combo_with_fixed_cursor(
+                            pair,
+                            base_cost,
+                            pct,
+                            k_lo,
+                            &mut exact_cursor,
+                        )
+                });
+                if un.0.is_finite() && un.0 > 0.0 {
+                    proposals.push((un.0, un.1, pair, 2, base_cost));
+                }
+            }
+            proposals.sort_unstable_by(|a, b| {
+                a.3.cmp(&b.3)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.4.cmp(&b.4))
+            });
+            proposals
+        };
 
         if proposals.is_empty() {
             let mut st = self.clone();
             st.rng = Rng::new(root_crn);
             st.apply_action(data, Action::ChangeFamRule, None);
-            return vec![(1.0, st)];
+            return vec![(1.0, 0.0, st)];
         }
-
-        proposals.sort_by(|a, b| b.0.total_cmp(&a.0));
-        proposals.truncate(max_proposals.max(1));
-        let keep_sum: f64 = proposals.iter().map(|p| p.0).sum::<f64>().max(1.0e-12);
 
         proposals
             .into_iter()
-            .map(|(p, rules, r_len, base_cost)| {
+            .map(|(w_hi, w_lo, rules, r_len, base_cost)| {
                 let mut st = self.clone();
                 st.coins = (st.coins - cost).max(0);
                 st.fam_change_count = st.fam_change_count.saturating_add(1);
                 st.set_pending_fam_rules(&rules[..r_len]);
                 st.pending_fam_base_cost = base_cost;
-                ((p / keep_sum) as f32, st)
+                (w_hi, w_lo, st)
             })
             .collect()
     }
 
-    /// Enumerates exact belief-consistent chance outcomes `(probability, next_state)` for
-    /// `SelectGlass` Expectimax search using caller-provided Common Random Numbers (`root_crn`).
+    /// Enumerates exact belief-consistent chance outcomes `(weight, next_state)` for
+    /// `SelectGlass` tree search using caller-provided Common Random Numbers (`root_crn`).
+    /// Weights are positive exact unnormalized masses; normalize by total weight for probabilities.
     pub fn belief_select_glass_branches(
         &self,
         data: &GameData,
         action_idx: usize,
         root_crn: u64,
-    ) -> Vec<(f32, ChallengeState)> {
+    ) -> Vec<(f64, ChallengeState)> {
         let Some(Action::SelectGlass(slot)) = Action::from_index(action_idx) else {
             return Vec::new();
         };
@@ -3951,8 +4418,8 @@ impl ChallengeState {
             st.first_player_pick = Some(slot);
             return vec![(1.0, st)];
         }
-        let worlds = self.belief.consistent_worlds();
-        if worlds.is_empty() {
+        let (worlds, worlds_len) = self.belief.consistent_world_counts();
+        if worlds_len == 0 {
             return Vec::new();
         }
 
@@ -3975,13 +4442,13 @@ impl ChallengeState {
             }
         }
 
-        let p_halve = (self.double_fist_proc_pct.min(100) as f32) * 0.01;
-        let p_bell_two = if self.bell_of_confusion_active && rem_len >= 2 {
-            (self.bell_proc_pct.min(100) as f32) * 0.01
+        let h_pct = u64::from(self.double_fist_proc_pct.min(100));
+        let b_pct = if self.bell_of_confusion_active && rem_len >= 2 {
+            u64::from(self.bell_proc_pct.min(100))
         } else {
-            0.0
+            0
         };
-        let p_bell_one = 1.0 - p_bell_two;
+        let rem_scale = if rem_len == 2 { 2u64 } else { 1u64 };
 
         // Exact outcome aggregation before cloning: for fixed `picks_slice` (and thus fixed
         // `self.glass_mult[ps]` and `self.slot_rule_mult(ps)`), `apply_cheer_outcomes` depends on
@@ -3997,14 +4464,14 @@ impl ChallengeState {
         }
         struct GroupedCheer {
             key: CheerKey,
-            prob: f32,
+            weight: u64,
             drinks: [u8; 3],
             fam_picks: [usize; 2],
             fam_len: usize,
         }
-        let mut grouped: Vec<GroupedCheer> = Vec::with_capacity(worlds.len * rem_len.max(1) * 2);
+        let mut grouped: Vec<GroupedCheer> = Vec::with_capacity(worlds_len * rem_len.max(1) * 2);
 
-        let mut push_fam_branches = |drinks: [u8; 3], fam_picks: &[usize], base_prob: f32| {
+        let mut push_fam_branches = |drinks: [u8; 3], fam_picks: &[usize], base_weight: u64| {
             let mut fam_turn_raw = 0i32;
             for &fs in fam_picks {
                 let d = data.drink(drinks[fs] as usize);
@@ -4019,11 +4486,11 @@ impl ChallengeState {
             let fp_len = fam_picks.len().min(2);
             fp_arr[..fp_len].copy_from_slice(&fam_picks[..fp_len]);
 
-            for (halve, ph) in [(true, p_halve), (false, 1.0 - p_halve)] {
-                if ph <= 0.0 {
+            for (halve, hw) in [(true, h_pct), (false, 100 - h_pct)] {
+                if hw == 0 {
                     continue;
                 }
-                let prob = base_prob * ph;
+                let weight = base_weight * hw;
                 let key = CheerKey {
                     fam_turn_raw,
                     fam_len: fp_len as u8,
@@ -4031,11 +4498,11 @@ impl ChallengeState {
                     halve,
                 };
                 if let Some(entry) = grouped.iter_mut().find(|e| e.key == key) {
-                    entry.prob += prob;
+                    entry.weight += weight;
                 } else {
                     grouped.push(GroupedCheer {
                         key,
-                        prob,
+                        weight,
                         drinks,
                         fam_picks: fp_arr,
                         fam_len: fp_len,
@@ -4044,31 +4511,30 @@ impl ChallengeState {
             }
         };
 
-        for &(drinks, world_p) in worlds.as_slice() {
-            if p_bell_two > 0.0 {
-                push_fam_branches(drinks, &rem[..rem_len], world_p * p_bell_two);
+        for &(drinks, world_mult) in &worlds[..worlds_len] {
+            let wm = u64::from(world_mult);
+            if b_pct > 0 {
+                push_fam_branches(drinks, &rem[..rem_len], wm * b_pct * rem_scale);
             }
-            if p_bell_one > 0.0 {
-                let w_one = world_p * p_bell_one;
+            if b_pct < 100 {
+                let w_one = wm * (100 - b_pct);
                 if rem_len == 0 {
-                    push_fam_branches(drinks, &[], w_one);
+                    push_fam_branches(drinks, &[], w_one * rem_scale);
                 } else if rem_len == 2
                     && drinks[rem[0]] == drinks[rem[1]]
                     && self.glass_mult[rem[0]] == self.glass_mult[rem[1]]
                     && self.slot_rule_mult(rem[0]) == self.slot_rule_mult(rem[1])
                 {
-                    push_fam_branches(drinks, &[rem[0]], w_one);
+                    push_fam_branches(drinks, &[rem[0]], w_one * rem_scale);
                 } else {
-                    let fam_p = w_one / (rem_len as f32);
                     for &f_pick in &rem[..rem_len] {
-                        push_fam_branches(drinks, &[f_pick], fam_p);
+                        push_fam_branches(drinks, &[f_pick], w_one);
                     }
                 }
             }
         }
 
         let mut out = Vec::with_capacity(grouped.len());
-        let p_td = data.trip_death_chance.clamp(0.0, 1.0);
         for entry in grouped {
             let mut st = self.clone();
             st.glass_drinks = entry.drinks;
@@ -4082,50 +4548,50 @@ impl ChallengeState {
                 true,
                 None,
             );
-            if st.phase == Phase::SoulShop
-                && st.shop_is_lose
-                && st.shop_offers.iter().all(Option::is_none)
-                && st.trip_death_pending
-            {
-                if p_td > 0.0 {
-                    let mut death_st = st.clone();
-                    death_st.trip_death_pending = false;
-                    death_st.shop_is_lose = false;
-                    death_st.shop_searches_left = 0;
-                    death_st.phase = Phase::Terminal { cleared: false };
-                    out.push((entry.prob * p_td, death_st));
-                }
-                if p_td < 1.0 {
-                    st.trip_death_pending = false;
-                    st.finish_shop_phase(data, None);
-                    out.push((entry.prob * (1.0 - p_td), st));
-                }
-            } else {
-                out.push((entry.prob, st));
-            }
+            push_with_deferred_empty_lose_trip(data, entry.weight as f64, st, &mut out);
         }
         out
     }
 }
 
-fn select_and_normalize_fam_weights<K: Copy>(
-    raw: Vec<(K, f64, f64)>,
-    sum_base: f64,
-    sum_mod: f64,
-) -> Vec<(K, f32)> {
-    let use_mod = sum_mod > 0.0;
-    let total = if use_mod { sum_mod } else { sum_base };
-    if !total.is_finite() || total <= 0.0 {
-        return Vec::new();
+fn push_with_deferred_empty_lose_trip(
+    data: &GameData,
+    weight: f64,
+    mut st: ChallengeState,
+    out: &mut Vec<(f64, ChallengeState)>,
+) {
+    if st.phase == Phase::SoulShop
+        && st.shop_is_lose
+        && st.shop_offers.iter().all(Option::is_none)
+        && st.trip_death_pending
+    {
+        let p_td = f64::from(data.trip_death_chance.clamp(0.0, 1.0));
+        if p_td > 0.0 {
+            let mut death_st = st.clone();
+            death_st.trip_death_pending = false;
+            death_st.shop_is_lose = false;
+            death_st.shop_searches_left = 0;
+            death_st.phase = Phase::Terminal { cleared: false };
+            out.push((weight * p_td, death_st));
+        }
+        if p_td < 1.0 {
+            st.trip_death_pending = false;
+            st.finish_shop_phase(data, None);
+            out.push((weight * (1.0 - p_td), st));
+        }
+    } else {
+        out.push((weight, st));
     }
+}
+
+fn select_fam_weights<K: Copy>(raw: Vec<(K, f64, f64)>) -> Vec<(K, f64)> {
+    let use_mod = raw
+        .iter()
+        .any(|&(_, _, mod_w)| mod_w.is_finite() && mod_w > 0.0);
     raw.into_iter()
         .filter_map(|(key, base_w, mod_w)| {
             let w = if use_mod { mod_w } else { base_w };
-            if w <= 0.0 {
-                return None;
-            }
-            let prob = (w / total) as f32;
-            (prob.is_finite() && prob > 0.0).then_some((key, prob))
+            (w.is_finite() && w > 0.0).then_some((key, w))
         })
         .collect()
 }
@@ -4144,6 +4610,1121 @@ fn eval_fam_weight(fam_alc: i32, fam_max: i32, base_w: f32, scaling: WeightScali
                 w
             }
         }
+    }
+}
+
+const FAM_BRANCH_BOOST_EXP: i32 = 512;
+
+#[derive(Clone, Copy, Debug)]
+struct Dd(f64, f64);
+
+#[inline]
+fn f64_exp(x: f64) -> i32 {
+    debug_assert!(x.is_finite() && x > 0.0);
+    ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023
+}
+
+#[inline]
+fn scale_by_pow2(mut x: f64, mut shift: i32) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x;
+    }
+    while shift > 1023 {
+        x *= f64::from_bits(2046u64 << 52);
+        shift -= 1023;
+    }
+    while shift < -1022 {
+        let cur_exp = ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+        let step = if cur_exp > -1022 {
+            (-1022 - cur_exp).max(-1022)
+        } else {
+            -512
+        };
+        x *= f64::from_bits(((step + 1023) as u64) << 52);
+        shift -= step;
+        if x == 0.0 {
+            return x;
+        }
+    }
+    x * f64::from_bits(((shift + 1023) as u64) << 52)
+}
+
+#[inline]
+fn two_sum(a: f64, b: f64) -> Dd {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    Dd(s, e)
+}
+
+#[inline]
+fn dd_add(a: Dd, b: Dd) -> Dd {
+    let s = two_sum(a.0, b.0);
+    let t = two_sum(a.1, b.1);
+    let c = s.1 + t.0;
+    let v = two_sum(s.0, c);
+    let w = t.1 + v.1;
+    two_sum(v.0, w)
+}
+
+#[inline]
+fn dd_mul(a: Dd, b: Dd) -> Dd {
+    let p = a.0 * b.0;
+    let e = a.0.mul_add(b.0, -p) + (a.0 * b.1 + a.1 * b.0);
+    two_sum(p, e)
+}
+
+#[inline]
+fn dd_div(a: Dd, b: Dd) -> Dd {
+    let q1 = a.0 / b.0;
+    let m1 = dd_mul(Dd(q1, 0.0), b);
+    let r1 = dd_add(a, Dd(-m1.0, -m1.1));
+    let q2 = r1.0 / b.0;
+    let m2 = dd_mul(Dd(q2, 0.0), b);
+    let r2 = dd_add(r1, Dd(-m2.0, -m2.1));
+    let q3 = r2.0 / b.0;
+    dd_add(two_sum(q1, q2), Dd(q3, 0.0))
+}
+
+#[inline]
+fn dd_scale_pow2(a: Dd, shift: i32) -> Dd {
+    Dd(scale_by_pow2(a.0, shift), scale_by_pow2(a.1, shift))
+}
+
+fn dd_sum_f64s(vals: &mut [f64]) -> Dd {
+    vals.sort_unstable_by(|a, b| a.abs().total_cmp(&b.abs()).then_with(|| a.total_cmp(b)));
+    let mut sum = 0.0f64;
+    let mut comp = 0.0f64;
+    for &x in vals.iter() {
+        let t = sum + x;
+        if sum.abs() >= x.abs() {
+            comp += (sum - t) + x;
+        } else {
+            comp += (x - t) + sum;
+        }
+        sum = t;
+    }
+    two_sum(sum, comp)
+}
+
+fn dd_sum_slice(dds: &[Dd]) -> Dd {
+    let mut vals = Vec::with_capacity(dds.len() * 2);
+    for &d in dds {
+        vals.push(d.0);
+        if d.1 != 0.0 {
+            vals.push(d.1);
+        }
+    }
+    dd_sum_f64s(&mut vals)
+}
+
+#[inline]
+fn emit_boosted_dd(w: Dd, w_shift: i32, mass_boost: Dd, sum_scaled: Dd) -> Dd {
+    if mass_boost.0 >= 1.0 {
+        dd_mul(
+            dd_scale_pow2(w, w_shift + FAM_BRANCH_BOOST_EXP),
+            dd_div(dd_scale_pow2(mass_boost, -FAM_BRANCH_BOOST_EXP), sum_scaled),
+        )
+    } else {
+        dd_mul(dd_scale_pow2(w, w_shift), dd_div(mass_boost, sum_scaled))
+    }
+}
+
+#[inline]
+fn dd_unboost_with_exact(dd: Dd, resolve_exact: impl FnOnce(u64) -> u64) -> Dd {
+    const MIN_NORMAL_BOOST: f64 = f64::from_bits(((-510 + 1023) as u64) << 52);
+    const MIDPOINT_GUARD: f64 = 1.0 / ((1u64 << 20) as f64);
+    let dd = two_sum(dd.0, dd.1);
+    if !dd.0.is_finite() || dd.0 <= 0.0 {
+        return Dd(0.0, 0.0);
+    }
+    if dd.0 >= MIN_NORMAL_BOOST {
+        let hi = scale_by_pow2(dd.0, -FAM_BRANCH_BOOST_EXP);
+        let lo = scale_by_pow2(dd.1, -FAM_BRANCH_BOOST_EXP);
+        return two_sum(hi, lo);
+    }
+    let u_hi = scale_by_pow2(dd.0, 1074 - FAM_BRANCH_BOOST_EXP);
+    let fl = u_hi.floor();
+    let frac = u_hi - fl;
+    let k_lo = fl as u64;
+    let k = if (frac - 0.5).abs() < MIDPOINT_GUARD {
+        resolve_exact(k_lo)
+    } else if frac > 0.5 {
+        k_lo + 1
+    } else {
+        k_lo
+    };
+    Dd(f64::from_bits(k), 0.0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BigUint {
+    limbs: Vec<u64>,
+}
+
+impl PartialOrd for BigUint {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for BigUint {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.limbs.len().cmp(&other.limbs.len()).then_with(|| {
+            for (a, b) in self.limbs.iter().rev().zip(other.limbs.iter().rev()) {
+                let ord = a.cmp(b);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            std::cmp::Ordering::Equal
+        })
+    }
+}
+
+impl BigUint {
+    fn zero() -> Self {
+        Self { limbs: Vec::new() }
+    }
+
+    fn from_u64(v: u64) -> Self {
+        if v == 0 {
+            Self::zero()
+        } else {
+            Self { limbs: vec![v] }
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    fn trim(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+    }
+
+    fn add_shifted_u64(&mut self, v: u64, bit_shift: usize) {
+        if v == 0 {
+            return;
+        }
+        let word_shift = bit_shift / 64;
+        let rem_shift = (bit_shift % 64) as u32;
+        let lo = v << rem_shift;
+        let hi = if rem_shift == 0 {
+            0
+        } else {
+            v >> (64 - rem_shift)
+        };
+        let needed = word_shift + if hi != 0 { 2 } else { 1 };
+        if self.limbs.len() < needed {
+            self.limbs.resize(needed, 0);
+        }
+        let mut idx = word_shift;
+        let sum = self.limbs[idx] as u128 + lo as u128;
+        self.limbs[idx] = sum as u64;
+        let mut carry = sum >> 64;
+        idx += 1;
+        if hi != 0 {
+            let sum = self.limbs[idx] as u128 + hi as u128 + carry;
+            self.limbs[idx] = sum as u64;
+            carry = sum >> 64;
+            idx += 1;
+        }
+        while carry != 0 {
+            if idx >= self.limbs.len() {
+                self.limbs.push(0);
+            }
+            let sum = self.limbs[idx] as u128 + carry;
+            self.limbs[idx] = sum as u64;
+            carry = sum >> 64;
+            idx += 1;
+        }
+        self.trim();
+    }
+
+    fn add_assign(&mut self, rhs: &Self) {
+        if rhs.is_zero() {
+            return;
+        }
+        if self.limbs.len() < rhs.limbs.len() {
+            self.limbs.resize(rhs.limbs.len(), 0);
+        }
+        let mut carry = 0u128;
+        for (i, &b) in rhs.limbs.iter().enumerate() {
+            let sum = self.limbs[i] as u128 + b as u128 + carry;
+            self.limbs[i] = sum as u64;
+            carry = sum >> 64;
+        }
+        let mut idx = rhs.limbs.len();
+        while carry != 0 {
+            if idx >= self.limbs.len() {
+                self.limbs.push(0);
+            }
+            let sum = self.limbs[idx] as u128 + carry;
+            self.limbs[idx] = sum as u64;
+            carry = sum >> 64;
+            idx += 1;
+        }
+    }
+
+    fn add(&self, rhs: &Self) -> Self {
+        let mut out = self.clone();
+        out.add_assign(rhs);
+        out
+    }
+
+    fn sub(&self, rhs: &Self) -> Self {
+        debug_assert!(self >= rhs);
+        let mut out = Vec::with_capacity(self.limbs.len());
+        let mut borrow = 0u128;
+        for (i, &a) in self.limbs.iter().enumerate() {
+            let b = rhs.limbs.get(i).copied().unwrap_or(0) as u128;
+            let cur = a as u128;
+            if cur >= b + borrow {
+                out.push((cur - b - borrow) as u64);
+                borrow = 0;
+            } else {
+                out.push(((1u128 << 64) + cur - b - borrow) as u64);
+                borrow = 1;
+            }
+        }
+        let mut res = Self { limbs: out };
+        res.trim();
+        res
+    }
+
+    fn mul_u64(&self, m: u64) -> Self {
+        if self.is_zero() || m == 0 {
+            return Self::zero();
+        }
+        let mut out = Vec::with_capacity(self.limbs.len() + 1);
+        let mut carry = 0u128;
+        let m128 = m as u128;
+        for &a in &self.limbs {
+            let prod = a as u128 * m128 + carry;
+            out.push(prod as u64);
+            carry = prod >> 64;
+        }
+        if carry != 0 {
+            out.push(carry as u64);
+        }
+        Self { limbs: out }
+    }
+
+    fn mul(&self, rhs: &Self) -> Self {
+        if self.is_zero() || rhs.is_zero() {
+            return Self::zero();
+        }
+        let mut out = vec![0u64; self.limbs.len() + rhs.limbs.len()];
+        for (i, &a) in self.limbs.iter().enumerate() {
+            if a == 0 {
+                continue;
+            }
+            let a128 = a as u128;
+            let mut carry = 0u128;
+            for (j, &b) in rhs.limbs.iter().enumerate() {
+                let idx = i + j;
+                let prod = out[idx] as u128 + a128 * b as u128 + carry;
+                out[idx] = prod as u64;
+                carry = prod >> 64;
+            }
+            let mut idx = i + rhs.limbs.len();
+            while carry != 0 {
+                let sum = out[idx] as u128 + carry;
+                out[idx] = sum as u64;
+                carry = sum >> 64;
+                idx += 1;
+            }
+        }
+        let mut res = Self { limbs: out };
+        res.trim();
+        res
+    }
+
+    fn shl(&self, bits: usize) -> Self {
+        if self.is_zero() || bits == 0 {
+            return self.clone();
+        }
+        let word_shift = bits / 64;
+        let rem_shift = (bits % 64) as u32;
+        let mut out = vec![0u64; self.limbs.len() + word_shift + usize::from(rem_shift != 0)];
+        if rem_shift == 0 {
+            out[word_shift..word_shift + self.limbs.len()].copy_from_slice(&self.limbs);
+        } else {
+            let mut carry = 0u64;
+            for (i, &a) in self.limbs.iter().enumerate() {
+                out[word_shift + i] = (a << rem_shift) | carry;
+                carry = a >> (64 - rem_shift);
+            }
+            if carry != 0 {
+                out[word_shift + self.limbs.len()] = carry;
+            }
+        }
+        let mut res = Self { limbs: out };
+        res.trim();
+        res
+    }
+
+    fn pow32(&self) -> Self {
+        let mut cur = self.mul(self); // ^2
+        cur = cur.mul(&cur); // ^4
+        cur = cur.mul(&cur); // ^8
+        cur = cur.mul(&cur); // ^16
+        cur.mul(&cur) // ^32
+    }
+}
+
+#[inline]
+fn f64_to_dyadic(x: f64) -> (u64, i32) {
+    debug_assert!(x.is_finite() && x > 0.0);
+    let bits = x.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mant, exp) = if exp_bits == 0 {
+        (frac, -1074)
+    } else {
+        (frac | (1u64 << 52), exp_bits - 1023 - 52)
+    };
+    let tz = mant.trailing_zeros();
+    (mant >> tz, exp + tz as i32)
+}
+
+fn exact_round_subnormal(num: &BigUint, den: &BigUint, p_shift: usize, k_lo: u64) -> u64 {
+    if num.is_zero() || den.is_zero() {
+        return 0;
+    }
+    let rhs_base = den.mul_u64(2 * k_lo + 1);
+    let ord = if p_shift <= 1075 {
+        num.shl(1075 - p_shift).cmp(&rhs_base)
+    } else {
+        num.cmp(&rhs_base.shl(p_shift - 1075))
+    };
+    match ord {
+        std::cmp::Ordering::Greater => k_lo + 1,
+        std::cmp::Ordering::Less => k_lo,
+        std::cmp::Ordering::Equal => {
+            if (k_lo & 1) == 1 {
+                k_lo + 1
+            } else {
+                k_lo
+            }
+        }
+    }
+}
+
+struct ExactFamContext {
+    single_entries: Vec<(usize, i32, BigUint)>,
+    rule_ranges: Vec<(usize, usize, usize, BigUint)>,
+    s_total: BigUint,
+    c_total: BigUint,
+    s2_32: BigUint,
+    d_32: BigUint,
+    n_succ: BigUint,
+    fixed_entries: Vec<([usize; 2], i32, BigUint)>,
+    f_total: BigUint,
+    r_total: BigUint,
+    t_total: BigUint,
+    p_num: BigUint,
+    p_one_minus: BigUint,
+    p_shift: usize,
+    force_combo_fixed: bool,
+}
+
+impl ExactFamContext {
+    fn new(
+        raw_singles: &[(usize, i32, f64)],
+        raw_fixed: &[([usize; 2], i32, f64)],
+        rand_weights: &[f64],
+        eff_p_combo: f64,
+        force_combo_fixed: bool,
+    ) -> Self {
+        let mut s_dy: Vec<(usize, i32, u64, i32)> = raw_singles
+            .iter()
+            .filter(|&&(_, _, w)| w.is_finite() && w > 0.0)
+            .map(|&(sk, c, w)| {
+                let (m, e) = f64_to_dyadic(w);
+                (sk, c, m, e)
+            })
+            .collect();
+        s_dy.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let e_s = s_dy.iter().map(|t| t.3).min().unwrap_or(0);
+        let mut single_entries: Vec<(usize, i32, BigUint)> = Vec::with_capacity(s_dy.len());
+        let mut si = 0usize;
+        while si < s_dy.len() {
+            let key = (s_dy[si].0, s_dy[si].1);
+            let mut acc = BigUint::zero();
+            while si < s_dy.len() && (s_dy[si].0, s_dy[si].1) == key {
+                acc.add_shifted_u64(s_dy[si].2, (s_dy[si].3 - e_s) as usize);
+                si += 1;
+            }
+            if !acc.is_zero() {
+                single_entries.push((key.0, key.1, acc));
+            }
+        }
+        let mut rule_ranges: Vec<(usize, usize, usize, BigUint)> =
+            Vec::with_capacity(NUM_FAM_SKILLS);
+        let mut s_total = BigUint::zero();
+        let mut ri = 0usize;
+        while ri < single_entries.len() {
+            let sk = single_entries[ri].0;
+            let start = ri;
+            let mut acc = BigUint::zero();
+            while ri < single_entries.len() && single_entries[ri].0 == sk {
+                acc.add_assign(&single_entries[ri].2);
+                ri += 1;
+            }
+            s_total.add_assign(&acc);
+            rule_ranges.push((sk, start, ri, acc));
+        }
+        let mut c_total = BigUint::zero();
+        for &(u, _, _, ref wu) in &rule_ranges {
+            for &(v, _, _, ref wv) in &rule_ranges {
+                if fam_rules_compatible(u, v) {
+                    c_total.add_assign(&wu.mul(wv));
+                }
+            }
+        }
+        let (s2_32, d_32, n_succ) = if !c_total.is_zero() {
+            let s2 = s_total.mul(&s_total);
+            let s2_32 = s2.pow32();
+            let d_32 = s2.sub(&c_total).pow32();
+            let n_succ = s2_32.sub(&d_32);
+            (s2_32, d_32, n_succ)
+        } else {
+            (BigUint::from_u64(1), BigUint::from_u64(1), BigUint::zero())
+        };
+
+        let mut f_dy: Vec<([usize; 2], i32, u64, i32)> = raw_fixed
+            .iter()
+            .filter(|&&(_, _, w)| w.is_finite() && w > 0.0)
+            .map(|&(p, c, w)| {
+                let (m, e) = f64_to_dyadic(w);
+                (p, c, m, e)
+            })
+            .collect();
+        f_dy.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let r_dy: Vec<(u64, i32)> = rand_weights
+            .iter()
+            .copied()
+            .filter(|&w| w.is_finite() && w > 0.0)
+            .map(f64_to_dyadic)
+            .collect();
+        let e_c = f_dy
+            .iter()
+            .map(|t| t.3)
+            .chain(r_dy.iter().map(|t| t.1))
+            .min()
+            .unwrap_or(0);
+        let mut fixed_entries: Vec<([usize; 2], i32, BigUint)> = Vec::with_capacity(f_dy.len());
+        let mut f_total = BigUint::zero();
+        let mut fi = 0usize;
+        while fi < f_dy.len() {
+            let key = (f_dy[fi].0, f_dy[fi].1);
+            let mut acc = BigUint::zero();
+            while fi < f_dy.len() && (f_dy[fi].0, f_dy[fi].1) == key {
+                acc.add_shifted_u64(f_dy[fi].2, (f_dy[fi].3 - e_c) as usize);
+                fi += 1;
+            }
+            if !acc.is_zero() {
+                f_total.add_assign(&acc);
+                fixed_entries.push((key.0, key.1, acc));
+            }
+        }
+        let mut r_total = BigUint::zero();
+        for &(m, e) in &r_dy {
+            r_total.add_shifted_u64(m, (e - e_c) as usize);
+        }
+        let t_total = f_total.add(&r_total);
+
+        let (p_num, p_one_minus, p_shift) = if eff_p_combo <= 0.0 {
+            (BigUint::zero(), BigUint::from_u64(1), 0)
+        } else if eff_p_combo >= 1.0 {
+            (BigUint::from_u64(1), BigUint::zero(), 0)
+        } else {
+            let (pm, pe) = f64_to_dyadic(eff_p_combo);
+            debug_assert!(pe <= 0);
+            let sh = (-pe) as usize;
+            let p_num = BigUint::from_u64(pm);
+            let p_one_minus = BigUint::from_u64(1).shl(sh).sub(&p_num);
+            (p_num, p_one_minus, sh)
+        };
+
+        Self {
+            single_entries,
+            rule_ranges,
+            s_total,
+            c_total,
+            s2_32,
+            d_32,
+            n_succ,
+            fixed_entries,
+            f_total,
+            r_total,
+            t_total,
+            p_num,
+            p_one_minus,
+            p_shift,
+            force_combo_fixed,
+        }
+    }
+
+    fn rule_range(&self, sk: usize) -> Option<(usize, usize, &BigUint)> {
+        self.rule_ranges
+            .iter()
+            .find(|r| r.0 == sk)
+            .map(|r| (r.1, r.2, &r.3))
+    }
+
+    fn rand_bucket_z_with_cursor(
+        &self,
+        u: usize,
+        v: usize,
+        target_cost: i32,
+        pct: i32,
+        cursor: &mut Option<ExactRandCursor>,
+    ) -> BigUint {
+        let (Some((us, ue, wu)), Some((vs, ve, wv))) = (self.rule_range(u), self.rule_range(v))
+        else {
+            return BigUint::zero();
+        };
+        let (c_min, c_max) = if pct >= 0 {
+            (
+                fam_random_pair_cost(self.single_entries[us].1, self.single_entries[vs].1, pct),
+                fam_random_pair_cost(
+                    self.single_entries[ue - 1].1,
+                    self.single_entries[ve - 1].1,
+                    pct,
+                ),
+            )
+        } else {
+            (
+                fam_random_pair_cost(
+                    self.single_entries[ue - 1].1,
+                    self.single_entries[ve - 1].1,
+                    pct,
+                ),
+                fam_random_pair_cost(self.single_entries[us].1, self.single_entries[vs].1, pct),
+            )
+        };
+        if target_cost < c_min || target_cost > c_max {
+            return BigUint::zero();
+        }
+        if c_min == c_max {
+            return wu.mul(wv);
+        }
+        let n_u = ue - us;
+        let n_v = ve - vs;
+        let swap = n_u > n_v || (n_u == n_v && u > v);
+        let (a_slice, b_slice) = if swap {
+            (&self.single_entries[vs..ve], &self.single_entries[us..ue])
+        } else {
+            (&self.single_entries[us..ue], &self.single_entries[vs..ve])
+        };
+        let a_len = a_slice.len();
+        let b_len = b_slice.len();
+        let idx_a = |p: usize| if pct > 0 { p } else { a_len - 1 - p };
+        let idx_b = |q: usize| if pct > 0 { q } else { b_len - 1 - q };
+        let pair_cost = |p: usize, q: usize| {
+            fam_random_pair_cost(a_slice[idx_a(p)].1, b_slice[idx_b(q)].1, pct)
+        };
+        let lower_bound_b = |p: usize, min_cost: i32| -> usize {
+            let mut lo = 0usize;
+            let mut hi = b_len;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if pair_cost(p, mid) < min_cost {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let drain_exact_heap =
+            |heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<(i32, usize, usize)>>| {
+                let mut z = BigUint::zero();
+                let mut cur_p: Option<usize> = None;
+                let mut row_b = BigUint::zero();
+                while heap
+                    .peek()
+                    .is_some_and(|&std::cmp::Reverse((c, _, _))| c <= target_cost)
+                {
+                    let Some(std::cmp::Reverse((c, p, q))) = heap.pop() else {
+                        break;
+                    };
+                    if c == target_cost {
+                        if cur_p == Some(p) {
+                            row_b.add_assign(&b_slice[idx_b(q)].2);
+                        } else {
+                            if let Some(prev_p) = cur_p {
+                                z.add_assign(&a_slice[idx_a(prev_p)].2.mul(&row_b));
+                            }
+                            cur_p = Some(p);
+                            row_b = b_slice[idx_b(q)].2.clone();
+                        }
+                    }
+                    if q + 1 < b_len {
+                        let nc = pair_cost(p, q + 1);
+                        heap.push(std::cmp::Reverse((nc, p, q + 1)));
+                    }
+                }
+                if let Some(prev_p) = cur_p {
+                    z.add_assign(&a_slice[idx_a(prev_p)].2.mul(&row_b));
+                }
+                z
+            };
+
+        let state = cursor.get_or_insert_with(|| {
+            if a_len == 1 {
+                ExactRandCursor::Linear { next_q: None }
+            } else {
+                ExactRandCursor::TwoPointer { queries: 0 }
+            }
+        });
+        match state {
+            ExactRandCursor::Linear { next_q } => {
+                let mut q = match *next_q {
+                    Some(prev) => prev,
+                    None => lower_bound_b(0, target_cost),
+                };
+                let mut row_b = BigUint::zero();
+                while q < b_len {
+                    let c = pair_cost(0, q);
+                    if c < target_cost {
+                        q += 1;
+                    } else if c == target_cost {
+                        row_b.add_assign(&b_slice[idx_b(q)].2);
+                        q += 1;
+                    } else {
+                        break;
+                    }
+                }
+                *next_q = Some(q);
+                if row_b.is_zero() {
+                    BigUint::zero()
+                } else {
+                    a_slice[idx_a(0)].2.mul(&row_b)
+                }
+            }
+            ExactRandCursor::TwoPointer { queries } => {
+                let heap_log = u128::from(usize::BITS - a_len.leading_zeros());
+                let next_queries = queries.saturating_add(1);
+                let scan_work = (next_queries as u128).saturating_mul((a_len + b_len) as u128);
+                let heap_work = (a_len as u128)
+                    .saturating_mul(b_len as u128)
+                    .saturating_mul(heap_log);
+                if scan_work <= heap_work {
+                    *queries = next_queries;
+                    let mut z = BigUint::zero();
+                    let mut j_lo = b_len;
+                    let mut j_hi = b_len;
+                    for p in 0..a_len {
+                        let i = idx_a(p);
+                        let ca = a_slice[i].1;
+                        while j_hi > 0
+                            && fam_random_pair_cost(ca, b_slice[idx_b(j_hi - 1)].1, pct)
+                                > target_cost
+                        {
+                            j_hi -= 1;
+                        }
+                        if j_hi == 0 {
+                            break;
+                        }
+                        if j_lo > j_hi {
+                            j_lo = j_hi;
+                        }
+                        while j_lo > 0
+                            && fam_random_pair_cost(ca, b_slice[idx_b(j_lo - 1)].1, pct)
+                                >= target_cost
+                        {
+                            j_lo -= 1;
+                        }
+                        if j_lo < j_hi {
+                            let mut row_b = BigUint::zero();
+                            for q in j_lo..j_hi {
+                                row_b.add_assign(&b_slice[idx_b(q)].2);
+                            }
+                            z.add_assign(&a_slice[i].2.mul(&row_b));
+                        }
+                    }
+                    z
+                } else {
+                    let mut heap: std::collections::BinaryHeap<
+                        std::cmp::Reverse<(i32, usize, usize)>,
+                    > = std::collections::BinaryHeap::with_capacity(a_len);
+                    for p in 0..a_len {
+                        let q0 = lower_bound_b(p, target_cost);
+                        if q0 < b_len {
+                            let c = pair_cost(p, q0);
+                            heap.push(std::cmp::Reverse((c, p, q0)));
+                        }
+                    }
+                    let z = drain_exact_heap(&mut heap);
+                    *state = ExactRandCursor::Heap { heap };
+                    z
+                }
+            }
+            ExactRandCursor::Heap { heap } => drain_exact_heap(heap),
+        }
+    }
+
+    fn round_rand_succ_total(&self, k_lo: u64) -> u64 {
+        if self.p_num.is_zero()
+            || self.t_total.is_zero()
+            || self.r_total.is_zero()
+            || self.c_total.is_zero()
+            || self.n_succ.is_zero()
+        {
+            return 0;
+        }
+        let num = self.p_num.mul(&self.r_total).mul(&self.n_succ);
+        let den = self.t_total.mul(&self.s2_32);
+        exact_round_subnormal(&num, &den, self.p_shift, k_lo)
+    }
+
+    fn round_single(&self, skill_idx: usize, change_cost: i32, k_lo: u64) -> u64 {
+        let Ok(idx) = self
+            .single_entries
+            .binary_search_by_key(&(skill_idx, change_cost), |e| (e.0, e.1))
+        else {
+            return 0;
+        };
+        let w_k = &self.single_entries[idx].2;
+        if self.force_combo_fixed || self.s_total.is_zero() || w_k.is_zero() {
+            return 0;
+        }
+        if self.p_num.is_zero() || self.t_total.is_zero() {
+            let num = self.p_one_minus.mul(w_k);
+            return exact_round_subnormal(&num, &self.s_total, self.p_shift, k_lo);
+        }
+        let t_s2 = self.t_total.mul(&self.s2_32);
+        let mass = self
+            .p_one_minus
+            .mul(&t_s2)
+            .add(&self.p_num.mul(&self.r_total).mul(&self.d_32));
+        let num = mass.mul(w_k);
+        let den = t_s2.mul(&self.s_total);
+        exact_round_subnormal(&num, &den, self.p_shift, k_lo)
+    }
+
+    fn round_combo_terms(&self, f_k: &BigUint, z_k: &BigUint, k_lo: u64) -> u64 {
+        if self.p_num.is_zero() || self.t_total.is_zero() {
+            return 0;
+        }
+        let has_fix = !f_k.is_zero() && !self.f_total.is_zero();
+        let has_rand = !z_k.is_zero()
+            && !self.r_total.is_zero()
+            && !self.c_total.is_zero()
+            && !self.n_succ.is_zero();
+        match (has_fix, has_rand) {
+            (false, false) => 0,
+            (true, false) => {
+                if self.force_combo_fixed {
+                    let f_branch = self
+                        .f_total
+                        .mul(&self.s2_32)
+                        .add(&self.r_total.mul(&self.d_32));
+                    let num = self.p_num.mul(&f_branch).mul(f_k);
+                    let den = self.t_total.mul(&self.s2_32).mul(&self.f_total);
+                    exact_round_subnormal(&num, &den, self.p_shift, k_lo)
+                } else {
+                    let num = self.p_num.mul(f_k);
+                    exact_round_subnormal(&num, &self.t_total, self.p_shift, k_lo)
+                }
+            }
+            (false, true) => {
+                let num = self.p_num.mul(&self.r_total).mul(&self.n_succ).mul(z_k);
+                let den = self.t_total.mul(&self.s2_32).mul(&self.c_total);
+                exact_round_subnormal(&num, &den, self.p_shift, k_lo)
+            }
+            (true, true) => {
+                let r_succ_z = self.r_total.mul(&self.n_succ).mul(z_k);
+                if self.force_combo_fixed {
+                    let f_branch = self
+                        .f_total
+                        .mul(&self.s2_32)
+                        .add(&self.r_total.mul(&self.d_32));
+                    let inner = f_branch
+                        .mul(f_k)
+                        .mul(&self.c_total)
+                        .add(&r_succ_z.mul(&self.f_total));
+                    let num = self.p_num.mul(&inner);
+                    let den = self
+                        .t_total
+                        .mul(&self.s2_32)
+                        .mul(&self.f_total)
+                        .mul(&self.c_total);
+                    exact_round_subnormal(&num, &den, self.p_shift, k_lo)
+                } else {
+                    let inner = f_k.mul(&self.s2_32).mul(&self.c_total).add(&r_succ_z);
+                    let num = self.p_num.mul(&inner);
+                    let den = self.t_total.mul(&self.s2_32).mul(&self.c_total);
+                    exact_round_subnormal(&num, &den, self.p_shift, k_lo)
+                }
+            }
+        }
+    }
+
+    fn round_direction_standalone(&self, u: usize, v: usize, k_lo: u64) -> u64 {
+        let (Some((_, _, wu)), Some((_, _, wv))) = (self.rule_range(u), self.rule_range(v)) else {
+            return 0;
+        };
+        let z = wu.mul(wv);
+        self.round_combo_terms(&BigUint::zero(), &z, k_lo)
+    }
+
+    fn round_combo_standalone_cursor(
+        &self,
+        u: usize,
+        v: usize,
+        cost: i32,
+        pct: i32,
+        k_lo: u64,
+        cursor: &mut Option<ExactRandCursor>,
+    ) -> u64 {
+        let z = self.rand_bucket_z_with_cursor(u, v, cost, pct, cursor);
+        self.round_combo_terms(&BigUint::zero(), &z, k_lo)
+    }
+
+    fn round_combo_with_fixed_cursor(
+        &self,
+        pair: [usize; 2],
+        cost: i32,
+        pct: i32,
+        k_lo: u64,
+        cursor: &mut Option<ExactRandCursor>,
+    ) -> u64 {
+        let f_k = self
+            .fixed_entries
+            .binary_search_by_key(&(pair, cost), |e| (e.0, e.1))
+            .map(|idx| self.fixed_entries[idx].2.clone())
+            .unwrap_or_else(|_| BigUint::zero());
+        let z = if !self.r_total.is_zero()
+            && !self.c_total.is_zero()
+            && !self.n_succ.is_zero()
+            && fam_rules_compatible(pair[0], pair[1])
+        {
+            self.rand_bucket_z_with_cursor(pair[0], pair[1], cost, pct, cursor)
+        } else {
+            BigUint::zero()
+        };
+        self.round_combo_terms(&f_k, &z, k_lo)
+    }
+}
+
+enum ExactRandCursor {
+    Linear {
+        next_q: Option<usize>,
+    },
+    TwoPointer {
+        queries: usize,
+    },
+    Heap {
+        heap: std::collections::BinaryHeap<std::cmp::Reverse<(i32, usize, usize)>>,
+    },
+}
+
+#[inline]
+fn dd_pair_mass(pair_scale_boost: Dd, a: Dd, b: Dd) -> Dd {
+    let (hi, lo) = if a
+        .0
+        .total_cmp(&b.0)
+        .then_with(|| a.1.total_cmp(&b.1))
+        .is_ge()
+    {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    dd_mul(dd_mul(pair_scale_boost, hi), lo)
+}
+
+fn accumulate_rand_pairs_for_cost(
+    a: (&[(usize, i32, Dd)], &[Dd]),
+    b: (&[(usize, i32, Dd)], &[Dd]),
+    pct: i32,
+    target_cost: i32,
+    pair_scale_boost: Dd,
+    acc: &mut Dd,
+) {
+    let (a_singles, a_sw) = a;
+    let (b_singles, b_sw) = b;
+    let a_len = a_singles.len();
+    let b_len = b_singles.len();
+    if a_len == 0 || b_len == 0 {
+        return;
+    }
+    // When pct < 0, `fam_random_pair_cost` is non-increasing in both costs, so reversing both
+    // indices makes it monotonically non-decreasing in canonical `(p, q)` coordinates.
+    let idx_a = |p: usize| if pct > 0 { p } else { a_len - 1 - p };
+    let idx_b = |q: usize| if pct > 0 { q } else { b_len - 1 - q };
+    let mut bucket_acc = Dd(0.0, 0.0);
+    let mut matched = false;
+    let mut j_lo = b_len;
+    let mut j_hi = b_len;
+    for p in 0..a_len {
+        let i = idx_a(p);
+        let ca = a_singles[i].1;
+        while j_hi > 0 && fam_random_pair_cost(ca, b_singles[idx_b(j_hi - 1)].1, pct) > target_cost
+        {
+            j_hi -= 1;
+        }
+        if j_hi == 0 {
+            break;
+        }
+        if j_lo > j_hi {
+            j_lo = j_hi;
+        }
+        while j_lo > 0 && fam_random_pair_cost(ca, b_singles[idx_b(j_lo - 1)].1, pct) >= target_cost
+        {
+            j_lo -= 1;
+        }
+        for q in j_lo..j_hi {
+            let j = idx_b(q);
+            let contrib = dd_pair_mass(pair_scale_boost, a_sw[i], b_sw[j]);
+            if matched {
+                bucket_acc = dd_add(bucket_acc, contrib);
+            } else {
+                bucket_acc = contrib;
+                matched = true;
+            }
+        }
+    }
+    if matched {
+        *acc = dd_add(*acc, bucket_acc);
+    }
+}
+
+// Streaming K-way merge over sorted cost lists (or a single linear pass when `a.0.len() == 1`).
+// Uses `O(a.0.len())` memory and discards non-target or zero-after-unboost cost buckets immediately.
+fn stream_rand_pairs_by_cost(
+    a: (&[(usize, i32, Dd)], &[Dd]),
+    b: (&[(usize, i32, Dd)], &[Dd]),
+    pct: i32,
+    pair_scale_boost: Dd,
+    targets: Option<&[i32]>,
+    mut on_bucket: impl FnMut(i32, Dd),
+) {
+    let (a_singles, a_sw) = a;
+    let (b_singles, b_sw) = b;
+    let a_len = a_singles.len();
+    let b_len = b_singles.len();
+    if a_len == 0 || b_len == 0 || targets.is_some_and(<[i32]>::is_empty) {
+        return;
+    }
+    let idx_a = |p: usize| if pct > 0 { p } else { a_len - 1 - p };
+    let idx_b = |q: usize| if pct > 0 { q } else { b_len - 1 - q };
+    let pair_cost = |p: usize, q: usize| {
+        fam_random_pair_cost(a_singles[idx_a(p)].1, b_singles[idx_b(q)].1, pct)
+    };
+    let pair_mass =
+        |p: usize, q: usize| dd_pair_mass(pair_scale_boost, a_sw[idx_a(p)], b_sw[idx_b(q)]);
+    let lower_bound_b = |p: usize, min_cost: i32| -> usize {
+        let mut lo = 0usize;
+        let mut hi = b_len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pair_cost(p, mid) < min_cost {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    let mut fc_idx = 0usize;
+    let mut cur_cost: Option<i32> = None;
+    let mut cur_acc = Dd(0.0, 0.0);
+    let mut visit = |c: i32, p: usize, q: usize| -> bool {
+        if let Some(ts) = targets {
+            while fc_idx < ts.len() && ts[fc_idx] < c {
+                fc_idx += 1;
+            }
+            if fc_idx == ts.len() {
+                return false;
+            }
+            if ts[fc_idx] != c {
+                return true;
+            }
+        }
+        let contrib = pair_mass(p, q);
+        if cur_cost == Some(c) {
+            cur_acc = dd_add(cur_acc, contrib);
+        } else {
+            if let Some(prev_cost) = cur_cost {
+                on_bucket(prev_cost, cur_acc);
+            }
+            cur_cost = Some(c);
+            cur_acc = contrib;
+        }
+        true
+    };
+    if a_len == 1 {
+        let q_start = match targets {
+            Some(ts) => lower_bound_b(0, ts[0]),
+            None => 0,
+        };
+        for q in q_start..b_len {
+            let c = pair_cost(0, q);
+            if !visit(c, 0, q) {
+                break;
+            }
+        }
+    } else {
+        let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(i32, usize, usize)>> =
+            std::collections::BinaryHeap::with_capacity(a_len);
+        let min_t = targets.map(|ts| ts[0]);
+        let max_t = targets.and_then(|ts| ts.last().copied());
+        for p in 0..a_len {
+            let q0 = match min_t {
+                Some(mt) => lower_bound_b(p, mt),
+                None => 0,
+            };
+            if q0 < b_len {
+                let c = pair_cost(p, q0);
+                if let Some(mx) = max_t
+                    && c > mx
+                {
+                    if q0 == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                heap.push(std::cmp::Reverse((c, p, q0)));
+            }
+        }
+        while let Some(std::cmp::Reverse((c, p, q))) = heap.pop() {
+            if !visit(c, p, q) {
+                break;
+            }
+            if q + 1 < b_len {
+                let nc = pair_cost(p, q + 1);
+                if max_t.is_none_or(|mx| nc <= mx) {
+                    heap.push(std::cmp::Reverse((nc, p, q + 1)));
+                }
+            }
+        }
+    }
+    if let Some(prev_cost) = cur_cost {
+        on_bucket(prev_cost, cur_acc);
+    }
+}
+
+fn fam_combo_entry_prob(
+    table: &crate::data::FamTableDef,
+    fam_alc: i32,
+    fam_max: i32,
+    force_combo: bool,
+) -> f64 {
+    if table.combos.is_empty() {
+        0.0
+    } else if force_combo {
+        1.0
+    } else {
+        f64::from(table.combo_base_chance.clamp(0.0, 1.0))
+            * (f64::from(fam_alc) / f64::from(fam_max.max(1))).clamp(0.0, 1.0)
     }
 }
 
@@ -4363,10 +5944,19 @@ mod tests {
         let mut st = ChallengeState::new(&data, 123);
         st.phase = Phase::SelectGlass;
         let crn = st.root_crn_seed();
+        let assert_valid_weights = |br: &[(f64, ChallengeState)], label: &str| -> f64 {
+            assert!(!br.is_empty(), "empty branches for {label}");
+            let mut sum = 0.0f64;
+            for &(w, _) in br {
+                assert!(w.is_finite() && w > 0.0, "{label}: invalid weight {w}");
+                sum += w;
+            }
+            assert!(sum.is_finite() && sum > 0.0, "{label}: invalid sum {sum}");
+            sum
+        };
         let br_glass =
             st.belief_select_glass_branches(&data, Action::SelectGlass(1).to_index(), crn);
-        let sum_g: f32 = br_glass.iter().map(|b| b.0).sum();
-        assert!((sum_g - 1.0).abs() < 1e-4, "sum_g={sum_g}");
+        assert_valid_weights(&br_glass, "select_glass");
 
         st.double_fist_remaining = 2;
         let br_df = st.belief_select_glass_branches(&data, Action::SelectGlass(0).to_index(), crn);
@@ -4376,8 +5966,7 @@ mod tests {
             br_df[0]
                 .1
                 .belief_select_glass_branches(&data, Action::SelectGlass(2).to_index(), crn);
-        let sum_df: f32 = br_df2.iter().map(|b| b.0).sum();
-        assert!((sum_df - 1.0).abs() < 1e-4, "sum_df={sum_df}");
+        assert_valid_weights(&br_df2, "select_glass_df2");
 
         // Verify belief_trick_branches, belief_board_reroll_branches, and analytical Fam rule branches.
         let mut st_t = ChallengeState::new(&data, 456);
@@ -4430,9 +6019,7 @@ mod tests {
             Action::UseResettingShot.to_index(),
         ] {
             let br = st_t.belief_trick_branches(&data, act, crn_t, 4);
-            assert!(!br.is_empty(), "empty trick branches for act={act}");
-            let sum: f32 = br.iter().map(|b| b.0).sum();
-            assert!((sum - 1.0).abs() < 1e-4, "act={act} sum={sum}");
+            assert_valid_weights(&br, &format!("trick act={act}"));
         }
 
         let mut st_r = ChallengeState::new(&data, 789);
@@ -4444,7 +6031,7 @@ mod tests {
             0x1111,
         );
         assert_eq!(br_rr.len(), data.deck_patterns.len());
-        assert!((br_rr.iter().map(|b| b.0).sum::<f32>() - 1.0).abs() < 1e-4);
+        assert_valid_weights(&br_rr, "reroll");
 
         let mut st_f = ChallengeState::new(&data, 321);
         st_f.phase = Phase::FamRuleSuggest;
@@ -4452,10 +6039,14 @@ mod tests {
         st_f.pending_fam_base_cost = 100;
         let crn_f = st_f.root_crn_seed();
         let br_fa = st_f.belief_fam_accept_branches(&data, crn_f, 0x3333);
-        let br_fc = st_f.belief_fam_change_branches(&data, crn_f, 6);
+        let br_fc: Vec<(f64, ChallengeState)> = st_f
+            .belief_fam_change_branches(&data, crn_f)
+            .into_iter()
+            .map(|(w, _, s)| (w, s))
+            .collect();
         assert_eq!(br_fa.len(), data.deck_patterns.len());
-        assert!((br_fa.iter().map(|b| b.0).sum::<f32>() - 1.0).abs() < 1e-4);
-        assert!((br_fc.iter().map(|b| b.0).sum::<f32>() - 1.0).abs() < 1e-4);
+        assert_valid_weights(&br_fa, "fam_accept");
+        assert_valid_weights(&br_fc, "fam_change");
     }
 
     #[test]
@@ -4486,9 +6077,11 @@ mod tests {
         if count > 0 && pct > 0 && pct < 100 {
             let br = st.belief_trick_branches(&data, Action::UseBreakthrough(0).to_index(), 77, 1);
             assert_eq!(br.len(), 2, "expected exact proc and non-proc branches");
-            let p_expected = (pct as f32) * 0.01;
-            assert!((br[0].0 - p_expected).abs() < 1e-5);
-            assert!((br[1].0 - (1.0 - p_expected)).abs() < 1e-5);
+            let total_w: f64 = br.iter().map(|(w, _)| *w).sum();
+            assert!(total_w.is_finite() && total_w > 0.0);
+            let p_expected = (pct as f64) * 0.01;
+            assert!((br[0].0 / total_w - p_expected).abs() < 1e-12);
+            assert!((br[1].0 / total_w - (1.0 - p_expected)).abs() < 1e-12);
             assert_ne!(br[0].1.hand.len(), br[1].1.hand.len());
         }
 
@@ -4503,8 +6096,10 @@ mod tests {
         assert_ne!(crn1, st.root_crn_seed());
         let sd_br = st.deal_stratified_next_boards(&data, crn1, 0x1111);
         assert_eq!(sd_br.len(), 4);
+        let sd_sum: f64 = sd_br.iter().map(|(w, _)| *w).sum();
+        assert!(sd_sum.is_finite() && sd_sum > 0.0);
         for ((w, _), expected) in sd_br.iter().zip([0.45, 0.45, 0.05, 0.05]) {
-            assert!((*w - expected).abs() < 1e-6);
+            assert!((*w / sd_sum - expected).abs() < 1e-12);
         }
     }
 
@@ -5332,18 +6927,20 @@ mod tests {
         st_empty.belief = BoardBelief::from_dealt([hell, hell, hell]);
         let br = st_empty.belief_select_glass_branches(&data, Action::SelectGlass(0).to_index(), 7);
         assert_eq!(br.len(), 2);
-        let p_dead: f32 = br
+        let total_w: f64 = br.iter().map(|(w, _)| *w).sum();
+        assert!(total_w.is_finite() && total_w > 0.0);
+        let p_dead: f64 = br
             .iter()
             .filter(|(_, s)| matches!(s.phase, Phase::Terminal { cleared: false }))
-            .map(|(p, _)| *p)
+            .map(|(w, _)| *w / total_w)
             .sum();
-        let p_survive: f32 = br
+        let p_survive: f64 = br
             .iter()
             .filter(|(_, s)| s.phase == Phase::BoardReroll && !s.trip_death_pending)
-            .map(|(p, _)| *p)
+            .map(|(w, _)| *w / total_w)
             .sum();
-        assert!((p_dead - 0.5).abs() < 1e-6);
-        assert!((p_survive - 0.5).abs() < 1e-6);
+        assert!((p_dead - 0.5).abs() < 1e-12);
+        assert!((p_survive - 0.5).abs() < 1e-12);
     }
 
     #[test]
@@ -5713,8 +7310,10 @@ mod tests {
         let br_df =
             st_df.belief_select_glass_branches(&data, Action::SelectGlass(1).to_index(), 77);
         assert_eq!(br_df.len(), 2);
-        assert!((br_df[0].0 - 0.5).abs() < 1e-5);
-        assert!((br_df[1].0 - 0.5).abs() < 1e-5);
+        let df_sum: f64 = br_df.iter().map(|b| b.0).sum();
+        assert!(df_sum.is_finite() && df_sum > 0.0);
+        assert!((br_df[0].0 / df_sum - 0.5).abs() < 1e-12);
+        assert!((br_df[1].0 / df_sum - 0.5).abs() < 1e-12);
         assert_ne!(br_df[0].1.total_busts, br_df[1].1.total_busts);
 
         // Bell of Confusion at Lv.1 (50% two glasses): identical obs + 50/50 branch probs.
@@ -5729,8 +7328,10 @@ mod tests {
         let br_bell =
             st_bell.belief_select_glass_branches(&data, Action::SelectGlass(0).to_index(), 88);
         assert_eq!(br_bell.len(), 2);
-        let sum_b: f32 = br_bell.iter().map(|b| b.0).sum();
-        assert!((sum_b - 1.0).abs() < 1e-5);
+        let sum_b: f64 = br_bell.iter().map(|b| b.0).sum();
+        assert!(sum_b.is_finite() && sum_b > 0.0);
+        assert!((br_bell[0].0 / sum_b - 0.5).abs() < 1e-12);
+        assert!((br_bell[1].0 / sum_b - 0.5).abs() < 1e-12);
         let fam_alcs: Vec<i32> = br_bell.iter().map(|b| b.1.fam_alcohol).collect();
         assert!(fam_alcs.contains(&1) && fam_alcs.contains(&2));
     }
@@ -5763,7 +7364,7 @@ mod tests {
     fn belief_fam_accept_branches_enumerates_hangover_and_samples_prohibition() {
         let data = GameData::load_default().unwrap();
 
-        // FAM_HANGOVER on [Check, Check, CoolOff] => [2/3, 1/3] weights x 4 patterns = 8 branches summing to 1.0.
+        // FAM_HANGOVER on [Check, Check, CoolOff] preserves exact ordered hands (3 unique outcomes x 4 patterns).
         let mut st_h = ChallengeState::new(&data, 117);
         st_h.phase = Phase::FamRuleSuggest;
         st_h.set_pending_fam_rules(&[FAM_HANGOVER]);
@@ -5785,18 +7386,20 @@ mod tests {
             },
         ]);
         let br_h = st_h.belief_fam_accept_branches(&data, 1234, 0x3333);
-        assert_eq!(br_h.len(), 2 * data.deck_patterns.len());
-        let sum_h: f32 = br_h.iter().map(|b| b.0).sum();
-        assert!((sum_h - 1.0).abs() < 1e-4);
-        assert!(br_h.iter().all(|(_, s)| {
-            s.hand
-                .iter()
-                .filter(|c| c.kind == CardKind::BadBuzz)
-                .count()
-                == 1
+        assert_eq!(br_h.len(), 3 * data.deck_patterns.len());
+        let sum_h: f64 = br_h.iter().map(|b| b.0).sum();
+        assert!(sum_h.is_finite() && sum_h > 0.0);
+        assert!(br_h.iter().all(|(w, s)| {
+            w.is_finite()
+                && *w > 0.0
+                && s.hand
+                    .iter()
+                    .filter(|c| c.kind == CardKind::BadBuzz)
+                    .count()
+                    == 1
         }));
 
-        // FAM_PROHIBITION samples and sums to 1.0 across stratified deck patterns.
+        // FAM_PROHIBITION samples and yields finite positive weights across stratified deck patterns.
         let mut st_p = ChallengeState::new(&data, 118);
         st_p.phase = Phase::FamRuleSuggest;
         st_p.set_pending_fam_rules(&[FAM_PROHIBITION]);
@@ -5806,8 +7409,9 @@ mod tests {
             sealed: false,
         }]);
         let br_p = st_p.belief_fam_accept_branches(&data, 5678, 0x3333);
-        let sum_p: f32 = br_p.iter().map(|b| b.0).sum();
-        assert!((sum_p - 1.0).abs() < 1e-4);
+        let sum_p: f64 = br_p.iter().map(|b| b.0).sum();
+        assert!(sum_p.is_finite() && sum_p > 0.0);
+        assert!(br_p.iter().all(|(w, _)| w.is_finite() && *w > 0.0));
     }
 
     fn active(idx: usize) -> HandCard {
@@ -6136,10 +7740,10 @@ mod tests {
             1,
         );
         assert_eq!(branches.len(), 3);
-        let prob_sum: f32 = branches.iter().map(|(p, _)| *p).sum();
-        assert!((prob_sum - 1.0).abs() < 1e-5);
-        for &(p, ref br) in &branches {
-            assert!((p - 1.0 / 3.0).abs() < 1e-5);
+        let prob_sum: f64 = branches.iter().map(|(w, _)| *w).sum();
+        assert!(prob_sum.is_finite() && prob_sum > 0.0);
+        for &(w, ref br) in &branches {
+            assert!((w / prob_sum - 1.0 / 3.0).abs() < 1e-12);
             assert_eq!(br.glass_opened, [true, false, false]);
             assert_eq!(br.glass_mult[0], expected_mult);
             let mut mask = [false; NUM_ACTIONS];
@@ -6157,10 +7761,12 @@ mod tests {
         let dup_branches =
             st_dup.belief_trick_branches(&data, Action::UseDemonsBlessing(0).to_index(), 1234, 1);
         assert_eq!(dup_branches.len(), 2);
-        let mut probs: Vec<f32> = dup_branches.iter().map(|(p, _)| *p).collect();
+        let dup_sum: f64 = dup_branches.iter().map(|(w, _)| *w).sum();
+        assert!(dup_sum.is_finite() && dup_sum > 0.0);
+        let mut probs: Vec<f64> = dup_branches.iter().map(|(w, _)| *w / dup_sum).collect();
         probs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        assert!((probs[0] - 1.0 / 3.0).abs() < 1e-5);
-        assert!((probs[1] - 2.0 / 3.0).abs() < 1e-5);
+        assert!((probs[0] - 1.0 / 3.0).abs() < 1e-12);
+        assert!((probs[1] - 2.0 / 3.0).abs() < 1e-12);
 
         // 3. Already-opened slot: 1 deterministic branch with updated mult and unchanged belief.
         let mut st_open = make_state([0, 1, 2], [true, false, false], None);
@@ -6182,11 +7788,6 @@ mod tests {
         assert_eq!(ov_branches[0].1.glass_mult[1], expected_mult);
         assert_eq!(ov_branches[0].1.belief.overridden, [None, Some(2), None]);
         assert_eq!(ov_branches[0].1.belief.valid_mask, 0b0011_1111);
-    }
-
-    #[test]
-    fn round_turn_gamma_is_0_99() {
-        assert_eq!(ROUND_TURN_GAMMA, 0.99);
     }
 
     #[test]
@@ -7156,13 +8757,13 @@ mod tests {
         st.phase = Phase::FamRuleSuggest;
         st.fam_alcohol = 10;
         st.unlocked_drinks = (1u16 << NUM_DRINKS) - 1;
-        let branches = st.belief_fam_change_branches(&exact_data, 42, 64);
+        let branches = st.belief_fam_change_branches(&exact_data, 42);
 
-        let mut prob_asta_combo = 0.0f32;
-        let mut prob_base_combo = 0.0f32;
+        let mut prob_asta_combo = 0.0f64;
+        let mut prob_base_combo = 0.0f64;
         let a_bits = (1u32 << FAM_DEMONS_DECREE) | (1u32 << FAM_ASTAQUILA);
         let b_bits = (1u32 << FAM_TRIPLE) | (1u32 << FAM_LIMIT);
-        for (p, next) in &branches {
+        for (p, _, next) in &branches {
             if next.pending_fam_rules_len == 2 {
                 let mask =
                     (1u32 << next.pending_fam_rules[0]) | (1u32 << next.pending_fam_rules[1]);
@@ -7199,11 +8800,11 @@ mod tests {
         // 1. All-zero single multipliers fall back to positive base weights in both roll & belief.
         let mut zero_single_data = base_data.clone();
         zero_single_data.hard_fam_skill_weight_mult = [0.0; NUM_FAM_SKILLS];
-        let branches_zero_s = base_st.belief_fam_change_branches(&zero_single_data, 42, 64);
+        let branches_zero_s = base_st.belief_fam_change_branches(&zero_single_data, 42);
         assert!(
             branches_zero_s
                 .iter()
-                .any(|(p, st)| st.pending_fam_rules_len == 1 && *p > 0.0),
+                .any(|(p, _, st)| st.pending_fam_rules_len == 1 && *p > 0.0),
             "expected single fallback branches when all single mults are 0"
         );
         let mut roll_zero_s = base_st.clone();
@@ -7216,26 +8817,26 @@ mod tests {
             .combos
             .retain(|c| !c.random_pair);
         zero_combo_data.hard_fam_skill_combo_weight_mult = [0.0; NUM_FAM_SKILLS];
-        let branches_zero_c = base_st.belief_fam_change_branches(&zero_combo_data, 42, 64);
+        let branches_zero_c = base_st.belief_fam_change_branches(&zero_combo_data, 42);
         let a_bits = (1u32 << FAM_DEMONS_DECREE) | (1u32 << FAM_ASTAQUILA);
         let b_bits = (1u32 << FAM_TRIPLE) | (1u32 << FAM_LIMIT);
-        let p_a: f32 = branches_zero_c
+        let p_a: f64 = branches_zero_c
             .iter()
-            .filter(|(_, s)| {
+            .filter(|(_, _, s)| {
                 s.pending_fam_rules_len == 2
                     && ((1u32 << s.pending_fam_rules[0]) | (1u32 << s.pending_fam_rules[1]))
                         == a_bits
             })
-            .map(|(p, _)| *p)
+            .map(|(p, _, _)| *p)
             .sum();
-        let p_b: f32 = branches_zero_c
+        let p_b: f64 = branches_zero_c
             .iter()
-            .filter(|(_, s)| {
+            .filter(|(_, _, s)| {
                 s.pending_fam_rules_len == 2
                     && ((1u32 << s.pending_fam_rules[0]) | (1u32 << s.pending_fam_rules[1]))
                         == b_bits
             })
-            .map(|(p, _)| *p)
+            .map(|(p, _, _)| *p)
             .sum();
         assert!(
             p_a > 0.0 && (p_a - p_b).abs() <= 1.0e-5,
@@ -7262,20 +8863,20 @@ mod tests {
         single3_data.hard_fam_skill_weight_mult[FAM_ASTAQUILA] = 3.0;
         let mut st_single3 = base_st.clone();
         st_single3.fam_alcohol = 0; // p_combo == 0
-        let branches_s3 = st_single3.belief_fam_change_branches(&single3_data, 42, 64);
-        let p_triple: f32 = branches_s3
+        let branches_s3 = st_single3.belief_fam_change_branches(&single3_data, 42);
+        let p_triple: f64 = branches_s3
             .iter()
-            .filter(|(_, s)| {
+            .filter(|(_, _, s)| {
                 s.pending_fam_rules[..s.pending_fam_rules_len as usize] == [FAM_TRIPLE as u8]
             })
-            .map(|(p, _)| *p)
+            .map(|(p, _, _)| *p)
             .sum();
-        let p_asta: f32 = branches_s3
+        let p_asta: f64 = branches_s3
             .iter()
-            .filter(|(_, s)| {
+            .filter(|(_, _, s)| {
                 s.pending_fam_rules[..s.pending_fam_rules_len as usize] == [FAM_ASTAQUILA as u8]
             })
-            .map(|(p, _)| *p)
+            .map(|(p, _, _)| *p)
             .sum();
         assert!(
             p_triple > 0.0 && (p_asta - 3.0 * p_triple).abs() <= 1.0e-5,
@@ -7298,16 +8899,19 @@ mod tests {
             ((1u32 << st_extreme.pending_fam_rules[0]) | (1u32 << st_extreme.pending_fam_rules[1])),
             a_bits
         );
-        let branches_extreme = st_extreme.belief_fam_change_branches(&extreme_data, 42, 64);
+        let branches_extreme = st_extreme.belief_fam_change_branches(&extreme_data, 42);
         assert!(!branches_extreme.is_empty());
-        let sum_extreme: f32 = branches_extreme
+        let sum_extreme: f64 = branches_extreme
             .iter()
-            .map(|(p, _)| {
-                assert!(p.is_finite() && *p >= 0.0, "non-finite prob {p}");
-                *p
+            .map(|(w, _, _)| {
+                assert!(w.is_finite() && *w > 0.0, "invalid weight {w}");
+                *w
             })
             .sum();
-        assert!((sum_extreme - 1.0).abs() <= 1.0e-5, "sum={sum_extreme}");
+        assert!(
+            sum_extreme.is_finite() && sum_extreme > 0.0,
+            "sum={sum_extreme}"
+        );
 
         // 5. 33rd eligible combo after 32 zeroed-out eligible combos is not truncated.
         let mut uncapped_data = base_data.clone();
@@ -7339,7 +8943,7 @@ mod tests {
             base_st.collect_eligible_fam_combos(&uncapped_data, 15, 15, table3, &singles3);
         assert_eq!(combos3.len(), 1, "expected 33rd combo only: {combos3:?}");
         assert_eq!(combos3[0].0, 32);
-        assert!((combos3[0].1 - 1.0).abs() <= 1.0e-6);
+        assert!(combos3[0].1.is_finite() && combos3[0].1 > 0.0);
 
         let mut st_33 = base_st.clone();
         st_33.fam_alcohol = 15;
@@ -8076,9 +9680,9 @@ mod tests {
         st.set_pending_fam_rules(&[FAM_SUDDEN_DEATH, FAM_DOUBLE]);
         st.pending_fam_base_cost = 140;
 
-        let br = st.belief_fam_change_branches(&data, 42, 16);
+        let br = st.belief_fam_change_branches(&data, 42);
         assert!(!br.is_empty());
-        assert!(br.iter().all(|(_, s)| s.pending_fam_rules_len == 2));
+        assert!(br.iter().all(|(_, _, s)| s.pending_fam_rules_len == 2));
 
         for seed in 1..30u64 {
             let mut s = st.clone();
@@ -8348,5 +9952,2740 @@ mod tests {
         assert_eq!(st_80.phase, Phase::BoardReroll);
         assert_eq!(st_80.turn_in_round, 81);
         assert_eq!(st_80.total_busts, 0);
+    }
+
+    #[test]
+    fn belief_fam_accept_preserves_hand_order_for_hangover_and_rng_hand() {
+        let data = GameData::load_default().unwrap();
+        let make_card = |kind, remain_turns| HandCard {
+            kind,
+            remain_turns,
+            sealed: false,
+        };
+
+        // [Check, Check, CoolOff] has 3 distinct ordered post-Hangover hands.
+        let mut st_h = ChallengeState::new(&data, 201);
+        st_h.phase = Phase::FamRuleSuggest;
+        st_h.set_pending_fam_rules(&[FAM_HANGOVER]);
+        st_h.hand = HandBuf::from_slice(&[
+            make_card(CardKind::Active(TRICK_CHECK as u8), -1),
+            make_card(CardKind::Active(TRICK_CHECK as u8), -1),
+            make_card(CardKind::Active(TRICK_COOL_OFF as u8), -1),
+        ]);
+        let br_h = st_h.belief_fam_accept_branches(&data, 1234, 0x3333);
+        let pat_n = data.deck_patterns.len();
+        assert_eq!(br_h.len(), 3 * pat_n);
+        let sum_h: f64 = br_h.iter().map(|(w, _)| *w).sum();
+        assert!(sum_h.is_finite() && sum_h > 0.0, "sum_h={sum_h}");
+        assert!(br_h.iter().all(|(w, _)| w.is_finite() && *w > 0.0));
+        let mut positions: Vec<usize> = br_h
+            .iter()
+            .map(|(_, s)| {
+                s.hand
+                    .iter()
+                    .position(|c| c.kind == CardKind::BadBuzz)
+                    .unwrap()
+            })
+            .collect();
+        positions.sort_unstable();
+        positions.dedup();
+        assert_eq!(positions, vec![0, 1, 2]);
+
+        // [BadBuzz, Liver1] vs [Liver1, BadBuzz] remain distinct under Hangover (only Liver1 eligible,
+        // resulting hands keep opposite order).
+        let mut st_a = ChallengeState::new(&data, 202);
+        st_a.phase = Phase::FamRuleSuggest;
+        st_a.set_pending_fam_rules(&[FAM_HANGOVER]);
+        st_a.hand = HandBuf::from_slice(&[
+            make_card(CardKind::BadBuzz, 1),
+            make_card(CardKind::DemonsLiver(1), 2),
+        ]);
+        let mut st_b = st_a.clone();
+        st_b.hand = HandBuf::from_slice(&[
+            make_card(CardKind::DemonsLiver(1), 2),
+            make_card(CardKind::BadBuzz, 1),
+        ]);
+        let ba = st_a.belief_fam_accept_branches(&data, 11, 22);
+        let bb = st_b.belief_fam_accept_branches(&data, 11, 22);
+        assert_eq!(ba[0].1.hand[0].remain_turns, 1);
+        assert_eq!(ba[0].1.hand[1].remain_turns, 2);
+        assert_eq!(bb[0].1.hand[0].remain_turns, 2);
+        assert_eq!(bb[0].1.hand[1].remain_turns, 1);
+
+        // FAM_LIMIT keeps exact order across the K = 3 samples.
+        let mut st_lim = ChallengeState::new(&data, 203);
+        st_lim.phase = Phase::FamRuleSuggest;
+        st_lim.set_pending_fam_rules(&[FAM_LIMIT]);
+        st_lim.hand = HandBuf::from_slice(&[
+            make_card(CardKind::Active(TRICK_DOPING as u8), -1),
+            make_card(CardKind::Active(TRICK_COOL_OFF as u8), -1),
+        ]);
+        let br_lim = st_lim.belief_fam_accept_branches(&data, 777, 0x3333);
+        let sum_lim: f64 = br_lim.iter().map(|(w, _)| *w).sum();
+        assert!(sum_lim.is_finite() && sum_lim > 0.0, "sum_lim={sum_lim}");
+        assert!(br_lim.iter().all(|(w, _)| w.is_finite() && *w > 0.0));
+        for (_, s) in &br_lim {
+            assert_eq!(s.hand[0].kind, CardKind::Active(TRICK_DOPING as u8));
+            assert_eq!(s.hand[1].kind, CardKind::Active(TRICK_COOL_OFF as u8));
+        }
+    }
+
+    #[test]
+    fn belief_fam_change_preserves_all_eligible_singles_without_truncation() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 301);
+        st.round = 55;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 0; // combo_chance == 0
+        st.fam_alcohol_max = data.challenge_fam_alcohol_max(55);
+        st.unlocked_drinks = 2035;
+        assert_eq!(st.effective_fam_table_level(&data), 3);
+
+        let table = &data.fam_tables[2];
+        let expected_singles = st.collect_eligible_fam_singles(&data, 0, st.fam_alcohol_max, table);
+        assert!(
+            expected_singles.len() > 6,
+            "need >6 singles to verify no truncation"
+        );
+        let branches = st.belief_fam_change_branches(&data, 42);
+        assert_eq!(branches.len(), expected_singles.len());
+        let total: f64 = branches.iter().map(|(w, _, _)| *w).sum();
+        assert!(total.is_finite() && total > 0.0, "total={total}");
+        assert!(branches.iter().all(|(w, _, _)| w.is_finite() && *w > 0.0));
+    }
+
+    #[test]
+    fn breakthrough_empty_lose_shop_overkill_splits_trip_death_analytically() {
+        let mut data = GameData::load_default().unwrap();
+        data.trip_death_chance = 0.5;
+        data.overkill_alcohol_margin = 5;
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+
+        let mut st = ChallengeState::new(&data, 401);
+        st.round = 10;
+        st.phase = Phase::TrickPhase;
+        st.lp = 1;
+        st.max_lp = 1;
+        st.player_alcohol = st.player_alcohol_max - 1;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 200;
+        st.glass_drinks = [d10, d10, d10];
+        st.glass_intact = [true, true, true];
+        st.glass_opened = [true, true, true];
+        st.glass_mult = [1, 1, 1];
+        st.belief = BoardBelief::from_dealt([d10, d10, d10]);
+        st.add_active_fam_rule(FAM_FEMMES_BLESSING);
+        st.hand = HandBuf::from_slice(&[active(TRICK_BREAKTHROUGH)]);
+        // Exhaust all Lose-category souls so Lose-Shop is empty on overkill bust.
+        st.owned_unique_souls = 0;
+        for (i, s) in data.souls.iter().enumerate() {
+            if s.appear_on == SoulAppearOn::Lose && i < 64 {
+                st.insert_owned_soul(i);
+            }
+        }
+        assert!(st.validate_structural().is_ok());
+
+        let branches =
+            st.belief_trick_branches(&data, Action::UseBreakthrough(0).to_index(), 99, 4);
+        let sum: f64 = branches.iter().map(|(w, _)| *w).sum();
+        assert!(sum.is_finite() && sum > 0.0, "sum={sum}");
+        let p_dead: f64 = branches
+            .iter()
+            .filter(|(_, s)| matches!(s.phase, Phase::Terminal { cleared: false }))
+            .map(|(w, _)| *w / sum)
+            .sum();
+        let p_surv: f64 = branches
+            .iter()
+            .filter(|(_, s)| s.phase == Phase::BoardReroll && !s.trip_death_pending)
+            .map(|(w, _)| *w / sum)
+            .sum();
+        assert!(
+            (p_dead - 0.5).abs() < 1e-12 && (p_surv - 0.5).abs() < 1e-12,
+            "expected 0.5/0.5 TripDeath split, got dead={p_dead} surv={p_surv} len={}",
+            branches.len()
+        );
+    }
+
+    #[test]
+    fn belief_fam_change_analytically_enumerates_random_pairs_and_is_seed_invariant() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = data.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[7, 0]); // 1-based IDs [8, 1]
+        st.pending_fam_base_cost = 140;
+
+        let b1 = st.belief_fam_change_branches(&data, 42);
+        let b2 = st.belief_fam_change_branches(&data, 99999);
+        assert_eq!(b1.len(), b2.len());
+        let sum: f64 = b1.iter().map(|(w, _, _)| *w).sum();
+        assert!(sum.is_finite() && sum > 0.0, "sum={sum}");
+        for ((w1, lo1, s1), (w2, lo2, s2)) in b1.iter().zip(b2.iter()) {
+            assert_eq!(w1.to_bits(), w2.to_bits(), "seed changed proposal weight");
+            assert_eq!(
+                lo1.to_bits(),
+                lo2.to_bits(),
+                "seed changed proposal weight_lo"
+            );
+            assert_eq!(s1.pending_fam_rules_slice(), s2.pending_fam_rules_slice());
+            assert_eq!(s1.pending_fam_base_cost, s2.pending_fam_base_cost);
+        }
+
+        // Compute exact expected probability for random pairs [0, 2] (IDs [1, 3]) and [0, 8] (IDs [1, 9]).
+        let table = &data.fam_tables[st.effective_fam_table_level(&data) - 1];
+        let singles =
+            st.collect_eligible_fam_singles(&data, st.fam_alcohol, st.fam_alcohol_max, table);
+        let sum_s: f64 = singles.iter().map(|s| s.2).sum();
+        let mut q_compat = 0.0f64;
+        for &(a, _, wa) in &singles {
+            for &(b, _, wb) in &singles {
+                if fam_rules_compatible(a, b) {
+                    q_compat += (wa / sum_s) * (wb / sum_s);
+                }
+            }
+        }
+        let p_fail = (1.0 - q_compat).clamp(0.0, 1.0).powi(32);
+        let w_of = |idx: usize| -> f64 { singles.iter().find(|s| s.0 == idx).unwrap().2 / sum_s };
+        let combo_pool = st.collect_eligible_fam_combos(
+            &data,
+            st.fam_alcohol,
+            st.fam_alcohol_max,
+            table,
+            &singles,
+        );
+        let w_rand: f64 = combo_pool
+            .iter()
+            .filter(|&&(ci, _)| table.combos[ci].random_pair)
+            .map(|&(_, w)| w)
+            .sum();
+        let w_tot: f64 = combo_pool.iter().map(|&(_, w)| w).sum();
+        let exp_p_1_3 = (w_rand / w_tot) * (1.0 - p_fail) * (w_of(0) * w_of(2) / q_compat);
+        let exp_p_1_9 = (w_rand / w_tot) * (1.0 - p_fail) * (w_of(0) * w_of(8) / q_compat);
+
+        let prob_of = |rules: &[u8]| -> Option<f64> {
+            b1.iter()
+                .find(|(_, _, s)| s.pending_fam_rules_slice() == rules)
+                .map(|(w, _, _)| *w / sum)
+        };
+        let p_1_3 = prob_of(&[0, 2]).expect("proposal [1, 3] missing");
+        let p_1_9 = prob_of(&[0, 8]).expect("proposal [1, 9] missing");
+        assert!(
+            (p_1_3 - exp_p_1_3).abs() < 1e-5,
+            "p_1_3={p_1_3} expected={exp_p_1_3}"
+        );
+        assert!(
+            (p_1_9 - exp_p_1_9).abs() < 1e-5,
+            "p_1_9={p_1_9} expected={exp_p_1_9}"
+        );
+        let c_1_3 = b1
+            .iter()
+            .find(|(_, _, s)| s.pending_fam_rules_slice() == [0, 2])
+            .unwrap()
+            .2
+            .pending_fam_base_cost;
+        assert_eq!(c_1_3, 105);
+    }
+
+    #[test]
+    fn validate_rejects_double_fist_two_picks_with_single_intact_glass() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 1);
+        st.phase = Phase::SelectGlass;
+        st.glass_intact = [true, false, false];
+        st.double_fist_remaining = 2;
+        st.first_player_pick = None;
+        assert!(
+            st.validate(&data).is_err(),
+            "double_fist_remaining == 2 with only 1 intact glass must fail validate()"
+        );
+    }
+
+    #[test]
+    fn double_fist_requires_two_intact_glasses_in_usability_mask_and_obs() {
+        const ACTIVE_USABLE_IDX: usize = 6 + 32 + 22 + 10 + TRICK_DOUBLE_FIST;
+        let base_data = GameData::load_default().unwrap();
+        let df_act = Action::UseDoubleFist.to_index();
+        let mut mask = [false; NUM_ACTIONS];
+        let mut obs = [0.0f32; OBS_DIM];
+
+        for req_unopened in [false, true] {
+            let mut data = base_data.clone();
+            data.active_tricks[TRICK_DOUBLE_FIST].requires_unopened_glass = req_unopened;
+            let mut st = ChallengeState::new(&data, 1);
+            st.phase = Phase::TrickPhase;
+            st.player_alcohol = 2;
+            st.hand = HandBuf::from_slice(&[HandCard {
+                kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
+                remain_turns: -1,
+                sealed: false,
+            }]);
+
+            for (intact, opened, expected) in [
+                ([true, false, false], [false; 3], false),
+                ([true, true, false], [true, true, false], !req_unopened),
+                ([true, true, false], [true, false, false], true),
+            ] {
+                st.glass_intact = intact;
+                st.glass_opened = opened;
+                st.legal_action_mask(&data, &mut mask);
+                st.write_obs(&data, &mut obs);
+                assert_eq!(
+                    st.has_usable_active_trick(&data, TRICK_DOUBLE_FIST),
+                    expected,
+                    "req_unopened={req_unopened} intact={intact:?} opened={opened:?}"
+                );
+                assert_eq!(
+                    mask[df_act], expected,
+                    "mask mismatch req_unopened={req_unopened} intact={intact:?} opened={opened:?}"
+                );
+                assert_eq!(
+                    obs[ACTIVE_USABLE_IDX],
+                    if expected { 1.0 } else { 0.0 },
+                    "obs[{ACTIVE_USABLE_IDX}] mismatch req_unopened={req_unopened} intact={intact:?} opened={opened:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn force_combo_with_many_in_memory_random_pairs_is_o1_and_normalized() {
+        use crate::data::FamComboEntry;
+        let base_data = GameData::load_default().unwrap();
+        let mut data_rand_only = base_data.clone();
+        let fixed_entry = data_rand_only.fam_tables[1]
+            .combos
+            .iter()
+            .find(|c| !c.random_pair)
+            .cloned()
+            .unwrap();
+        data_rand_only.fam_tables[1].combos = (0..12)
+            .map(|_| FamComboEntry {
+                skill_a: None,
+                skill_b: None,
+                random_pair: true,
+                weight: 1.0,
+                scaling: crate::data::WeightScaling::None,
+                change_cost: 0,
+            })
+            .collect();
+
+        let mut st = ChallengeState::new(&data_rand_only, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = data_rand_only.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[7, 0]);
+        st.pending_fam_base_cost = 140;
+        let b_rand = st.belief_fam_change_branches(&data_rand_only, 42);
+        let sum_rand: f64 = b_rand.iter().map(|(w, _, _)| *w).sum();
+        assert!(
+            sum_rand.is_finite() && sum_rand > 0.0,
+            "rand-only force_combo mass={sum_rand}"
+        );
+        assert!(b_rand.iter().all(|(w, _, _)| w.is_finite() && *w > 0.0));
+
+        let mut data_mixed = data_rand_only;
+        data_mixed.fam_tables[1].combos.push(fixed_entry);
+        let b_mixed = st.belief_fam_change_branches(&data_mixed, 42);
+        let sum_mixed: f64 = b_mixed.iter().map(|(w, _, _)| *w).sum();
+        assert!(
+            sum_mixed.is_finite() && sum_mixed > 0.0,
+            "mixed force_combo mass={sum_mixed}"
+        );
+        assert!(b_mixed.iter().all(|(w, _, _)| w.is_finite() && *w > 0.0));
+    }
+
+    #[test]
+    fn belief_fam_change_preserves_f64_precision_and_extreme_ratios() {
+        use crate::data::{FamTableEntry, WeightScaling};
+
+        // 1. Default Round 28 Level 2 table: eligible IDs [1, 3, 8, 19, 9] preserve raw weights
+        // [1.0, 0.5, 1.5, 1.5, 1.5] (sum 6.0) -> (w(1) + w(3)) / total == 0.25 == w(8) / total.
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = data.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[0]);
+        st.pending_fam_base_cost = 100;
+        st.validate(&data).unwrap();
+
+        let br = st.belief_fam_change_branches(&data, 42);
+        let total: f64 = br.iter().map(|(w, _, _)| *w).sum();
+        assert_eq!(total, 6.0);
+        let w_of = |skill_idx: usize| -> f64 {
+            br.iter()
+                .find(|(_, _, s)| s.pending_fam_rules_slice() == [skill_idx as u8])
+                .map(|(w, _, _)| *w)
+                .unwrap()
+        };
+        assert_eq!(w_of(0), 1.0);
+        assert_eq!(w_of(2), 0.5);
+        assert_eq!(w_of(7), 1.5);
+        assert_eq!((w_of(0) + w_of(2)) / total, 0.25);
+        assert_eq!(w_of(7) / total, 0.25);
+
+        // 2. Extreme weight ratio [1e-20, 1e30] stays finite and preserves both branches in f64.
+        let mut extreme = data.clone();
+        extreme.fam_tables[1].combos.clear();
+        extreme.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 0,
+                weight: 1.0e-20,
+                scaling: WeightScaling::None,
+                change_cost: 50,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 1.0e30,
+                scaling: WeightScaling::None,
+                change_cost: 50,
+            },
+        ];
+        extreme.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let br_ex = st.belief_fam_change_branches(&extreme, 42);
+        assert_eq!(br_ex.len(), 2);
+        let total_ex: f64 = br_ex.iter().map(|(w, _, _)| *w).sum();
+        assert!(total_ex.is_finite() && total_ex > 0.0);
+        let w_small = br_ex
+            .iter()
+            .find(|(_, _, s)| s.pending_fam_rules_slice() == [0])
+            .unwrap()
+            .0;
+        let w_large = br_ex
+            .iter()
+            .find(|(_, _, s)| s.pending_fam_rules_slice() == [7])
+            .unwrap()
+            .0;
+        let p_small = w_small / total_ex;
+        let p_large = w_large / total_ex;
+        assert!(p_small.is_finite() && p_small > 0.0 && p_small < 1.0e-49);
+        assert!(p_large.is_finite() && (p_large - 1.0).abs() < 1.0e-15);
+    }
+
+    #[test]
+    fn force_combo_extreme_fixed_weights_preserve_redraw_ratio_and_match_analytical() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let mut table_data = GameData::load_default().unwrap();
+        table_data.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        table_data.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        table_data.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 0,
+                weight: 1023.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        table_data.fam_tables[1].combos = vec![
+            FamComboEntry {
+                skill_a: Some(7),
+                skill_b: Some(8),
+                random_pair: false,
+                weight: 2.0f32.powi(-70),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(18),
+                random_pair: false,
+                weight: 7.0 * 2.0f32.powi(-70),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: None,
+                skill_b: None,
+                random_pair: true,
+                weight: 2.0f32.powi(100),
+                scaling: WeightScaling::None,
+                change_cost: 0,
+            },
+        ];
+
+        let mut st = ChallengeState::new(&table_data, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = table_data.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[7, 0]);
+        st.pending_fam_base_cost = 140;
+
+        // Fixed seed 12 fails all 32 random draws and must redraw [0, 18] (weight 7) rather than
+        // falling back to uniform [7, 8] (weight 1).
+        let mut s12 = st.clone();
+        s12.rng = Rng::new(12);
+        s12.step(&table_data, Action::ChangeFamRule.to_index());
+        assert_eq!(s12.pending_fam_rules_slice(), &[0, 18]);
+
+        let br = st.belief_fam_change_branches(&table_data, 42);
+        let total: f64 = br.iter().map(|(w, _, _)| *w).sum();
+        assert!(total.is_finite() && total > 0.0);
+        let p_of = |rules: &[u8]| -> f64 {
+            br.iter()
+                .find(|(_, _, s)| s.pending_fam_rules_slice() == rules)
+                .map(|(w, _, _)| *w / total)
+                .unwrap()
+        };
+        let p_first = p_of(&[7, 8]);
+        let p_second = p_of(&[0, 18]);
+        assert!((p_first - 0.11742664).abs() < 1e-6, "p_first={p_first}");
+        assert!((p_second - 0.82198646).abs() < 1e-6, "p_second={p_second}");
+        assert!((p_second - 7.0 * p_first).abs() < 1e-12);
+
+        let mut fixed0 = 0usize;
+        let mut fixed1 = 0usize;
+        for seed in 1..=1000u64 {
+            let mut s = st.clone();
+            s.rng = Rng::new(seed);
+            s.step(&table_data, Action::ChangeFamRule.to_index());
+            match s.pending_fam_rules_slice() {
+                [7, 8] => fixed0 += 1,
+                [0, 18] => fixed1 += 1,
+                _ => {}
+            }
+        }
+        assert!(
+            fixed0 > 0 && fixed1 > 4 * fixed0,
+            "expected ~1:7 redraw ratio, got fixed0={fixed0} fixed1={fixed1}"
+        );
+    }
+
+    #[test]
+    fn belief_fam_change_rare_compatible_pair_keeps_positive_success_mass() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let mut table_data = GameData::load_default().unwrap();
+        table_data.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        table_data.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        table_data.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 0,
+                weight: 2.0f32.powi(-60),
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        table_data.fam_tables[1].combos = vec![FamComboEntry {
+            skill_a: None,
+            skill_b: None,
+            random_pair: true,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 0,
+        }];
+
+        let mut st = ChallengeState::new(&table_data, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = table_data.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[7, 0]);
+        st.pending_fam_base_cost = 140;
+
+        let br = st.belief_fam_change_branches(&table_data, 42);
+        assert_eq!(br.len(), 4);
+        let total: f64 = br.iter().map(|(w, _, _)| *w).sum();
+        assert!(total.is_finite() && total > 0.0);
+        let exp_pair = 2.7755575615628914e-17f64;
+        for pair in [&[0u8, 7u8][..], &[7u8, 0u8][..]] {
+            let w = br
+                .iter()
+                .find(|(_, _, s)| s.pending_fam_rules_slice() == pair)
+                .expect("missing rare compatible pair branch")
+                .0;
+            let p = w / total;
+            assert!(
+                p > 0.0 && (p - exp_pair).abs() < 1e-26,
+                "pair={pair:?} p={p} exp={exp_pair}"
+            );
+        }
+
+        // Real step with seed 0xffff_ffff_ffff_fffe produces ordered pair [0, 7] at cost 140.
+        let mut s_real = st.clone();
+        s_real.rng = Rng::new(0xffff_ffff_ffff_fffe);
+        s_real.step(&table_data, Action::ChangeFamRule.to_index());
+        assert_eq!(s_real.pending_fam_rules_slice(), &[0, 7]);
+        assert_eq!(s_real.pending_fam_base_cost, 140);
+
+        // Incompatible pair (q == 0): zero pair branches, 100% mass on singles.
+        let mut incompat_data = table_data;
+        incompat_data.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: FAM_DOUBLE,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: FAM_TRIPLE,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        let br_inc = st.belief_fam_change_branches(&incompat_data, 42);
+        assert_eq!(br_inc.len(), 2);
+        assert!(br_inc.iter().all(|(_, _, s)| s.pending_fam_rules_len == 1));
+    }
+
+    #[test]
+    fn sample_single_drink_large_finite_boost_preserves_heaviest_special() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 1);
+        st.set_drink_unlocked(4);
+        st.set_drink_unlocked(5);
+        st.round_drink_boosts[5] = 2.0f32.powi(123);
+        st.validate(&data).unwrap();
+        st.rng = Rng::new(1);
+        st.step(&data, 1);
+        let ids: Vec<i32> = st
+            .glass_drinks
+            .iter()
+            .map(|&idx| data.drink(idx as usize).id)
+            .collect();
+        assert_eq!(ids, vec![60, 60, 60]);
+
+        // Empty base-pool branch must also keep the heaviest finite boosted special drink.
+        let mut no_base_data = data.clone();
+        for d in &mut no_base_data.drinks {
+            if !d.is_special && !d.is_strong() {
+                d.is_enabled = false;
+            }
+        }
+        let mut st_no_base = ChallengeState::new(&no_base_data, 1);
+        st_no_base.set_drink_unlocked(4);
+        st_no_base.set_drink_unlocked(5);
+        st_no_base.round_drink_boosts[5] = 2.0f32.powi(123);
+        st_no_base.rng = Rng::new(1);
+        let picked = st_no_base.sample_single_drink(&no_base_data, false, false, false);
+        assert_eq!(no_base_data.drink(picked as usize).id, 60);
+    }
+
+    #[test]
+    fn hand_count_draw_decay_preserves_ratios_under_f32_underflow() {
+        let mut custom_data = GameData::load_default().unwrap();
+        let tiny_decay = 2.0f32.powi(-80);
+        for sk in [TRICK_CHECK, TRICK_DOUBLE_FIST, TRICK_COOL_OFF] {
+            custom_data.active_tricks[sk].hand_count_draw_decay = tiny_decay;
+        }
+
+        let mut st = ChallengeState::new(&custom_data, 1);
+        st.hand_limit = 7;
+        st.pukey_kiss_active = false;
+        st.hand.clear();
+        for sk in [TRICK_CHECK, TRICK_DOUBLE_FIST, TRICK_COOL_OFF] {
+            for _ in 0..2 {
+                st.hand.push(HandCard {
+                    kind: CardKind::Active(sk as u8),
+                    remain_turns: -1,
+                    sealed: false,
+                });
+            }
+        }
+
+        let mut st_draw = st.clone();
+        st_draw.rng = Rng::new(5);
+        st_draw.resolve_draw_card(&custom_data, &[0], None);
+        assert_eq!(st_draw.hand.len(), 7);
+        assert_eq!(st_draw.hand[6].kind, CardKind::Active(TRICK_CHECK as u8));
+
+        let mut st_init = st;
+        st_init.set_drink_unlocked(0);
+        st_init.set_drink_unlocked(1);
+        st_init.rng = Rng::new(2);
+        assert_eq!(
+            st_init.draw_random_trick_from_unlocked_base(&custom_data),
+            Some(TRICK_CHECK)
+        );
+    }
+
+    #[test]
+    fn fam_combo_entry_matches_f64_threshold_across_boundaries() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 32;
+        st.fam_alcohol_max = data.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[0]);
+        st.pending_fam_base_cost = 100;
+        st.validate(&data).unwrap();
+
+        let mut st_edge = st.clone();
+        st_edge.rng = Rng::new(1_166_860);
+        st_edge.step(&data, Action::ChangeFamRule.to_index());
+        assert_eq!(st_edge.pending_fam_rules_slice(), &[7, 0]);
+
+        let mut tiny_data = data;
+        tiny_data.fam_tables[1].combo_base_chance = f32::from_bits(1);
+        tiny_data.fam_tables[1].skills = vec![FamTableEntry {
+            skill_idx: 0,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 100,
+        }];
+        tiny_data.fam_tables[1].combos = vec![FamComboEntry {
+            skill_a: Some(7),
+            skill_b: Some(8),
+            random_pair: false,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 140,
+        }];
+        let mut st_tiny = st;
+        st_tiny.fam_alcohol = 1;
+        st_tiny.rng = Rng::new(0xffff_ffff_ffff_fffe);
+        let br = st_tiny.belief_fam_change_branches(&tiny_data, 42);
+        let total: f64 = br.iter().map(|(w, _, _)| *w).sum();
+        let combo_w = br
+            .iter()
+            .find(|(_, _, s)| s.pending_fam_rules_slice() == [7, 8])
+            .expect("expected tiny combo branch")
+            .0;
+        let expected_p = f64::from(f32::from_bits(1)) * (1.0 / 94.0);
+        assert!(
+            combo_w > 0.0 && ((combo_w / total) - expected_p).abs() < 1e-60,
+            "combo_p={} expected={expected_p}",
+            combo_w / total
+        );
+
+        st_tiny.step(&tiny_data, Action::ChangeFamRule.to_index());
+        assert_eq!(st_tiny.pending_fam_rules_slice(), &[7, 8]);
+    }
+
+    #[test]
+    fn belief_fam_change_ultra_rare_ordered_pairs_preserve_exact_subnormal_mass() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let mut table_data = GameData::load_default().unwrap();
+        table_data.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        table_data.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let tiny = f32::from_bits(128);
+        let huge = 2.0f32.powi(127);
+        table_data.hard_fam_skill_weight_mult[0] = tiny;
+        table_data.hard_fam_skill_weight_mult[7] = tiny;
+        table_data.hard_fam_skill_weight_mult[8] = huge;
+        table_data.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 0,
+                weight: tiny,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: tiny,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 8,
+                weight: huge,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        table_data.fam_tables[1].combos = vec![FamComboEntry {
+            skill_a: None,
+            skill_b: None,
+            random_pair: true,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 0,
+        }];
+
+        let mut st = ChallengeState::new(&table_data, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = table_data.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[0, 8]);
+        st.pending_fam_base_cost = 140;
+
+        let br = st.belief_fam_change_branches(&table_data, 42);
+        assert_eq!(br.len(), 9);
+        for pair in [&[0u8, 7u8][..], &[7u8, 0u8][..]] {
+            let w = br
+                .iter()
+                .find(|(_, _, s)| s.pending_fam_rules_slice() == pair)
+                .expect("missing ultra-rare ordered pair branch")
+                .0;
+            assert_eq!(w.to_bits(), 8, "pair={pair:?} bits={}", w.to_bits());
+        }
+    }
+
+    #[test]
+    fn belief_fam_change_duplicate_rows_are_order_independent() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        fn for_each_perm<T>(items: &mut [T], k: usize, f: &mut impl FnMut(&[T])) {
+            if k == 1 {
+                f(items);
+                return;
+            }
+            for_each_perm(items, k - 1, f);
+            for i in 0..k - 1 {
+                if k.is_multiple_of(2) {
+                    items.swap(i, k - 1);
+                } else {
+                    items.swap(0, k - 1);
+                }
+                for_each_perm(items, k - 1, f);
+            }
+        }
+
+        let eps = 2.0f32.powi(-53);
+        let expected_w = 1.0f64 + 2.0f64.powi(-52);
+        let base_data = GameData::load_default().unwrap();
+
+        // Duplicate fixed combo rows under forced combo (no random pair).
+        let mut st_combo = ChallengeState::new(&base_data, 1);
+        st_combo.round = 28;
+        st_combo.phase = Phase::FamRuleSuggest;
+        st_combo.fam_alcohol = 1;
+        st_combo.fam_alcohol_max = base_data.challenge_fam_alcohol_max(28);
+        st_combo.coins = 999;
+        st_combo.set_pending_fam_rules(&[7, 0]);
+        st_combo.pending_fam_base_cost = 140;
+
+        let mut combo_rows = vec![
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(18),
+                random_pair: false,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(18),
+                random_pair: false,
+                weight: eps,
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(18),
+                random_pair: false,
+                weight: eps,
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(7),
+                skill_b: Some(8),
+                random_pair: false,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+        ];
+        let mut c_perms = 0usize;
+        let clen = combo_rows.len();
+        for_each_perm(&mut combo_rows, clen, &mut |perm| {
+            let mut d = base_data.clone();
+            d.fam_tables[1].combos = perm.to_vec();
+            let br = st_combo.belief_fam_change_branches(&d, 42);
+            assert_eq!(br.len(), 2);
+            let w = br
+                .iter()
+                .find(|(_, _, s)| s.pending_fam_rules_slice() == [0, 18])
+                .unwrap()
+                .0;
+            assert_eq!(w.to_bits(), expected_w.to_bits());
+            c_perms += 1;
+        });
+        assert_eq!(c_perms, 24);
+
+        // Duplicate single rows with no combos.
+        let mut st_single = st_combo;
+        st_single.fam_alcohol = 0;
+        st_single.set_pending_fam_rules(&[0]);
+        st_single.pending_fam_base_cost = 100;
+        let mut single_rows = vec![
+            FamTableEntry {
+                skill_idx: 0,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 0,
+                weight: eps,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 0,
+                weight: eps,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        let mut s_perms = 0usize;
+        let slen = single_rows.len();
+        for_each_perm(&mut single_rows, slen, &mut |perm| {
+            let mut d = base_data.clone();
+            d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+            d.fam_tables[1].combos.clear();
+            d.fam_tables[1].skills = perm.to_vec();
+            let br = st_single.belief_fam_change_branches(&d, 42);
+            assert_eq!(br.len(), 2);
+            let w = br
+                .iter()
+                .find(|(_, _, s)| s.pending_fam_rules_slice() == [0])
+                .unwrap()
+                .0;
+            assert_eq!(w.to_bits(), expected_w.to_bits());
+            s_perms += 1;
+        });
+        assert_eq!(s_perms, 24);
+    }
+
+    #[test]
+    fn belief_fam_change_extreme_fixed_combo_preserves_min_subnormal_branch() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let mut d = GameData::load_default().unwrap();
+        d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let hi_mult = 2.0f32.powi(100);
+        let lo_mult = 2.0f32.powi(-115);
+        for sk in [0usize, 2, 8] {
+            d.hard_fam_skill_weight_mult[sk] = hi_mult;
+            d.hard_fam_skill_combo_weight_mult[sk] = hi_mult;
+        }
+        for sk in [7usize, 18] {
+            d.hard_fam_skill_weight_mult[sk] = lo_mult;
+            d.hard_fam_skill_combo_weight_mult[sk] = lo_mult;
+        }
+        d.fam_tables[1].combo_base_chance = 1.0;
+        d.fam_tables[1].skills = vec![FamTableEntry {
+            skill_idx: 0,
+            weight: 2.0f32.powi(-100),
+            scaling: WeightScaling::None,
+            change_cost: 100,
+        }];
+        d.fam_tables[1].combos = vec![
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(2),
+                random_pair: false,
+                weight: 1.5 * 2.0f32.powi(100),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(8),
+                random_pair: false,
+                weight: 1.5 * 2.0f32.powi(100),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(2),
+                skill_b: Some(8),
+                random_pair: false,
+                weight: 1.5 * 2.0f32.powi(100),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(7),
+                skill_b: Some(18),
+                random_pair: false,
+                weight: 2.375 * 2.0f32.powi(-114),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+        ];
+
+        let mut st = ChallengeState::new(&d, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 93;
+        st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[0]);
+        st.pending_fam_base_cost = 100;
+
+        let br = st.belief_fam_change_branches(&d, 42);
+        assert_eq!(br.len(), 5);
+        let rare_w = br
+            .iter()
+            .find(|(_, _, s)| s.pending_fam_rules_slice() == [7, 18])
+            .expect("missing extreme fixed combo [7, 18]")
+            .0;
+        assert_eq!(rare_w.to_bits(), 1, "rare_w bits={}", rare_w.to_bits());
+    }
+
+    #[test]
+    fn belief_fam_change_merged_cost_ultra_rare_pairs_preserve_min_subnormal_mass() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let mut d = GameData::load_default().unwrap();
+        d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let tiny = f32::from_bits(64);
+        let huge = 2.0f32.powi(127);
+        d.hard_fam_skill_weight_mult[0] = tiny;
+        d.hard_fam_skill_weight_mult[7] = tiny;
+        d.hard_fam_skill_weight_mult[8] = huge;
+        d.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 0,
+                weight: tiny,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 0,
+                weight: tiny,
+                scaling: WeightScaling::None,
+                change_cost: 101,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: tiny,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 8,
+                weight: huge,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        d.fam_tables[1].combos = vec![FamComboEntry {
+            skill_a: None,
+            skill_b: None,
+            random_pair: true,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 0,
+        }];
+
+        let mut st = ChallengeState::new(&d, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[0, 8]);
+        st.pending_fam_base_cost = 140;
+
+        let br = st.belief_fam_change_branches(&d, 42);
+        assert_eq!(br.len(), 10);
+        for pair in [&[0u8, 7u8][..], &[7u8, 0u8][..]] {
+            let w = br
+                .iter()
+                .find(|(_, _, s)| {
+                    s.pending_fam_rules_slice() == pair && s.pending_fam_base_cost == 140
+                })
+                .expect("missing merged-cost ultra-rare pair branch")
+                .0;
+            assert_eq!(w.to_bits(), 1, "pair={pair:?} bits={}", w.to_bits());
+        }
+    }
+
+    #[test]
+    fn belief_fam_change_large_distinct_cost_table_avoids_quadratic_compat_storage() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let mut d = GameData::load_default().unwrap();
+        d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.fam_tables[1].skills = (0..8192)
+            .map(|cost| FamTableEntry {
+                skill_idx: 0,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: cost,
+            })
+            .chain((0..8192).map(|cost| FamTableEntry {
+                skill_idx: 7,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: cost,
+            }))
+            .collect();
+        d.fam_tables[1].combos = vec![FamComboEntry {
+            skill_a: Some(7),
+            skill_b: Some(0),
+            random_pair: false,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 140,
+        }];
+
+        let mut st = ChallengeState::new(&d, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[7, 0]);
+        st.pending_fam_base_cost = 140;
+
+        let br = st.belief_fam_change_branches(&d, 42);
+        assert_eq!(br.len(), 1);
+        assert_eq!(br[0].2.pending_fam_rules_slice(), &[7, 0]);
+
+        // Verify ID-aggregated `compat_sum` matches exact `q = 0.5` on distinct-cost rows.
+        d.fam_tables[1].skills = (0..128)
+            .map(|cost| FamTableEntry {
+                skill_idx: 0,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: cost,
+            })
+            .chain((0..128).map(|cost| FamTableEntry {
+                skill_idx: 7,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: cost,
+            }))
+            .collect();
+        d.fam_tables[1].combos = vec![FamComboEntry {
+            skill_a: None,
+            skill_b: None,
+            random_pair: true,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 0,
+        }];
+        let br_rand = st.belief_fam_change_branches(&d, 42);
+        let pair_mass: f64 = br_rand
+            .iter()
+            .filter(|(_, _, s)| s.pending_fam_rules_len == 2)
+            .map(|(w, _, _)| *w)
+            .sum();
+        let expected_pair_mass = 1.0 - 0.5f64.powi(32);
+        assert!(
+            (pair_mass - expected_pair_mass).abs() < 1e-12,
+            "pair_mass={pair_mass} expected={expected_pair_mass}"
+        );
+    }
+
+    #[test]
+    fn belief_fam_change_zero_mass_rand_pair_skips_quadratic_allocation() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let mut d = GameData::load_default().unwrap();
+        d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let huge = 2.0f32.powi(127);
+        let tiny = f32::from_bits(64);
+        d.hard_fam_skill_weight_mult[0] = huge;
+        d.hard_fam_skill_weight_mult[7] = tiny;
+        d.hard_fam_skill_weight_mult[8] = huge;
+        d.hard_fam_skill_combo_weight_mult[0] = huge;
+        d.hard_fam_skill_combo_weight_mult[8] = huge;
+        d.fam_tables[1].skills = (0..8192)
+            .map(|cost| FamTableEntry {
+                skill_idx: 0,
+                weight: huge,
+                scaling: WeightScaling::None,
+                change_cost: cost,
+            })
+            .chain((0..8192).map(|cost| FamTableEntry {
+                skill_idx: 7,
+                weight: tiny,
+                scaling: WeightScaling::None,
+                change_cost: cost,
+            }))
+            .collect();
+        d.fam_tables[1].combos = vec![
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(8),
+                random_pair: false,
+                weight: huge,
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: None,
+                skill_b: None,
+                random_pair: true,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 0,
+            },
+        ];
+
+        let mut st = ChallengeState::new(&d, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[0, 8]);
+        st.pending_fam_base_cost = 140;
+
+        let br = st.belief_fam_change_branches(&d, 42);
+        assert_eq!(br.len(), 1);
+        assert_eq!(br[0].2.pending_fam_rules_slice(), &[0, 8]);
+    }
+
+    #[test]
+    fn belief_fam_change_and_sampling_large_pair_cost_avoid_i32_overflow() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        assert_eq!(fam_random_pair_cost(20_000_000, 20_000_000, 70), 28_000_000);
+        assert_eq!(fam_random_pair_cost(20_000_001, 20_000_000, 70), 28_000_000);
+        assert_eq!(fam_random_pair_cost(i32::MAX, i32::MAX, 100), i32::MAX);
+        assert_eq!(
+            scale_by_pow2(f64::from_bits(0x3fe0_0000_0000_0001), -1074).to_bits(),
+            1
+        );
+
+        let mut d = GameData::load_default().unwrap();
+        d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let tiny = f32::from_bits(64);
+        let huge = 2.0f32.powi(127);
+        d.hard_fam_skill_weight_mult[0] = tiny;
+        d.hard_fam_skill_weight_mult[7] = tiny;
+        d.hard_fam_skill_weight_mult[8] = huge;
+        d.fam_tables[1].combo_base_chance = 1.0;
+        d.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 0,
+                weight: tiny,
+                scaling: WeightScaling::None,
+                change_cost: 20_000_000,
+            },
+            FamTableEntry {
+                skill_idx: 0,
+                weight: tiny,
+                scaling: WeightScaling::None,
+                change_cost: 20_000_001,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: tiny,
+                scaling: WeightScaling::None,
+                change_cost: 20_000_000,
+            },
+            FamTableEntry {
+                skill_idx: 8,
+                weight: huge,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        d.fam_tables[1].combos = vec![FamComboEntry {
+            skill_a: None,
+            skill_b: None,
+            random_pair: true,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 0,
+        }];
+
+        let mut st = ChallengeState::new(&d, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 93;
+        st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[8]);
+        st.pending_fam_base_cost = 100;
+
+        let br = st.belief_fam_change_branches(&d, 42);
+        assert_eq!(br.len(), 10);
+        for (_, _, next) in &br {
+            next.validate(&d).unwrap();
+        }
+        for pair in [&[0u8, 7u8][..], &[7u8, 0u8][..]] {
+            let (w_hi, _, next) = br
+                .iter()
+                .find(|(_, _, s)| s.pending_fam_rules_slice() == pair)
+                .expect("missing large-cost ultra-rare pair branch");
+            assert_eq!(next.pending_fam_base_cost, 28_000_000);
+            assert_eq!(w_hi.to_bits(), 1, "pair={pair:?} bits={}", w_hi.to_bits());
+        }
+    }
+
+    #[test]
+    fn belief_fam_change_tiny_rand_pair_overlapping_fixed_key_survives() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let mut d = GameData::load_default().unwrap();
+        d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let p120 = 2.0f32.powi(120);
+        let m120 = 2.0f32.powi(-120);
+        d.hard_fam_skill_weight_mult[0] = p120;
+        d.hard_fam_skill_combo_weight_mult[0] = p120;
+        d.hard_fam_skill_weight_mult[8] = p120;
+        d.hard_fam_skill_combo_weight_mult[8] = p120;
+        d.hard_fam_skill_weight_mult[7] = 2.0f32.powi(-121);
+        d.hard_fam_skill_combo_weight_mult[7] = 2.0f32.powi(-117);
+        d.hard_fam_skill_weight_mult[18] = 1.0;
+        d.hard_fam_skill_combo_weight_mult[18] = 2.0f32.powi(-117);
+        d.fam_tables[1].combo_base_chance = 1.0;
+        d.fam_tables[1].random_pair_cost_pct = 70;
+        d.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 0.75 * m120,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 18,
+                weight: p120,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        d.fam_tables[1].combos = vec![
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(8),
+                random_pair: false,
+                weight: p120,
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(7),
+                skill_b: Some(18),
+                random_pair: false,
+                weight: 0.875 * 2.0f32.powi(-119),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: None,
+                skill_b: None,
+                random_pair: true,
+                weight: m120,
+                scaling: WeightScaling::None,
+                change_cost: 0,
+            },
+        ];
+
+        let mut st = ChallengeState::new(&d, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 47;
+        st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[18]);
+        st.pending_fam_base_cost = 100;
+
+        let br = st.belief_fam_change_branches(&d, 42);
+        assert_eq!(br.len(), 4);
+        let (w_hi, _, _) = br
+            .iter()
+            .find(|(_, _, s)| {
+                s.pending_fam_rules_slice() == [7, 18] && s.pending_fam_base_cost == 140
+            })
+            .expect("missing [7, 18] branch recovered by overlapping rand-pair mass");
+        assert_eq!(w_hi.to_bits(), 1, "w_hi bits={}", w_hi.to_bits());
+    }
+
+    #[test]
+    fn dd_unboost_rounds_all_subnormal_midpoints_and_preserves_r11_02() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let db = 2.0f64.powi(-562);
+        let eps = 2.0f64.powi(-623);
+        let mid_cases = [
+            (Dd(0.5 * db, eps), 0u64, 1u64),
+            (Dd(0.5 * db, 0.0), 0, 0),
+            (Dd(1.5 * db, -eps), 1, 1),
+            (Dd(1.5 * db, 0.0), 1, 2),
+            (Dd(2.5 * db, eps), 2, 3),
+            (Dd(2.5 * db, 0.0), 2, 2),
+            (Dd(3.5 * db, -eps), 3, 3),
+            (Dd(3.5 * db, 0.0), 3, 4),
+            (
+                Dd(((1u64 << 52) as f64 - 0.5) * db, eps),
+                (1u64 << 52) - 1,
+                1u64 << 52,
+            ),
+            (
+                Dd(((1u64 << 52) as f64 - 0.5) * db, -eps),
+                (1u64 << 52) - 1,
+                (1u64 << 52) - 1,
+            ),
+        ];
+        for (dd, expected_k_lo, resolved_bits) in mid_cases {
+            let mut called = false;
+            let got = dd_unboost_with_exact(dd, |k_lo| {
+                called = true;
+                assert_eq!(k_lo, expected_k_lo, "dd={dd:?}");
+                resolved_bits
+            });
+            assert!(called, "expected exact callback for dd={dd:?}");
+            assert_eq!(got.0.to_bits(), resolved_bits, "dd={dd:?}");
+        }
+        for (dd, expected_bits) in [
+            (Dd(0.25 * db, 0.0), 0u64),
+            (Dd(0.75 * db, 0.0), 1),
+            (Dd(1.25 * db, 0.0), 1),
+            (Dd(1.75 * db, 0.0), 2),
+        ] {
+            let got = dd_unboost_with_exact(dd, |_| panic!("unexpected exact callback for {dd:?}"));
+            assert_eq!(got.0.to_bits(), expected_bits, "dd={dd:?}");
+        }
+        assert_eq!(
+            scale_by_pow2(-f64::MIN_POSITIVE, -1023).to_bits(),
+            (-0.0f64).to_bits()
+        );
+
+        let mut d = GameData::load_default().unwrap();
+        d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let p120 = 2.0f32.powi(120);
+        d.hard_fam_skill_weight_mult[0] = p120;
+        d.hard_fam_skill_combo_weight_mult[0] = p120;
+        d.hard_fam_skill_weight_mult[8] = p120;
+        d.hard_fam_skill_combo_weight_mult[8] = p120;
+        d.hard_fam_skill_weight_mult[7] = 2.0f32.powi(-121);
+        d.hard_fam_skill_combo_weight_mult[7] = 2.0f32.powi(-117);
+        d.hard_fam_skill_weight_mult[18] = 1.0;
+        d.hard_fam_skill_combo_weight_mult[18] = 2.0f32.powi(-117);
+        d.fam_tables[1].combo_base_chance = 1.0;
+        d.fam_tables[1].skills = vec![FamTableEntry {
+            skill_idx: 18,
+            weight: p120,
+            scaling: WeightScaling::None,
+            change_cost: 100,
+        }];
+        let h = 49.0f32 / 32.0f32;
+        d.fam_tables[1].combos = vec![
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(8),
+                random_pair: false,
+                weight: h * p120,
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(8),
+                skill_b: Some(0),
+                random_pair: false,
+                weight: 2.0f32.powi(60),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: Some(7),
+                skill_b: Some(18),
+                random_pair: false,
+                weight: 3.0 * h * 2.0f32.powi(-119),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+        ];
+
+        let mut st = ChallengeState::new(&d, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 47;
+        st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[18]);
+        st.pending_fam_base_cost = 100;
+
+        let br = st.belief_fam_change_branches(&d, 42);
+        let (w_hi, _, _) = br
+            .iter()
+            .find(|(_, _, s)| {
+                s.pending_fam_rules_slice() == [7, 18] && s.pending_fam_base_cost == 140
+            })
+            .expect("missing [7, 18] branch");
+        assert_eq!(w_hi.to_bits(), 1, "w_hi bits={}", w_hi.to_bits());
+    }
+
+    #[test]
+    fn belief_fam_change_distinct_cost_zero_mass_directions_skip_and_stream_bounded() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let mut d = GameData::load_default().unwrap();
+        d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let huge = 2.0f32.powi(127);
+        let tiny = f32::from_bits(64);
+        d.hard_fam_skill_weight_mult[0] = huge;
+        d.hard_fam_skill_weight_mult[7] = tiny;
+        d.hard_fam_skill_weight_mult[8] = huge;
+        d.hard_fam_skill_combo_weight_mult[0] = huge;
+        d.hard_fam_skill_combo_weight_mult[8] = huge;
+        d.fam_tables[1].skills = (0..8192)
+            .map(|i| FamTableEntry {
+                skill_idx: 0,
+                weight: huge,
+                scaling: WeightScaling::None,
+                change_cost: 16_384 * i,
+            })
+            .chain((0..8192).map(|j| FamTableEntry {
+                skill_idx: 7,
+                weight: tiny,
+                scaling: WeightScaling::None,
+                change_cost: 2 * j,
+            }))
+            .collect();
+        d.fam_tables[1].combos = vec![
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(8),
+                random_pair: false,
+                weight: huge,
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: None,
+                skill_b: None,
+                random_pair: true,
+                weight: 2.0f32.powi(94),
+                scaling: WeightScaling::None,
+                change_cost: 0,
+            },
+        ];
+
+        let mut st = ChallengeState::new(&d, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[0, 8]);
+        st.pending_fam_base_cost = 140;
+
+        let br = st.belief_fam_change_branches(&d, 42);
+        assert_eq!(br.len(), 1);
+        assert_eq!(br[0].2.pending_fam_rules_slice(), &[0, 8]);
+
+        // Case 2 streaming K-way heap path: direction total > 0.5*delta while each unique cost
+        // key stays < 0.5*delta and is discarded immediately after unboosting.
+        d.fam_tables[1].skills = (0..64)
+            .map(|i| FamTableEntry {
+                skill_idx: 0,
+                weight: huge,
+                scaling: WeightScaling::None,
+                change_cost: 16_384 * i,
+            })
+            .chain((0..64).map(|j| FamTableEntry {
+                skill_idx: 7,
+                weight: tiny,
+                scaling: WeightScaling::None,
+                change_cost: 2 * j,
+            }))
+            .collect();
+        d.fam_tables[1].combos[1].weight = 2.0f32.powi(100);
+        let br_stream = st.belief_fam_change_branches(&d, 42);
+        assert_eq!(br_stream.len(), 1);
+        assert_eq!(br_stream[0].2.pending_fam_rules_slice(), &[0, 8]);
+    }
+
+    #[test]
+    fn belief_fam_change_symmetric_pair_mass_preserves_both_directions_r12_01() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let mut d = GameData::load_default().unwrap();
+        d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let p120 = 2.0f32.powi(120);
+        let m120 = 2.0f32.powi(-120);
+        d.hard_fam_skill_weight_mult[0] = p120;
+        d.hard_fam_skill_combo_weight_mult[0] = p120;
+        d.hard_fam_skill_weight_mult[8] = p120;
+        d.hard_fam_skill_combo_weight_mult[8] = p120;
+        d.hard_fam_skill_weight_mult[7] = m120;
+        d.hard_fam_skill_weight_mult[18] = 2.0f32.powi(115);
+        d.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 1.25 * 2.0f32.powi(-10),
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 2.0f32.powi(-116),
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 18,
+                weight: 1.5 * 2.0f32.powi(115),
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        d.fam_tables[1].combos = vec![
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(8),
+                random_pair: false,
+                weight: 1.25 * p120,
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: None,
+                skill_b: None,
+                random_pair: true,
+                weight: 1.5 * m120,
+                scaling: WeightScaling::None,
+                change_cost: 0,
+            },
+        ];
+
+        let mut st = ChallengeState::new(&d, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[0, 8]);
+        st.pending_fam_base_cost = 140;
+
+        for pct in [70, 0, -70, i32::MIN, i32::MAX] {
+            d.fam_tables[1].random_pair_cost_pct = pct;
+            let expected_cost = fam_random_pair_cost(100, 100, pct);
+            let br = st.belief_fam_change_branches(&d, 42);
+            assert_eq!(br.len(), 3, "pct={pct}");
+            let fwd = br
+                .iter()
+                .find(|(_, _, s)| {
+                    s.pending_fam_rules_slice() == [7, 18]
+                        && s.pending_fam_base_cost == expected_cost
+                })
+                .expect("missing [7, 18]");
+            let rev = br
+                .iter()
+                .find(|(_, _, s)| {
+                    s.pending_fam_rules_slice() == [18, 7]
+                        && s.pending_fam_base_cost == expected_cost
+                })
+                .expect("missing [18, 7]");
+            assert_eq!(fwd.0.to_bits(), 1, "pct={pct}");
+            assert_eq!(rev.0.to_bits(), 1, "pct={pct}");
+            assert_eq!(fwd.0.to_bits(), rev.0.to_bits(), "pct={pct}");
+            assert_eq!(fwd.1.to_bits(), rev.1.to_bits(), "pct={pct}");
+        }
+
+        // Verify multi-row n_u == n_v == 2 directions emit bit-identical cost buckets.
+        d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 2.0,
+                scaling: WeightScaling::None,
+                change_cost: 200,
+            },
+            FamTableEntry {
+                skill_idx: 18,
+                weight: 3.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 18,
+                weight: 5.0,
+                scaling: WeightScaling::None,
+                change_cost: 200,
+            },
+        ];
+        d.fam_tables[1].combos = vec![FamComboEntry {
+            skill_a: None,
+            skill_b: None,
+            random_pair: true,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 0,
+        }];
+        for pct in [70, -70] {
+            d.fam_tables[1].random_pair_cost_pct = pct;
+            let br = st.belief_fam_change_branches(&d, 42);
+            let fwd: Vec<(i32, u64, u64)> = br
+                .iter()
+                .filter(|(_, _, s)| s.pending_fam_rules_slice() == [7, 18])
+                .map(|&(hi, lo, ref s)| (s.pending_fam_base_cost, hi.to_bits(), lo.to_bits()))
+                .collect();
+            let rev: Vec<(i32, u64, u64)> = br
+                .iter()
+                .filter(|(_, _, s)| s.pending_fam_rules_slice() == [18, 7])
+                .map(|&(hi, lo, ref s)| (s.pending_fam_base_cost, hi.to_bits(), lo.to_bits()))
+                .collect();
+            assert_eq!(fwd.len(), if pct > 0 { 3 } else { 1 }, "pct={pct}");
+            assert_eq!(fwd, rev, "pct={pct}");
+        }
+    }
+
+    #[test]
+    fn belief_fam_change_many_fixed_costs_linear_merge_and_heap_stream_r12_02() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let mut d = GameData::load_default().unwrap();
+        d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let p127 = 2.0f32.powi(127);
+        // `2.0f32.powi(-143)` underflows to 0.0 because `2^143` overflows `f32` before reciprocal.
+        let m143 = f32::from_bits(64);
+        let n = 8192usize;
+        d.hard_fam_skill_weight_mult[0] = p127;
+        d.hard_fam_skill_combo_weight_mult[0] = p127;
+        d.hard_fam_skill_weight_mult[8] = p127;
+        d.hard_fam_skill_combo_weight_mult[8] = p127;
+        d.hard_fam_skill_weight_mult[7] = m143;
+        d.fam_tables[1].random_pair_cost_pct = 100;
+        d.fam_tables[1].skills = (0..n)
+            .map(|i| FamTableEntry {
+                skill_idx: 0,
+                weight: p127,
+                scaling: WeightScaling::None,
+                change_cost: (2 * i) as i32,
+            })
+            .chain(std::iter::once(FamTableEntry {
+                skill_idx: 7,
+                weight: m143,
+                scaling: WeightScaling::None,
+                change_cost: 0,
+            }))
+            .collect();
+        d.fam_tables[1].combos = std::iter::once(FamComboEntry {
+            skill_a: Some(0),
+            skill_b: Some(8),
+            random_pair: false,
+            weight: p127,
+            scaling: WeightScaling::None,
+            change_cost: 140,
+        })
+        .chain((0..n).map(|k| FamComboEntry {
+            skill_a: Some(0),
+            skill_b: Some(7),
+            random_pair: false,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: (2 * k + 1) as i32,
+        }))
+        .chain(std::iter::once(FamComboEntry {
+            skill_a: None,
+            skill_b: None,
+            random_pair: true,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 0,
+        }))
+        .collect();
+
+        let mut st = ChallengeState::new(&d, 1);
+        st.round = 28;
+        st.phase = Phase::FamRuleSuggest;
+        st.fam_alcohol = 1;
+        st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+        st.coins = 999;
+        st.set_pending_fam_rules(&[0, 8]);
+        st.pending_fam_base_cost = 140;
+
+        // 8192 x 1 linear single-pass merge against 8192 non-matching odd fixed costs.
+        let br = st.belief_fam_change_branches(&d, 42);
+        assert_eq!(br.len(), n + 1);
+
+        // 2 x 8192 heap streaming merge (`scan_work > heap_work`) against 8192 odd fixed costs.
+        d.fam_tables[1].skills.push(FamTableEntry {
+            skill_idx: 7,
+            weight: m143,
+            scaling: WeightScaling::None,
+            change_cost: 2,
+        });
+        let br_heap = st.belief_fam_change_branches(&d, 42);
+        assert_eq!(br_heap.len(), n + 1);
+
+        // Verify matching fixed cost recovery on a 1 x 1024 table with 1024 odd distractors.
+        let mut d_rec = GameData::load_default().unwrap();
+        d_rec.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d_rec.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let p120 = 2.0f32.powi(120);
+        let m120 = 2.0f32.powi(-120);
+        d_rec.hard_fam_skill_weight_mult[0] = p120;
+        d_rec.hard_fam_skill_combo_weight_mult[0] = p120;
+        d_rec.hard_fam_skill_weight_mult[8] = p120;
+        d_rec.hard_fam_skill_combo_weight_mult[8] = p120;
+        d_rec.hard_fam_skill_weight_mult[7] = 2.0f32.powi(-121);
+        d_rec.hard_fam_skill_combo_weight_mult[7] = 2.0f32.powi(-117);
+        d_rec.hard_fam_skill_weight_mult[18] = 1.0;
+        d_rec.hard_fam_skill_combo_weight_mult[18] = 2.0f32.powi(-117);
+        d_rec.fam_tables[1].combo_base_chance = 1.0;
+        d_rec.fam_tables[1].random_pair_cost_pct = 100;
+        d_rec.fam_tables[1].skills = std::iter::once(FamTableEntry {
+            skill_idx: 7,
+            weight: 0.75 * m120,
+            scaling: WeightScaling::None,
+            change_cost: 100,
+        })
+        .chain(std::iter::once(FamTableEntry {
+            skill_idx: 18,
+            weight: p120,
+            scaling: WeightScaling::None,
+            change_cost: 40,
+        }))
+        .chain((0..1023).map(|k| FamTableEntry {
+            skill_idx: 18,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 100 + 2 * k,
+        }))
+        .collect();
+        d_rec.fam_tables[1].combos = std::iter::once(FamComboEntry {
+            skill_a: Some(0),
+            skill_b: Some(8),
+            random_pair: false,
+            weight: p120,
+            scaling: WeightScaling::None,
+            change_cost: 140,
+        })
+        .chain(std::iter::once(FamComboEntry {
+            skill_a: Some(7),
+            skill_b: Some(18),
+            random_pair: false,
+            weight: 0.875 * 2.0f32.powi(-119),
+            scaling: WeightScaling::None,
+            change_cost: 140,
+        }))
+        .chain((0..1024).map(|k| FamComboEntry {
+            skill_a: Some(7),
+            skill_b: Some(18),
+            random_pair: false,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 2 * k + 1,
+        }))
+        .chain(std::iter::once(FamComboEntry {
+            skill_a: None,
+            skill_b: None,
+            random_pair: true,
+            weight: m120,
+            scaling: WeightScaling::None,
+            change_cost: 0,
+        }))
+        .collect();
+        let mut st_rec = ChallengeState::new(&d_rec, 1);
+        st_rec.round = 28;
+        st_rec.phase = Phase::FamRuleSuggest;
+        st_rec.fam_alcohol = 47;
+        st_rec.fam_alcohol_max = d_rec.challenge_fam_alcohol_max(28);
+        st_rec.coins = 999;
+        st_rec.set_pending_fam_rules(&[18]);
+        st_rec.pending_fam_base_cost = 100;
+        let br_rec = st_rec.belief_fam_change_branches(&d_rec, 42);
+        let recovered = br_rec
+            .iter()
+            .find(|(_, _, s)| {
+                s.pending_fam_rules_slice() == [7, 18] && s.pending_fam_base_cost == 140
+            })
+            .expect("missing recovered [7, 18] branch");
+        assert_eq!(recovered.0.to_bits(), 1, "bits={}", recovered.0.to_bits());
+
+        // Direct bit-for-bit parity between stream_rand_pairs_by_cost,
+        // accumulate_rand_pairs_for_cost, and brute-force enumeration.
+        let pair_scale = Dd(1.25, 2.0f64.powi(-54));
+        for (a_len, b_len) in [(1usize, 16usize), (2, 16), (4, 6)] {
+            let a_singles: Vec<(usize, i32, Dd)> = (0..a_len)
+                .map(|i| (7, (i as i32) * 10, Dd(1.0 + i as f64 * 0.25, 0.0)))
+                .collect();
+            let b_singles: Vec<(usize, i32, Dd)> = (0..b_len)
+                .map(|j| (18, (j as i32) * 5, Dd(2.0 + j as f64 * 0.125, 0.0)))
+                .collect();
+            let a_sw: Vec<Dd> = a_singles.iter().map(|s| s.2).collect();
+            let b_sw: Vec<Dd> = b_singles.iter().map(|s| s.2).collect();
+            for pct in [100, 70, -70] {
+                let mut brute = std::collections::BTreeMap::<i32, Dd>::new();
+                for p in 0..a_len {
+                    let i = if pct > 0 { p } else { a_len - 1 - p };
+                    for q in 0..b_len {
+                        let j = if pct > 0 { q } else { b_len - 1 - q };
+                        let c = fam_random_pair_cost(a_singles[i].1, b_singles[j].1, pct);
+                        let m = dd_pair_mass(pair_scale, a_sw[i], b_sw[j]);
+                        brute
+                            .entry(c)
+                            .and_modify(|e| *e = dd_add(*e, m))
+                            .or_insert(m);
+                    }
+                }
+                let mut targets: Vec<i32> = vec![-10, 0, 1, 7, 15, 25, 35, 50, 75, 100, 999];
+                for (idx, &k) in brute.keys().enumerate() {
+                    if idx % 2 == 0 {
+                        targets.push(k);
+                    }
+                }
+                targets.sort_unstable();
+                targets.dedup();
+                let mut streamed = std::collections::BTreeMap::<i32, Dd>::new();
+                stream_rand_pairs_by_cost(
+                    (&a_singles, &a_sw),
+                    (&b_singles, &b_sw),
+                    pct,
+                    pair_scale,
+                    Some(&targets),
+                    |c, acc| {
+                        streamed.insert(c, acc);
+                    },
+                );
+                let mut two_ptr = std::collections::BTreeMap::<i32, Dd>::new();
+                for &t in &targets {
+                    let mut acc = Dd(0.0, 0.0);
+                    accumulate_rand_pairs_for_cost(
+                        (&a_singles, &a_sw),
+                        (&b_singles, &b_sw),
+                        pct,
+                        t,
+                        pair_scale,
+                        &mut acc,
+                    );
+                    if acc.0 != 0.0 || acc.1 != 0.0 {
+                        two_ptr.insert(t, acc);
+                    }
+                }
+                let expected: std::collections::BTreeMap<i32, (u64, u64)> = targets
+                    .iter()
+                    .filter_map(|&t| brute.get(&t).map(|&d| (t, (d.0.to_bits(), d.1.to_bits()))))
+                    .collect();
+                let got_stream: std::collections::BTreeMap<i32, (u64, u64)> = streamed
+                    .into_iter()
+                    .map(|(k, d)| (k, (d.0.to_bits(), d.1.to_bits())))
+                    .collect();
+                let got_two_ptr: std::collections::BTreeMap<i32, (u64, u64)> = two_ptr
+                    .into_iter()
+                    .map(|(k, d)| (k, (d.0.to_bits(), d.1.to_bits())))
+                    .collect();
+                assert_eq!(got_stream, expected, "a={a_len} b={b_len} pct={pct}");
+                assert_eq!(got_two_ptr, expected, "a={a_len} b={b_len} pct={pct}");
+            }
+        }
+    }
+
+    #[test]
+    fn belief_fam_change_single_cost_fast_path_matches_streaming_and_half_total_r13_01() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let p120 = 2.0f32.powi(120);
+        let m120 = 2.0f32.powi(-120);
+        let p115 = 2.0f32.powi(115);
+
+        let make_state = |d: &GameData| {
+            let mut st = ChallengeState::new(d, 1);
+            st.round = 28;
+            st.phase = Phase::FamRuleSuggest;
+            st.fam_alcohol = 1;
+            st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+            st.coins = 999;
+            st.set_pending_fam_rules(&[0, 8]);
+            st.pending_fam_base_cost = 140;
+            st
+        };
+
+        for (xi, yi) in [(43u32, 51u32), (59, 60), (34, 50), (41, 47)] {
+            let x = xi as f32 / 32.0;
+            let y = yi as f32 / 32.0;
+            let mut d = GameData::load_default().unwrap();
+            d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+            d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+            d.hard_fam_skill_weight_mult[0] = p120;
+            d.hard_fam_skill_combo_weight_mult[0] = p120;
+            d.hard_fam_skill_weight_mult[8] = p120;
+            d.hard_fam_skill_combo_weight_mult[8] = p120;
+            d.hard_fam_skill_weight_mult[7] = m120;
+            d.hard_fam_skill_weight_mult[18] = p115;
+            d.fam_tables[1].skills = vec![
+                FamTableEntry {
+                    skill_idx: 7,
+                    weight: 2.0f32.powi(-14),
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                },
+                FamTableEntry {
+                    skill_idx: 7,
+                    weight: (x - 0.0625) * 2.0f32.powi(-10),
+                    scaling: WeightScaling::None,
+                    change_cost: 101,
+                },
+                FamTableEntry {
+                    skill_idx: 18,
+                    weight: y * p115,
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                },
+                FamTableEntry {
+                    skill_idx: 18,
+                    weight: 2.0f32.powi(10),
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                },
+            ];
+            d.fam_tables[1].combos = vec![
+                FamComboEntry {
+                    skill_a: Some(0),
+                    skill_b: Some(8),
+                    random_pair: false,
+                    weight: x * p120,
+                    scaling: WeightScaling::None,
+                    change_cost: 140,
+                },
+                FamComboEntry {
+                    skill_a: None,
+                    skill_b: None,
+                    random_pair: true,
+                    weight: y * m120,
+                    scaling: WeightScaling::None,
+                    change_cost: 0,
+                },
+            ];
+            let st = make_state(&d);
+            for pct in [70, 0] {
+                d.fam_tables[1].random_pair_cost_pct = pct;
+                let br = st.belief_fam_change_branches(&d, 42);
+                assert_eq!(br.len(), 1, "x={xi}/32 y={yi}/32 pct={pct}");
+                assert_eq!(br[0].2.pending_fam_rules_slice(), &[0, 8]);
+            }
+
+            if (xi, yi) == (43, 51) {
+                d.fam_tables[1].random_pair_cost_pct = 70;
+                // Point 5 control: same irrelevant tiny row at cost 100 (fast path) vs 200 (heap).
+                d.fam_tables[1].skills.push(FamTableEntry {
+                    skill_idx: 18,
+                    weight: m120,
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                });
+                let br_fast = st.belief_fam_change_branches(&d, 42);
+                assert_eq!(br_fast.len(), 1);
+                d.fam_tables[1].skills.last_mut().unwrap().change_cost = 200;
+                let br_heap = st.belief_fam_change_branches(&d, 42);
+                assert_eq!(br_heap.len(), 1);
+            }
+        }
+
+        // 3-rule tie-break control from R13 report: identical bit-for-bit buckets in both directions.
+        let mut d_tie = GameData::load_default().unwrap();
+        d_tie.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d_tie.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d_tie.fam_tables[1].random_pair_cost_pct = 100;
+        d_tie.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 200,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 300,
+            },
+            FamTableEntry {
+                skill_idx: 18,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 18,
+                weight: 5.0,
+                scaling: WeightScaling::None,
+                change_cost: 200,
+            },
+            FamTableEntry {
+                skill_idx: 18,
+                weight: 2.0,
+                scaling: WeightScaling::None,
+                change_cost: 300,
+            },
+        ];
+        d_tie.fam_tables[1].combos = vec![FamComboEntry {
+            skill_a: None,
+            skill_b: None,
+            random_pair: true,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 0,
+        }];
+        let st_tie = make_state(&d_tie);
+        let br_tie = st_tie.belief_fam_change_branches(&d_tie, 42);
+        let fwd: Vec<(i32, u64, u64)> = br_tie
+            .iter()
+            .filter(|(_, _, s)| s.pending_fam_rules_slice() == [7, 18])
+            .map(|&(hi, lo, ref s)| (s.pending_fam_base_cost, hi.to_bits(), lo.to_bits()))
+            .collect();
+        let rev: Vec<(i32, u64, u64)> = br_tie
+            .iter()
+            .filter(|(_, _, s)| s.pending_fam_rules_slice() == [18, 7])
+            .map(|&(hi, lo, ref s)| (s.pending_fam_base_cost, hi.to_bits(), lo.to_bits()))
+            .collect();
+        assert!(fwd.iter().any(|&(c, _, _)| c == 400));
+        assert_eq!(fwd, rev);
+
+        // 3-rule `wu_wv < MIN_FULL_DD_NORMAL` fallback: `wu * wv = 2^-1044 < 2^-969` while
+        // `random_pair` dominates so both `[7, 18]` and `[18, 7]` survive identically.
+        let mut d_sub = GameData::load_default().unwrap();
+        d_sub.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d_sub.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        let p127 = 2.0f32.powi(127);
+        let m143 = f32::from_bits(64);
+        let m125 = 2.0f32.powi(-125);
+        d_sub.hard_fam_skill_weight_mult[0] = p127;
+        d_sub.hard_fam_skill_weight_mult[7] = m143;
+        d_sub.hard_fam_skill_weight_mult[18] = m125;
+        d_sub.fam_tables[1].random_pair_cost_pct = 100;
+        d_sub.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 0,
+                weight: p127,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: m143,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 18,
+                weight: m125,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        d_sub.fam_tables[1].combos = vec![FamComboEntry {
+            skill_a: None,
+            skill_b: None,
+            random_pair: true,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 0,
+        }];
+        let st_sub = make_state(&d_sub);
+        let br_sub = st_sub.belief_fam_change_branches(&d_sub, 42);
+        let sub_fwd = br_sub
+            .iter()
+            .find(|(_, _, s)| s.pending_fam_rules_slice() == [7, 18])
+            .expect("missing [7, 18] in subnormal fallback");
+        let sub_rev = br_sub
+            .iter()
+            .find(|(_, _, s)| s.pending_fam_rules_slice() == [18, 7])
+            .expect("missing [18, 7] in subnormal fallback");
+        assert!(sub_fwd.0.is_finite() && sub_fwd.0 > 0.0);
+        assert_eq!(sub_fwd.0.to_bits(), sub_rev.0.to_bits());
+        assert_eq!(sub_fwd.1.to_bits(), sub_rev.1.to_bits());
+    }
+
+    #[test]
+    fn belief_fam_change_exact_midpoint_streaming_and_boundary_r14_01_02() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let make_state = |d: &GameData, pending: &[usize]| {
+            let mut st = ChallengeState::new(d, 1);
+            st.round = 28;
+            st.phase = Phase::FamRuleSuggest;
+            st.fam_alcohol = 1;
+            st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+            st.coins = 999;
+            st.set_pending_fam_rules(pending);
+            st.pending_fam_base_cost = 140;
+            st
+        };
+
+        // Direct exact round-to-even checks across p_shift and k_lo boundaries.
+        for &p_shift in &[0usize, 50, 1075, 1100] {
+            for &k_lo in &[0u64, 1, 2, (1u64 << 52) - 1] {
+                let den = BigUint::from_u64(3);
+                let exact_mid = den.mul_u64(2 * k_lo + 1);
+                let (mid_num, eff_den) = if p_shift <= 1075 {
+                    (exact_mid, den.shl(1075 - p_shift))
+                } else {
+                    (exact_mid.shl(p_shift - 1075), den.clone())
+                };
+                let even_target = if (k_lo & 1) == 1 { k_lo + 1 } else { k_lo };
+                assert_eq!(
+                    exact_round_subnormal(&mid_num, &eff_den, p_shift, k_lo),
+                    even_target,
+                    "tie p_shift={p_shift} k_lo={k_lo}"
+                );
+                let above = mid_num.add(&BigUint::from_u64(1));
+                assert_eq!(
+                    exact_round_subnormal(&above, &eff_den, p_shift, k_lo),
+                    k_lo + 1,
+                    "above p_shift={p_shift} k_lo={k_lo}"
+                );
+                let below = mid_num.sub(&BigUint::from_u64(1));
+                assert_eq!(
+                    exact_round_subnormal(&below, &eff_den, p_shift, k_lo),
+                    k_lo,
+                    "below p_shift={p_shift} k_lo={k_lo}"
+                );
+            }
+        }
+
+        // R14-01: actual linear streaming (3x1), K-way heap (3x2), and (34, 50) variant.
+        let p120 = 2.0f32.powi(120);
+        let m120 = 2.0f32.powi(-120);
+        let p115 = 2.0f32.powi(115);
+        let build_r13_table = |xi: u32, yi: u32, with_id18_2_10: bool| {
+            let x = xi as f32 / 32.0;
+            let y = yi as f32 / 32.0;
+            let mut d = GameData::load_default().unwrap();
+            d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+            d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+            d.hard_fam_skill_weight_mult[0] = p120;
+            d.hard_fam_skill_combo_weight_mult[0] = p120;
+            d.hard_fam_skill_weight_mult[8] = p120;
+            d.hard_fam_skill_combo_weight_mult[8] = p120;
+            d.hard_fam_skill_weight_mult[7] = m120;
+            d.hard_fam_skill_weight_mult[18] = p115;
+            d.fam_tables[1].random_pair_cost_pct = 70;
+            d.fam_tables[1].skills = vec![
+                FamTableEntry {
+                    skill_idx: 7,
+                    weight: 2.0f32.powi(-14),
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                },
+                FamTableEntry {
+                    skill_idx: 7,
+                    weight: (x - 0.0625) * 2.0f32.powi(-10),
+                    scaling: WeightScaling::None,
+                    change_cost: 101,
+                },
+                FamTableEntry {
+                    skill_idx: 18,
+                    weight: y * p115,
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                },
+            ];
+            if with_id18_2_10 {
+                d.fam_tables[1].skills.push(FamTableEntry {
+                    skill_idx: 18,
+                    weight: 2.0f32.powi(10),
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                });
+            }
+            d.fam_tables[1].combos = vec![
+                FamComboEntry {
+                    skill_a: Some(0),
+                    skill_b: Some(8),
+                    random_pair: false,
+                    weight: x * p120,
+                    scaling: WeightScaling::None,
+                    change_cost: 140,
+                },
+                FamComboEntry {
+                    skill_a: None,
+                    skill_b: None,
+                    random_pair: true,
+                    weight: y * m120,
+                    scaling: WeightScaling::None,
+                    change_cost: 0,
+                },
+            ];
+            d
+        };
+
+        let mut d14_01 = build_r13_table(43, 51, true);
+        d14_01.fam_tables[1].skills.push(FamTableEntry {
+            skill_idx: 7,
+            weight: 2.0f32.powi(-40),
+            scaling: WeightScaling::None,
+            change_cost: 200,
+        });
+        let st14_01 = make_state(&d14_01, &[0, 8]);
+        let br_lin = st14_01.belief_fam_change_branches(&d14_01, 42);
+        assert_eq!(br_lin.len(), 1);
+        assert_eq!(br_lin[0].2.pending_fam_rules_slice(), &[0, 8]);
+
+        d14_01.fam_tables[1].skills.push(FamTableEntry {
+            skill_idx: 18,
+            weight: m120,
+            scaling: WeightScaling::None,
+            change_cost: 200,
+        });
+        let br_heap = st14_01.belief_fam_change_branches(&d14_01, 42);
+        assert_eq!(br_heap.len(), 1);
+        assert_eq!(br_heap[0].2.pending_fam_rules_slice(), &[0, 8]);
+
+        let mut d34_50 = build_r13_table(34, 50, true);
+        d34_50.fam_tables[1].skills.push(FamTableEntry {
+            skill_idx: 7,
+            weight: 2.0f32.powi(-100),
+            scaling: WeightScaling::None,
+            change_cost: 200,
+        });
+        let st34_50 = make_state(&d34_50, &[0, 8]);
+        let br34_50 = st34_50.belief_fam_change_branches(&d34_50, 42);
+        assert_eq!(br34_50.len(), 1);
+        assert_eq!(br34_50[0].2.pending_fam_rules_slice(), &[0, 8]);
+
+        // sign_lo = 0 control: removing the 2^10 row leaves true mass strictly below 0.5*delta.
+        for (xi, yi) in [(43u32, 51u32), (34, 50), (59, 60)] {
+            let d0 = build_r13_table(xi, yi, false);
+            let st0 = make_state(&d0, &[0, 8]);
+            let br0 = st0.belief_fam_change_branches(&d0, 42);
+            assert_eq!(br0.len(), 1, "sign_lo=0 x={xi}/32 y={yi}/32");
+        }
+
+        // R14-02: exact Z = 2^-969 boundary (k in [-1, 0, 1]) and (85/64) * 2^-969 variant.
+        let p127 = 2.0f32.powi(127);
+        for k in [-1i32, 0, 1] {
+            let mut d14_02 = GameData::load_default().unwrap();
+            d14_02.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+            d14_02.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+            d14_02.hard_fam_skill_weight_mult[0] = p127;
+            d14_02.hard_fam_skill_weight_mult[7] = 2.0f32.powi(-115);
+            d14_02.hard_fam_skill_weight_mult[18] = 2.0f32.powi(-118);
+            d14_02.fam_tables[1].random_pair_cost_pct = 100;
+            d14_02.fam_tables[1].skills = vec![
+                FamTableEntry {
+                    skill_idx: 0,
+                    weight: (9.0 / 8.0) * p127,
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                },
+                FamTableEntry {
+                    skill_idx: 7,
+                    weight: 2.0f32.powi(-110),
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                },
+                FamTableEntry {
+                    skill_idx: 18,
+                    weight: 2.0f32.powi(-118 + k),
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                },
+            ];
+            d14_02.fam_tables[1].combos = vec![
+                FamComboEntry {
+                    skill_a: Some(0),
+                    skill_b: Some(7),
+                    random_pair: false,
+                    weight: 2.0f32.powi(99 + k),
+                    scaling: WeightScaling::None,
+                    change_cost: 140,
+                },
+                FamComboEntry {
+                    skill_a: None,
+                    skill_b: None,
+                    random_pair: true,
+                    weight: 81.0 / 64.0,
+                    scaling: WeightScaling::None,
+                    change_cost: 0,
+                },
+            ];
+            let st14_02 = make_state(&d14_02, &[0, 7]);
+            let br14_02 = st14_02.belief_fam_change_branches(&d14_02, 42);
+            assert_eq!(br14_02.len(), 5, "k={k}");
+            assert!(
+                !br14_02
+                    .iter()
+                    .any(|(_, _, s)| { matches!(s.pending_fam_rules_slice(), [7, 18] | [18, 7]) }),
+                "unexpected [7, 18]/[18, 7] for k={k}"
+            );
+        }
+
+        let mut d85 = GameData::load_default().unwrap();
+        d85.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d85.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d85.hard_fam_skill_weight_mult[0] = p127;
+        d85.hard_fam_skill_weight_mult[7] = 2.0f32.powi(-115);
+        d85.hard_fam_skill_weight_mult[18] = 2.0f32.powi(-115);
+        d85.fam_tables[1].random_pair_cost_pct = 100;
+        d85.fam_tables[1].skills = vec![
+            FamTableEntry {
+                skill_idx: 0,
+                weight: p127,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 7,
+                weight: (17.0 / 16.0) * 2.0f32.powi(-115),
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+            FamTableEntry {
+                skill_idx: 18,
+                weight: (5.0 / 4.0) * 2.0f32.powi(-116),
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            },
+        ];
+        d85.fam_tables[1].combos = vec![
+            FamComboEntry {
+                skill_a: Some(0),
+                skill_b: Some(7),
+                random_pair: false,
+                weight: (85.0 / 64.0) * 2.0f32.powi(99),
+                scaling: WeightScaling::None,
+                change_cost: 140,
+            },
+            FamComboEntry {
+                skill_a: None,
+                skill_b: None,
+                random_pair: true,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 0,
+            },
+        ];
+        let st85 = make_state(&d85, &[0, 7]);
+        let br85 = st85.belief_fam_change_branches(&d85, 42);
+        assert_eq!(br85.len(), 5);
+        assert!(
+            !br85
+                .iter()
+                .any(|(_, _, s)| matches!(s.pending_fam_rules_slice(), [7, 18] | [18, 7]))
+        );
+    }
+
+    #[test]
+    fn belief_fam_change_exact_total_and_cursor_scaling_r15_01_02() {
+        use crate::data::{FamComboEntry, FamTableEntry, WeightScaling};
+
+        let make_state = |d: &GameData, pending: &[usize], fam_alc: i32, base_cost: i32| {
+            let mut st = ChallengeState::new(d, 1);
+            st.round = 28;
+            st.phase = Phase::FamRuleSuggest;
+            st.fam_alcohol = fam_alc;
+            st.fam_alcohol_max = d.challenge_fam_alcohol_max(28);
+            st.coins = 999;
+            st.set_pending_fam_rules(pending);
+            st.pending_fam_base_cost = base_cost;
+            st
+        };
+
+        // R15-01: scaling all raw weights by `lambda` must keep identical keys and scaled ratios.
+        let p120 = 2.0f32.powi(120);
+        let m120 = 2.0f32.powi(-120);
+        let p115 = 2.0f32.powi(115);
+        let y = 37.0f32 / 32.0;
+        let mut ref_08: Option<u64> = None;
+        let mut ref_12: Option<u64> = None;
+        for lam in [1.0f32, 1.5, 1.25, 1.75] {
+            let mut d = GameData::load_default().unwrap();
+            d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+            d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+            d.hard_fam_skill_weight_mult[0] = p120;
+            d.hard_fam_skill_combo_weight_mult[0] = p120;
+            d.hard_fam_skill_weight_mult[8] = p120;
+            d.hard_fam_skill_combo_weight_mult[8] = p120;
+            d.hard_fam_skill_weight_mult[1] = m120;
+            d.hard_fam_skill_combo_weight_mult[1] = m120;
+            d.hard_fam_skill_weight_mult[2] = m120;
+            d.hard_fam_skill_combo_weight_mult[2] = m120;
+            d.hard_fam_skill_weight_mult[7] = m120;
+            d.hard_fam_skill_weight_mult[18] = p115;
+            d.fam_tables[1].random_pair_cost_pct = 70;
+            d.fam_tables[1].skills = vec![
+                FamTableEntry {
+                    skill_idx: 7,
+                    weight: lam * 2.0f32.powi(-10),
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                },
+                FamTableEntry {
+                    skill_idx: 18,
+                    weight: lam * y * p115,
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                },
+                FamTableEntry {
+                    skill_idx: 18,
+                    weight: lam * 2.0f32.powi(7),
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                },
+            ];
+            d.fam_tables[1].combos = vec![
+                FamComboEntry {
+                    skill_a: Some(0),
+                    skill_b: Some(8),
+                    random_pair: false,
+                    weight: lam * 2.0f32.powi(121),
+                    scaling: WeightScaling::None,
+                    change_cost: 140,
+                },
+                FamComboEntry {
+                    skill_a: Some(1),
+                    skill_b: Some(2),
+                    random_pair: false,
+                    weight: lam * 8.0,
+                    scaling: WeightScaling::None,
+                    change_cost: 140,
+                },
+                FamComboEntry {
+                    skill_a: None,
+                    skill_b: None,
+                    random_pair: true,
+                    weight: lam * y * m120,
+                    scaling: WeightScaling::None,
+                    change_cost: 0,
+                },
+            ];
+            let st = make_state(&d, &[0, 8], 1, 140);
+            let br = st.belief_fam_change_branches(&d, 42);
+            assert_eq!(br.len(), 2, "lam={lam}");
+            let b08 = br
+                .iter()
+                .find(|(_, _, s)| {
+                    s.pending_fam_rules_slice() == [0, 8] && s.pending_fam_base_cost == 140
+                })
+                .expect("missing [0, 8]");
+            let b12 = br
+                .iter()
+                .find(|(_, _, s)| {
+                    s.pending_fam_rules_slice() == [1, 2] && s.pending_fam_base_cost == 140
+                })
+                .expect("missing [1, 2]");
+            let n08 = (b08.0 / f64::from(lam)).to_bits();
+            let n12 = (b12.0 / f64::from(lam)).to_bits();
+            assert_eq!(*ref_08.get_or_insert(n08), n08, "lam={lam}");
+            assert_eq!(*ref_12.get_or_insert(n12), n12, "lam={lam}");
+        }
+
+        // R15-02 Repro A: 1 x N midpoint streaming resolves in linear cursor passes.
+        for n in [512usize, 8192] {
+            let mut d = GameData::load_default().unwrap();
+            d.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+            d.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+            d.hard_fam_skill_weight_mult[0] = p120;
+            d.hard_fam_skill_combo_weight_mult[0] = p120;
+            d.hard_fam_skill_weight_mult[8] = p120;
+            d.hard_fam_skill_combo_weight_mult[8] = p120;
+            d.hard_fam_skill_weight_mult[7] = m120;
+            d.hard_fam_skill_weight_mult[18] = p115;
+            d.fam_tables[1].random_pair_cost_pct = 100;
+            d.fam_tables[1].skills = (0..n)
+                .map(|i| FamTableEntry {
+                    skill_idx: 7,
+                    weight: 2.0f32.powi(-10),
+                    scaling: WeightScaling::None,
+                    change_cost: 100 + i as i32,
+                })
+                .chain(std::iter::once(FamTableEntry {
+                    skill_idx: 18,
+                    weight: p115,
+                    scaling: WeightScaling::None,
+                    change_cost: 100,
+                }))
+                .collect();
+            d.fam_tables[1].combos = vec![
+                FamComboEntry {
+                    skill_a: Some(0),
+                    skill_b: Some(8),
+                    random_pair: false,
+                    weight: p120,
+                    scaling: WeightScaling::None,
+                    change_cost: 140,
+                },
+                FamComboEntry {
+                    skill_a: None,
+                    skill_b: None,
+                    random_pair: true,
+                    weight: m120,
+                    scaling: WeightScaling::None,
+                    change_cost: 0,
+                },
+            ];
+            let st = make_state(&d, &[0, 8], 1, 140);
+            let br = st.belief_fam_change_branches(&d, 42);
+            assert_eq!(br.len(), 1, "n={n}");
+            assert_eq!(br[0].2.pending_fam_rules_slice(), &[0, 8]);
+        }
+
+        // R15-02 Repro B: 512 midpoint fixed [7, 18] rows with no random_pair (and with tiny random_pair).
+        let n_b = 512usize;
+        let mut d_b = GameData::load_default().unwrap();
+        d_b.hard_fam_skill_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d_b.hard_fam_skill_combo_weight_mult = [1.0; NUM_FAM_SKILLS];
+        d_b.hard_fam_skill_weight_mult[0] = p120;
+        d_b.hard_fam_skill_combo_weight_mult[0] = p120;
+        d_b.hard_fam_skill_weight_mult[8] = p120;
+        d_b.hard_fam_skill_combo_weight_mult[8] = p120;
+        d_b.hard_fam_skill_weight_mult[7] = 2.0f32.powi(-118);
+        d_b.hard_fam_skill_combo_weight_mult[7] = 2.0f32.powi(-119);
+        d_b.hard_fam_skill_weight_mult[18] = 2.0f32.powi(-118);
+        d_b.hard_fam_skill_combo_weight_mult[18] = 2.0f32.powi(-119);
+        d_b.fam_tables[1].combo_base_chance = 1.0;
+        d_b.fam_tables[1].random_pair_cost_pct = 100;
+        d_b.fam_tables[1].skills = (0..n_b)
+            .map(|i| FamTableEntry {
+                skill_idx: 7,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 100 + i as i32,
+            })
+            .chain(std::iter::once(FamTableEntry {
+                skill_idx: 18,
+                weight: 1.0,
+                scaling: WeightScaling::None,
+                change_cost: 100,
+            }))
+            .collect();
+        d_b.fam_tables[1].combos = std::iter::once(FamComboEntry {
+            skill_a: Some(0),
+            skill_b: Some(8),
+            random_pair: false,
+            weight: p120,
+            scaling: WeightScaling::None,
+            change_cost: 140,
+        })
+        .chain((0..n_b).map(|i| FamComboEntry {
+            skill_a: Some(7),
+            skill_b: Some(18),
+            random_pair: false,
+            weight: 1.0,
+            scaling: WeightScaling::None,
+            change_cost: 200 + i as i32,
+        }))
+        .collect();
+        let st_b = make_state(&d_b, &[18], 47, 100);
+        let br_b = st_b.belief_fam_change_branches(&d_b, 42);
+        assert_eq!(br_b.len(), n_b + 2);
+        assert!(
+            !br_b
+                .iter()
+                .any(|(_, _, s)| s.pending_fam_rules_slice() == [7, 18])
+        );
+
+        // Add a dominant ID 0 single (2^247) and tiny random_pair (2^-120) so `rand_active` is
+        // true and fixed_map's drain exercises ExactRandCursor::Linear across all 512 overlapping
+        // [7, 18] midpoint entries: `fixed` is `half_delta * (1 - ~2^-720)` while the exact
+        // random overlap adds `~half_delta * 2^-371`, recovering all 512 entries to bit 1.
+        d_b.fam_tables[1].skills.push(FamTableEntry {
+            skill_idx: 0,
+            weight: 2.0f32.powi(127),
+            scaling: WeightScaling::None,
+            change_cost: 100,
+        });
+        d_b.fam_tables[1].combos.push(FamComboEntry {
+            skill_a: None,
+            skill_b: None,
+            random_pair: true,
+            weight: m120,
+            scaling: WeightScaling::None,
+            change_cost: 0,
+        });
+        let br_b_rand = st_b.belief_fam_change_branches(&d_b, 42);
+        assert_eq!(br_b_rand.len(), n_b * 2 + 3);
+        let recovered_718: Vec<u64> = br_b_rand
+            .iter()
+            .filter(|(_, _, s)| s.pending_fam_rules_slice() == [7, 18])
+            .map(|&(hi, _, _)| hi.to_bits())
+            .collect();
+        assert_eq!(recovered_718.len(), n_b);
+        assert!(recovered_718.iter().all(|&b| b == 1));
+
+        // Direct ExactRandCursor parity against brute-force BigUint across Linear, TwoPointer, and Heap.
+        for (a_len, b_len) in [(1usize, 64usize), (2, 64), (4, 32)] {
+            for pct in [100i32, 70, -70] {
+                let raw_singles: Vec<(usize, i32, f64)> = (0..a_len)
+                    .map(|i| {
+                        let c = if pct > 0 {
+                            (i as i32) * 10
+                        } else {
+                            -((i as i32) * 10 + 10)
+                        };
+                        (7, c, (i + 1) as f64)
+                    })
+                    .chain((0..b_len).map(|j| {
+                        let c = if pct > 0 {
+                            (j as i32) * 5
+                        } else {
+                            -((j as i32) * 5 + 5)
+                        };
+                        (18, c, (j + 1) as f64 * 0.5)
+                    }))
+                    .collect();
+                let ctx = ExactFamContext::new(&raw_singles, &[], &[1.0], 1.0, false);
+                let mut brute = std::collections::BTreeMap::<i32, BigUint>::new();
+                for &(_, ca, ref wa) in ctx.single_entries.iter().filter(|e| e.0 == 7) {
+                    for &(_, cb, ref wb) in ctx.single_entries.iter().filter(|e| e.0 == 18) {
+                        let c = fam_random_pair_cost(ca, cb, pct);
+                        brute
+                            .entry(c)
+                            .and_modify(|acc| acc.add_assign(&wa.mul(wb)))
+                            .or_insert_with(|| wa.mul(wb));
+                    }
+                }
+                let (&min_c, _) = brute.first_key_value().unwrap();
+                let (&max_c, _) = brute.last_key_value().unwrap();
+                let mut cursor: Option<ExactRandCursor> = None;
+                let mut saw_heap = false;
+                for target in (min_c - 3)..=(max_c + 3) {
+                    let got = ctx.rand_bucket_z_with_cursor(7, 18, target, pct, &mut cursor);
+                    if matches!(cursor, Some(ExactRandCursor::Heap { .. })) {
+                        saw_heap = true;
+                    }
+                    let expected = brute.get(&target).cloned().unwrap_or_else(BigUint::zero);
+                    assert_eq!(got, expected, "a={a_len} b={b_len} pct={pct} t={target}");
+                }
+                if (a_len, b_len) == (2, 64) {
+                    assert!(saw_heap, "expected (2, 64) pct={pct} to transition to Heap");
+                }
+            }
+        }
     }
 }
