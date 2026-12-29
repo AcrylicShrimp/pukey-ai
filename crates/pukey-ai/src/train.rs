@@ -89,13 +89,10 @@ struct CollectedBatch {
     waves: usize,
     total_crit_rows: usize,
     total_act_rows: usize,
-    prep_secs: f64,
+    pa_secs: f64,
     sub_secs: f64,
     wait_secs: f64,
-    apply_secs: f64,
     tail_waves: usize,
-    #[cfg(test)]
-    completed_ep_ids: Vec<usize>,
 }
 
 impl CollectedBatch {
@@ -114,13 +111,10 @@ impl CollectedBatch {
         self.waves += other.waves;
         self.total_crit_rows += other.total_crit_rows;
         self.total_act_rows += other.total_act_rows;
-        self.prep_secs += other.prep_secs;
+        self.pa_secs += other.pa_secs;
         self.sub_secs += other.sub_secs;
         self.wait_secs += other.wait_secs;
-        self.apply_secs += other.apply_secs;
         self.tail_waves += other.tail_waves;
-        #[cfg(test)]
-        self.completed_ep_ids.append(&mut other.completed_ep_ids);
     }
 }
 
@@ -306,6 +300,8 @@ struct TrainEp {
     trace: Vec<CriticTraceStep>,
     actor_samples: Vec<ActorSample>,
     search: Option<TreeSearch>,
+    search_active: bool,
+    needs_apply: bool,
     local_batch: WaveBatch,
     c_off: usize,
     c_len: usize,
@@ -348,6 +344,8 @@ impl TrainEp {
             trace: Vec::with_capacity(256),
             actor_samples: Vec::with_capacity(128),
             search: None,
+            search_active: false,
+            needs_apply: false,
             local_batch: WaveBatch::new(),
             c_off: 0,
             c_len: 0,
@@ -556,18 +554,25 @@ fn drain_finished_eps(group: &mut Vec<TrainEp>, completed: &mut Vec<(usize, Coll
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_train_group(
+fn apply_and_prepare_train_group(
     data: &GameData,
     group: &mut Vec<TrainEp>,
+    critic_out: &[Val5],
+    actor_out: &[f32],
     next_ep: &mut usize,
-    episode_limit: usize,
-    continuous: bool,
+    episodes: usize,
     seed_base: u64,
     sims: usize,
     target_cap: usize,
     completed: &mut Vec<(usize, CollectedBatch)>,
 ) -> Result<(usize, usize)> {
-    while group.len() < target_cap && (continuous || *next_ep < episode_limit) {
+    if critic_out.iter().any(|v| !v.is_finite()) {
+        anyhow::bail!("non-finite critic output in GPU self-play wave");
+    }
+    if actor_out.iter().any(|x| !x.is_finite()) {
+        anyhow::bail!("non-finite actor output in GPU self-play wave");
+    }
+    while group.len() < target_cap && *next_ep < episodes {
         let idx = *next_ep;
         *next_ep += 1;
         group.push(TrainEp::new(data, idx, seed_base.wrapping_add(idx as u64)));
@@ -576,6 +581,23 @@ fn prepare_train_group(
         return Ok((0, 0));
     }
     let step_ep = |ep: &mut TrainEp| -> Result<()> {
+        if ep.needs_apply {
+            ep.needs_apply = false;
+            if ep.search_active {
+                let c_slice = &critic_out[ep.c_off..ep.c_off + ep.c_len];
+                let a_slice =
+                    &actor_out[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS];
+                let tree = ep.search.as_mut().unwrap();
+                tree.apply_wave(data, c_slice, a_slice);
+                if tree.is_done() {
+                    let res = tree.finish_ref();
+                    validate_search_decision(&res)?;
+                    ep.search_active = false;
+                    let pi_opt = res.is_choice.then_some(res.pi_imp);
+                    ep.record_step(data, res.action, pi_opt);
+                }
+            }
+        }
         ep.local_batch.clear();
         ep.c_len = 0;
         ep.a_len = 0;
@@ -583,12 +605,17 @@ fn prepare_train_group(
             if ep.finished {
                 return Ok(());
             }
-            if ep.search.is_none() {
+            if !ep.search_active {
                 ep.fast_forward_forced(data);
                 if ep.finished {
                     return Ok(());
                 }
-                ep.search = Some(TreeSearch::new(data, &ep.st, sims, ep.gumbel_rng.as_mut()));
+                if let Some(tree) = ep.search.as_mut() {
+                    tree.reset(data, &ep.st, sims, ep.gumbel_rng.as_mut());
+                } else {
+                    ep.search = Some(TreeSearch::new(data, &ep.st, sims, ep.gumbel_rng.as_mut()));
+                }
+                ep.search_active = true;
             }
             let done_now = {
                 let tree = ep.search.as_mut().unwrap();
@@ -598,8 +625,9 @@ fn prepare_train_group(
                 tree.is_done()
             };
             if done_now {
-                let res = ep.search.take().unwrap().finish();
+                let res = ep.search.as_ref().unwrap().finish_ref();
                 validate_search_decision(&res)?;
+                ep.search_active = false;
                 let pi_opt = res.is_choice.then_some(res.pi_imp);
                 ep.record_step(data, res.action, pi_opt);
                 ep.local_batch.clear();
@@ -612,8 +640,9 @@ fn prepare_train_group(
                     tree.is_done()
                 };
                 if finished_now {
-                    let res = ep.search.take().unwrap().finish();
+                    let res = ep.search.as_ref().unwrap().finish_ref();
                     validate_search_decision(&res)?;
+                    ep.search_active = false;
                     let pi_opt = res.is_choice.then_some(res.pi_imp);
                     ep.record_step(data, res.action, pi_opt);
                 }
@@ -622,6 +651,7 @@ fn prepare_train_group(
             }
             ep.c_len = ep.local_batch.critic_rows();
             ep.a_len = ep.local_batch.actor_rows();
+            ep.needs_apply = true;
             return Ok(());
         }
     };
@@ -728,266 +758,6 @@ fn submit_train_group_gpu(
     }
 }
 
-fn apply_train_group(
-    data: &GameData,
-    group: &mut Vec<TrainEp>,
-    critic_out: &[Val5],
-    actor_out: &[f32],
-    completed: &mut Vec<(usize, CollectedBatch)>,
-) -> Result<()> {
-    if critic_out.iter().any(|v| !v.is_finite()) {
-        anyhow::bail!("non-finite critic output in GPU self-play wave");
-    }
-    if actor_out.iter().any(|x| !x.is_finite()) {
-        anyhow::bail!("non-finite actor output in GPU self-play wave");
-    }
-    let apply_ep = |ep: &mut TrainEp| -> Result<()> {
-        if let Some(tree) = ep.search.as_mut() {
-            let c_slice = &critic_out[ep.c_off..ep.c_off + ep.c_len];
-            let a_slice = &actor_out[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS];
-            tree.apply_wave(data, c_slice, a_slice);
-            if tree.is_done() {
-                let res = ep.search.take().unwrap().finish();
-                validate_search_decision(&res)?;
-                let pi_opt = res.is_choice.then_some(res.pi_imp);
-                ep.record_step(data, res.action, pi_opt);
-            }
-        }
-        Ok(())
-    };
-    if group.len() >= PAR_GROUP_THRESHOLD {
-        group.par_iter_mut().try_for_each(apply_ep)?;
-    } else {
-        for ep in group.iter_mut() {
-            apply_ep(ep)?;
-        }
-    }
-    drain_finished_eps(group, completed);
-    Ok(())
-}
-
-struct GpuSelfPlayPool {
-    groups: [Vec<TrainEp>; 2],
-    crit_bufs: [Vec<Val5>; 2],
-    act_bufs: [Vec<f32>; 2],
-    seed_base: u64,
-    next_ep: usize,
-    target_cap: usize,
-}
-
-impl GpuSelfPlayPool {
-    fn new(pool_episodes: usize, seed_base: u64) -> Self {
-        let slot_cap = pool_episodes.clamp(1, SELF_PLAY_CONCURRENCY);
-        let target_cap = slot_cap.div_ceil(2).max(1);
-        Self {
-            groups: [
-                Vec::with_capacity(target_cap),
-                Vec::with_capacity(target_cap),
-            ],
-            crit_bufs: [Vec::new(), Vec::new()],
-            act_bufs: [Vec::new(), Vec::new()],
-            seed_base,
-            next_ep: 0,
-            target_cap,
-        }
-    }
-
-    fn collect_batch(
-        &mut self,
-        data: &GameData,
-        srv: &mut GpuEvalServer,
-        target_episodes: usize,
-        sims: usize,
-        drain_to_empty: bool,
-    ) -> Result<CollectedBatch> {
-        let mut out = CollectedBatch::default();
-        if target_episodes == 0 {
-            return Ok(out);
-        }
-        let continuous = !drain_to_empty;
-        let mut pending: [Option<PendingGroup>; 2] = [None, None];
-        let mut completed: Vec<(usize, CollectedBatch)> = Vec::with_capacity(target_episodes);
-        let mut waves = 0usize;
-        let mut total_crit_rows = 0usize;
-        let mut total_act_rows = 0usize;
-        let mut prep_secs = 0.0f64;
-        let mut sub_secs = 0.0f64;
-        let mut wait_secs = 0.0f64;
-        let mut apply_secs = 0.0f64;
-        let mut tail_waves = 0usize;
-
-        for slot in 0..2 {
-            let tp = Instant::now();
-            let (nc, na) = prepare_train_group(
-                data,
-                &mut self.groups[slot],
-                &mut self.next_ep,
-                target_episodes,
-                continuous,
-                self.seed_base,
-                sims,
-                self.target_cap,
-                &mut completed,
-            )?;
-            prep_secs += tp.elapsed().as_secs_f64();
-            if !self.groups[slot].is_empty() {
-                debug_assert!(nc > 0 || na > 0);
-                if drain_to_empty
-                    && self.groups[slot].len() <= 32
-                    && self.groups[slot].len() < self.target_cap
-                {
-                    tail_waves += 1;
-                }
-                let ts = Instant::now();
-                pending[slot] = Some(submit_train_group_gpu(
-                    srv,
-                    slot,
-                    &self.groups[slot],
-                    nc,
-                    na,
-                    &mut self.crit_bufs[slot],
-                    &mut self.act_bufs[slot],
-                ));
-                sub_secs += ts.elapsed().as_secs_f64();
-                total_crit_rows += nc;
-                total_act_rows += na;
-                waves += 1;
-            }
-        }
-
-        let mut cur = 0usize;
-        while pending[0].is_some() || pending[1].is_some() {
-            if pending[cur].is_none() {
-                cur = 1 - cur;
-            }
-            let mode = pending[cur].take().unwrap();
-            let other = 1 - cur;
-            if matches!(mode, PendingGroup::Async) {
-                let tw = Instant::now();
-                srv.wait_wave_slot(cur, &mut self.crit_bufs[cur], &mut self.act_bufs[cur]);
-                wait_secs += tw.elapsed().as_secs_f64();
-            }
-            let ta = Instant::now();
-            if let Err(err) = apply_train_group(
-                data,
-                &mut self.groups[cur],
-                &self.crit_bufs[cur],
-                &self.act_bufs[cur],
-                &mut completed,
-            ) {
-                srv.drain_wave_slots();
-                return Err(err);
-            }
-            apply_secs += ta.elapsed().as_secs_f64();
-
-            if !drain_to_empty && completed.len() >= target_episodes {
-                if let Some(other_mode) = pending[other].take() {
-                    if matches!(other_mode, PendingGroup::Async) {
-                        let tw = Instant::now();
-                        srv.wait_wave_slot(
-                            other,
-                            &mut self.crit_bufs[other],
-                            &mut self.act_bufs[other],
-                        );
-                        wait_secs += tw.elapsed().as_secs_f64();
-                    }
-                    let ta = Instant::now();
-                    if let Err(err) = apply_train_group(
-                        data,
-                        &mut self.groups[other],
-                        &self.crit_bufs[other],
-                        &self.act_bufs[other],
-                        &mut completed,
-                    ) {
-                        srv.drain_wave_slots();
-                        return Err(err);
-                    }
-                    apply_secs += ta.elapsed().as_secs_f64();
-                }
-                for group in &mut self.groups {
-                    for ep in group {
-                        ep.search = None;
-                        ep.local_batch.clear();
-                    }
-                }
-                break;
-            }
-
-            // Consolidate stragglers into one group once the tail fits in a single small batch.
-            if drain_to_empty
-                && self.next_ep >= target_episodes
-                && self.groups[0].len() + self.groups[1].len() <= 32
-                && pending[other].is_none()
-                && !self.groups[other].is_empty()
-            {
-                let tail = std::mem::take(&mut self.groups[other]);
-                self.groups[cur].extend(tail);
-            }
-
-            let tp = Instant::now();
-            let (nc, na) = prepare_train_group(
-                data,
-                &mut self.groups[cur],
-                &mut self.next_ep,
-                target_episodes,
-                continuous,
-                self.seed_base,
-                sims,
-                self.target_cap,
-                &mut completed,
-            )?;
-            prep_secs += tp.elapsed().as_secs_f64();
-            if !self.groups[cur].is_empty() {
-                debug_assert!(nc > 0 || na > 0);
-                if drain_to_empty
-                    && self.groups[cur].len() <= 32
-                    && self.groups[cur].len() < self.target_cap
-                {
-                    tail_waves += 1;
-                }
-                let ts = Instant::now();
-                pending[cur] = Some(submit_train_group_gpu(
-                    srv,
-                    cur,
-                    &self.groups[cur],
-                    nc,
-                    na,
-                    &mut self.crit_bufs[cur],
-                    &mut self.act_bufs[cur],
-                ));
-                sub_secs += ts.elapsed().as_secs_f64();
-                total_crit_rows += nc;
-                total_act_rows += na;
-                waves += 1;
-            }
-            cur = other;
-        }
-
-        if drain_to_empty {
-            assert_eq!(
-                completed.len(),
-                target_episodes,
-                "GPU collect dropped episodes"
-            );
-        }
-        completed.sort_unstable_by_key(|(idx, _)| *idx);
-        for (_idx, part) in completed {
-            #[cfg(test)]
-            out.completed_ep_ids.push(_idx);
-            out.merge(part);
-        }
-        out.waves = waves;
-        out.total_crit_rows = total_crit_rows;
-        out.total_act_rows = total_act_rows;
-        out.prep_secs = prep_secs;
-        out.sub_secs = sub_secs;
-        out.wait_secs = wait_secs;
-        out.apply_secs = apply_secs;
-        out.tail_waves = tail_waves;
-        Ok(out)
-    }
-}
-
 fn collect_gumbel_pvi_episodes(
     data: &GameData,
     evaluator: &mut WaveEvaluator<'_>,
@@ -1041,7 +811,140 @@ fn collect_gumbel_pvi_episodes(
     let WaveEvaluator::Gpu(srv) = evaluator else {
         unreachable!();
     };
-    GpuSelfPlayPool::new(episodes, seed_base).collect_batch(data, srv, episodes, sims, true)
+    let slot_cap = episodes.min(SELF_PLAY_CONCURRENCY);
+    let target_cap = slot_cap.div_ceil(2).max(1);
+    let mut groups: [Vec<TrainEp>; 2] = [
+        Vec::with_capacity(target_cap),
+        Vec::with_capacity(target_cap),
+    ];
+    let mut crit_bufs: [Vec<Val5>; 2] = [Vec::new(), Vec::new()];
+    let mut act_bufs: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+    let mut pending: [Option<PendingGroup>; 2] = [None, None];
+    let mut completed: Vec<(usize, CollectedBatch)> = Vec::with_capacity(episodes);
+    let mut next_ep = 0usize;
+    let mut waves = 0usize;
+    let mut total_crit_rows = 0usize;
+    let mut total_act_rows = 0usize;
+    let mut pa_secs = 0.0f64;
+    let mut sub_secs = 0.0f64;
+    let mut wait_secs = 0.0f64;
+    let mut tail_waves = 0usize;
+
+    for slot in 0..2 {
+        let tpa = Instant::now();
+        let (nc, na) = apply_and_prepare_train_group(
+            data,
+            &mut groups[slot],
+            &[],
+            &[],
+            &mut next_ep,
+            episodes,
+            seed_base,
+            sims,
+            target_cap,
+            &mut completed,
+        )?;
+        pa_secs += tpa.elapsed().as_secs_f64();
+        if !groups[slot].is_empty() {
+            debug_assert!(nc > 0 || na > 0);
+            if groups[slot].len() <= 32 && groups[slot].len() < target_cap {
+                tail_waves += 1;
+            }
+            let ts = Instant::now();
+            pending[slot] = Some(submit_train_group_gpu(
+                srv,
+                slot,
+                &groups[slot],
+                nc,
+                na,
+                &mut crit_bufs[slot],
+                &mut act_bufs[slot],
+            ));
+            sub_secs += ts.elapsed().as_secs_f64();
+            total_crit_rows += nc;
+            total_act_rows += na;
+            waves += 1;
+        }
+    }
+
+    let mut cur = 0usize;
+    while pending[0].is_some() || pending[1].is_some() {
+        if pending[cur].is_none() {
+            cur = 1 - cur;
+        }
+        let mode = pending[cur].take().unwrap();
+        let other = 1 - cur;
+        if matches!(mode, PendingGroup::Async) {
+            let tw = Instant::now();
+            srv.wait_wave_slot(cur, &mut crit_bufs[cur], &mut act_bufs[cur]);
+            wait_secs += tw.elapsed().as_secs_f64();
+        }
+        // Consolidate stragglers into one group once the tail fits in a single small batch.
+        if next_ep >= episodes
+            && groups[0].len() + groups[1].len() <= 32
+            && pending[other].is_none()
+            && !groups[other].is_empty()
+        {
+            debug_assert!(groups[other].iter().all(|ep| !ep.needs_apply));
+            let tail = std::mem::take(&mut groups[other]);
+            groups[cur].extend(tail);
+        }
+        let tpa = Instant::now();
+        let (nc, na) = match apply_and_prepare_train_group(
+            data,
+            &mut groups[cur],
+            &crit_bufs[cur],
+            &act_bufs[cur],
+            &mut next_ep,
+            episodes,
+            seed_base,
+            sims,
+            target_cap,
+            &mut completed,
+        ) {
+            Ok(dims) => dims,
+            Err(err) => {
+                srv.drain_wave_slots();
+                return Err(err);
+            }
+        };
+        pa_secs += tpa.elapsed().as_secs_f64();
+        if !groups[cur].is_empty() {
+            debug_assert!(nc > 0 || na > 0);
+            if groups[cur].len() <= 32 && groups[cur].len() < target_cap {
+                tail_waves += 1;
+            }
+            let ts = Instant::now();
+            pending[cur] = Some(submit_train_group_gpu(
+                srv,
+                cur,
+                &groups[cur],
+                nc,
+                na,
+                &mut crit_bufs[cur],
+                &mut act_bufs[cur],
+            ));
+            sub_secs += ts.elapsed().as_secs_f64();
+            total_crit_rows += nc;
+            total_act_rows += na;
+            waves += 1;
+        }
+        cur = other;
+    }
+
+    assert_eq!(completed.len(), episodes, "GPU collect dropped episodes");
+    completed.sort_unstable_by_key(|(idx, _)| *idx);
+    for (_, part) in completed {
+        out.merge(part);
+    }
+    out.waves = waves;
+    out.total_crit_rows = total_crit_rows;
+    out.total_act_rows = total_act_rows;
+    out.pa_secs = pa_secs;
+    out.sub_secs = sub_secs;
+    out.wait_secs = wait_secs;
+    out.tail_waves = tail_waves;
+    Ok(out)
 }
 
 /// Builds a round-stratified index schedule keeping every sample at least once while boosting
@@ -1584,9 +1487,6 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         _ => (None, None),
     };
 
-    let mut gpu_pool = gpu_srv
-        .as_ref()
-        .map(|_| GpuSelfPlayPool::new(cfg.episodes_per_iter, cfg.seed));
     let mut rng = Rng::new(cfg.seed ^ 0x9e37_79b9_7f4a_7c15);
 
     for iter in 1..=cfg.iters {
@@ -1594,11 +1494,18 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         let iter_seed = cfg
             .seed
             .wrapping_add((iter as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
-        let collected = match (gpu_srv.as_mut(), gpu_pool.as_mut()) {
-            (Some(srv), Some(pool)) => {
-                pool.collect_batch(data, srv, cfg.episodes_per_iter, cfg.sims, false)?
+        let collected = match gpu_srv.as_mut() {
+            Some(srv) => {
+                let mut ev = WaveEvaluator::Gpu(srv);
+                collect_gumbel_pvi_episodes(
+                    data,
+                    &mut ev,
+                    cfg.episodes_per_iter,
+                    cfg.sims,
+                    iter_seed,
+                )?
             }
-            _ => {
+            None => {
                 let cpu_net = cpu_net_from_model(&net);
                 let mut ev = WaveEvaluator::Cpu(&cpu_net);
                 collect_gumbel_pvi_episodes(
@@ -1686,7 +1593,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         let avg_c = collected.total_crit_rows as f64 / w_f;
         let avg_a = collected.total_act_rows as f64 / w_f;
         println!(
-            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={} crt={} y_c+={} y_n+={} | loss=({act_loss:.4}, {crt_loss:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s (col={col_secs:.2}s[p={:.2} s={:.2} w={:.2} a={:.2}] upd={upd_secs:.2}s waves={} tail={} avg_b={avg_c:.0}/{avg_a:.0})",
+            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={} crt={} y_c+={} y_n+={} | loss=({act_loss:.4}, {crt_loss:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s (col={col_secs:.2}s[pa={:.2} s={:.2} w={:.2}] upd={upd_secs:.2}s waves={} tail={} avg_b={avg_c:.0}/{avg_a:.0})",
             cfg.iters,
             collected.episodes,
             collected.incomplete,
@@ -1698,10 +1605,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
             collected.y_c_pos,
             collected.y_n_cond,
             t0.elapsed().as_secs_f64(),
-            collected.prep_secs,
+            collected.pa_secs,
             collected.sub_secs,
             collected.wait_secs,
-            collected.apply_secs,
             collected.waves,
             collected.tail_waves,
         );
@@ -2567,48 +2473,5 @@ mod tests {
         assert_eq!(gpu_sum.mean_round, cpu_sum.mean_round);
         assert_eq!(gpu_sum.clear_rate, cpu_sum.clear_rate);
         assert_eq!(gpu_sum.zero_death_rate, cpu_sum.zero_death_rate);
-    }
-
-    #[test]
-    fn gpu_self_play_pool_continuous_refill_has_zero_tail_and_valid_samples() {
-        if !pukey_cuda::is_available() {
-            return;
-        }
-        let data = GameData::load_default().unwrap();
-        tch::manual_seed(808);
-        let net = PolicyValueNet::new_with_arch(Device::Cuda(0), crate::model::TEST_SMALL_ARCH);
-        let mut srv = GpuEvalServer::capture(0, &net, CaptureMode::ActorCritic);
-        let mut pool = GpuSelfPlayPool::new(16, 42);
-        let mut seen = std::collections::HashSet::new();
-
-        for round in 0..3 {
-            let batch = pool.collect_batch(&data, &mut srv, 16, 8, false).unwrap();
-            assert!(
-                batch.episodes >= 16,
-                "round {round} expected >= 16 episodes, got {}",
-                batch.episodes
-            );
-            assert_eq!(batch.incomplete, 0, "round {round} had incomplete episodes");
-            assert_eq!(batch.tail_waves, 0, "round {round} had tail waves");
-            assert!(
-                !batch.actor_samples.is_empty() && !batch.critic_samples.is_empty(),
-                "round {round} emitted empty samples"
-            );
-            assert!(batch.actor_samples.iter().all(|s| {
-                s.obs.iter().all(|v| v.is_finite()) && s.target_pi.iter().all(|v| v.is_finite())
-            }));
-            assert!(batch.critic_samples.iter().all(|s| {
-                s.obs.iter().all(|v| v.is_finite())
-                    && s.y_c.is_finite()
-                    && s.y_n.is_finite()
-                    && s.y_r.is_finite()
-                    && s.y_w.is_finite()
-                    && s.y_t.is_finite()
-            }));
-            assert_eq!(batch.completed_ep_ids.len(), batch.episodes);
-            for id in batch.completed_ep_ids {
-                assert!(seen.insert(id), "duplicate episode id {id} across batches");
-            }
-        }
     }
 }

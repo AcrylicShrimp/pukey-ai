@@ -513,7 +513,8 @@ struct GEdge {
     q: f32,
     visits: u32,
     in_flight: u32,
-    outcomes: Vec<GOutcome>,
+    outcomes_start: u32,
+    outcomes_len: u32,
 }
 
 struct GNode {
@@ -525,7 +526,30 @@ struct GNode {
     fully_resolved: bool,
     total_visits: u32,
     in_flight: u32,
-    edges: Vec<GEdge>,
+    edges_start: u32,
+    edges_len: u16,
+}
+
+#[inline]
+fn node_edges<'a>(node: &GNode, edges: &'a [GEdge]) -> &'a [GEdge] {
+    let start = node.edges_start as usize;
+    &edges[start..start + node.edges_len as usize]
+}
+
+#[inline]
+fn edge_outcomes<'a>(edge: &GEdge, outcomes: &'a [GOutcome]) -> &'a [GOutcome] {
+    let start = edge.outcomes_start as usize;
+    &outcomes[start..start + edge.outcomes_len as usize]
+}
+
+#[inline]
+fn abs_edge_idx(node: &GNode, rel_e_idx: usize) -> usize {
+    node.edges_start as usize + rel_e_idx
+}
+
+#[inline]
+fn abs_outcome_idx(edge: &GEdge, rel_o_idx: usize) -> usize {
+    edge.outcomes_start as usize + rel_o_idx
 }
 
 enum OutcomeSpec {
@@ -545,7 +569,6 @@ enum OutcomeSpec {
         weight: f64,
         weight_lo: f64,
         toast_d: f32,
-        state: Box<ChallengeState>,
         c_idx: usize,
         a_idx: Option<usize>,
         mask: Option<[bool; NUM_ACTIONS]>,
@@ -625,12 +648,14 @@ enum SearchPhase {
     Done,
 }
 
-fn build_edges(
+fn build_edges_into(
     data: &GameData,
     st: &ChallengeState,
     legal_mask: &[bool; NUM_ACTIONS],
     lp: &[f32; NUM_ACTIONS],
-) -> Vec<GEdge> {
+    edges_out: &mut Vec<GEdge>,
+) -> (u32, u16) {
+    let start = u32::try_from(edges_out.len()).expect("edge arena overflow");
     let eff_mask = effective_action_mask(data, st, legal_mask);
     let mut class_members: [([usize; 3], u8, f32); NUM_ACTIONS] = [([0; 3], 0, 0.0); NUM_ACTIONS];
     let mut cm_len = 0usize;
@@ -670,7 +695,7 @@ fn build_edges(
     }
 
     if cm_len == 0 {
-        return Vec::new();
+        return (start, 0);
     }
 
     let mut max_lp = f32::NEG_INFINITY;
@@ -700,11 +725,11 @@ fn build_edges(
         }
     }
 
-    let mut edges = Vec::with_capacity(cm_len);
+    edges_out.reserve(cm_len);
     for (i, &(members, members_len, _)) in class_members[..cm_len].iter().enumerate() {
         let prior = priors[i];
         let p_clamped = prior.max(1.0e-12);
-        edges.push(GEdge {
+        edges_out.push(GEdge {
             action: members[0],
             members,
             members_len,
@@ -719,10 +744,11 @@ fn build_edges(
             q: 0.0,
             visits: 0,
             in_flight: 0,
-            outcomes: Vec::new(),
+            outcomes_start: 0,
+            outcomes_len: 0,
         });
     }
-    edges
+    (start, u16::try_from(cm_len).expect("edge count overflow"))
 }
 
 fn sample_gumbel_open(rng: &mut Rng) -> f32 {
@@ -765,8 +791,9 @@ fn softmax_into(scores: &[f32], out: &mut [f32]) {
 
 /// Computes Danihelka et al. (ICLR 2022) `prior_logit + sigma(completedQ)` scores and clean
 /// `g = 0` improved policy `pi_imp` over all surviving equivalence classes at `node`.
-fn improved_policy(node: &GNode) -> ([f32; NUM_ACTIONS], [f32; NUM_ACTIONS]) {
-    let n = node.edges.len();
+fn improved_policy(node: &GNode, all_edges: &[GEdge]) -> ([f32; NUM_ACTIONS], [f32; NUM_ACTIONS]) {
+    let edges = node_edges(node, all_edges);
+    let n = edges.len();
     debug_assert!(n <= NUM_ACTIONS);
     let mut pi = [0.0f32; NUM_ACTIONS];
     let mut scores = [0.0f32; NUM_ACTIONS];
@@ -777,7 +804,7 @@ fn improved_policy(node: &GNode) -> ([f32; NUM_ACTIONS], [f32; NUM_ACTIONS]) {
     let mut cq = [0.0f32; NUM_ACTIONS];
     let mut q_max = f32::NEG_INFINITY;
     let mut max_n = 0u32;
-    for (i, e) in node.edges.iter().enumerate() {
+    for (i, e) in edges.iter().enumerate() {
         let val = if e.visits > 0 { e.q } else { v_mix_u };
         cq[i] = val;
         if val > q_max {
@@ -788,7 +815,7 @@ fn improved_policy(node: &GNode) -> ([f32; NUM_ACTIONS], [f32; NUM_ACTIONS]) {
         }
     }
     if !cq[..n].iter().all(|v| v.is_finite()) {
-        for (i, e) in node.edges.iter().enumerate() {
+        for (i, e) in edges.iter().enumerate() {
             scores[i] = e.prior_logit;
         }
         softmax_into(&scores[..n], &mut pi[..n]);
@@ -805,7 +832,7 @@ fn improved_policy(node: &GNode) -> ([f32; NUM_ACTIONS], [f32; NUM_ACTIONS]) {
     let span = (q_max - q_min).clamp(Q_SPAN_FLOOR, Q_SPAN_CAP);
     let scale = (C_VISIT + max_n as f32) * C_SCALE / span;
 
-    for (i, e) in node.edges.iter().enumerate() {
+    for (i, e) in edges.iter().enumerate() {
         let sigma = scale * (cq[i].max(q_floor) - q_min);
         scores[i] = e.prior_logit + sigma;
     }
@@ -814,11 +841,11 @@ fn improved_policy(node: &GNode) -> ([f32; NUM_ACTIONS], [f32; NUM_ACTIONS]) {
 }
 
 /// Exact Mctx raw-prior-weighted mixed value over visited actions (never uses `improved_policy`).
-fn recompute_node_v_mix(node: &mut GNode) {
+fn recompute_node_v_mix(node: &mut GNode, all_edges: &[GEdge]) {
     let mut sum_p = 0.0f32;
     let mut weighted = Val5::ZERO;
     let mut n_tot = 0u32;
-    for e in &node.edges {
+    for e in node_edges(node, all_edges) {
         if e.visits > 0 {
             sum_p += e.prior;
             weighted = weighted.add_scaled(e.prior, e.q_vec);
@@ -849,38 +876,33 @@ fn recompute_node_v_mix(node: &mut GNode) {
 }
 
 /// Returns the best resolved action index once every legal action of `node` is fully resolved.
-fn best_resolved_edge_idx(node: &GNode) -> Option<usize> {
+fn best_resolved_edge_idx(node: &GNode, all_edges: &[GEdge]) -> Option<usize> {
+    let edges = node_edges(node, all_edges);
     if !node.fully_resolved
-        || node.edges.is_empty()
-        || !node
-            .edges
-            .iter()
-            .all(|e| e.q.is_finite() && e.q_vec.is_finite())
+        || edges.is_empty()
+        || !edges.iter().all(|e| e.q.is_finite() && e.q_vec.is_finite())
     {
         return None;
     }
-    (0..node.edges.len()).max_by(|&a, &b| {
-        node.edges[a]
+    (0..edges.len()).max_by(|&a, &b| {
+        edges[a]
             .q
-            .total_cmp(&node.edges[b].q)
-            .then_with(|| {
-                node.edges[a]
-                    .prior_logit
-                    .total_cmp(&node.edges[b].prior_logit)
-            })
-            .then_with(|| node.edges[b].action.cmp(&node.edges[a].action))
+            .total_cmp(&edges[b].q)
+            .then_with(|| edges[a].prior_logit.total_cmp(&edges[b].prior_logit))
+            .then_with(|| edges[b].action.cmp(&edges[a].action))
     })
 }
 
 /// Optimal tie-set policy over a fully resolved node (prior-softmax strictly across max-Q actions).
-fn resolved_policy(node: &GNode, best_idx: usize) -> [f32; NUM_ACTIONS] {
-    let n = node.edges.len();
+fn resolved_policy(node: &GNode, all_edges: &[GEdge], best_idx: usize) -> [f32; NUM_ACTIONS] {
+    let edges = node_edges(node, all_edges);
+    let n = edges.len();
     debug_assert!(n <= NUM_ACTIONS);
-    let max_q = node.edges[best_idx].q;
+    let max_q = edges[best_idx].q;
     let mut opt_indices = [0usize; NUM_ACTIONS];
     let mut opt_logits = [0.0f32; NUM_ACTIONS];
     let mut opt_len = 0usize;
-    for (i, e) in node.edges.iter().enumerate() {
+    for (i, e) in edges.iter().enumerate() {
         if e.q == max_q {
             opt_indices[opt_len] = i;
             opt_logits[opt_len] = e.prior_logit;
@@ -899,8 +921,9 @@ fn resolved_policy(node: &GNode, best_idx: usize) -> [f32; NUM_ACTIONS] {
 /// Returns the value propagated from a child node to its parent during Bellman backup.
 /// Once every legal action of a node is fully resolved, propagate the exact best action Q instead
 /// of the stale critic-blended `v_mix_vec` (which remains strictly for unvisited Q completion).
-fn node_backup_val(node: &GNode) -> Val5 {
-    best_resolved_edge_idx(node).map_or(node.v_mix_vec, |i| node.edges[i].q_vec)
+fn node_backup_val(node: &GNode, all_edges: &[GEdge]) -> Val5 {
+    best_resolved_edge_idx(node, all_edges)
+        .map_or(node.v_mix_vec, |i| node_edges(node, all_edges)[i].q_vec)
 }
 
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
@@ -977,6 +1000,23 @@ fn weighted_mean_f32(outcomes: &[GOutcome], field: fn(Val5) -> f32) -> f32 {
             vi.is_finite() && (if vi == 0.0 { 0u32 } else { vi.to_bits() }) == key0
         }) {
             return if v0_raw == 0.0 { 0.0 } else { v0_raw };
+        }
+    }
+    if outcomes.len() == 2
+        && outcomes[0].weight_lo == 0.0
+        && outcomes[1].weight_lo == 0.0
+        && outcomes[0].weight == outcomes[1].weight
+    {
+        let v1_raw = field(outcomes[1].val);
+        if v0_raw.is_finite() && v1_raw.is_finite() {
+            let e0 = (v0_raw.to_bits() >> 23) & 0xff;
+            let e1 = (v1_raw.to_bits() >> 23) & 0xff;
+            let exact_in_f64 =
+                v0_raw == 0.0 || v1_raw == 0.0 || (e0 > 0 && e1 > 0 && e0.abs_diff(e1) <= 28);
+            if exact_in_f64 {
+                let res = (0.5 * (f64::from(v0_raw) + f64::from(v1_raw))) as f32;
+                return if res == 0.0 { 0.0 } else { res };
+            }
         }
     }
     WEIGHTED_MEAN_SCRATCH.with(|cell| {
@@ -1110,28 +1150,29 @@ fn weighted_mean_f32(outcomes: &[GOutcome], field: fn(Val5) -> f32) -> f32 {
     })
 }
 
-fn recompute_edge_q(edge: &mut GEdge) {
-    if !edge.expanded || edge.outcomes.is_empty() {
+fn recompute_edge_q(edge: &mut GEdge, all_outcomes: &[GOutcome]) {
+    let outcomes = edge_outcomes(edge, all_outcomes);
+    if !edge.expanded || outcomes.is_empty() {
         return;
     }
     let q = Val5 {
-        c: weighted_mean_f32(&edge.outcomes, |v| v.c),
-        n: weighted_mean_f32(&edge.outcomes, |v| v.n),
-        r: weighted_mean_f32(&edge.outcomes, |v| v.r),
-        w: weighted_mean_f32(&edge.outcomes, |v| v.w),
-        m: weighted_mean_f32(&edge.outcomes, |v| v.m),
+        c: weighted_mean_f32(outcomes, |v| v.c),
+        n: weighted_mean_f32(outcomes, |v| v.n),
+        r: weighted_mean_f32(outcomes, |v| v.r),
+        w: weighted_mean_f32(outcomes, |v| v.w),
+        m: weighted_mean_f32(outcomes, |v| v.m),
     };
     edge.q_vec = q;
     edge.q = q.utility();
 }
 
 /// Interior deterministic Eq. 14 action selection matching `pi_imp`, skipping fully resolved arms.
-fn select_interior_edge_eq14(node: &GNode) -> Option<usize> {
-    let (pi_imp, _) = improved_policy(node);
+fn select_interior_edge_eq14(node: &GNode, all_edges: &[GEdge]) -> Option<usize> {
+    let (pi_imp, _) = improved_policy(node, all_edges);
     let denom = 1.0 + (node.total_visits + node.in_flight) as f32;
     let mut best_idx: Option<usize> = None;
     let mut best_score = f32::NEG_INFINITY;
-    for (i, e) in node.edges.iter().enumerate() {
+    for (i, e) in node_edges(node, all_edges).iter().enumerate() {
         if e.fully_resolved {
             continue;
         }
@@ -1145,10 +1186,15 @@ fn select_interior_edge_eq14(node: &GNode) -> Option<usize> {
 }
 
 /// Conditional probability-matching selector restricted strictly to unresolved continuing outcomes.
-fn select_chance_outcome(nodes: &[GNode], edge: &GEdge) -> Option<usize> {
+fn select_chance_outcome(
+    nodes: &[GNode],
+    edge: &GEdge,
+    all_outcomes: &[GOutcome],
+) -> Option<usize> {
+    let outcomes = edge_outcomes(edge, all_outcomes);
     let mut w_cont_sum = 0.0f64;
     let mut cont_visits_sum = 0u32;
-    for o in &edge.outcomes {
+    for o in outcomes {
         if !o.resolved
             && let Some(cid) = o.child_node
             && !nodes[cid].fully_resolved
@@ -1163,7 +1209,7 @@ fn select_chance_outcome(nodes: &[GNode], edge: &GEdge) -> Option<usize> {
     let denom = 1.0 + cont_visits_sum as f64;
     let mut best_idx: Option<usize> = None;
     let mut best_score = f64::NEG_INFINITY;
-    for (i, o) in edge.outcomes.iter().enumerate() {
+    for (i, o) in outcomes.iter().enumerate() {
         if o.resolved {
             continue;
         }
@@ -1194,16 +1240,23 @@ fn backup_continuing_val(child: Val5, toast_d: f32) -> Val5 {
     }
 }
 
-fn unwind_in_flight(nodes: &mut [GNode], path: &[PathStep]) {
+fn unwind_in_flight(
+    nodes: &mut [GNode],
+    edges: &mut [GEdge],
+    outcomes: &mut [GOutcome],
+    path: &[PathStep],
+) {
     for &step in path {
         let n = &mut nodes[step.node as usize];
         debug_assert!(n.in_flight > 0);
         n.in_flight -= 1;
-        let e = &mut n.edges[step.edge as usize];
+        let e_abs = abs_edge_idx(n, step.edge as usize);
+        let e = &mut edges[e_abs];
         debug_assert!(e.in_flight > 0);
         e.in_flight -= 1;
         if step.outcome != NO_OUTCOME {
-            let o = &mut e.outcomes[step.outcome as usize];
+            let o_abs = abs_outcome_idx(e, step.outcome as usize);
+            let o = &mut outcomes[o_abs];
             debug_assert!(o.in_flight > 0);
             o.in_flight -= 1;
         }
@@ -1217,6 +1270,7 @@ fn build_expand_edge_specs(
     root_crn: u64,
     next_depth: usize,
     batch: &mut WaveBatch,
+    pending_states: &mut Vec<ChallengeState>,
 ) -> Vec<OutcomeSpec> {
     let toast_d = if is_toast_action(parent_st, act) {
         1.0f32
@@ -1313,11 +1367,11 @@ fn build_expand_edge_specs(
         } else {
             (None, None)
         };
+        pending_states.push(next_st);
         specs.push(OutcomeSpec::NewChild {
             weight,
             weight_lo,
             toast_d,
-            state: Box::new(next_st),
             c_idx,
             a_idx,
             mask: mask_opt,
@@ -1327,20 +1381,26 @@ fn build_expand_edge_specs(
     specs
 }
 
-fn materialize_outcomes(
+#[allow(clippy::too_many_arguments)]
+fn materialize_outcomes_into(
     data: &GameData,
     nodes: &mut Vec<GNode>,
+    edges: &mut Vec<GEdge>,
+    outcomes: &mut Vec<GOutcome>,
+    st_drain: &mut std::vec::Drain<'_, ChallengeState>,
     specs: Vec<OutcomeSpec>,
     critic_out: &[Val5],
     actor_out: &[f32],
-) -> Vec<GOutcome> {
+) -> (u32, u32) {
     let read_actor = |a_idx: usize| -> [f32; NUM_ACTIONS] {
         let start = a_idx * NUM_ACTIONS;
         let mut lp = [0.0f32; NUM_ACTIONS];
         lp.copy_from_slice(&actor_out[start..start + NUM_ACTIONS]);
         lp
     };
-    let mut outcomes = Vec::with_capacity(specs.len());
+    let start = u32::try_from(outcomes.len()).expect("outcome arena overflow");
+    let count = u32::try_from(specs.len()).expect("outcome count overflow");
+    outcomes.reserve(specs.len());
     for spec in specs {
         match spec {
             OutcomeSpec::Fixed {
@@ -1402,23 +1462,26 @@ fn materialize_outcomes(
                 weight,
                 weight_lo,
                 toast_d,
-                state,
                 c_idx,
                 a_idx,
                 mask,
             } => {
+                let state = st_drain
+                    .next()
+                    .expect("pending_states must match NewChild order");
                 let cv = critic_out[c_idx];
-                let (actor_expanded, edges) = match (a_idx, mask) {
+                let (actor_expanded, edges_start, edges_len) = match (a_idx, mask) {
                     (Some(ai), Some(mk)) => {
                         let lp = read_actor(ai);
-                        (true, build_edges(data, &state, &mk, &lp))
+                        let (es, el) = build_edges_into(data, &state, &mk, &lp, edges);
+                        (true, es, el)
                     }
-                    _ => (false, Vec::new()),
+                    _ => (false, 0, 0),
                 };
-                let resolved = actor_expanded && edges.is_empty();
+                let resolved = actor_expanded && edges_len == 0;
                 let cid = nodes.len();
                 nodes.push(GNode {
-                    state: *state,
+                    state,
                     v_init_vec: cv,
                     v_mix_vec: cv,
                     actor_expanded,
@@ -1426,7 +1489,8 @@ fn materialize_outcomes(
                     fully_resolved: resolved,
                     total_visits: 0,
                     in_flight: 0,
-                    edges,
+                    edges_start,
+                    edges_len,
                 });
                 outcomes.push(GOutcome {
                     weight,
@@ -1442,21 +1506,24 @@ fn materialize_outcomes(
             }
         }
     }
-    outcomes
+    (start, count)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_expand_edge_job(
     data: &GameData,
-    nodes: &mut [GNode],
+    nodes: &[GNode],
+    edges: &mut [GEdge],
     root_crn: u64,
     node_id: usize,
     edge_idx: usize,
     next_depth: usize,
     path: PathBuf,
     batch: &mut WaveBatch,
+    pending_states: &mut Vec<ChallengeState>,
 ) -> WaveJob {
-    let act = nodes[node_id].edges[edge_idx].action;
+    let e_abs = abs_edge_idx(&nodes[node_id], edge_idx);
+    let act = edges[e_abs].action;
     let specs = build_expand_edge_specs(
         data,
         &nodes[node_id].state,
@@ -1464,8 +1531,9 @@ fn build_expand_edge_job(
         root_crn,
         next_depth,
         batch,
+        pending_states,
     );
-    nodes[node_id].edges[edge_idx].expanding_in_wave = true;
+    edges[e_abs].expanding_in_wave = true;
     WaveJob::ExpandEdge {
         path,
         node_id,
@@ -1488,6 +1556,9 @@ pub struct TreeSearch {
     spent: usize,
     phase: SearchPhase,
     nodes: Vec<GNode>,
+    edges: Vec<GEdge>,
+    outcomes: Vec<GOutcome>,
+    pending_states: Vec<ChallengeState>,
     active: Vec<usize>,
     num_rounds: usize,
     round_idx: usize,
@@ -1506,56 +1577,23 @@ impl TreeSearch {
         data: &GameData,
         state: &ChallengeState,
         sims: usize,
-        mut gumbel_rng: Option<&mut Rng>,
+        gumbel_rng: Option<&mut Rng>,
     ) -> Self {
-        let mut root_mask = [false; NUM_ACTIONS];
-        state.legal_action_mask(data, &mut root_mask);
-        let eff_mask = effective_action_mask(data, state, &root_mask);
-        let mut root_gumbels = Vec::new();
-        let has_gumbel = gumbel_rng.is_some();
-        let mut class_reps: Vec<usize> = Vec::with_capacity(16);
-        for (act, &ok) in eff_mask.iter().enumerate() {
-            if !ok {
-                continue;
-            }
-            if (9..27).contains(&act) {
-                let base = 9 + ((act - 9) / 3) * 3;
-                let slot = act - base;
-                let dup = class_reps.iter().any(|&rep| {
-                    (9..27).contains(&rep)
-                        && 9 + ((rep - 9) / 3) * 3 == base
-                        && are_slots_symmetric(state, rep - base, slot)
-                });
-                if dup {
-                    continue;
-                }
-            }
-            class_reps.push(act);
-            if let Some(rng) = gumbel_rng.as_mut() {
-                root_gumbels.push(sample_gumbel_open(rng));
-            }
-        }
-        let num_classes = class_reps.len();
-        let forced_action = (num_classes == 1).then(|| class_reps[0]);
-
-        let phase = if num_classes == 0 {
-            SearchPhase::Done
-        } else {
-            SearchPhase::InitRoot
-        };
-
-        Self {
+        let mut tree = Self {
             root_state: state.clone(),
-            root_mask,
+            root_mask: [false; NUM_ACTIONS],
             root_lp: [-1.0e9; NUM_ACTIONS],
-            root_crn: state.root_crn_seed(),
-            root_gumbels,
-            class_reps,
-            has_gumbel,
-            sims,
+            root_crn: 0,
+            root_gumbels: Vec::new(),
+            class_reps: Vec::with_capacity(16),
+            has_gumbel: false,
+            sims: 0,
             spent: 0,
-            phase,
+            phase: SearchPhase::Done,
             nodes: Vec::new(),
+            edges: Vec::new(),
+            outcomes: Vec::new(),
+            pending_states: Vec::new(),
             active: Vec::new(),
             num_rounds: 0,
             round_idx: 0,
@@ -1563,8 +1601,71 @@ impl TreeSearch {
             done: [0; ROOT_TOP_K],
             rr_cursor: 0,
             pending_jobs: Vec::new(),
-            forced_action,
+            forced_action: None,
+        };
+        tree.reset(data, state, sims, gumbel_rng);
+        tree
+    }
+
+    /// Resets this tree for a new decision while retaining all arena capacities.
+    pub fn reset(
+        &mut self,
+        data: &GameData,
+        state: &ChallengeState,
+        sims: usize,
+        mut gumbel_rng: Option<&mut Rng>,
+    ) {
+        self.nodes.clear();
+        self.edges.clear();
+        self.outcomes.clear();
+        self.pending_states.clear();
+        self.pending_jobs.clear();
+        self.active.clear();
+        self.class_reps.clear();
+        self.root_gumbels.clear();
+
+        state.clone_into(&mut self.root_state);
+        self.root_mask = [false; NUM_ACTIONS];
+        self.root_state.legal_action_mask(data, &mut self.root_mask);
+        let eff_mask = effective_action_mask(data, &self.root_state, &self.root_mask);
+        self.has_gumbel = gumbel_rng.is_some();
+        for (act, &ok) in eff_mask.iter().enumerate() {
+            if !ok {
+                continue;
+            }
+            if (9..27).contains(&act) {
+                let base = 9 + ((act - 9) / 3) * 3;
+                let slot = act - base;
+                let dup = self.class_reps.iter().any(|&rep| {
+                    (9..27).contains(&rep)
+                        && 9 + ((rep - 9) / 3) * 3 == base
+                        && are_slots_symmetric(&self.root_state, rep - base, slot)
+                });
+                if dup {
+                    continue;
+                }
+            }
+            self.class_reps.push(act);
+            if let Some(rng) = gumbel_rng.as_mut() {
+                self.root_gumbels.push(sample_gumbel_open(rng));
+            }
         }
+        let num_classes = self.class_reps.len();
+        self.forced_action = (num_classes == 1).then(|| self.class_reps[0]);
+        self.root_lp = [-1.0e9; NUM_ACTIONS];
+        self.root_crn = self.root_state.root_crn_seed();
+        self.sims = sims;
+        self.spent = 0;
+        self.phase = if num_classes == 0 {
+            SearchPhase::Done
+        } else {
+            SearchPhase::InitRoot
+        };
+        self.num_rounds = 0;
+        self.round_idx = 0;
+        self.targets = [0; ROOT_TOP_K];
+        self.done = [0; ROOT_TOP_K];
+        self.rr_cursor = 0;
     }
 
     #[inline]
@@ -1579,10 +1680,11 @@ impl TreeSearch {
             self.phase = SearchPhase::Done;
             return;
         }
+        let root_edges = node_edges(&self.nodes[0], &self.edges);
         let mut unresolved_pos = [0usize; ROOT_TOP_K];
         let mut u_len = 0usize;
         for pos in 0..a_len {
-            if !self.nodes[0].edges[self.active[pos]].fully_resolved {
+            if !root_edges[self.active[pos]].fully_resolved {
                 unresolved_pos[u_len] = pos;
                 u_len += 1;
             }
@@ -1616,19 +1718,19 @@ impl TreeSearch {
             self.phase = SearchPhase::Done;
             return;
         }
-        let (_, scores) = improved_policy(&self.nodes[0]);
-        let root = &self.nodes[0];
+        let (_, scores) = improved_policy(&self.nodes[0], &self.edges);
+        let root_edges = node_edges(&self.nodes[0], &self.edges);
         self.active.sort_by(|&a, &b| {
-            let sa = root.edges[a].gumbel + scores[a];
-            let sb = root.edges[b].gumbel + scores[b];
+            let sa = root_edges[a].gumbel + scores[a];
+            let sb = root_edges[b].gumbel + scores[b];
             sb.total_cmp(&sa)
-                .then_with(|| root.edges[b].q.total_cmp(&root.edges[a].q))
+                .then_with(|| root_edges[b].q.total_cmp(&root_edges[a].q))
                 .then_with(|| {
-                    root.edges[b]
+                    root_edges[b]
                         .prior_logit
-                        .total_cmp(&root.edges[a].prior_logit)
+                        .total_cmp(&root_edges[a].prior_logit)
                 })
-                .then_with(|| root.edges[a].action.cmp(&root.edges[b].action))
+                .then_with(|| root_edges[a].action.cmp(&root_edges[b].action))
         });
         let keep = self.active.len().div_ceil(2).max(1);
         self.active.truncate(keep);
@@ -1668,6 +1770,7 @@ impl TreeSearch {
                             self.root_crn,
                             1,
                             batch,
+                            &mut self.pending_states,
                         );
                         pre_expand.push((act, specs));
                     }
@@ -1679,35 +1782,36 @@ impl TreeSearch {
                 });
             }
             SearchPhase::PreExpand => {
-                let mut jobs = Vec::with_capacity(self.active.len());
+                self.pending_jobs.reserve(self.active.len());
                 for i in 0..self.active.len() {
                     let arm_idx = self.active[i];
-                    if !self.nodes[0].edges[arm_idx].expanded && self.spent < self.sims {
+                    let e_abs = abs_edge_idx(&self.nodes[0], arm_idx);
+                    if !self.edges[e_abs].expanded && self.spent < self.sims {
                         self.nodes[0].in_flight += 1;
-                        self.nodes[0].edges[arm_idx].in_flight += 1;
+                        self.edges[e_abs].in_flight += 1;
                         self.spent += 1;
                         let mut path = PathBuf::new();
                         path.push(0, arm_idx, NO_OUTCOME);
                         let job = build_expand_edge_job(
                             data,
-                            &mut self.nodes,
+                            &self.nodes,
+                            &mut self.edges,
                             self.root_crn,
                             0,
                             arm_idx,
                             1,
                             path,
                             batch,
+                            &mut self.pending_states,
                         );
-                        jobs.push(job);
+                        self.pending_jobs.push(job);
                     }
                 }
-                if jobs.is_empty() {
+                if self.pending_jobs.is_empty() {
                     self.init_halving_round();
                     if self.phase == SearchPhase::Halving {
                         self.prepare_wave(data, batch);
                     }
-                } else {
-                    self.pending_jobs = jobs;
                 }
             }
             SearchPhase::Halving => {
@@ -1716,13 +1820,16 @@ impl TreeSearch {
                 let mut leftover = 0usize;
                 let mut open_pos = [0usize; ROOT_TOP_K];
                 let mut open_len = 0usize;
-                for pos in 0..a_len {
-                    if self.nodes[0].edges[self.active[pos]].fully_resolved {
-                        leftover += self.targets[pos].saturating_sub(self.done[pos]);
-                        self.targets[pos] = self.done[pos];
-                    } else {
-                        open_pos[open_len] = pos;
-                        open_len += 1;
+                {
+                    let root_edges = node_edges(&self.nodes[0], &self.edges);
+                    for pos in 0..a_len {
+                        if root_edges[self.active[pos]].fully_resolved {
+                            leftover += self.targets[pos].saturating_sub(self.done[pos]);
+                            self.targets[pos] = self.done[pos];
+                        } else {
+                            open_pos[open_len] = pos;
+                            open_len += 1;
+                        }
                     }
                 }
                 if leftover > 0 && open_len > 0 {
@@ -1743,11 +1850,11 @@ impl TreeSearch {
                     return;
                 }
 
-                let mut jobs = Vec::with_capacity(WAVE_WIDTH);
+                self.pending_jobs.reserve(WAVE_WIDTH);
                 let mut spins = 0usize;
                 let mut hit_wave_conflict = false;
 
-                while jobs.len() < WAVE_WIDTH
+                while self.pending_jobs.len() < WAVE_WIDTH
                     && self.spent < self.sims
                     && spins < a_len
                     && !hit_wave_conflict
@@ -1755,14 +1862,15 @@ impl TreeSearch {
                     let pos = self.rr_cursor % a_len;
                     self.rr_cursor += 1;
                     let arm_idx = self.active[pos];
-                    if self.nodes[0].edges[arm_idx].fully_resolved {
+                    if node_edges(&self.nodes[0], &self.edges)[arm_idx].fully_resolved {
                         let extra = self.targets[pos].saturating_sub(self.done[pos]);
                         self.targets[pos] = self.done[pos];
                         if extra > 0 {
+                            let root_edges = node_edges(&self.nodes[0], &self.edges);
                             let mut rem_open = [0usize; ROOT_TOP_K];
                             let mut rem_len = 0usize;
                             for p in 0..a_len {
-                                if !self.nodes[0].edges[self.active[p]].fully_resolved {
+                                if !root_edges[self.active[p]].fully_resolved {
                                     rem_open[rem_len] = p;
                                     rem_len += 1;
                                 }
@@ -1788,49 +1896,67 @@ impl TreeSearch {
                     let mut depth = 0usize;
 
                     let maybe_job = loop {
+                        let e_abs = abs_edge_idx(&self.nodes[cur_node], cur_edge);
                         self.nodes[cur_node].in_flight += 1;
-                        self.nodes[cur_node].edges[cur_edge].in_flight += 1;
+                        self.edges[e_abs].in_flight += 1;
 
-                        if !self.nodes[cur_node].edges[cur_edge].expanded {
-                            if self.nodes[cur_node].edges[cur_edge].expanding_in_wave {
+                        if !self.edges[e_abs].expanded {
+                            if self.edges[e_abs].expanding_in_wave {
                                 path.push(cur_node, cur_edge, NO_OUTCOME);
-                                unwind_in_flight(&mut self.nodes, path.as_slice());
+                                unwind_in_flight(
+                                    &mut self.nodes,
+                                    &mut self.edges,
+                                    &mut self.outcomes,
+                                    path.as_slice(),
+                                );
                                 hit_wave_conflict = true;
                                 break None;
                             }
                             path.push(cur_node, cur_edge, NO_OUTCOME);
                             let job = build_expand_edge_job(
                                 data,
-                                &mut self.nodes,
+                                &self.nodes,
+                                &mut self.edges,
                                 self.root_crn,
                                 cur_node,
                                 cur_edge,
                                 depth + 1,
                                 path,
                                 batch,
+                                &mut self.pending_states,
                             );
                             break Some(job);
                         }
 
                         depth += 1;
-                        let Some(o_idx) = select_chance_outcome(
-                            &self.nodes,
-                            &self.nodes[cur_node].edges[cur_edge],
-                        ) else {
+                        let Some(o_idx) =
+                            select_chance_outcome(&self.nodes, &self.edges[e_abs], &self.outcomes)
+                        else {
                             path.push(cur_node, cur_edge, NO_OUTCOME);
-                            unwind_in_flight(&mut self.nodes, path.as_slice());
-                            self.nodes[cur_node].edges[cur_edge].fully_resolved = true;
+                            unwind_in_flight(
+                                &mut self.nodes,
+                                &mut self.edges,
+                                &mut self.outcomes,
+                                path.as_slice(),
+                            );
+                            self.edges[e_abs].fully_resolved = true;
                             break None;
                         };
-                        self.nodes[cur_node].edges[cur_edge].outcomes[o_idx].in_flight += 1;
+                        let o_abs = abs_outcome_idx(&self.edges[e_abs], o_idx);
+                        self.outcomes[o_abs].in_flight += 1;
                         path.push(cur_node, cur_edge, o_idx as u32);
 
-                        let child_id = self.nodes[cur_node].edges[cur_edge].outcomes[o_idx]
+                        let child_id = self.outcomes[o_abs]
                             .child_node
                             .expect("continuing outcome must have child_node");
                         if !self.nodes[child_id].actor_expanded {
                             if self.nodes[child_id].actor_expanding_in_wave {
-                                unwind_in_flight(&mut self.nodes, path.as_slice());
+                                unwind_in_flight(
+                                    &mut self.nodes,
+                                    &mut self.edges,
+                                    &mut self.outcomes,
+                                    path.as_slice(),
+                                );
                                 hit_wave_conflict = true;
                                 break None;
                             }
@@ -1847,9 +1973,15 @@ impl TreeSearch {
                                 mask: sim_mask,
                             });
                         }
-                        let Some(next_edge) = select_interior_edge_eq14(&self.nodes[child_id])
+                        let Some(next_edge) =
+                            select_interior_edge_eq14(&self.nodes[child_id], &self.edges)
                         else {
-                            unwind_in_flight(&mut self.nodes, path.as_slice());
+                            unwind_in_flight(
+                                &mut self.nodes,
+                                &mut self.edges,
+                                &mut self.outcomes,
+                                path.as_slice(),
+                            );
                             self.nodes[child_id].fully_resolved = true;
                             break None;
                         };
@@ -1860,18 +1992,16 @@ impl TreeSearch {
                     if let Some(job) = maybe_job {
                         self.done[pos] += 1;
                         self.spent += 1;
-                        jobs.push(job);
+                        self.pending_jobs.push(job);
                     }
                 }
 
-                if jobs.is_empty() {
+                if self.pending_jobs.is_empty() {
                     debug_assert!(!hit_wave_conflict, "empty wave cannot conflict with itself");
                     self.finish_halving_round();
                     if self.phase == SearchPhase::Halving {
                         self.prepare_wave(data, batch);
                     }
-                } else {
-                    self.pending_jobs = jobs;
                 }
             }
             SearchPhase::Done => {}
@@ -1884,7 +2014,7 @@ impl TreeSearch {
         if self.pending_jobs.is_empty() {
             return;
         }
-        let jobs = std::mem::take(&mut self.pending_jobs);
+        let mut jobs = std::mem::take(&mut self.pending_jobs);
         let read_actor = |a_idx: usize| -> [f32; NUM_ACTIONS] {
             let start = a_idx * NUM_ACTIONS;
             let mut lp = [0.0f32; NUM_ACTIONS];
@@ -1892,9 +2022,13 @@ impl TreeSearch {
             lp
         };
 
-        let mut backup_paths: Vec<PathBuf> = Vec::with_capacity(jobs.len());
+        let mut backup_paths = [PathBuf::new(); 16];
+        let mut bp_len = 0usize;
+        let mut st_drain = self.pending_states.drain(..);
+        let mut init_root_done = false;
+        let mut init_root_halving = false;
 
-        for job in jobs {
+        for job in jobs.drain(..) {
             match job {
                 WaveJob::InitRoot {
                     c_idx,
@@ -1902,17 +2036,24 @@ impl TreeSearch {
                     pre_expand,
                 } => {
                     let root_v = critic_out[c_idx];
-                    let (actor_expanded, edges) = if let Some(ai) = a_idx {
+                    let (actor_expanded, edges_start, edges_len) = if let Some(ai) = a_idx {
                         let lp = read_actor(ai);
                         self.root_lp = lp;
-                        let mut edges = build_edges(data, &self.root_state, &self.root_mask, &lp);
+                        let (es, el) = build_edges_into(
+                            data,
+                            &self.root_state,
+                            &self.root_mask,
+                            &lp,
+                            &mut self.edges,
+                        );
                         if self.has_gumbel {
-                            debug_assert_eq!(edges.len(), self.root_gumbels.len());
-                            for (e, &g) in edges.iter_mut().zip(self.root_gumbels.iter()) {
+                            debug_assert_eq!(el as usize, self.root_gumbels.len());
+                            let slice = &mut self.edges[es as usize..es as usize + el as usize];
+                            for (e, &g) in slice.iter_mut().zip(self.root_gumbels.iter()) {
                                 e.gumbel = g;
                             }
                         }
-                        (true, edges)
+                        (true, es, el)
                     } else {
                         let mut forced_lp = [-1.0e9f32; NUM_ACTIONS];
                         let eff_mask =
@@ -1927,11 +2068,16 @@ impl TreeSearch {
                             }
                         }
                         self.root_lp = forced_lp;
-                        let edges =
-                            build_edges(data, &self.root_state, &self.root_mask, &forced_lp);
-                        (true, edges)
+                        let (es, el) = build_edges_into(
+                            data,
+                            &self.root_state,
+                            &self.root_mask,
+                            &forced_lp,
+                            &mut self.edges,
+                        );
+                        (true, es, el)
                     };
-                    let fully_resolved = edges.is_empty();
+                    let fully_resolved = edges_len == 0;
                     self.nodes.push(GNode {
                         state: self.root_state.clone(),
                         v_init_vec: root_v,
@@ -1941,66 +2087,82 @@ impl TreeSearch {
                         fully_resolved,
                         total_visits: 0,
                         in_flight: 0,
-                        edges,
+                        edges_start,
+                        edges_len,
                     });
 
-                    if self.nodes[0].edges.is_empty() || self.sims == 0 {
-                        self.active = Vec::new();
+                    if edges_len == 0 || self.sims == 0 {
+                        self.active.clear();
                         self.phase = SearchPhase::Done;
-                        return;
+                        init_root_done = true;
+                        break;
                     }
-                    if self.nodes[0].edges.len() == 1 {
-                        self.active = vec![0];
+                    if edges_len == 1 {
+                        self.active.clear();
+                        self.active.push(0);
                         self.num_rounds = 1;
                         self.round_idx = 0;
                     } else {
-                        let mut order: Vec<usize> = (0..self.nodes[0].edges.len()).collect();
-                        order.sort_by(|&a, &b| {
-                            let ea = &self.nodes[0].edges[a];
-                            let eb = &self.nodes[0].edges[b];
+                        let root_edges = node_edges(&self.nodes[0], &self.edges);
+                        let mut order = [0usize; NUM_ACTIONS];
+                        let e_len = root_edges.len();
+                        for (i, slot) in order[..e_len].iter_mut().enumerate() {
+                            *slot = i;
+                        }
+                        order[..e_len].sort_by(|&a, &b| {
+                            let ea = &root_edges[a];
+                            let eb = &root_edges[b];
                             (eb.gumbel + eb.prior_logit)
                                 .total_cmp(&(ea.gumbel + ea.prior_logit))
                                 .then_with(|| ea.action.cmp(&eb.action))
                         });
-                        let k_cap = order.len().min(ROOT_TOP_K).min(self.sims);
-                        let active = order[..k_cap].to_vec();
-                        self.num_rounds = (active.len() as f32).log2().ceil().max(1.0) as usize;
+                        let k_cap = e_len.min(ROOT_TOP_K).min(self.sims);
+                        self.active.clear();
+                        self.active.extend_from_slice(&order[..k_cap]);
+                        self.num_rounds = (k_cap as f32).log2().ceil().max(1.0) as usize;
                         self.round_idx = 0;
-                        self.active = active;
                     }
                     if !pre_expand.is_empty() {
                         for (act, specs) in pre_expand {
-                            let edge_idx = self.nodes[0]
-                                .edges
+                            let rel_idx = node_edges(&self.nodes[0], &self.edges)
                                 .iter()
                                 .position(|e| e.action == act)
                                 .expect("pre-expanded action must exist at root");
-                            let outcomes = materialize_outcomes(
+                            let e_abs = abs_edge_idx(&self.nodes[0], rel_idx);
+                            let (o_start, o_len) = materialize_outcomes_into(
                                 data,
                                 &mut self.nodes,
+                                &mut self.edges,
+                                &mut self.outcomes,
+                                &mut st_drain,
                                 specs,
                                 critic_out,
                                 actor_out,
                             );
-                            let edge = &mut self.nodes[0].edges[edge_idx];
-                            edge.outcomes = outcomes;
+                            let edge = &mut self.edges[e_abs];
+                            edge.outcomes_start = o_start;
+                            edge.outcomes_len = o_len;
                             edge.expanded = true;
                             edge.visits = 1;
-                            edge.fully_resolved = edge.outcomes.iter().all(|o| o.resolved);
-                            recompute_edge_q(edge);
+                            edge.fully_resolved = edge_outcomes(edge, &self.outcomes)
+                                .iter()
+                                .all(|o| o.resolved);
+                            recompute_edge_q(edge, &self.outcomes);
                             self.nodes[0].total_visits += 1;
                             self.spent += 1;
                         }
-                        let all_edges_resolved =
-                            self.nodes[0].edges.iter().all(|ed| ed.fully_resolved);
+                        let all_edges_resolved = node_edges(&self.nodes[0], &self.edges)
+                            .iter()
+                            .all(|ed| ed.fully_resolved);
                         let root = &mut self.nodes[0];
                         root.fully_resolved = root.actor_expanded && all_edges_resolved;
-                        recompute_node_v_mix(root);
-                        self.init_halving_round();
+                        recompute_node_v_mix(root, &self.edges);
+                        init_root_halving = true;
                     } else {
                         self.phase = SearchPhase::PreExpand;
                     }
-                    return;
+                    init_root_done = true;
+                    break;
                 }
                 WaveJob::ExpandEdge {
                     path,
@@ -2008,14 +2170,28 @@ impl TreeSearch {
                     edge_idx,
                     specs,
                 } => {
-                    self.nodes[node_id].edges[edge_idx].expanding_in_wave = false;
-                    let outcomes =
-                        materialize_outcomes(data, &mut self.nodes, specs, critic_out, actor_out);
-                    let edge = &mut self.nodes[node_id].edges[edge_idx];
-                    edge.outcomes = outcomes;
+                    let e_abs = abs_edge_idx(&self.nodes[node_id], edge_idx);
+                    self.edges[e_abs].expanding_in_wave = false;
+                    let (o_start, o_len) = materialize_outcomes_into(
+                        data,
+                        &mut self.nodes,
+                        &mut self.edges,
+                        &mut self.outcomes,
+                        &mut st_drain,
+                        specs,
+                        critic_out,
+                        actor_out,
+                    );
+                    let edge = &mut self.edges[e_abs];
+                    edge.outcomes_start = o_start;
+                    edge.outcomes_len = o_len;
                     edge.expanded = true;
-                    edge.fully_resolved = edge.outcomes.iter().all(|o| o.resolved);
-                    backup_paths.push(path);
+                    edge.fully_resolved = edge_outcomes(edge, &self.outcomes)
+                        .iter()
+                        .all(|o| o.resolved);
+                    debug_assert!(bp_len < backup_paths.len());
+                    backup_paths[bp_len] = path;
+                    bp_len += 1;
                 }
                 WaveJob::ExpandNodeActor {
                     path,
@@ -2025,35 +2201,56 @@ impl TreeSearch {
                 } => {
                     self.nodes[child_id].actor_expanding_in_wave = false;
                     let lp = read_actor(a_idx);
-                    let edges = build_edges(data, &self.nodes[child_id].state, &mask, &lp);
-                    let fully_resolved = edges.is_empty();
-                    self.nodes[child_id].edges = edges;
-                    self.nodes[child_id].actor_expanded = true;
-                    self.nodes[child_id].fully_resolved = fully_resolved;
-                    backup_paths.push(path);
+                    let (es, el) = build_edges_into(
+                        data,
+                        &self.nodes[child_id].state,
+                        &mask,
+                        &lp,
+                        &mut self.edges,
+                    );
+                    let fully_resolved = el == 0;
+                    let node = &mut self.nodes[child_id];
+                    node.edges_start = es;
+                    node.edges_len = el;
+                    node.actor_expanded = true;
+                    node.fully_resolved = fully_resolved;
+                    debug_assert!(bp_len < backup_paths.len());
+                    backup_paths[bp_len] = path;
+                    bp_len += 1;
                 }
             }
         }
+        debug_assert!(st_drain.next().is_none());
+        drop(st_drain);
+        jobs.clear();
+        self.pending_jobs = jobs;
+        if init_root_done {
+            if init_root_halving {
+                self.init_halving_round();
+            }
+            return;
+        }
 
         // Clear all virtual in_flight reservations before exact bottom-up backup.
-        for path in &backup_paths {
-            unwind_in_flight(&mut self.nodes, path.as_slice());
+        let bp_slice = &backup_paths[..bp_len];
+        for path in bp_slice {
+            unwind_in_flight(
+                &mut self.nodes,
+                &mut self.edges,
+                &mut self.outcomes,
+                path.as_slice(),
+            );
         }
         debug_assert_eq!(self.nodes[0].in_flight, 0);
 
         // Exact depth-grouped pure-tree Bellman backup: recomputes each touched edge/node once per level.
-        debug_assert!(backup_paths.len() <= 16);
-        let max_len = backup_paths
-            .iter()
-            .map(|p| p.len as usize)
-            .max()
-            .unwrap_or(0);
+        let max_len = bp_slice.iter().map(|p| p.len as usize).max().unwrap_or(0);
         for d in (0..max_len).rev() {
             let mut touched_edges = [(0usize, 0usize); 16];
             let mut te_len = 0usize;
             let mut touched_nodes = [0usize; 16];
             let mut tn_len = 0usize;
-            for path in &backup_paths {
+            for path in bp_slice {
                 if (path.len as usize) <= d {
                     continue;
                 }
@@ -2061,17 +2258,17 @@ impl TreeSearch {
                 let n_id = step.node as usize;
                 let e_idx = step.edge as usize;
                 let o_idx = step.outcome;
+                let e_abs = abs_edge_idx(&self.nodes[n_id], e_idx);
                 if o_idx != NO_OUTCOME {
-                    let oi = o_idx as usize;
-                    let (child_vmix, child_resolved) =
-                        match self.nodes[n_id].edges[e_idx].outcomes[oi].child_node {
-                            Some(cid) => (
-                                Some(node_backup_val(&self.nodes[cid])),
-                                self.nodes[cid].fully_resolved,
-                            ),
-                            None => (None, true),
-                        };
-                    let o = &mut self.nodes[n_id].edges[e_idx].outcomes[oi];
+                    let o_abs = abs_outcome_idx(&self.edges[e_abs], o_idx as usize);
+                    let (child_vmix, child_resolved) = match self.outcomes[o_abs].child_node {
+                        Some(cid) => (
+                            Some(node_backup_val(&self.nodes[cid], &self.edges)),
+                            self.nodes[cid].fully_resolved,
+                        ),
+                        None => (None, true),
+                    };
+                    let o = &mut self.outcomes[o_abs];
                     if let Some(vm) = child_vmix
                         && o.kind == OutcomeKind::Continuing
                     {
@@ -2080,7 +2277,7 @@ impl TreeSearch {
                     o.resolved = child_resolved;
                     o.visits += 1;
                 }
-                self.nodes[n_id].edges[e_idx].visits += 1;
+                self.edges[e_abs].visits += 1;
                 self.nodes[n_id].total_visits += 1;
                 if !touched_edges[..te_len].contains(&(n_id, e_idx)) {
                     touched_edges[te_len] = (n_id, e_idx);
@@ -2092,15 +2289,21 @@ impl TreeSearch {
                 }
             }
             for &(n_id, e_idx) in &touched_edges[..te_len] {
-                let edge = &mut self.nodes[n_id].edges[e_idx];
-                recompute_edge_q(edge);
-                edge.fully_resolved = edge.expanded && edge.outcomes.iter().all(|o| o.resolved);
+                let e_abs = abs_edge_idx(&self.nodes[n_id], e_idx);
+                let edge = &mut self.edges[e_abs];
+                recompute_edge_q(edge, &self.outcomes);
+                edge.fully_resolved = edge.expanded
+                    && edge_outcomes(edge, &self.outcomes)
+                        .iter()
+                        .all(|o| o.resolved);
             }
             for &n_id in &touched_nodes[..tn_len] {
-                let all_edges_resolved = self.nodes[n_id].edges.iter().all(|ed| ed.fully_resolved);
+                let all_edges_resolved = node_edges(&self.nodes[n_id], &self.edges)
+                    .iter()
+                    .all(|ed| ed.fully_resolved);
                 let n = &mut self.nodes[n_id];
                 n.fully_resolved = n.actor_expanded && all_edges_resolved;
-                recompute_node_v_mix(n);
+                recompute_node_v_mix(n, &self.edges);
             }
         }
 
@@ -2128,52 +2331,54 @@ impl TreeSearch {
         let mut cur_action = best_action;
         while let Some(Action::BuySoulOffer(slot)) = Action::from_index(cur_action) {
             plan.push(slot);
-            let Some(edge) = self.nodes[cur_node]
-                .edges
+            let Some(edge) = node_edges(&self.nodes[cur_node], &self.edges)
                 .iter()
                 .find(|e| e.action == cur_action)
             else {
                 break;
             };
-            if !edge.expanded || edge.outcomes.len() != 1 {
+            let outs = edge_outcomes(edge, &self.outcomes);
+            if !edge.expanded || outs.len() != 1 {
                 break;
             }
-            let Some(cid) = edge.outcomes[0].child_node else {
+            let Some(cid) = outs[0].child_node else {
                 break;
             };
             let child = &self.nodes[cid];
+            let child_edges = node_edges(child, &self.edges);
             if child.state.phase != Phase::SoulShop
                 || !child.actor_expanded
-                || child.edges.is_empty()
+                || child_edges.is_empty()
             {
                 break;
             }
-            let best_idx = best_resolved_edge_idx(child).unwrap_or_else(|| {
-                let (_, scores) = improved_policy(child);
-                (0..child.edges.len())
+            let best_idx = best_resolved_edge_idx(child, &self.edges).unwrap_or_else(|| {
+                let (_, scores) = improved_policy(child, &self.edges);
+                (0..child_edges.len())
                     .max_by(|&a, &b| {
                         scores[a]
                             .total_cmp(&scores[b])
-                            .then_with(|| child.edges[a].q.total_cmp(&child.edges[b].q))
+                            .then_with(|| child_edges[a].q.total_cmp(&child_edges[b].q))
                             .then_with(|| {
-                                child.edges[a]
+                                child_edges[a]
                                     .prior_logit
-                                    .total_cmp(&child.edges[b].prior_logit)
+                                    .total_cmp(&child_edges[b].prior_logit)
                             })
-                            .then_with(|| child.edges[b].action.cmp(&child.edges[a].action))
+                            .then_with(|| child_edges[b].action.cmp(&child_edges[a].action))
                     })
                     .unwrap()
             });
-            cur_action = child.edges[best_idx].action;
+            cur_action = child_edges[best_idx].action;
             cur_node = cid;
         }
         plan
     }
 
-    /// Consumes the completed search and produces the final action, clean `pi_imp`, and candidates.
-    pub fn finish(self) -> SearchResult {
+    /// Borrows the completed search and produces the final action, clean `pi_imp`, and candidates
+    /// without dropping allocated tree arenas (enabling reuse via [`Self::reset`]).
+    pub fn finish_ref(&self) -> SearchResult {
         debug_assert!(self.pending_jobs.is_empty());
-        if self.nodes.is_empty() || self.nodes[0].edges.is_empty() {
+        if self.nodes.is_empty() || self.nodes[0].edges_len == 0 {
             let root_eval = if matches!(self.root_state.phase, Phase::Terminal { cleared: true }) {
                 Val5 {
                     c: 1.0,
@@ -2197,17 +2402,18 @@ impl TreeSearch {
         }
 
         let root = &self.nodes[0];
-        let (imp_pi_cls, scores) = improved_policy(root);
-        let resolved_best = best_resolved_edge_idx(root);
+        let root_edges = node_edges(root, &self.edges);
+        let (imp_pi_cls, scores) = improved_policy(root, &self.edges);
+        let resolved_best = best_resolved_edge_idx(root, &self.edges);
         let pi_cls = if let Some(best_res) = resolved_best {
-            resolved_policy(root, best_res)
+            resolved_policy(root, &self.edges, best_res)
         } else {
             imp_pi_cls
         };
-        let is_choice = root.edges.len() > 1;
+        let is_choice = root_edges.len() > 1;
 
         let mut pi_imp = [0.0f32; NUM_ACTIONS];
-        for (i, e) in root.edges.iter().enumerate() {
+        for (i, e) in root_edges.iter().enumerate() {
             let share = pi_cls[i] / (e.members_len.max(1) as f32);
             for &m in &e.members[..e.members_len as usize] {
                 pi_imp[m] = share;
@@ -2221,32 +2427,36 @@ impl TreeSearch {
         {
             best_res
         } else {
-            let pool: Vec<usize> = if self.active.is_empty() {
-                (0..root.edges.len()).collect()
+            let mut all_idx = [0usize; NUM_ACTIONS];
+            let pool: &[usize] = if self.active.is_empty() {
+                for (i, slot) in all_idx[..root_edges.len()].iter_mut().enumerate() {
+                    *slot = i;
+                }
+                &all_idx[..root_edges.len()]
             } else {
-                self.active.clone()
+                &self.active
             };
-            pool.into_iter()
+            pool.iter()
+                .copied()
                 .max_by(|&a, &b| {
-                    let sa = root.edges[a].gumbel + scores[a];
-                    let sb = root.edges[b].gumbel + scores[b];
+                    let sa = root_edges[a].gumbel + scores[a];
+                    let sb = root_edges[b].gumbel + scores[b];
                     sa.total_cmp(&sb)
-                        .then_with(|| root.edges[a].q.total_cmp(&root.edges[b].q))
+                        .then_with(|| root_edges[a].q.total_cmp(&root_edges[b].q))
                         .then_with(|| {
-                            root.edges[a]
+                            root_edges[a]
                                 .prior_logit
-                                .total_cmp(&root.edges[b].prior_logit)
+                                .total_cmp(&root_edges[b].prior_logit)
                         })
-                        .then_with(|| root.edges[b].action.cmp(&root.edges[a].action))
+                        .then_with(|| root_edges[b].action.cmp(&root_edges[a].action))
                 })
                 .unwrap_or(0)
         };
 
-        let best_action = root.edges[best_idx].action;
+        let best_action = root_edges[best_idx].action;
         let shop_buy_plan = self.build_shop_buy_plan(best_action);
 
-        let mut candidates: Vec<ActionCandidate> = root
-            .edges
+        let mut candidates: Vec<ActionCandidate> = root_edges
             .iter()
             .enumerate()
             .map(|(i, e)| ActionCandidate {
@@ -2271,8 +2481,8 @@ impl TreeSearch {
                 .then_with(|| a.action.cmp(&b.action))
         });
 
-        let root_eval = if root.edges[best_idx].visits > 0 {
-            root.edges[best_idx].q_vec
+        let root_eval = if root_edges[best_idx].visits > 0 {
+            root_edges[best_idx].q_vec
         } else {
             root.v_mix_vec
         };
@@ -2286,6 +2496,11 @@ impl TreeSearch {
             shop_buy_plan,
             is_choice,
         }
+    }
+
+    /// Consumes the completed search and produces the final action, clean `pi_imp`, and candidates.
+    pub fn finish(self) -> SearchResult {
+        self.finish_ref()
     }
 }
 
@@ -2704,8 +2919,10 @@ mod tests {
             q,
             visits,
             in_flight: 0,
-            outcomes: Vec::new(),
+            outcomes_start: 0,
+            outcomes_len: 0,
         };
+        let edges = vec![mk_edge(0, 0.5, 0.0, 1), mk_edge(1, 0.5, 3.0, 1)];
         let mut node = GNode {
             state: st,
             v_init_vec: Val5::ZERO,
@@ -2715,9 +2932,10 @@ mod tests {
             fully_resolved: false,
             total_visits: 2,
             in_flight: 0,
-            edges: vec![mk_edge(0, 0.5, 0.0, 1), mk_edge(1, 0.5, 3.0, 1)],
+            edges_start: 0,
+            edges_len: edges.len() as u16,
         };
-        recompute_node_v_mix(&mut node);
+        recompute_node_v_mix(&mut node, &edges);
         assert!(
             (node.v_mix_vec.c - 1.0).abs() < 1e-6,
             "expected Mctx v_mix=1.0, got {}",
@@ -2738,9 +2956,51 @@ mod tests {
             fully_resolved: false,
             total_visits: 0,
             in_flight: 0,
-            edges: Vec::new(),
+            edges_start: 0,
+            edges_len: 0,
         };
         let nodes = vec![mk_node(), mk_node(), mk_node()];
+        let mut outcomes = vec![
+            GOutcome {
+                weight: 0.6,
+                weight_lo: 0.0,
+                toast_d: 0.0,
+                kind: OutcomeKind::Fixed,
+                child_node: None,
+                val: Val5::ZERO,
+                visits: 0,
+                in_flight: 0,
+                resolved: true,
+            },
+            GOutcome {
+                weight: 0.3,
+                weight_lo: 0.0,
+                toast_d: 0.0,
+                kind: OutcomeKind::Continuing,
+                child_node: Some(1),
+                val: Val5 {
+                    c: 1.0,
+                    n: 0.0,
+                    r: 0.0,
+                    w: 0.0,
+                    m: 0.0,
+                },
+                visits: 0,
+                in_flight: 0,
+                resolved: false,
+            },
+            GOutcome {
+                weight: 0.1,
+                weight_lo: 0.0,
+                toast_d: 0.0,
+                kind: OutcomeKind::Continuing,
+                child_node: Some(2),
+                val: Val5::ZERO,
+                visits: 0,
+                in_flight: 0,
+                resolved: false,
+            },
+        ];
         let mut edge = GEdge {
             action: 0,
             members: [0, 0, 0],
@@ -2756,53 +3016,14 @@ mod tests {
             q: 0.0,
             visits: 0,
             in_flight: 0,
-            outcomes: vec![
-                GOutcome {
-                    weight: 0.6,
-                    weight_lo: 0.0,
-                    toast_d: 0.0,
-                    kind: OutcomeKind::Fixed,
-                    child_node: None,
-                    val: Val5::ZERO,
-                    visits: 0,
-                    in_flight: 0,
-                    resolved: true,
-                },
-                GOutcome {
-                    weight: 0.3,
-                    weight_lo: 0.0,
-                    toast_d: 0.0,
-                    kind: OutcomeKind::Continuing,
-                    child_node: Some(1),
-                    val: Val5 {
-                        c: 1.0,
-                        n: 0.0,
-                        r: 0.0,
-                        w: 0.0,
-                        m: 0.0,
-                    },
-                    visits: 0,
-                    in_flight: 0,
-                    resolved: false,
-                },
-                GOutcome {
-                    weight: 0.1,
-                    weight_lo: 0.0,
-                    toast_d: 0.0,
-                    kind: OutcomeKind::Continuing,
-                    child_node: Some(2),
-                    val: Val5::ZERO,
-                    visits: 0,
-                    in_flight: 0,
-                    resolved: false,
-                },
-            ],
+            outcomes_start: 0,
+            outcomes_len: outcomes.len() as u32,
         };
         let mut c1 = 0usize;
         let mut c2 = 0usize;
         for _ in 0..400 {
-            let idx = select_chance_outcome(&nodes, &edge).unwrap();
-            edge.outcomes[idx].visits += 1;
+            let idx = select_chance_outcome(&nodes, &edge, &outcomes).unwrap();
+            outcomes[idx].visits += 1;
             if idx == 1 {
                 c1 += 1;
             } else if idx == 2 {
@@ -2815,7 +3036,7 @@ mod tests {
             (295..=305).contains(&c1) && (95..=105).contains(&c2),
             "expected ~300/100 (75%/25%), got {c1}/{c2}"
         );
-        recompute_edge_q(&mut edge);
+        recompute_edge_q(&mut edge, &outcomes);
         // Original unrenormalized probabilities must be used for Q backup: 0.3 * 1.0 = 0.3.
         assert!((edge.q_vec.c - 0.3).abs() < 1e-6);
     }
@@ -4329,6 +4550,152 @@ mod tests {
         for alc in [34, 59] {
             assert_eq!(eval_critic(alc, false, 0.45f32, 0.5f32), 0x3ef9999a);
             assert_eq!(eval_critic(alc, true, 0.45f32, 0.5f32), 0x3ef9999a);
+        }
+    }
+
+    #[test]
+    fn tree_search_reset_matches_fresh_search_bit_for_bit() {
+        let data = GameData::load_default().unwrap();
+        let st_board = ChallengeState::new(&data, 42);
+        assert_eq!(st_board.phase, Phase::BoardReroll);
+
+        let mut st_trick = ChallengeState::new(&data, 42);
+        st_trick.step(&data, Action::AcceptBoard.to_index());
+        assert_eq!(st_trick.phase, Phase::TrickPhase);
+
+        let mut st_select = st_trick.clone();
+        st_select.step(&data, Action::EndTrickPhase.to_index());
+        assert_eq!(st_select.phase, Phase::SelectGlass);
+
+        let mut st_shop = ChallengeState::new(&data, 77);
+        st_shop.round = 1;
+        st_shop.coins = 500;
+        st_shop.phase = Phase::SoulShop;
+        st_shop.shop_is_lose = false;
+        st_shop.shop_offers = [
+            data.find_soul_index_by_id("SOULS_COMMON_DRUNKARD01"),
+            data.find_soul_index_by_id("SOULS_UNIQUE_WRATH01"),
+            None,
+        ];
+
+        let critic = |obs: &[f32], n: usize, out: &mut [Val5]| {
+            for i in 0..n {
+                let s = obs[i * OBS_DIM] * 0.1 + obs[i * OBS_DIM + 2] * 0.07 + 0.3;
+                let c = (s.sin() * 0.25 + 0.5).clamp(0.05, 0.95);
+                let n_v = c * 0.4;
+                let r = (s.cos() * 0.2 + 0.4).clamp(0.05, 0.95);
+                let w = n_v + (1.0 - n_v) * 0.5;
+                out[i] = Val5 {
+                    c,
+                    n: n_v,
+                    r,
+                    w,
+                    m: w * 2.0,
+                };
+            }
+        };
+        let actor = |obs: &[f32], mask: &[bool], n: usize, out: &mut [f32]| {
+            for row in 0..n {
+                let m = &mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                o.fill(-1.0e9);
+                let mut scores = [0.0f32; NUM_ACTIONS];
+                let mut max_s = f32::NEG_INFINITY;
+                for (a, &ok) in m.iter().enumerate() {
+                    if !ok {
+                        continue;
+                    }
+                    let sc = ((a as f32) * 0.37 + obs[row * OBS_DIM + a % 16]).sin();
+                    scores[a] = sc;
+                    if sc > max_s {
+                        max_s = sc;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for (a, &ok) in m.iter().enumerate() {
+                    if ok {
+                        sum += (scores[a] - max_s).exp();
+                    }
+                }
+                let lse = max_s + sum.ln();
+                for (a, &ok) in m.iter().enumerate() {
+                    if ok {
+                        o[a] = scores[a] - lse;
+                    }
+                }
+            }
+        };
+
+        let states = [st_trick, st_select, st_board, st_shop];
+        let mut reusable = TreeSearch::new(&data, &states[0], 16, None);
+        let mut batch = WaveBatch::new();
+        let mut c_out = Vec::new();
+        let mut a_out = Vec::new();
+
+        for (idx, st) in states.iter().enumerate() {
+            let mut rng_re = (idx == 2).then(|| Rng::new(9001));
+            let mut rng_fr = (idx == 2).then(|| Rng::new(9001));
+            reusable.reset(&data, st, 16, rng_re.as_mut());
+            while !reusable.is_done() {
+                batch.clear();
+                reusable.prepare_wave(&data, &mut batch);
+                if reusable.is_done() {
+                    break;
+                }
+                let nc = batch.critic_rows();
+                let na = batch.actor_rows();
+                c_out.resize(nc, Val5::ZERO);
+                a_out.resize(na * NUM_ACTIONS, 0.0);
+                if nc > 0 {
+                    critic(batch.critic_obs(), nc, &mut c_out[..nc]);
+                }
+                if na > 0 {
+                    actor(
+                        batch.actor_obs(),
+                        batch.actor_masks(),
+                        na,
+                        &mut a_out[..na * NUM_ACTIONS],
+                    );
+                }
+                reusable.apply_wave(&data, &c_out[..nc], &a_out[..na * NUM_ACTIONS]);
+            }
+            let r_reuse = reusable.finish_ref();
+            let r_fresh = run_search_with(&data, st, 16, rng_fr.as_mut(), critic, actor);
+
+            assert_eq!(r_reuse.action, r_fresh.action, "state {idx} action");
+            assert_eq!(
+                r_reuse.is_choice, r_fresh.is_choice,
+                "state {idx} is_choice"
+            );
+            assert_eq!(
+                r_reuse.shop_buy_plan, r_fresh.shop_buy_plan,
+                "state {idx} shop_buy_plan"
+            );
+            assert_eq!(r_reuse.root_eval.c.to_bits(), r_fresh.root_eval.c.to_bits());
+            assert_eq!(r_reuse.root_eval.n.to_bits(), r_fresh.root_eval.n.to_bits());
+            assert_eq!(r_reuse.root_eval.r.to_bits(), r_fresh.root_eval.r.to_bits());
+            assert_eq!(r_reuse.root_eval.w.to_bits(), r_fresh.root_eval.w.to_bits());
+            assert_eq!(r_reuse.root_eval.m.to_bits(), r_fresh.root_eval.m.to_bits());
+            for a in 0..NUM_ACTIONS {
+                assert_eq!(
+                    r_reuse.pi_imp[a].to_bits(),
+                    r_fresh.pi_imp[a].to_bits(),
+                    "state {idx} pi_imp[{a}]"
+                );
+            }
+            assert_eq!(r_reuse.candidates.len(), r_fresh.candidates.len());
+            for (c1, c2) in r_reuse.candidates.iter().zip(r_fresh.candidates.iter()) {
+                assert_eq!(c1.action, c2.action);
+                assert_eq!(c1.equiv_mask, c2.equiv_mask);
+                assert_eq!(c1.visits, c2.visits);
+                assert_eq!(c1.prior.to_bits(), c2.prior.to_bits());
+                assert_eq!(c1.prob.to_bits(), c2.prob.to_bits());
+                assert_eq!(c1.q_vec.c.to_bits(), c2.q_vec.c.to_bits());
+                assert_eq!(c1.q_vec.n.to_bits(), c2.q_vec.n.to_bits());
+                assert_eq!(c1.q_vec.r.to_bits(), c2.q_vec.r.to_bits());
+                assert_eq!(c1.q_vec.w.to_bits(), c2.q_vec.w.to_bits());
+                assert_eq!(c1.q_vec.m.to_bits(), c2.q_vec.m.to_bits());
+            }
         }
     }
 }

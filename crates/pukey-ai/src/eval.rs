@@ -685,6 +685,8 @@ struct EvalEp {
     turns: usize,
     steps: usize,
     search: Option<TreeSearch>,
+    search_active: bool,
+    needs_apply: bool,
     local_batch: WaveBatch,
     c_off: usize,
     c_len: usize,
@@ -709,6 +711,8 @@ impl EvalEp {
             turns: 0,
             steps: 0,
             search: None,
+            search_active: false,
+            needs_apply: false,
             local_batch: WaveBatch::new(),
             c_off: 0,
             c_len: 0,
@@ -1024,9 +1028,11 @@ pub fn eval_search_with_evaluator(
             }
         }
         #[allow(clippy::too_many_arguments)]
-        fn prepare_eval_group(
+        fn apply_and_prepare_eval_group(
             data: &GameData,
             group: &mut Vec<EvalEp>,
+            critic_out: &[Val5],
+            actor_out: &[f32],
             next_ep: &mut usize,
             episodes: usize,
             base_seed: u64,
@@ -1043,6 +1049,21 @@ pub fn eval_search_with_evaluator(
                 return (0, 0);
             }
             let step_ep = |ep: &mut EvalEp| {
+                if ep.needs_apply {
+                    ep.needs_apply = false;
+                    if ep.search_active {
+                        let c_slice = &critic_out[ep.c_off..ep.c_off + ep.c_len];
+                        let a_slice =
+                            &actor_out[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS];
+                        let tree = ep.search.as_mut().unwrap();
+                        tree.apply_wave(data, c_slice, a_slice);
+                        if tree.is_done() {
+                            let res = tree.finish_ref();
+                            ep.search_active = false;
+                            ep.apply_action(data, res.action, false);
+                        }
+                    }
+                }
                 ep.local_batch.clear();
                 ep.c_len = 0;
                 ep.a_len = 0;
@@ -1050,12 +1071,17 @@ pub fn eval_search_with_evaluator(
                     if ep.done.is_some() {
                         return;
                     }
-                    if ep.search.is_none() {
+                    if !ep.search_active {
                         ep.fast_forward_forced(data, None);
                         if ep.done.is_some() {
                             return;
                         }
-                        ep.search = Some(TreeSearch::new(data, &ep.st, sims, None));
+                        if let Some(tree) = ep.search.as_mut() {
+                            tree.reset(data, &ep.st, sims, None);
+                        } else {
+                            ep.search = Some(TreeSearch::new(data, &ep.st, sims, None));
+                        }
+                        ep.search_active = true;
                     }
                     let done_now = {
                         let tree = ep.search.as_mut().unwrap();
@@ -1065,7 +1091,8 @@ pub fn eval_search_with_evaluator(
                         tree.is_done()
                     };
                     if done_now {
-                        let res = ep.search.take().unwrap().finish();
+                        let res = ep.search.as_ref().unwrap().finish_ref();
+                        ep.search_active = false;
                         ep.apply_action(data, res.action, false);
                         ep.local_batch.clear();
                         continue;
@@ -1077,7 +1104,8 @@ pub fn eval_search_with_evaluator(
                             tree.is_done()
                         };
                         if finished_now {
-                            let res = ep.search.take().unwrap().finish();
+                            let res = ep.search.as_ref().unwrap().finish_ref();
+                            ep.search_active = false;
                             ep.apply_action(data, res.action, false);
                         }
                         ep.local_batch.clear();
@@ -1085,6 +1113,7 @@ pub fn eval_search_with_evaluator(
                     }
                     ep.c_len = ep.local_batch.critic_rows();
                     ep.a_len = ep.local_batch.actor_rows();
+                    ep.needs_apply = true;
                     return;
                 }
             };
@@ -1191,35 +1220,6 @@ pub fn eval_search_with_evaluator(
                 PendingEvalGroup::SyncOverflow
             }
         }
-        fn apply_eval_group(
-            data: &GameData,
-            group: &mut Vec<EvalEp>,
-            critic_out: &[Val5],
-            actor_out: &[f32],
-            done_out: &mut Vec<EvalEpOut>,
-        ) {
-            let apply_ep = |ep: &mut EvalEp| {
-                if let Some(tree) = ep.search.as_mut() {
-                    let c_slice = &critic_out[ep.c_off..ep.c_off + ep.c_len];
-                    let a_slice =
-                        &actor_out[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS];
-                    tree.apply_wave(data, c_slice, a_slice);
-                    if tree.is_done() {
-                        let res = ep.search.take().unwrap().finish();
-                        ep.apply_action(data, res.action, false);
-                    }
-                }
-            };
-            if group.len() >= PAR_GROUP_THRESHOLD {
-                group.par_iter_mut().for_each(apply_ep);
-            } else {
-                for ep in group.iter_mut() {
-                    apply_ep(ep);
-                }
-            }
-            drain_done(group, done_out);
-        }
-
         let slot_cap = episodes.min(1024);
         let target_cap = slot_cap.div_ceil(2).max(1);
         let mut groups: [Vec<EvalEp>; 2] = [
@@ -1233,9 +1233,11 @@ pub fn eval_search_with_evaluator(
         let mut next_ep = 0usize;
 
         for slot in 0..2 {
-            let (nc, na) = prepare_eval_group(
+            let (nc, na) = apply_and_prepare_eval_group(
                 data,
                 &mut groups[slot],
+                &[],
+                &[],
                 &mut next_ep,
                 episodes,
                 base_seed,
@@ -1267,24 +1269,20 @@ pub fn eval_search_with_evaluator(
             if matches!(mode, PendingEvalGroup::Async) {
                 srv.wait_wave_slot(cur, &mut crit_bufs[cur], &mut act_bufs[cur]);
             }
-            apply_eval_group(
-                data,
-                &mut groups[cur],
-                &crit_bufs[cur],
-                &act_bufs[cur],
-                &mut done_out,
-            );
             if next_ep >= episodes
                 && groups[0].len() + groups[1].len() <= 32
                 && pending[other].is_none()
                 && !groups[other].is_empty()
             {
+                debug_assert!(groups[other].iter().all(|ep| !ep.needs_apply));
                 let tail = std::mem::take(&mut groups[other]);
                 groups[cur].extend(tail);
             }
-            let (nc, na) = prepare_eval_group(
+            let (nc, na) = apply_and_prepare_eval_group(
                 data,
                 &mut groups[cur],
+                &crit_bufs[cur],
+                &act_bufs[cur],
                 &mut next_ep,
                 episodes,
                 base_seed,
