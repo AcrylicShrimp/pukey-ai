@@ -1,4 +1,4 @@
-use pukey_engine::Val4;
+use pukey_engine::Val5;
 use pukey_engine::search::{TreeSearch, WaveBatch, is_toast_action, run_search_cpu};
 use pukey_engine::{are_slots_symmetric, search::effective_action_mask};
 use pukey_sim::action::CardKind;
@@ -685,6 +685,11 @@ struct EvalEp {
     turns: usize,
     steps: usize,
     search: Option<TreeSearch>,
+    local_batch: WaveBatch,
+    c_off: usize,
+    c_len: usize,
+    a_off: usize,
+    a_len: usize,
     done: Option<EvalEpOut>,
 }
 
@@ -704,6 +709,11 @@ impl EvalEp {
             turns: 0,
             steps: 0,
             search: None,
+            local_batch: WaveBatch::new(),
+            c_off: 0,
+            c_len: 0,
+            a_off: 0,
+            a_len: 0,
             done: None,
         }
     }
@@ -995,6 +1005,278 @@ pub fn eval_search_with_evaluator(
         return finalize_eval_outputs(&label, outs, start.elapsed().as_secs_f64());
     }
 
+    if let WaveEvaluator::Gpu(srv) = evaluator
+        && trace_from_round.is_none()
+    {
+        enum PendingEvalGroup {
+            Async,
+            SyncOverflow,
+        }
+        fn drain_done(group: &mut Vec<EvalEp>, done_out: &mut Vec<EvalEpOut>) {
+            let mut i = 0usize;
+            while i < group.len() {
+                if group[i].done.is_some() {
+                    done_out.push(group.swap_remove(i).done.unwrap());
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn prepare_eval_group(
+            data: &GameData,
+            group: &mut Vec<EvalEp>,
+            next_ep: &mut usize,
+            episodes: usize,
+            base_seed: u64,
+            sims: usize,
+            target_cap: usize,
+            done_out: &mut Vec<EvalEpOut>,
+        ) -> (usize, usize) {
+            while group.len() < target_cap && *next_ep < episodes {
+                let idx = *next_ep;
+                *next_ep += 1;
+                group.push(EvalEp::new(data, idx, base_seed.wrapping_add(idx as u64)));
+            }
+            if group.is_empty() {
+                return (0, 0);
+            }
+            group.par_iter_mut().for_each(|ep| {
+                ep.local_batch.clear();
+                ep.c_len = 0;
+                ep.a_len = 0;
+                loop {
+                    if ep.done.is_some() {
+                        return;
+                    }
+                    if ep.search.is_none() {
+                        ep.fast_forward_forced(data, None);
+                        if ep.done.is_some() {
+                            return;
+                        }
+                        ep.search = Some(TreeSearch::new(data, &ep.st, sims, None));
+                    }
+                    let done_now = {
+                        let tree = ep.search.as_mut().unwrap();
+                        if !tree.is_done() {
+                            tree.prepare_wave(data, &mut ep.local_batch);
+                        }
+                        tree.is_done()
+                    };
+                    if done_now {
+                        let res = ep.search.take().unwrap().finish();
+                        ep.apply_action(data, res.action, false);
+                        ep.local_batch.clear();
+                        continue;
+                    }
+                    ep.c_len = ep.local_batch.critic_rows();
+                    ep.a_len = ep.local_batch.actor_rows();
+                    return;
+                }
+            });
+            drain_done(group, done_out);
+            let mut total_nc = 0usize;
+            let mut total_na = 0usize;
+            for ep in group.iter_mut() {
+                ep.c_off = total_nc;
+                total_nc += ep.c_len;
+                ep.a_off = total_na;
+                total_na += ep.a_len;
+            }
+            (total_nc, total_na)
+        }
+        fn submit_eval_group(
+            srv: &mut crate::gpu_eval::GpuEvalServer,
+            slot: usize,
+            group: &[EvalEp],
+            total_nc: usize,
+            total_na: usize,
+            crit_buf: &mut Vec<Val5>,
+            act_buf: &mut Vec<f32>,
+        ) -> PendingEvalGroup {
+            if total_nc <= crate::gpu_eval::MAX_GPU_BATCH
+                && total_na <= crate::gpu_eval::MAX_GPU_BATCH
+            {
+                let (c_dst, a_dst, m_dst) = srv.stage_wave_slot_mut(slot, total_nc, total_na);
+                for ep in group {
+                    if ep.c_len > 0 {
+                        c_dst[ep.c_off * OBS_DIM..(ep.c_off + ep.c_len) * OBS_DIM]
+                            .copy_from_slice(ep.local_batch.critic_obs());
+                    }
+                    if ep.a_len > 0 {
+                        a_dst[ep.a_off * OBS_DIM..(ep.a_off + ep.a_len) * OBS_DIM]
+                            .copy_from_slice(ep.local_batch.actor_obs());
+                        m_dst[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS]
+                            .copy_from_slice(ep.local_batch.actor_masks());
+                    }
+                }
+                srv.submit_wave_slot(slot, total_nc, total_na);
+                PendingEvalGroup::Async
+            } else {
+                srv.drain_wave_slots();
+                let mut c_flat = vec![0.0f32; total_nc * OBS_DIM];
+                let mut a_flat = vec![0.0f32; total_na * OBS_DIM];
+                let mut m_flat = vec![false; total_na * NUM_ACTIONS];
+                for ep in group {
+                    if ep.c_len > 0 {
+                        c_flat[ep.c_off * OBS_DIM..(ep.c_off + ep.c_len) * OBS_DIM]
+                            .copy_from_slice(ep.local_batch.critic_obs());
+                    }
+                    if ep.a_len > 0 {
+                        a_flat[ep.a_off * OBS_DIM..(ep.a_off + ep.a_len) * OBS_DIM]
+                            .copy_from_slice(ep.local_batch.actor_obs());
+                        m_flat[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS]
+                            .copy_from_slice(ep.local_batch.actor_masks());
+                    }
+                }
+                crit_buf.resize(total_nc, Val5::ZERO);
+                act_buf.resize(total_na * NUM_ACTIONS, 0.0);
+                if total_nc > 0 {
+                    srv.eval_critic_chunked(&c_flat, total_nc, &mut crit_buf[..total_nc]);
+                }
+                if total_na > 0 {
+                    srv.eval_actor_chunked(
+                        &a_flat,
+                        &m_flat,
+                        total_na,
+                        &mut act_buf[..total_na * NUM_ACTIONS],
+                    );
+                }
+                PendingEvalGroup::SyncOverflow
+            }
+        }
+        fn apply_eval_group(
+            data: &GameData,
+            group: &mut Vec<EvalEp>,
+            critic_out: &[Val5],
+            actor_out: &[f32],
+            done_out: &mut Vec<EvalEpOut>,
+        ) {
+            group.par_iter_mut().for_each(|ep| {
+                if let Some(tree) = ep.search.as_mut() {
+                    let c_slice = &critic_out[ep.c_off..ep.c_off + ep.c_len];
+                    let a_slice =
+                        &actor_out[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS];
+                    tree.apply_wave(data, c_slice, a_slice);
+                    if tree.is_done() {
+                        let res = ep.search.take().unwrap().finish();
+                        ep.apply_action(data, res.action, false);
+                    }
+                }
+            });
+            drain_done(group, done_out);
+        }
+
+        let slot_cap = episodes.min(512);
+        let target_cap = slot_cap.div_ceil(2).max(1);
+        let mut groups: [Vec<EvalEp>; 2] = [
+            Vec::with_capacity(target_cap),
+            Vec::with_capacity(target_cap),
+        ];
+        let mut crit_bufs: [Vec<Val5>; 2] = [Vec::new(), Vec::new()];
+        let mut act_bufs: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+        let mut pending: [Option<PendingEvalGroup>; 2] = [None, None];
+        let mut done_out: Vec<EvalEpOut> = Vec::with_capacity(episodes);
+        let mut next_ep = 0usize;
+
+        for slot in 0..2 {
+            let (nc, na) = prepare_eval_group(
+                data,
+                &mut groups[slot],
+                &mut next_ep,
+                episodes,
+                base_seed,
+                sims,
+                target_cap,
+                &mut done_out,
+            );
+            if !groups[slot].is_empty() && (nc > 0 || na > 0) {
+                pending[slot] = Some(submit_eval_group(
+                    srv,
+                    slot,
+                    &groups[slot],
+                    nc,
+                    na,
+                    &mut crit_bufs[slot],
+                    &mut act_bufs[slot],
+                ));
+            }
+        }
+
+        let mut cur = 0usize;
+        while pending[0].is_some() || pending[1].is_some() {
+            if pending[cur].is_none() {
+                cur = 1 - cur;
+            }
+            let mode = pending[cur].take().unwrap();
+            let other = 1 - cur;
+            if matches!(mode, PendingEvalGroup::Async) {
+                srv.wait_wave_slot(cur, &mut crit_bufs[cur], &mut act_bufs[cur]);
+            }
+            apply_eval_group(
+                data,
+                &mut groups[cur],
+                &crit_bufs[cur],
+                &act_bufs[cur],
+                &mut done_out,
+            );
+            if next_ep >= episodes
+                && pending[other].is_none()
+                && groups[other].is_empty()
+                && groups[cur].len() >= 2
+            {
+                let move_cnt = groups[cur].len() / 2;
+                let split_at = groups[cur].len() - move_cnt;
+                let tail: Vec<EvalEp> = groups[cur].drain(split_at..).collect();
+                groups[other].extend(tail);
+                let (onc, ona) = prepare_eval_group(
+                    data,
+                    &mut groups[other],
+                    &mut next_ep,
+                    episodes,
+                    base_seed,
+                    sims,
+                    target_cap,
+                    &mut done_out,
+                );
+                if !groups[other].is_empty() && (onc > 0 || ona > 0) {
+                    pending[other] = Some(submit_eval_group(
+                        srv,
+                        other,
+                        &groups[other],
+                        onc,
+                        ona,
+                        &mut crit_bufs[other],
+                        &mut act_bufs[other],
+                    ));
+                }
+            }
+            let (nc, na) = prepare_eval_group(
+                data,
+                &mut groups[cur],
+                &mut next_ep,
+                episodes,
+                base_seed,
+                sims,
+                target_cap,
+                &mut done_out,
+            );
+            if !groups[cur].is_empty() && (nc > 0 || na > 0) {
+                pending[cur] = Some(submit_eval_group(
+                    srv,
+                    cur,
+                    &groups[cur],
+                    nc,
+                    na,
+                    &mut crit_bufs[cur],
+                    &mut act_bufs[cur],
+                ));
+            }
+            cur = other;
+        }
+        return finalize_eval_outputs(&label, done_out, start.elapsed().as_secs_f64());
+    }
+
     let slot_cap = if trace_from_round.is_some() {
         1
     } else {
@@ -1004,7 +1286,7 @@ pub fn eval_search_with_evaluator(
     let mut done_out: Vec<EvalEpOut> = Vec::with_capacity(episodes);
     let mut next_ep = 0usize;
     let mut batch = WaveBatch::new();
-    let mut critic_out: Vec<Val4> = Vec::new();
+    let mut critic_out: Vec<Val5> = Vec::new();
     let mut actor_out: Vec<f32> = Vec::new();
     let mut in_wave: Vec<usize> = Vec::with_capacity(slot_cap);
 
@@ -1483,7 +1765,7 @@ pub fn eval_cliff_with_evaluator(
                 let mut done_out: Vec<CliffEpOut> = Vec::with_capacity(valid.len());
                 let mut next = 0usize;
                 let mut batch = WaveBatch::new();
-                let mut critic_out: Vec<Val4> = Vec::new();
+                let mut critic_out: Vec<Val5> = Vec::new();
                 let mut actor_out: Vec<f32> = Vec::new();
                 let mut in_wave: Vec<usize> = Vec::with_capacity(slot_cap);
 
@@ -1612,6 +1894,9 @@ struct CalibAgg {
     sum_n: f64,
     sum_yn: f64,
     sum_brier_n: f64,
+    sum_r: f64,
+    sum_yr: f64,
+    sum_abs_r: f64,
     sum_w: f64,
     sum_yw: f64,
     sum_brier_w: f64,
@@ -1622,10 +1907,11 @@ struct CalibAgg {
 
 impl CalibAgg {
     #[allow(clippy::too_many_arguments)]
-    fn push(&mut self, pred: Val4, yc: f64, yn: f64, yw: f64, ym: f64) {
+    fn push(&mut self, pred: Val5, yc: f64, yn: f64, yr: f64, yw: f64, ym: f64) {
         self.n += 1;
         let pc = pred.c as f64;
         let pn = pred.n as f64;
+        let pr = pred.r as f64 * 99.0;
         let pw = pred.w as f64;
         let pm = pred.m as f64;
         self.sum_c += pc;
@@ -1634,6 +1920,9 @@ impl CalibAgg {
         self.sum_n += pn;
         self.sum_yn += yn;
         self.sum_brier_n += (pn - yn) * (pn - yn);
+        self.sum_r += pr;
+        self.sum_yr += yr;
+        self.sum_abs_r += (pr - yr).abs();
         self.sum_w += pw;
         self.sum_yw += yw;
         self.sum_brier_w += (pw - yw) * (pw - yw);
@@ -1648,7 +1937,7 @@ impl CalibAgg {
         }
         let nf = self.n as f64;
         format!(
-            "  {label:7} | n={:7} | C:{:.3}/{:.3} br={:.4} | N:{:.3}/{:.3} br={:.4} | W:{:.3}/{:.3} br={:.4} | M:{:5.2}/{:5.2} mae={:.2}",
+            "  {label:7} | n={:7} | C:{:.3}/{:.3} br={:.4} | N:{:.3}/{:.3} br={:.4} | R:{:5.2}/{:5.2} mae={:.2} | W:{:.3}/{:.3} br={:.4} | M:{:5.2}/{:5.2} mae={:.2}",
             self.n,
             self.sum_c / nf,
             self.sum_yc / nf,
@@ -1656,6 +1945,9 @@ impl CalibAgg {
             self.sum_n / nf,
             self.sum_yn / nf,
             self.sum_brier_n / nf,
+            self.sum_r / nf,
+            self.sum_yr / nf,
+            self.sum_abs_r / nf,
             self.sum_w / nf,
             self.sum_yw / nf,
             self.sum_brier_w / nf,
@@ -1672,7 +1964,7 @@ struct CalibStep {
     pre_lp: i32,
     busts_so_far: u16,
     toast_d: f32,
-    pred: Val4,
+    pred: Val5,
     round_cleared: bool,
     player_busted: bool,
     done: bool,
@@ -1766,7 +2058,7 @@ impl OracleMatrix {
     }
 }
 
-/// Runs undiscounted `Val4 = (C, N, W, M)` calibration plus Policy-vs-`Gumbel-CBMCTS` disagreement diagnostics.
+/// Runs undiscounted `Val5 = (C, N, R, W, M)` calibration plus Policy-vs-`Gumbel-CBMCTS` disagreement diagnostics.
 pub fn diagnose_model(
     data: &GameData,
     net: &PolicyValueNet,
@@ -1803,7 +2095,7 @@ pub fn diagnose_model(
             obs_buf.resize(n * OBS_DIM, 0.0);
             mask_buf.resize(n * NUM_ACTIONS, false);
             lp_vec.resize(n * NUM_ACTIONS, 0.0);
-            val_vec.resize(n, Val4::ZERO);
+            val_vec.resize(n, Val5::ZERO);
 
             obs_buf
                 .par_chunks_mut(OBS_DIM)
@@ -1857,10 +2149,12 @@ pub fn diagnose_model(
                     let yc = if res.cleared { 1.0f64 } else { 0.0f64 };
                     let mut next_won = false;
                     let mut next_rem_toasts = 0.0f32;
+                    let mut next_rem_rounds = 0.0f64;
                     for s in traces[ep_idx].iter().rev() {
                         let (yw, yt) = if s.cleared || s.round_cleared {
                             next_won = true;
                             next_rem_toasts = s.toast_d;
+                            next_rem_rounds = (next_rem_rounds + 1.0).min(99.0);
                             (1.0f64, s.toast_d as f64)
                         } else if s.player_busted || s.done {
                             next_won = false;
@@ -1886,9 +2180,16 @@ pub fn diagnose_model(
                             51..=80 => 4,
                             _ => 5,
                         };
-                        bins[r_bin].push(s.pred, yc, yn, yw, ym);
-                        bins[if s.pre_lp == 0 { 6 } else { 7 }].push(s.pred, yc, yn, yw, ym);
-                        bins[8].push(s.pred, yc, yn, yw, ym);
+                        bins[r_bin].push(s.pred, yc, yn, next_rem_rounds, yw, ym);
+                        bins[if s.pre_lp == 0 { 6 } else { 7 }].push(
+                            s.pred,
+                            yc,
+                            yn,
+                            next_rem_rounds,
+                            yw,
+                            ym,
+                        );
+                        bins[8].push(s.pred, yc, yn, next_rem_rounds, yw, ym);
                     }
                     traces[ep_idx].clear();
                 } else if steps_taken[ep_idx] >= MAX_EPISODE_STEPS_SAFETY {
@@ -1904,7 +2205,7 @@ pub fn diagnose_model(
         let t80_entries: usize = turn80.iter().map(|t| t.entries).sum();
         let denom = episodes.max(1) as f64;
         println!(
-            "=== VAL4 CRITIC CALIBRATION (eps={completed_cnt}/{episodes}, inc={incomplete_cnt}, t80={t80_entries}, seed={base_seed}, clr={:.1}%, nd={:.1}%) ===",
+            "=== VAL5 CRITIC CALIBRATION (eps={completed_cnt}/{episodes}, inc={incomplete_cnt}, t80={t80_entries}, seed={base_seed}, clr={:.1}%, nd={:.1}%) ===",
             (cleared_cnt as f64) * 100.0 / denom,
             (nd_cnt as f64) * 100.0 / denom,
         );

@@ -1164,7 +1164,7 @@ impl AdvisorSession {
         let mut obs = [0.0f32; OBS_DIM];
         st.write_obs(data, &mut obs);
 
-        let expected_toasts = |v: crate::Val4| if v.w > 1.0e-6 { v.m / v.w } else { 0.0 };
+        let expected_toasts = |v: crate::Val5| if v.w > 1.0e-6 { v.m / v.w } else { 0.0 };
         let recs: Vec<ActionRecommendation> = advice
             .candidates
             .iter()
@@ -1779,7 +1779,7 @@ pub fn snapshot_from_challenge_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Val4;
+    use crate::Val5;
     use crate::cpu_infer::CpuNet;
     use crate::search::{DEFAULT_SEARCH_SIMS, run_search_cpu, run_search_with};
 
@@ -2502,10 +2502,11 @@ mod tests {
             .unwrap();
         assert!(overkill_st.trip_death_pending);
 
-        let const_critic = |_obs: &[f32], n: usize, out: &mut [Val4]| {
-            out[..n].fill(Val4 {
+        let const_critic = |_obs: &[f32], n: usize, out: &mut [Val5]| {
+            out[..n].fill(Val5 {
                 c: 0.8,
                 n: 0.6,
+                r: 0.5,
                 w: 0.5,
                 m: 1.0,
             });

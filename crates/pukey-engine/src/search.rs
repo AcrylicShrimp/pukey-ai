@@ -1,12 +1,10 @@
-use std::collections::HashMap;
-
 use pukey_sim::action::{Action, CardKind, NUM_ACTIONS};
 use pukey_sim::obs::OBS_DIM;
 use pukey_sim::state::{ChallengeState, FAM_LIMIT, Phase};
 use pukey_sim::{GameData, Rng};
 
 use crate::cpu_infer::CpuNet;
-use crate::{Val4, are_slots_symmetric, slot_equiv_mask};
+use crate::{INV_MAX_ROUNDS, Val5, are_slots_symmetric, slot_equiv_mask};
 
 pub const DEFAULT_SEARCH_SIMS: usize = 32;
 
@@ -307,7 +305,7 @@ pub struct ActionCandidate {
     pub equiv_mask: u8,
     pub prior: f32,
     pub prob: f32,
-    pub q_vec: Val4,
+    pub q_vec: Val5,
     pub visits: u32,
 }
 
@@ -318,7 +316,7 @@ pub struct SearchResult {
     /// Clean `g = 0` improved policy over all 48 actions (sums to 1.0 on legal actions).
     pub pi_imp: [f32; NUM_ACTIONS],
     pub root_lp: [f32; NUM_ACTIONS],
-    pub root_eval: Val4,
+    pub root_eval: Val5,
     /// All surviving root equivalence classes with `candidates[0].action == action`.
     pub candidates: Vec<ActionCandidate>,
     /// Deterministic sequential `SoulShop` offer slots starting from `action`; empty otherwise.
@@ -327,6 +325,9 @@ pub struct SearchResult {
     pub is_choice: bool,
 }
 
+const WAVE_TABLE_EMPTY: u32 = u32::MAX;
+const WAVE_TABLE_INIT_CAP: usize = 64;
+
 /// Deduplicated wave-level neural network evaluation batch shared by CPU and cross-env GPU search.
 ///
 /// Critic inputs deduplicate by exact `obs` f32 bit patterns; actor inputs deduplicate by exact
@@ -334,10 +335,12 @@ pub struct SearchResult {
 #[derive(Default)]
 pub struct WaveBatch {
     critic_obs: Vec<f32>,
-    critic_map: HashMap<u64, Vec<usize>>,
+    critic_table: Vec<(u64, u32)>,
+    critic_used_slots: Vec<usize>,
     actor_obs: Vec<f32>,
     actor_masks: Vec<bool>,
-    actor_map: HashMap<u64, Vec<usize>>,
+    actor_table: Vec<(u64, u32)>,
+    actor_used_slots: Vec<usize>,
 }
 
 impl WaveBatch {
@@ -347,10 +350,14 @@ impl WaveBatch {
 
     pub fn clear(&mut self) {
         self.critic_obs.clear();
-        self.critic_map.clear();
+        for slot in self.critic_used_slots.drain(..) {
+            self.critic_table[slot].1 = WAVE_TABLE_EMPTY;
+        }
         self.actor_obs.clear();
         self.actor_masks.clear();
-        self.actor_map.clear();
+        for slot in self.actor_used_slots.drain(..) {
+            self.actor_table[slot].1 = WAVE_TABLE_EMPTY;
+        }
     }
 
     #[inline]
@@ -378,40 +385,96 @@ impl WaveBatch {
         &self.actor_masks
     }
 
+    fn ensure_table_cap(
+        table: &mut Vec<(u64, u32)>,
+        used_slots: &mut Vec<usize>,
+        next_rows: usize,
+    ) {
+        if table.is_empty() {
+            table.resize(WAVE_TABLE_INIT_CAP, (0, WAVE_TABLE_EMPTY));
+            return;
+        }
+        if next_rows * 2 <= table.len() {
+            return;
+        }
+        let new_cap = table.len() * 2;
+        let mask = new_cap - 1;
+        let mut next = vec![(0u64, WAVE_TABLE_EMPTY); new_cap];
+        used_slots.clear();
+        for &(h, idx) in table.iter() {
+            if idx == WAVE_TABLE_EMPTY {
+                continue;
+            }
+            let mut slot = (h as usize) & mask;
+            while next[slot].1 != WAVE_TABLE_EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            next[slot] = (h, idx);
+            used_slots.push(slot);
+        }
+        *table = next;
+    }
+
     pub(crate) fn push_critic(&mut self, obs: &[f32; OBS_DIM]) -> usize {
+        let rows = self.critic_rows();
+        Self::ensure_table_cap(
+            &mut self.critic_table,
+            &mut self.critic_used_slots,
+            rows + 1,
+        );
         let h = hash_obs_bits(obs);
-        if let Some(bucket) = self.critic_map.get(&h) {
-            for &idx in bucket {
+        let mask = self.critic_table.len() - 1;
+        let mut slot = (h as usize) & mask;
+        loop {
+            let (eh, ei) = self.critic_table[slot];
+            if ei == WAVE_TABLE_EMPTY {
+                self.critic_obs.extend_from_slice(obs);
+                self.critic_table[slot] = (h, rows as u32);
+                self.critic_used_slots.push(slot);
+                return rows;
+            }
+            if eh == h {
+                let idx = ei as usize;
                 let start = idx * OBS_DIM;
                 if obs_bits_eq(obs, &self.critic_obs[start..start + OBS_DIM]) {
                     return idx;
                 }
             }
+            slot = (slot + 1) & mask;
         }
-        let idx = self.critic_rows();
-        self.critic_obs.extend_from_slice(obs);
-        self.critic_map.entry(h).or_default().push(idx);
-        idx
     }
 
-    pub(crate) fn push_actor(&mut self, obs: &[f32; OBS_DIM], mask: &[bool; NUM_ACTIONS]) -> usize {
-        let h = hash_obs_mask_bits(obs, mask);
-        if let Some(bucket) = self.actor_map.get(&h) {
-            for &idx in bucket {
+    pub(crate) fn push_actor(
+        &mut self,
+        obs: &[f32; OBS_DIM],
+        mask_in: &[bool; NUM_ACTIONS],
+    ) -> usize {
+        let rows = self.actor_rows();
+        Self::ensure_table_cap(&mut self.actor_table, &mut self.actor_used_slots, rows + 1);
+        let h = hash_obs_mask_bits(obs, mask_in);
+        let tmask = self.actor_table.len() - 1;
+        let mut slot = (h as usize) & tmask;
+        loop {
+            let (eh, ei) = self.actor_table[slot];
+            if ei == WAVE_TABLE_EMPTY {
+                self.actor_obs.extend_from_slice(obs);
+                self.actor_masks.extend_from_slice(mask_in);
+                self.actor_table[slot] = (h, rows as u32);
+                self.actor_used_slots.push(slot);
+                return rows;
+            }
+            if eh == h {
+                let idx = ei as usize;
                 let os = idx * OBS_DIM;
                 let ms = idx * NUM_ACTIONS;
-                if self.actor_masks[ms..ms + NUM_ACTIONS] == mask[..]
+                if self.actor_masks[ms..ms + NUM_ACTIONS] == mask_in[..]
                     && obs_bits_eq(obs, &self.actor_obs[os..os + OBS_DIM])
                 {
                     return idx;
                 }
             }
+            slot = (slot + 1) & tmask;
         }
-        let idx = self.actor_rows();
-        self.actor_obs.extend_from_slice(obs);
-        self.actor_masks.extend_from_slice(mask);
-        self.actor_map.entry(h).or_default().push(idx);
-        idx
     }
 }
 
@@ -429,7 +492,7 @@ struct GOutcome {
     toast_d: f32,
     kind: OutcomeKind,
     child_node: Option<usize>,
-    val: Val4,
+    val: Val5,
     visits: u32,
     in_flight: u32,
     resolved: bool,
@@ -446,7 +509,7 @@ struct GEdge {
     expanded: bool,
     expanding_in_wave: bool,
     fully_resolved: bool,
-    q_vec: Val4,
+    q_vec: Val5,
     q: f32,
     visits: u32,
     in_flight: u32,
@@ -455,8 +518,8 @@ struct GEdge {
 
 struct GNode {
     state: ChallengeState,
-    v_init_vec: Val4,
-    v_mix_vec: Val4,
+    v_init_vec: Val5,
+    v_mix_vec: Val5,
     actor_expanded: bool,
     actor_expanding_in_wave: bool,
     fully_resolved: bool,
@@ -469,7 +532,7 @@ enum OutcomeSpec {
     Fixed {
         weight: f64,
         weight_lo: f64,
-        val: Val4,
+        val: Val5,
     },
     CriticLeaf {
         weight: f64,
@@ -604,7 +667,7 @@ fn build_edges(
                 expanded: false,
                 expanding_in_wave: false,
                 fully_resolved: false,
-                q_vec: Val4::ZERO,
+                q_vec: Val5::ZERO,
                 q: 0.0,
                 visits: 0,
                 in_flight: 0,
@@ -702,7 +765,7 @@ fn improved_policy(node: &GNode) -> (Vec<f32>, Vec<f32>) {
 /// Exact Mctx raw-prior-weighted mixed value over visited actions (never uses `improved_policy`).
 fn recompute_node_v_mix(node: &mut GNode) {
     let mut sum_p = 0.0f32;
-    let mut weighted = Val4::ZERO;
+    let mut weighted = Val5::ZERO;
     let mut n_tot = 0u32;
     for e in &node.edges {
         if e.visits > 0 {
@@ -715,17 +778,19 @@ fn recompute_node_v_mix(node: &mut GNode) {
         node.v_init_vec
     } else {
         let inv_p = 1.0 / sum_p;
-        let q_bar = Val4 {
+        let q_bar = Val5 {
             c: weighted.c * inv_p,
             n: weighted.n * inv_p,
+            r: weighted.r * inv_p,
             w: weighted.w * inv_p,
             m: weighted.m * inv_p,
         };
         let nf = n_tot as f32;
         let inv = 1.0 / (1.0 + nf);
-        Val4 {
+        Val5 {
             c: (node.v_init_vec.c + nf * q_bar.c) * inv,
             n: (node.v_init_vec.n + nf * q_bar.n) * inv,
+            r: (node.v_init_vec.r + nf * q_bar.r) * inv,
             w: (node.v_init_vec.w + nf * q_bar.w) * inv,
             m: (node.v_init_vec.m + nf * q_bar.m) * inv,
         }
@@ -779,7 +844,7 @@ fn resolved_policy(node: &GNode, best_idx: usize) -> Vec<f32> {
 /// Returns the value propagated from a child node to its parent during Bellman backup.
 /// Once every legal action of a node is fully resolved, propagate the exact best action Q instead
 /// of the stale critic-blended `v_mix_vec` (which remains strictly for unvisited Q completion).
-fn node_backup_val(node: &GNode) -> Val4 {
+fn node_backup_val(node: &GNode) -> Val5 {
     best_resolved_edge_idx(node).map_or(node.v_mix_vec, |i| node.edges[i].q_vec)
 }
 
@@ -824,7 +889,27 @@ fn neumaier_sum_pair(vals: &mut [f64]) -> (f64, f64) {
     two_sum(sum, comp)
 }
 
-fn weighted_mean_f32(outcomes: &[GOutcome], field: fn(Val4) -> f32) -> f32 {
+fn weighted_mean_f32(outcomes: &[GOutcome], field: fn(Val5) -> f32) -> f32 {
+    if outcomes.is_empty() {
+        return 0.0;
+    }
+    let v0_raw = field(outcomes[0].val);
+    if outcomes.len() == 1 {
+        return if v0_raw == 0.0 { 0.0 } else { v0_raw };
+    }
+    if v0_raw.is_finite() {
+        let key0 = if v0_raw == 0.0 {
+            0u32
+        } else {
+            v0_raw.to_bits()
+        };
+        if outcomes[1..].iter().all(|o| {
+            let vi = field(o.val);
+            vi.is_finite() && (if vi == 0.0 { 0u32 } else { vi.to_bits() }) == key0
+        }) {
+            return if v0_raw == 0.0 { 0.0 } else { v0_raw };
+        }
+    }
     let mut terms: Vec<(u32, f32, f64, f64)> = Vec::with_capacity(outcomes.len());
     let mut non_finite = false;
     for o in outcomes {
@@ -950,9 +1035,10 @@ fn recompute_edge_q(edge: &mut GEdge) {
     if !edge.expanded || edge.outcomes.is_empty() {
         return;
     }
-    let q = Val4 {
+    let q = Val5 {
         c: weighted_mean_f32(&edge.outcomes, |v| v.c),
         n: weighted_mean_f32(&edge.outcomes, |v| v.n),
+        r: weighted_mean_f32(&edge.outcomes, |v| v.r),
         w: weighted_mean_f32(&edge.outcomes, |v| v.w),
         m: weighted_mean_f32(&edge.outcomes, |v| v.m),
     };
@@ -1019,10 +1105,11 @@ fn select_chance_outcome(nodes: &[GNode], edge: &GEdge) -> Option<usize> {
 }
 
 #[inline]
-fn backup_continuing_val(child: Val4, toast_d: f32) -> Val4 {
-    Val4 {
+fn backup_continuing_val(child: Val5, toast_d: f32) -> Val5 {
+    Val5 {
         c: child.c,
         n: child.n,
+        r: child.r,
         w: child.w,
         m: child.m + toast_d * child.w,
     }
@@ -1073,9 +1160,10 @@ fn build_expand_edge_job(
             specs.push(OutcomeSpec::Fixed {
                 weight,
                 weight_lo,
-                val: Val4 {
+                val: Val5 {
                     c: 1.0,
                     n: 1.0,
+                    r: INV_MAX_ROUNDS,
                     w: 1.0,
                     m: toast_d,
                 },
@@ -1086,7 +1174,7 @@ fn build_expand_edge_job(
             specs.push(OutcomeSpec::Fixed {
                 weight,
                 weight_lo,
-                val: Val4::ZERO,
+                val: Val5::ZERO,
             });
             continue;
         }
@@ -1518,7 +1606,7 @@ impl TreeSearch {
     }
 
     /// Applies NN outputs for the previously prepared wave and performs exact bottom-up backups.
-    pub fn apply_wave(&mut self, data: &GameData, critic_out: &[Val4], actor_out: &[f32]) {
+    pub fn apply_wave(&mut self, data: &GameData, critic_out: &[Val5], actor_out: &[f32]) {
         if self.pending_jobs.is_empty() {
             return;
         }
@@ -1643,15 +1731,17 @@ impl TreeSearch {
                             } => {
                                 let cv = critic_out[c_idx];
                                 let val = match kind {
-                                    OutcomeKind::BustLeaf => Val4 {
+                                    OutcomeKind::BustLeaf => Val5 {
                                         c: cv.c,
                                         n: 0.0,
+                                        r: cv.r,
                                         w: 0.0,
                                         m: 0.0,
                                     },
-                                    OutcomeKind::WinLeaf => Val4 {
+                                    OutcomeKind::WinLeaf => Val5 {
                                         c: cv.c,
                                         n: cv.n,
+                                        r: (INV_MAX_ROUNDS + cv.r).min(1.0),
                                         w: 1.0,
                                         m: toast_d,
                                     },
@@ -1848,14 +1938,15 @@ impl TreeSearch {
         debug_assert!(self.pending_jobs.is_empty());
         if self.nodes.is_empty() || self.nodes[0].edges.is_empty() {
             let root_eval = if matches!(self.root_state.phase, Phase::Terminal { cleared: true }) {
-                Val4 {
+                Val5 {
                     c: 1.0,
                     n: 1.0,
+                    r: INV_MAX_ROUNDS,
                     w: 1.0,
                     m: 0.0,
                 }
             } else {
-                self.nodes.first().map_or(Val4::ZERO, |n| n.v_init_vec)
+                self.nodes.first().map_or(Val5::ZERO, |n| n.v_init_vec)
             };
             return SearchResult {
                 action: 0,
@@ -1971,7 +2062,7 @@ pub fn run_search_with<FC, FA>(
     mut eval_actor: FA,
 ) -> SearchResult
 where
-    FC: FnMut(&[f32], usize, &mut [Val4]),
+    FC: FnMut(&[f32], usize, &mut [Val5]),
     FA: FnMut(&[f32], &[bool], usize, &mut [f32]),
 {
     let mut tree = TreeSearch::new(data, state, sims, gumbel_rng);
@@ -1987,7 +2078,7 @@ where
         }
         let nc = batch.critic_rows();
         let na = batch.actor_rows();
-        critic_out.resize(nc, Val4::ZERO);
+        critic_out.resize(nc, Val5::ZERO);
         actor_out.resize(na * NUM_ACTIONS, 0.0);
         if nc > 0 {
             eval_critic(batch.critic_obs(), nc, &mut critic_out[..nc]);
@@ -2154,10 +2245,11 @@ mod tests {
                 }
             }
         };
-        let const_critic = |_obs: &[f32], n: usize, out: &mut [Val4]| {
-            out[..n].fill(Val4 {
+        let const_critic = |_obs: &[f32], n: usize, out: &mut [Val5]| {
+            out[..n].fill(Val5 {
                 c: 0.80,
                 n: 0.50,
+                r: 0.40,
                 w: 0.90,
                 m: 2.0,
             });
@@ -2365,9 +2457,10 @@ mod tests {
             expanded: true,
             expanding_in_wave: false,
             fully_resolved: false,
-            q_vec: Val4 {
+            q_vec: Val5 {
                 c: q,
                 n: 0.0,
+                r: 0.0,
                 w: 0.0,
                 m: 0.0,
             },
@@ -2378,8 +2471,8 @@ mod tests {
         };
         let mut node = GNode {
             state: st,
-            v_init_vec: Val4::ZERO,
-            v_mix_vec: Val4::ZERO,
+            v_init_vec: Val5::ZERO,
+            v_mix_vec: Val5::ZERO,
             actor_expanded: true,
             actor_expanding_in_wave: false,
             fully_resolved: false,
@@ -2401,8 +2494,8 @@ mod tests {
         let st = ChallengeState::new(&data, 1);
         let mk_node = || GNode {
             state: st.clone(),
-            v_init_vec: Val4::ZERO,
-            v_mix_vec: Val4::ZERO,
+            v_init_vec: Val5::ZERO,
+            v_mix_vec: Val5::ZERO,
             actor_expanded: true,
             actor_expanding_in_wave: false,
             fully_resolved: false,
@@ -2422,7 +2515,7 @@ mod tests {
             expanded: true,
             expanding_in_wave: false,
             fully_resolved: false,
-            q_vec: Val4::ZERO,
+            q_vec: Val5::ZERO,
             q: 0.0,
             visits: 0,
             in_flight: 0,
@@ -2433,7 +2526,7 @@ mod tests {
                     toast_d: 0.0,
                     kind: OutcomeKind::Fixed,
                     child_node: None,
-                    val: Val4::ZERO,
+                    val: Val5::ZERO,
                     visits: 0,
                     in_flight: 0,
                     resolved: true,
@@ -2444,9 +2537,10 @@ mod tests {
                     toast_d: 0.0,
                     kind: OutcomeKind::Continuing,
                     child_node: Some(1),
-                    val: Val4 {
+                    val: Val5 {
                         c: 1.0,
                         n: 0.0,
+                        r: 0.0,
                         w: 0.0,
                         m: 0.0,
                     },
@@ -2460,7 +2554,7 @@ mod tests {
                     toast_d: 0.0,
                     kind: OutcomeKind::Continuing,
                     child_node: Some(2),
-                    val: Val4::ZERO,
+                    val: Val5::ZERO,
                     visits: 0,
                     in_flight: 0,
                     resolved: false,
@@ -2549,9 +2643,10 @@ mod tests {
             let nc = batch.critic_rows();
             let na = batch.actor_rows();
             let c_out = vec![
-                Val4 {
+                Val5 {
                     c: 0.5,
                     n: 0.3,
+                    r: 0.2,
                     w: 0.6,
                     m: 1.5,
                 };
@@ -2568,7 +2663,7 @@ mod tests {
     }
 
     #[test]
-    fn val4_backups_cover_lethal_nonfatal_win_r99_draw_and_trip_death() {
+    fn val5_backups_cover_lethal_nonfatal_win_r99_draw_and_trip_death() {
         let data = GameData::load_default().unwrap();
         let water = data.water_idx as u8;
         let hell = data.hellspirytus_idx as u8;
@@ -2593,9 +2688,10 @@ mod tests {
             16,
             None,
             |_obs, n, out| {
-                out[..n].fill(Val4 {
+                out[..n].fill(Val5 {
                     c: 0.7,
                     n: 0.5,
+                    r: 0.4,
                     w: 0.8,
                     m: 1.0,
                 });
@@ -2639,7 +2735,7 @@ mod tests {
             &st_r99,
             16,
             None,
-            |_obs, n, out| out[..n].fill(Val4::ZERO),
+            |_obs, n, out| out[..n].fill(Val5::ZERO),
             |_obs, mask, n, out| {
                 for row in 0..n {
                     let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
@@ -2655,14 +2751,16 @@ mod tests {
         );
         assert!((res_r99.root_eval.c - 1.0).abs() < 1e-6);
         assert!((res_r99.root_eval.n - 1.0).abs() < 1e-6);
+        assert!((res_r99.root_eval.r - INV_MAX_ROUNDS).abs() < 1e-6);
         assert!((res_r99.root_eval.w - 1.0).abs() < 1e-6);
         assert!((res_r99.root_eval.m - 1.0).abs() < 1e-6);
 
         // 3. Continuing backup formula: Draw rematch adds d * child.w to m.
         let drawn = backup_continuing_val(
-            Val4 {
+            Val5 {
                 c: 0.8,
                 n: 0.5,
+                r: 0.4,
                 w: 0.6,
                 m: 1.2,
             },
@@ -2685,9 +2783,10 @@ mod tests {
             8,
             None,
             |_obs, n, out| {
-                out[..n].fill(Val4 {
+                out[..n].fill(Val5 {
                     c: 0.8,
                     n: 0.0,
+                    r: 0.4,
                     w: 0.6,
                     m: 1.0,
                 });
@@ -2769,9 +2868,10 @@ mod tests {
                 2,
                 Some(&mut rng),
                 |_obs, n, out| {
-                    out[..n].fill(Val4 {
+                    out[..n].fill(Val5 {
                         c: 0.5,
                         n: 0.4,
+                        r: 0.3,
                         w: 0.6,
                         m: 1.0,
                     });
@@ -2814,9 +2914,10 @@ mod tests {
                 8,
                 Some(&mut rng),
                 |_obs, n, out| {
-                    out[..n].fill(Val4 {
+                    out[..n].fill(Val5 {
                         c: 0.5,
                         n: 0.4,
+                        r: 0.3,
                         w: 0.6,
                         m: 1.0,
                     });
@@ -2875,9 +2976,10 @@ mod tests {
                     let coins = obs[row * OBS_DIM + 25];
                     // Favor spending coins on offers so buying both beats leaving.
                     let c = (1.0 - coins).clamp(0.1, 0.9);
-                    out[row] = Val4 {
+                    out[row] = Val5 {
                         c,
                         n: c * 0.5,
+                        r: 0.3,
                         w: 0.7,
                         m: 1.0,
                     };
@@ -2941,9 +3043,10 @@ mod tests {
             None,
             |_obs, n, out| {
                 critic_calls += n;
-                out.fill(Val4 {
+                out.fill(Val5 {
                     c: 0.5,
                     n: 0.25,
+                    r: 0.3,
                     w: 0.5,
                     m: 2.0,
                 });
@@ -2967,7 +3070,7 @@ mod tests {
             critic_calls, 1,
             "only root InitRoot should invoke critic when PreExpand emits Fixed-only outcomes"
         );
-        assert_eq!(res.root_eval, Val4::ZERO);
+        assert_eq!(res.root_eval, Val5::ZERO);
         assert_eq!(res.candidates.len(), 3);
         assert!(res.candidates.iter().all(|c| c.visits >= 1));
         let pi_sum: f32 = res.pi_imp.iter().sum();
@@ -3007,9 +3110,10 @@ mod tests {
             32,
             None,
             |_obs, n, out| {
-                out[..n].fill(Val4 {
+                out[..n].fill(Val5 {
                     c: 0.8,
                     n: 0.6,
+                    r: 0.5,
                     w: 0.9,
                     m: 1.0,
                 });
@@ -3029,7 +3133,7 @@ mod tests {
                 }
             },
         );
-        assert_eq!(loss_res.root_eval, Val4::ZERO);
+        assert_eq!(loss_res.root_eval, Val5::ZERO);
 
         // 2. Forced R99 Double-Fist win with pessimistic critic V=(0.1,0.05,0.1,5.0) -> exact WIN.
         let mut st_win = st_loss;
@@ -3044,9 +3148,10 @@ mod tests {
             32,
             None,
             |_obs, n, out| {
-                out[..n].fill(Val4 {
+                out[..n].fill(Val5 {
                     c: 0.1,
                     n: 0.05,
+                    r: 0.05,
                     w: 0.1,
                     m: 5.0,
                 });
@@ -3068,9 +3173,10 @@ mod tests {
         );
         assert_eq!(
             win_res.root_eval,
-            Val4 {
+            Val5 {
                 c: 1.0,
                 n: 1.0,
+                r: INV_MAX_ROUNDS,
                 w: 1.0,
                 m: 1.0,
             }
@@ -3108,7 +3214,7 @@ mod tests {
             &st,
             1,
             None,
-            |_obs, n, out| out[..n].fill(Val4::ZERO),
+            |_obs, n, out| out[..n].fill(Val5::ZERO),
             |_obs, _mask, n, out| {
                 for row in 0..n {
                     let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
@@ -3148,9 +3254,10 @@ mod tests {
                 break;
             }
             let c_out = vec![
-                Val4 {
+                Val5 {
                     c: 0.5,
                     n: 0.3,
+                    r: 0.2,
                     w: 0.6,
                     m: 1.5,
                 };
@@ -3185,9 +3292,10 @@ mod tests {
                 break;
             }
             let c_out = vec![
-                Val4 {
+                Val5 {
                     c: 0.5,
                     n: 0.3,
+                    r: 0.2,
                     w: 0.6,
                     m: 1.5,
                 };
@@ -3214,14 +3322,15 @@ mod tests {
             let res = tree.finish();
             assert!(!res.is_choice);
             let expected = if cleared {
-                Val4 {
+                Val5 {
                     c: 1.0,
                     n: 1.0,
+                    r: INV_MAX_ROUNDS,
                     w: 1.0,
                     m: 0.0,
                 }
             } else {
-                Val4::ZERO
+                Val5::ZERO
             };
             assert_eq!(res.root_eval, expected);
         }
@@ -3279,9 +3388,10 @@ mod tests {
             }
         };
 
-        let win_val = Val4 {
+        let win_val = Val5 {
             c: 1.0,
             n: 1.0,
+            r: INV_MAX_ROUNDS,
             w: 1.0,
             m: 1.0,
         };
@@ -3290,7 +3400,7 @@ mod tests {
             &st,
             32,
             None,
-            |_obs, n, out| out[..n].fill(Val4::ZERO),
+            |_obs, n, out| out[..n].fill(Val5::ZERO),
             eval_actor,
         );
         assert_eq!(res1.action, Action::SelectGlass(0).to_index());
@@ -3302,7 +3412,7 @@ mod tests {
             &st,
             32,
             None,
-            |_obs, n, out| out[..n].fill(Val4::ZERO),
+            |_obs, n, out| out[..n].fill(Val5::ZERO),
             eval_actor,
         );
         assert_eq!(res2.action, Action::SelectGlass(1).to_index());
@@ -3357,7 +3467,7 @@ mod tests {
             &st,
             32,
             None,
-            |_obs, n, out| out[..n].fill(Val4::ZERO),
+            |_obs, n, out| out[..n].fill(Val5::ZERO),
             |_obs, _mask, n, out| {
                 for row in 0..n {
                     let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
@@ -3368,9 +3478,10 @@ mod tests {
                 }
             },
         );
-        let win_val = Val4 {
+        let win_val = Val5 {
             c: 1.0,
             n: 1.0,
+            r: INV_MAX_ROUNDS,
             w: 1.0,
             m: 1.0,
         };
@@ -3419,9 +3530,10 @@ mod tests {
             3,
             None,
             |_obs, n, out| {
-                out[..n].fill(Val4 {
+                out[..n].fill(Val5 {
                     c: f32::NAN,
                     n: 0.0,
+                    r: 0.0,
                     w: 0.0,
                     m: 0.0,
                 });
@@ -3493,9 +3605,17 @@ mod tests {
                         c_lo: f32,
                         priors: [f32; 3],
                         expected_c: f32,
-                        expected_q_bits: u32,
                         expected_slot: usize,
                         label: &str| {
+            let expected_q_bits = Val5 {
+                c: expected_c,
+                n: 0.0,
+                r: INV_MAX_ROUNDS,
+                w: 1.0,
+                m: 1.0,
+            }
+            .utility()
+            .to_bits();
             let res = run_search_with(
                 &data,
                 st,
@@ -3505,9 +3625,10 @@ mod tests {
                     for row in 0..n {
                         let coins = obs[row * OBS_DIM + 25] * 999.0;
                         let c = if coins > coin_thresh { c_hi } else { c_lo };
-                        out[row] = Val4 {
+                        out[row] = Val5 {
                             c,
                             n: 0.0,
+                            r: 0.0,
                             w: 0.0,
                             m: 0.0,
                         };
@@ -3563,7 +3684,6 @@ mod tests {
             0.0,
             [0.45, 0.10, 0.45],
             0.5,
-            0x3f0c_bfb2,
             0,
             "bell50_1_0",
         );
@@ -3576,7 +3696,6 @@ mod tests {
             0.35f32,
             [0.45, 0.10, 0.45],
             0.5,
-            0x3f0c_bfb2,
             0,
             "bell50_065_035",
         );
@@ -3590,7 +3709,6 @@ mod tests {
             0.0625,
             [0.05, 0.90, 0.05],
             0.45625f32,
-            0x3f01_8c7f,
             1,
             "bell70_0625_00625",
         );
@@ -3613,7 +3731,6 @@ mod tests {
             0.15f32,
             [0.45, 0.10, 0.45],
             f32::from_bits(0x3e91_eb86),
-            0x3eab_6ae9,
             0,
             "bell90_030_015",
         );
@@ -3645,9 +3762,10 @@ mod tests {
                     } else {
                         0.05f32
                     };
-                    *dst = Val4 {
+                    *dst = Val5 {
                         c,
                         n: 0.0,
+                        r: 0.0,
                         w: 0.0,
                         m: 0.0,
                     };
@@ -3681,9 +3799,10 @@ mod tests {
                         } else {
                             0.35f32
                         };
-                        *dst = Val4 {
+                        *dst = Val5 {
                             c,
                             n: 0.0,
+                            r: 0.0,
                             w: 0.0,
                             m: 0.0,
                         };
@@ -3756,9 +3875,10 @@ mod tests {
                         } else {
                             lo
                         };
-                        *dst = Val4 {
+                        *dst = Val5 {
                             c,
                             n: 0.0,
+                            r: 0.0,
                             w: 0.0,
                             m: 0.0,
                         };
@@ -3928,9 +4048,10 @@ mod tests {
                         } else {
                             active == 1 && (sl[139] > 0.5 || sl[141] > 0.5)
                         };
-                        *dst = Val4 {
+                        *dst = Val5 {
                             c: if pair_hit || single_hit { hi } else { lo },
                             n: 0.0,
+                            r: 0.0,
                             w: 0.0,
                             m: 0.0,
                         };

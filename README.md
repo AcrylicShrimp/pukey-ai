@@ -4,7 +4,7 @@ Reinforcement learning and **Gumbel-CBMCTS** AI for **PUKEY GODDESS SHOT TRICK**
 
 > Unofficial fan research project for **PUKEY GODDESS SHOT TRICK**. Uses non-generative reinforcement learning and Gumbel-CBMCTS tree search only; `data/*.json` contains clean numeric-only balance and rule tables with zero official dialogue, descriptions, localization, or game assets.
 
-Built on a pure-Rust simulator, decoupled 7-Token Entity-Attention + QK-Norm Dense SwiGLU Hybrid Actor/Critic networks (`ModelArch::DEFAULT`, 512-dim, 420-dim observation), an undiscounted 4-head physical Critic `Val4 = (C, N, W, M)` with weighted utility `U(Val4) = 1.0*C + 0.15*N + 0.05*W - 0.0002*M`, custom CUDA kernels & CUDA Graphs, CUDA-Graph-native EMA weights, and single-loop **Gumbel-PVI** training.
+Built on a pure-Rust simulator, decoupled 7-Token Entity-Attention + QK-Norm Dense SwiGLU Hybrid Actor/Critic networks (`ModelArch::DEFAULT`, 512-dim, 420-dim observation), an undiscounted 5-head physical Critic `Val5 = (C, N, R, W, M)` with weighted utility `U(Val5) = 1.0*C + 0.15*N + 0.15*R + 0.05*W - 0.0002*M`, custom CUDA kernels & CUDA Graphs, CUDA-Graph-native EMA weights, and single-loop **Gumbel-PVI** training.
 
 ---
 
@@ -66,7 +66,7 @@ See **[mods/ue4ss/PukeyHelper/INSTALL.md](mods/ue4ss/PukeyHelper/INSTALL.md)** f
 - **Simulator (`pukey-sim`)**: Pure-Rust Challenge Mode simulator using clean numeric-only balance tables (`data/*.json`), paired with an exact analytical belief tracker over hidden drink configurations. See [docs/game-rules.md](docs/game-rules.md) for the complete ruleset.
 - **Inference, Search & Advisor Engine (`pukey-engine`)**: LibTorch-free pure-Rust CPU inference, pure-tree **Gumbel-CBMCTS** (`TreeSearch` / `WaveBatch` unifying CPU & batched cross-env GPU evaluation), `.pukey` v3 weight codec, and stateful Fair-Play `AdvisorSession`.
 - **In-Game Helper DLL & Verifier (`pukey-helper`)**: Windows `cdylib` (`pukey_helper.dll`) loaded by RE-UE4SS Lua plus `pukey-helper-sim` verifying 100% Fair-Play action parity against direct `Gumbel-CBMCTS` search.
-- **Actor/Critic Network & Training (`pukey-ai`)**: Separate Actor and Critic backbones combining 7-token masked entity self-attention (global state, 3 glass slots, 3 Soul Shop offers) with QK-Norm Dense SwiGLU residual blocks (`Val4 = (C, N, W, M)` undiscounted 4-head critic, 420-dim observation), trained via single-loop **Gumbel-PVI**.
+- **Actor/Critic Network & Training (`pukey-ai`)**: Separate Actor and Critic backbones combining 7-token masked entity self-attention (global state, 3 glass slots, 3 Soul Shop offers) with QK-Norm Dense SwiGLU residual blocks (`Val5 = (C, N, R, W, M)` undiscounted 5-head critic, 420-dim observation), trained via single-loop **Gumbel-PVI**.
 - **CUDA & BLAS Acceleration (`pukey-cuda`, `pukey-blas`)**: Custom `nvcc` fused kernels, static CUDA Graphs, BF16 Critic autocast, CBLAS (`Accelerate` / `OpenBLAS`), and a pure-Rust tiled FMA fallback (`fallback.rs`) for Windows.
 
 ---
@@ -117,7 +117,7 @@ scripts/torch-cargo test --workspace -- --test-threads=1
 ### Train & Evaluate
 
 ```sh
-# 1. Train with single-loop Gumbel-PVI (undiscounted Val4 = (C, N, W, M))
+# 1. Train with single-loop Gumbel-PVI (undiscounted Val5 = (C, N, R, W, M))
 scripts/torch-cargo run --release --bin pukey-ai -- train \
   --iters 100 --episodes-per-iter 256 --sims 32 --eval-episodes 128 \
   --device auto --out-dir checkpoints/v14

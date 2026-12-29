@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 #[cfg(test)]
-use pukey_engine::Val4;
+use pukey_engine::Val5;
 use pukey_engine::cpu_infer::{CpuNet, CpuSwiGluBlock, CpuTrunk, LayerNormW, LinearW};
 pub use pukey_engine::{ModelArch, select_greedy_action};
 use pukey_sim::{GLOBAL_DIM, OFFER_DIM, OFFER_PRESENT_OFFSET, SLOT_DIM, SLOT_INTACT_OFFSET};
@@ -110,15 +110,17 @@ pub fn bce_with_logits_unreduced(logits: &Tensor, targets: &Tensor) -> Tensor {
         )
 }
 
-/// Maps raw critic logits `[B, 4]` (`[z_c, z_n, z_w, z_t]`) in FP32 to packed physical
-/// `Val4 = [C, N, W, M]` with exact structural bounds `0 <= N <= C <= 1`, `N <= W <= 1`, `M >= 0`.
-pub fn pack_val4_tensor(logits: &Tensor) -> Tensor {
+/// Maps raw critic logits `[B, 5]` (`[z_c, z_n, z_r, z_w, z_t]`) in FP32 to packed physical
+/// `Val5 = [C, N, R, W, M]` with exact structural bounds `0 <= N <= C <= 1`, `N <= W <= 1`,
+/// `0 <= R <= 1`, `M >= 0`.
+pub fn pack_val5_tensor(logits: &Tensor) -> Tensor {
     let z = logits.to_kind(Kind::Float);
     let c = z.select(1, 0).sigmoid();
     let n = &c * z.select(1, 1).sigmoid();
-    let w = &n + (1.0 - &n) * z.select(1, 2).sigmoid();
-    let m = &w * z.select(1, 3).softplus();
-    Tensor::stack(&[&c, &n, &w, &m], -1)
+    let r = z.select(1, 2).sigmoid();
+    let w = &n + (1.0 - &n) * z.select(1, 3).sigmoid();
+    let m = &w * z.select(1, 4).softplus();
+    Tensor::stack(&[&c, &n, &r, &w, &m], -1)
 }
 
 /// Pre-Norm Dense SwiGLU Residual Block (`hidden_dim -> 2 * ffn_dim -> hidden_dim`).
@@ -564,7 +566,7 @@ fn expected_checkpoint_tensors(arch: ModelArch) -> Vec<(String, Vec<i64>)> {
 
     push_trunk_specs(&mut specs, "critic.trunk", arch);
     push_linear_specs(&mut specs, "critic.head_fc1", hd, ch);
-    push_linear_specs(&mut specs, "critic.head_fc2", ch, 4);
+    push_linear_specs(&mut specs, "critic.head_fc2", ch, 5);
     specs
 }
 
@@ -637,7 +639,7 @@ fn project_entity_head(
 }
 
 /// Split Actor/Critic Network with 7-Token Masked Entity Attention, Hierarchical Factorized
-/// Policy Heads, and an undiscounted 4-head physical Critic `Val4 = (C, N, W, M)`.
+/// Policy Heads, and an undiscounted 5-head physical Critic `Val5 = (C, N, R, W, M)`.
 #[derive(Debug)]
 pub struct PolicyValueNet {
     arch: ModelArch,
@@ -686,7 +688,7 @@ impl PolicyValueNet {
             actor_offer_fc2: ortho_linear(&(&ar / "offer_fc2"), eh, 1, 0.01),
             critic_trunk: EquivariantTrunk::new(&(&cr / "trunk"), arch),
             critic_head_fc1: ortho_linear(&(&cr / "head_fc1"), hd, ch, SQRT_2),
-            critic_head_fc2: ortho_linear(&(&cr / "head_fc2"), ch, 4, 0.01),
+            critic_head_fc2: ortho_linear(&(&cr / "head_fc2"), ch, 5, 0.01),
             actor_vs,
             critic_vs,
         }
@@ -990,7 +992,7 @@ impl PolicyValueNet {
     ///
     /// Precision contract: when `self.device().is_cuda()` and `pukey_cuda::has_fused_kernels()`
     /// are true, acquires `pukey_cuda::CudaAutocastDisableGuard::enter()` so all trunk/head
-    /// projections and `Val4` packing execute strictly in FP32 even inside an outer
+    /// projections and `Val5` packing execute strictly in FP32 even inside an outer
     /// `AutocastBf16Guard` scope. Otherwise falls back to eager `forward_critic_logits`.
     pub fn forward_critic_fused_into(&self, obs: &Tensor, out_crit: &Tensor) {
         let dev = self.device();
@@ -1007,7 +1009,7 @@ impl PolicyValueNet {
             out_crit.device()
         );
         if !dev.is_cuda() || !pukey_cuda::has_fused_kernels() {
-            let packed = pack_val4_tensor(&self.forward_critic_logits(obs));
+            let packed = pack_val5_tensor(&self.forward_critic_logits(obs));
             out_crit.shallow_clone().copy_(&packed);
             return;
         }
@@ -1016,11 +1018,11 @@ impl PolicyValueNet {
         let logits = self
             .critic_head_fc2
             .forward(&self.critic_head_fc1.forward(&h_c).silu());
-        let packed = pack_val4_tensor(&logits);
+        let packed = pack_val5_tensor(&logits);
         out_crit.shallow_clone().copy_(&packed);
     }
 
-    /// Training-oriented Critic forward returning raw logits `[B, 4]` (`[z_c, z_n, z_w, z_t]`).
+    /// Training-oriented Critic forward returning raw logits `[B, 5]` (`[z_c, z_n, z_r, z_w, z_t]`).
     pub fn forward_critic_logits(&self, obs: &Tensor) -> Tensor {
         let (global, slots, offers) = Self::split_obs(obs);
         let (h_c, _, _) = self.critic_trunk.forward(&global, &slots, &offers);
@@ -1028,28 +1030,28 @@ impl PolicyValueNet {
             .forward(&self.critic_head_fc1.forward(&h_c).silu())
     }
 
-    /// Returns `(critic_logits: [B, 4], val4: [B, 4])` where `val4` holds `[C, N, W, M]`.
+    /// Returns `(critic_logits: [B, 5], val5: [B, 5])` where `val5` holds `[C, N, R, W, M]`.
     pub fn forward_critic(&self, obs: &Tensor) -> (Tensor, Tensor) {
         let logits = self.forward_critic_logits(obs);
-        let val4 = pack_val4_tensor(&logits);
-        (logits, val4)
+        let val5 = pack_val5_tensor(&logits);
+        (logits, val5)
     }
 
-    /// Returns `(log_probs: [B, 48], critic_logits: [B, 4], val4: [B, 4])`.
+    /// Returns `(log_probs: [B, 48], critic_logits: [B, 5], val5: [B, 5])`.
     pub fn forward_all(&self, obs: &Tensor, mask_bool: &Tensor) -> (Tensor, Tensor, Tensor) {
         let log_probs = self.forward_actor(obs, mask_bool);
-        let (logits, val4) = self.forward_critic(obs);
-        (log_probs, logits, val4)
+        let (logits, val5) = self.forward_critic(obs);
+        (log_probs, logits, val5)
     }
 
-    /// Batched `tch` inference helper under `tch::no_grad`, returning `(log_probs_flat, val4_vec)`.
+    /// Batched `tch` inference helper under `tch::no_grad`, returning `(log_probs_flat, val5_vec)`.
     #[cfg(test)]
     pub fn infer_batch_full(
         &self,
         obs_flat: &[f32],
         mask_flat: &[bool],
         batch: usize,
-    ) -> (Vec<f32>, Vec<Val4>) {
+    ) -> (Vec<f32>, Vec<Val5>) {
         use pukey_sim::{NUM_ACTIONS, OBS_DIM};
         if batch == 0 {
             return (Vec::new(), Vec::new());
@@ -1062,19 +1064,20 @@ impl PolicyValueNet {
             let mask_t = Tensor::from_slice(mask_flat)
                 .view([batch as i64, NUM_ACTIONS as i64])
                 .to_device(dev);
-            let (lp, _, val4) = self.forward_all(&obs_t, &mask_t);
+            let (lp, _, val5) = self.forward_all(&obs_t, &mask_t);
             let lp_cpu = lp.to_device(Device::Cpu).flatten(0, -1).contiguous();
-            let v_cpu = val4.to_device(Device::Cpu).flatten(0, -1).contiguous();
-            let v_flat = Vec::<f32>::try_from(&v_cpu).expect("val4 to Vec<f32>");
+            let v_cpu = val5.to_device(Device::Cpu).flatten(0, -1).contiguous();
+            let v_flat = Vec::<f32>::try_from(&v_cpu).expect("val5 to Vec<f32>");
             let vals = v_flat
-                .as_chunks::<4>()
+                .as_chunks::<5>()
                 .0
                 .iter()
-                .map(|q| Val4 {
+                .map(|q| Val5 {
                     c: q[0],
                     n: q[1],
-                    w: q[2],
-                    m: q[3],
+                    r: q[2],
+                    w: q[3],
+                    m: q[4],
                 })
                 .collect();
             (
@@ -1209,11 +1212,11 @@ mod tests {
         mask_raw[3 * NUM_ACTIONS + 25] = true;
         let mask_t = Tensor::from_slice(&mask_raw).view([4, NUM_ACTIONS as i64]);
 
-        let (lp, c_logits, val4) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
+        let (lp, c_logits, val5) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
         assert_eq!(lp.size(), [4, NUM_ACTIONS as i64]);
-        assert_eq!(c_logits.size(), [4, 4]);
-        assert_eq!(val4.size(), [4, 4]);
-        for t in [&lp, &c_logits, &val4] {
+        assert_eq!(c_logits.size(), [4, 5]);
+        assert_eq!(val5.size(), [4, 5]);
+        for t in [&lp, &c_logits, &val5] {
             assert!(bool::try_from(&t.isfinite().all()).unwrap());
         }
         let row_sums = Vec::<f32>::try_from(&lp.exp().sum_dim_intlist(
@@ -1227,13 +1230,13 @@ mod tests {
         }
 
         let out_lp = Tensor::zeros([4, NUM_ACTIONS as i64], (Kind::Float, Device::Cpu));
-        let out_crit = Tensor::zeros([4, 4], (Kind::Float, Device::Cpu));
+        let out_crit = Tensor::zeros([4, 5], (Kind::Float, Device::Cpu));
         tch::no_grad(|| {
             net.forward_actor_fused_into(&obs, &mask_t, &out_lp);
             net.forward_critic_fused_into(&obs, &out_crit);
         });
         assert!(f32::try_from(&(&lp - &out_lp).abs().max()).unwrap() < 1e-5);
-        assert!(f32::try_from(&(&val4 - &out_crit).abs().max()).unwrap() < 1e-5);
+        assert!(f32::try_from(&(&val5 - &out_crit).abs().max()).unwrap() < 1e-5);
     }
 
     #[test]
@@ -1261,7 +1264,7 @@ mod tests {
         let (lp, _, expected_crit) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
 
         let out_lp = Tensor::zeros([4, NUM_ACTIONS as i64], (Kind::Float, dev));
-        let out_crit = Tensor::zeros([4, 4], (Kind::Float, dev));
+        let out_crit = Tensor::zeros([4, 5], (Kind::Float, dev));
         tch::no_grad(|| {
             let _bf16 = pukey_cuda::AutocastBf16Guard::enter();
             net.forward_actor_fused_into(&obs, &mask_t, &out_lp);
@@ -1648,7 +1651,7 @@ mod tests {
             0.0
         );
 
-        // 2. Wrong-shaped late parameter `critic.head_fc2.bias` (`[3]` instead of `[4]`).
+        // 2. Wrong-shaped late parameter `critic.head_fc2.bias` (`[3]` instead of `[5]`).
         let bad_shape_late_path = tmp_dir.join("bad_shape_head_bias.ot");
         let mut shape_map = Tensor::load_multi_with_device(&valid_ckpt, Device::Cpu).unwrap();
         for (k, v) in &mut shape_map {
@@ -1732,11 +1735,14 @@ mod tests {
                 let tv = t_val[row];
                 assert!((cv.c - tv.c).abs() < 1e-4, "{arch:?} row {row} c diff");
                 assert!((cv.n - tv.n).abs() < 1e-4, "{arch:?} row {row} n diff");
+                assert!((cv.r - tv.r).abs() < 1e-4, "{arch:?} row {row} r diff");
                 assert!((cv.w - tv.w).abs() < 1e-4, "{arch:?} row {row} w diff");
                 assert!((cv.m - tv.m).abs() < 1e-4, "{arch:?} row {row} m diff");
                 assert!(0.0 <= cv.n && cv.n <= cv.c + 1e-6 && cv.c <= 1.0 + 1e-6);
+                assert!(0.0 <= cv.r && cv.r <= 1.0 + 1e-6);
                 assert!(cv.n <= cv.w + 1e-6 && cv.w <= 1.0 + 1e-6 && cv.m >= 0.0);
                 assert!(0.0 <= tv.n && tv.n <= tv.c + 1e-6 && tv.c <= 1.0 + 1e-6);
+                assert!(0.0 <= tv.r && tv.r <= 1.0 + 1e-6);
                 assert!(tv.n <= tv.w + 1e-6 && tv.w <= 1.0 + 1e-6 && tv.m >= 0.0);
                 for a in 0..NUM_ACTIONS {
                     if m[a] {
@@ -1748,11 +1754,12 @@ mod tests {
                 }
             }
 
-            let mut bv = vec![Val4::ZERO; b];
+            let mut bv = vec![Val5::ZERO; b];
             cpu.infer_batch_critic(&obs, b, &mut bv);
             for row in 0..b {
                 assert!((bv[row].c - t_val[row].c).abs() < 1e-4);
                 assert!((bv[row].n - t_val[row].n).abs() < 1e-4);
+                assert!((bv[row].r - t_val[row].r).abs() < 1e-4);
                 assert!((bv[row].w - t_val[row].w).abs() < 1e-4);
                 assert!((bv[row].m - t_val[row].m).abs() < 1e-4);
             }

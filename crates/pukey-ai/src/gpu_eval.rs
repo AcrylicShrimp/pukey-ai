@@ -1,5 +1,5 @@
-use pukey_cuda::{CudaGraph, GraphPool, PinnedBoolBuf, PinnedF32Buf};
-use pukey_engine::Val4;
+use pukey_cuda::{CudaEvent, CudaGraph, GraphPool, PinnedBoolBuf, PinnedF32Buf};
+use pukey_engine::Val5;
 use pukey_engine::cpu_infer::CpuNet;
 use pukey_engine::search::WaveBatch;
 use pukey_sim::{NUM_ACTIONS, OBS_DIM};
@@ -7,9 +7,42 @@ use tch::{Device, Kind, Tensor};
 
 use crate::model::PolicyValueNet;
 
-const BUCKETS: [usize; 7] = [16, 64, 128, 256, 512, 1024, 2048];
-pub const MAX_GPU_BATCH: usize = 2048;
-pub const CRITIC_OUT_STRIDE: usize = 4;
+const BUCKETS: [usize; 8] = [16, 64, 128, 256, 512, 1024, 2048, 4096];
+pub const MAX_GPU_BATCH: usize = 4096;
+pub const CRITIC_OUT_STRIDE: usize = 5;
+
+struct WavePinSlot {
+    crit_obs: PinnedF32Buf,
+    act_obs: PinnedF32Buf,
+    act_mask: PinnedBoolBuf,
+    crit_out: PinnedF32Buf,
+    act_out: PinnedF32Buf,
+    done_ev: CudaEvent,
+    nc: usize,
+    na: usize,
+    in_flight: bool,
+}
+
+impl WavePinSlot {
+    fn new(dev_idx: usize) -> Self {
+        let mut act_mask = PinnedBoolBuf::new(MAX_GPU_BATCH * NUM_ACTIONS);
+        for r in 0..MAX_GPU_BATCH {
+            // Keep padding rows valid on action 47 so log_softmax never emits NaN.
+            act_mask.as_mut_slice()[r * NUM_ACTIONS + 47] = true;
+        }
+        Self {
+            crit_obs: PinnedF32Buf::new(MAX_GPU_BATCH * OBS_DIM),
+            act_obs: PinnedF32Buf::new(MAX_GPU_BATCH * OBS_DIM),
+            act_mask,
+            crit_out: PinnedF32Buf::new(MAX_GPU_BATCH * CRITIC_OUT_STRIDE),
+            act_out: PinnedF32Buf::new(MAX_GPU_BATCH * NUM_ACTIONS),
+            done_ev: CudaEvent::new(dev_idx),
+            nc: 0,
+            na: 0,
+            in_flight: false,
+        }
+    }
+}
 
 /// Which CUDA Graph sets `GpuEvalServer::capture` should build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,11 +51,12 @@ pub enum CaptureMode {
     ActorCritic,
 }
 
-/// Zero-queue synchronous CUDA-Graph inference engine over bucketed batch sizes.
+/// CUDA-Graph inference engine over bucketed batch sizes with 2 ping-pong async wave slots.
 ///
 /// Must be constructed AFTER `FlatAdamW::new` (when training) so captured CUDA Graphs read the
 /// in-place updated parameter buffer directly with zero re-capture across training steps.
 pub struct GpuEvalServer {
+    dev_idx: usize,
     obs_gpu: Tensor,
     mask_gpu: Tensor,
     lp_gpu: Tensor,
@@ -31,6 +65,7 @@ pub struct GpuEvalServer {
     mask_pin: PinnedBoolBuf,
     lp_pin: PinnedF32Buf,
     crit_pin: PinnedF32Buf,
+    wave_slots: [WavePinSlot; 2],
     actor_graphs: Vec<(usize, CudaGraph)>,
     critic_graphs: Vec<(usize, CudaGraph)>,
 }
@@ -121,6 +156,7 @@ impl GpuEvalServer {
         }
 
         Self {
+            dev_idx,
             obs_gpu,
             mask_gpu,
             lp_gpu,
@@ -129,6 +165,7 @@ impl GpuEvalServer {
             mask_pin,
             lp_pin: PinnedF32Buf::new(MAX_GPU_BATCH * NUM_ACTIONS),
             crit_pin: PinnedF32Buf::new(MAX_GPU_BATCH * CRITIC_OUT_STRIDE),
+            wave_slots: [WavePinSlot::new(dev_idx), WavePinSlot::new(dev_idx)],
             actor_graphs,
             critic_graphs,
         }
@@ -161,9 +198,115 @@ impl GpuEvalServer {
         &mut self.obs_pin.as_mut_slice()[..rows * OBS_DIM]
     }
 
+    /// Synchronizes any pending async ping-pong wave slots before synchronous calls or overflow.
+    pub fn drain_wave_slots(&mut self) {
+        for slot in &mut self.wave_slots {
+            if slot.in_flight {
+                slot.done_ev.synchronize();
+                slot.in_flight = false;
+            }
+        }
+    }
+
+    /// Returns mutable slices into pinned host staging buffers for an idle async wave slot.
+    pub fn stage_wave_slot_mut(
+        &mut self,
+        slot: usize,
+        nc: usize,
+        na: usize,
+    ) -> (&mut [f32], &mut [f32], &mut [bool]) {
+        assert!(slot < 2, "wave slot {slot} >= 2");
+        assert!(
+            !self.wave_slots[slot].in_flight,
+            "wave slot {slot} is still in flight"
+        );
+        assert!(
+            nc <= MAX_GPU_BATCH,
+            "wave slot critic rows {nc} > MAX_GPU_BATCH ({MAX_GPU_BATCH})"
+        );
+        assert!(
+            na <= MAX_GPU_BATCH,
+            "wave slot actor rows {na} > MAX_GPU_BATCH ({MAX_GPU_BATCH})"
+        );
+        let ws = &mut self.wave_slots[slot];
+        (
+            &mut ws.crit_obs.as_mut_slice()[..nc * OBS_DIM],
+            &mut ws.act_obs.as_mut_slice()[..na * OBS_DIM],
+            &mut ws.act_mask.as_mut_slice()[..na * NUM_ACTIONS],
+        )
+    }
+
+    /// Enqueues async H2D, CUDA Graph replays, and async D2H for `slot` on the in-order stream.
+    /// The caller may stage and submit slot `1 - slot` before calling [`Self::wait_wave_slot`].
+    pub fn submit_wave_slot(&mut self, slot: usize, nc: usize, na: usize) {
+        assert!(slot < 2, "wave slot {slot} >= 2");
+        assert!(
+            !self.wave_slots[slot].in_flight,
+            "wave slot {slot} is already in flight"
+        );
+        assert!(nc <= MAX_GPU_BATCH && na <= MAX_GPU_BATCH);
+        if nc > 0 {
+            assert!(
+                !self.critic_graphs.is_empty(),
+                "submit_wave_slot critic requires CaptureMode::ActorCritic"
+            );
+        }
+        let ws = &mut self.wave_slots[slot];
+        if nc > 0 {
+            ws.crit_obs
+                .copy_to_tensor_async(&self.obs_gpu, nc * OBS_DIM);
+            let b_idx = Self::bucket_index(nc);
+            self.critic_graphs[b_idx].1.replay();
+            ws.crit_out
+                .copy_from_tensor_async(&self.crit_gpu, nc * CRITIC_OUT_STRIDE);
+        }
+        if na > 0 {
+            ws.act_obs.copy_to_tensor_async(&self.obs_gpu, na * OBS_DIM);
+            ws.act_mask
+                .copy_to_tensor_async(&self.mask_gpu, na * NUM_ACTIONS);
+            let b_idx = Self::bucket_index(na);
+            self.actor_graphs[b_idx].1.replay();
+            ws.act_out
+                .copy_from_tensor_async(&self.lp_gpu, na * NUM_ACTIONS);
+        }
+        ws.done_ev.record_current(self.dev_idx);
+        ws.nc = nc;
+        ws.na = na;
+        ws.in_flight = true;
+    }
+
+    /// Synchronizes `slot` and unpacks its critic `Val5` and actor log-prob outputs.
+    pub fn wait_wave_slot(
+        &mut self,
+        slot: usize,
+        critic_out: &mut Vec<Val5>,
+        actor_out: &mut Vec<f32>,
+    ) {
+        assert!(slot < 2, "wave slot {slot} >= 2");
+        let ws = &mut self.wave_slots[slot];
+        assert!(ws.in_flight, "wave slot {slot} is not in flight");
+        ws.done_ev.synchronize();
+        ws.in_flight = false;
+        let nc = ws.nc;
+        let na = ws.na;
+        critic_out.clear();
+        critic_out.reserve(nc);
+        if nc > 0 {
+            let raw = &ws.crit_out.as_slice()[..nc * CRITIC_OUT_STRIDE];
+            for q in raw.as_chunks::<CRITIC_OUT_STRIDE>().0 {
+                critic_out.push(Val5::from_array(*q));
+            }
+        }
+        actor_out.resize(na * NUM_ACTIONS, 0.0);
+        if na > 0 {
+            actor_out.copy_from_slice(&ws.act_out.as_slice()[..na * NUM_ACTIONS]);
+        }
+    }
+
     /// Synchronous zero-copy Actor replay over staged `obs`/`mask`, returning `rows * NUM_ACTIONS`
     /// log-probabilities in pinned host memory.
     pub fn run_actor_staged(&mut self, rows: usize) -> &[f32] {
+        self.drain_wave_slots();
         if rows == 0 {
             return &[];
         }
@@ -179,9 +322,10 @@ impl GpuEvalServer {
         &self.lp_pin.as_slice()[..rows * NUM_ACTIONS]
     }
 
-    /// Synchronous zero-copy Critic replay over staged `obs`, returning packed `[C, N, W, M]`
-    /// quads (`rows * CRITIC_OUT_STRIDE` floats) in pinned host memory.
+    /// Synchronous zero-copy Critic replay over staged `obs`, returning packed `[C, N, R, W, M]`
+    /// quintuples (`rows * CRITIC_OUT_STRIDE` floats) in pinned host memory.
     pub fn run_critic_staged(&mut self, rows: usize) -> &[f32] {
+        self.drain_wave_slots();
         if rows == 0 {
             return &[];
         }
@@ -200,7 +344,8 @@ impl GpuEvalServer {
     }
 
     /// Evaluates arbitrarily many Critic rows in `<= MAX_GPU_BATCH` CUDA Graph chunks.
-    pub fn eval_critic_chunked(&mut self, obs_flat: &[f32], rows: usize, out: &mut [Val4]) {
+    pub fn eval_critic_chunked(&mut self, obs_flat: &[f32], rows: usize, out: &mut [Val5]) {
+        self.drain_wave_slots();
         if rows == 0 {
             return;
         }
@@ -214,11 +359,12 @@ impl GpuEvalServer {
             let packed = self.run_critic_staged(n);
             for i in 0..n {
                 let base = i * CRITIC_OUT_STRIDE;
-                out[off + i] = Val4 {
+                out[off + i] = Val5 {
                     c: packed[base],
                     n: packed[base + 1],
-                    w: packed[base + 2],
-                    m: packed[base + 3],
+                    r: packed[base + 2],
+                    w: packed[base + 3],
+                    m: packed[base + 4],
                 };
             }
             off += n;
@@ -233,6 +379,7 @@ impl GpuEvalServer {
         rows: usize,
         out_lp: &mut [f32],
     ) {
+        self.drain_wave_slots();
         if rows == 0 {
             return;
         }
@@ -258,12 +405,12 @@ impl GpuEvalServer {
     pub fn eval_wave_batch(
         &mut self,
         batch: &WaveBatch,
-        critic_out: &mut Vec<Val4>,
+        critic_out: &mut Vec<Val5>,
         actor_out: &mut Vec<f32>,
     ) {
         let nc = batch.critic_rows();
         let na = batch.actor_rows();
-        critic_out.resize(nc, Val4::ZERO);
+        critic_out.resize(nc, Val5::ZERO);
         actor_out.resize(na * NUM_ACTIONS, 0.0);
         if nc > 0 {
             self.eval_critic_chunked(batch.critic_obs(), nc, &mut critic_out[..nc]);
@@ -316,14 +463,14 @@ impl WaveEvaluator<'_> {
     pub fn eval_wave_batch(
         &mut self,
         batch: &WaveBatch,
-        critic_out: &mut Vec<Val4>,
+        critic_out: &mut Vec<Val5>,
         actor_out: &mut Vec<f32>,
     ) {
         match self {
             WaveEvaluator::Cpu(net) => {
                 let nc = batch.critic_rows();
                 let na = batch.actor_rows();
-                critic_out.resize(nc, Val4::ZERO);
+                critic_out.resize(nc, Val5::ZERO);
                 actor_out.resize(na * NUM_ACTIONS, 0.0);
                 if nc >= 32 {
                     net.infer_batch_critic(batch.critic_obs(), nc, &mut critic_out[..nc]);
@@ -379,21 +526,22 @@ mod tests {
         (obs, mask)
     }
 
-    fn max_val4_diff(a: &[Val4], b: &[Val4]) -> f32 {
-        assert_eq!(a.len(), b.len(), "val4 slice length mismatch");
+    fn max_val5_diff(a: &[Val5], b: &[Val5]) -> f32 {
+        assert_eq!(a.len(), b.len(), "val5 slice length mismatch");
         let mut max_d = 0.0f32;
         for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
             assert!(
                 x.is_finite() && y.is_finite(),
-                "non-finite Val4 at row {i}: x={x:?}, y={y:?}"
+                "non-finite Val5 at row {i}: x={x:?}, y={y:?}"
             );
             for d in [
                 (x.c - y.c).abs(),
                 (x.n - y.n).abs(),
+                (x.r - y.r).abs(),
                 (x.w - y.w).abs(),
                 (x.m - y.m).abs(),
             ] {
-                assert!(d.is_finite(), "non-finite Val4 diff at row {i}: {d}");
+                assert!(d.is_finite(), "non-finite Val5 diff at row {i}: {d}");
                 if d > max_d {
                     max_d = d;
                 }
@@ -457,7 +605,7 @@ mod tests {
         for round in 0..2 {
             let cpu = crate::model::cpu_net_from_model(&net);
             let mut ref_lp = vec![0.0f32; n_all * NUM_ACTIONS];
-            let mut ref_val = vec![Val4::ZERO; n_all];
+            let mut ref_val = vec![Val5::ZERO; n_all];
             cpu.infer_batch_actor_seq(&obs, &mask, n_all, &mut ref_lp);
             cpu.infer_batch_critic_seq(&obs, n_all, &mut ref_val);
 
@@ -477,33 +625,28 @@ mod tests {
                 .stage_obs_mut(128)
                 .copy_from_slice(&obs[..128 * OBS_DIM]);
             let staged_c_raw = server.run_critic_staged(128);
-            let staged_c: Vec<Val4> = staged_c_raw
-                .as_chunks::<4>()
+            let staged_c: Vec<Val5> = staged_c_raw
+                .as_chunks::<5>()
                 .0
                 .iter()
-                .map(|q| Val4 {
-                    c: q[0],
-                    n: q[1],
-                    w: q[2],
-                    m: q[3],
-                })
+                .map(|q| Val5::from_array(*q))
                 .collect();
-            let c_diff_128 = max_val4_diff(&staged_c, &ref_val[..128]);
+            let c_diff_128 = max_val5_diff(&staged_c, &ref_val[..128]);
             assert!(
                 lp_diff_128 < 5.0e-3 && c_diff_128 < 5.0e-3,
-                "round {round} staged 128 mismatch: lp={lp_diff_128}, val4={c_diff_128}"
+                "round {round} staged 128 mismatch: lp={lp_diff_128}, val5={c_diff_128}"
             );
 
             // 2. Multi-chunk (> MAX_GPU_BATCH) chunked evaluation.
             let mut got_lp = vec![0.0f32; n_all * NUM_ACTIONS];
-            let mut got_val = vec![Val4::ZERO; n_all];
+            let mut got_val = vec![Val5::ZERO; n_all];
             server.eval_actor_chunked(&obs, &mask, n_all, &mut got_lp);
             server.eval_critic_chunked(&obs, n_all, &mut got_val);
             let lp_diff = max_masked_lp_diff(&got_lp, &ref_lp, &mask);
-            let c_diff = max_val4_diff(&got_val, &ref_val);
+            let c_diff = max_val5_diff(&got_val, &ref_val);
             assert!(
                 lp_diff < 5.0e-3 && c_diff < 5.0e-3,
-                "round {round} chunked mismatch: lp={lp_diff}, val4={c_diff}"
+                "round {round} chunked mismatch: lp={lp_diff}, val5={c_diff}"
             );
 
             // 3. WaveBatch round-trip via TreeSearch.
@@ -633,6 +776,59 @@ mod tests {
     }
 
     #[test]
+    fn gpu_eval_server_ping_pong_matches_sync_wave_batch() {
+        if !pukey_cuda::is_available() {
+            return;
+        }
+        let dev = Device::Cuda(0);
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(dev, pukey_engine::ModelArch::DEFAULT);
+        let mut server = GpuEvalServer::capture(0, &net, CaptureMode::ActorCritic);
+
+        let (obs_a, mask_a) = sample_obs_masks(&data, 300);
+        let (obs_b, mask_b) = sample_obs_masks(&data, 700);
+        let (nc0, na0) = (257usize, 113usize);
+        let (nc1, na1) = (615usize, 329usize);
+
+        let mut ref_c0 = vec![Val5::ZERO; nc0];
+        let mut ref_a0 = vec![0.0f32; na0 * NUM_ACTIONS];
+        let mut ref_c1 = vec![Val5::ZERO; nc1];
+        let mut ref_a1 = vec![0.0f32; na1 * NUM_ACTIONS];
+        server.eval_critic_chunked(&obs_a, nc0, &mut ref_c0);
+        server.eval_actor_chunked(&obs_a, &mask_a, na0, &mut ref_a0);
+        server.eval_critic_chunked(&obs_b, nc1, &mut ref_c1);
+        server.eval_actor_chunked(&obs_b, &mask_b, na1, &mut ref_a1);
+
+        {
+            let (co, ao, am) = server.stage_wave_slot_mut(0, nc0, na0);
+            co.copy_from_slice(&obs_a[..nc0 * OBS_DIM]);
+            ao.copy_from_slice(&obs_a[..na0 * OBS_DIM]);
+            am.copy_from_slice(&mask_a[..na0 * NUM_ACTIONS]);
+        }
+        server.submit_wave_slot(0, nc0, na0);
+
+        {
+            let (co, ao, am) = server.stage_wave_slot_mut(1, nc1, na1);
+            co.copy_from_slice(&obs_b[..nc1 * OBS_DIM]);
+            ao.copy_from_slice(&obs_b[..na1 * OBS_DIM]);
+            am.copy_from_slice(&mask_b[..na1 * NUM_ACTIONS]);
+        }
+        server.submit_wave_slot(1, nc1, na1);
+
+        let mut got_c0 = Vec::new();
+        let mut got_a0 = Vec::new();
+        let mut got_c1 = Vec::new();
+        let mut got_a1 = Vec::new();
+        server.wait_wave_slot(0, &mut got_c0, &mut got_a0);
+        server.wait_wave_slot(1, &mut got_c1, &mut got_a1);
+
+        assert!(max_val5_diff(&got_c0, &ref_c0) < 1.0e-5);
+        assert!(max_masked_lp_diff(&got_a0, &ref_a0, &mask_a[..na0 * NUM_ACTIONS]) < 1.0e-5);
+        assert!(max_val5_diff(&got_c1, &ref_c1) < 1.0e-5);
+        assert!(max_masked_lp_diff(&got_a1, &ref_a1, &mask_b[..na1 * NUM_ACTIONS]) < 1.0e-5);
+    }
+
+    #[test]
     fn parity_helpers_reject_nan_in_tail_chunk_and_length_mismatch() {
         let n_all = MAX_GPU_BATCH + 52;
         let tail_row = MAX_GPU_BATCH;
@@ -664,28 +860,30 @@ mod tests {
         );
 
         let val_ref = vec![
-            Val4 {
+            Val5 {
                 c: 0.5,
                 n: 0.25,
+                r: 0.3,
                 w: 0.6,
                 m: 1.5,
             };
             n_all
         ];
-        assert_eq!(max_val4_diff(&val_ref, &val_ref), 0.0);
-        for ch in 0..4 {
+        assert_eq!(max_val5_diff(&val_ref, &val_ref), 0.0);
+        for ch in 0..5 {
             let mut val_nan = val_ref.clone();
             match ch {
                 0 => val_nan[tail_row].c = f32::NAN,
                 1 => val_nan[tail_row].n = f32::NAN,
-                2 => val_nan[tail_row].w = f32::NAN,
+                2 => val_nan[tail_row].r = f32::NAN,
+                3 => val_nan[tail_row].w = f32::NAN,
                 _ => val_nan[tail_row].m = f32::NAN,
             }
-            assert!(std::panic::catch_unwind(|| max_val4_diff(&val_nan, &val_ref)).is_err());
-            assert!(std::panic::catch_unwind(|| max_val4_diff(&val_ref, &val_nan)).is_err());
+            assert!(std::panic::catch_unwind(|| max_val5_diff(&val_nan, &val_ref)).is_err());
+            assert!(std::panic::catch_unwind(|| max_val5_diff(&val_ref, &val_nan)).is_err());
         }
         assert!(
-            std::panic::catch_unwind(|| max_val4_diff(&val_ref[..n_all - 1], &val_ref)).is_err()
+            std::panic::catch_unwind(|| max_val5_diff(&val_ref[..n_all - 1], &val_ref)).is_err()
         );
 
         let f_ref = vec![1.0f32; n_all];

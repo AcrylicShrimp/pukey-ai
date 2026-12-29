@@ -7,7 +7,7 @@ mod train;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use pukey_engine::Val4;
+use pukey_engine::Val5;
 use pukey_engine::cpu_infer::CpuNet;
 use pukey_engine::search::DEFAULT_SEARCH_SIMS;
 use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Rng};
@@ -107,7 +107,7 @@ enum Command {
         #[arg(long)]
         cliff_bench: Option<PathBuf>,
     },
-    /// Run Val4 Critic calibration and Policy-vs-Search disagreement diagnostics.
+    /// Run Val5 Critic calibration and Policy-vs-Search disagreement diagnostics.
     Diagnose {
         #[arg(long)]
         model: PathBuf,
@@ -491,7 +491,7 @@ fn main() -> Result<()> {
                 let net = PolicyValueNet::new_with_arch(Device::Cpu, model_arch);
                 let cpu_net = cpu_net_from_model(&net);
                 let mut lp_out = vec![0.0f32; batch * NUM_ACTIONS];
-                let mut v_out = vec![Val4::default(); batch];
+                let mut v_out = vec![Val5::default(); batch];
                 cpu_net.infer_batch_full(&bench_obs, &bench_mask, batch, &mut lp_out, &mut v_out);
                 let t0 = Instant::now();
                 for _ in 0..iters {
@@ -572,8 +572,8 @@ fn main() -> Result<()> {
                 let t0 = Instant::now();
                 tch::no_grad(|| {
                     for _ in 0..iters {
-                        let (lp, _logits, val4) = net.forward_all(&obs, &mask);
-                        let _ = f64::try_from(val4.sum(tch::Kind::Float));
+                        let (lp, _logits, val5) = net.forward_all(&obs, &mask);
+                        let _ = f64::try_from(val5.sum(tch::Kind::Float));
                         let _ = lp;
                     }
                 });
@@ -583,7 +583,7 @@ fn main() -> Result<()> {
                     total_samples / dt
                 );
 
-                // Realistic GPU training-step throughput (Val4 Critic fwd+bwd+FlatAdamW at B=2048 & 4096).
+                // Realistic GPU training-step throughput (Val5 Critic fwd+bwd+FlatAdamW at B=2048 & 4096).
                 if dev != Device::Cpu {
                     let mut opt = crate::optim::FlatAdamW::new(&net.critic_vs, 1.0e-2);
                     for &tb in &[2048usize, 4096] {
@@ -591,6 +591,7 @@ fn main() -> Result<()> {
                             Tensor::randn([tb as i64, OBS_DIM as i64], (tch::Kind::Float, dev));
                         let t_yc = Tensor::full([tb as i64], 0.5, (tch::Kind::Float, dev));
                         let t_yn = Tensor::full([tb as i64], 0.25, (tch::Kind::Float, dev));
+                        let t_yr = Tensor::full([tb as i64], 0.4, (tch::Kind::Float, dev));
                         let t_yw = Tensor::full([tb as i64], 0.5, (tch::Kind::Float, dev));
                         let t_yt = Tensor::full([tb as i64], 3.0, (tch::Kind::Float, dev));
                         let t_valid = Tensor::ones([tb as i64], (tch::Kind::Float, dev));
@@ -598,7 +599,7 @@ fn main() -> Result<()> {
                         for _ in 0..3 {
                             let logits = net.forward_critic_logits(&t_obs);
                             let loss = crate::train::masked_critic_loss(
-                                &logits, &t_yc, &t_yn, &t_yw, &t_yt, &t_valid,
+                                &logits, &t_yc, &t_yn, &t_yr, &t_yw, &t_yt, &t_valid,
                             );
                             opt.backward_step(&loss, 2e-4, 0.5);
                         }
@@ -612,7 +613,7 @@ fn main() -> Result<()> {
                         for _ in 0..steps {
                             let logits = net.forward_critic_logits(&t_obs);
                             let loss = crate::train::masked_critic_loss(
-                                &logits, &t_yc, &t_yn, &t_yw, &t_yt, &t_valid,
+                                &logits, &t_yc, &t_yn, &t_yr, &t_yw, &t_yt, &t_valid,
                             );
                             opt.backward_step(&loss, 2e-4, 0.5);
                         }
@@ -780,8 +781,8 @@ fn check_pukey_parity(
     mask: &[bool],
     lp_orig: &[f32],
     lp_reloaded: &[f32],
-    crit_orig: [f32; 4],
-    crit_reloaded: [f32; 4],
+    crit_orig: [f32; 5],
+    crit_reloaded: [f32; 5],
 ) -> Result<f32> {
     if mask.len() != NUM_ACTIONS || lp_orig.len() != NUM_ACTIONS || lp_reloaded.len() != NUM_ACTIONS
     {
@@ -865,8 +866,8 @@ pub(crate) fn export_and_verify_pukey(
     cpu_net.infer_actor_one_tls(&obs, &mask, &mut lp_orig);
     reloaded.infer_actor_one_tls(&obs, &mask, &mut lp_reloaded);
 
-    let mut v0 = [Val4::default(); 1];
-    let mut v1 = [Val4::default(); 1];
+    let mut v0 = [Val5::default(); 1];
+    let mut v1 = [Val5::default(); 1];
     cpu_net.infer_batch_critic_seq(&obs, 1, &mut v0);
     reloaded.infer_batch_critic_seq(&obs, 1, &mut v1);
 
@@ -1080,7 +1081,7 @@ mod tests {
         FAM_DOUBLE, HandBuf, HandCard, Phase, TRICK_CHECK, TRICK_COOL_OFF, TRICK_DOUBLE_FIST,
     };
 
-    fn assert_val4_close(a: Val4, b: Val4, tol: f32, ctx: &str) {
+    fn assert_val5_close(a: Val5, b: Val5, tol: f32, ctx: &str) {
         for (i, (x, y)) in a.to_array().into_iter().zip(b.to_array()).enumerate() {
             assert!(
                 (x - y).abs() < tol,
@@ -1103,10 +1104,10 @@ mod tests {
         mask_raw[2 * NUM_ACTIONS + Action::LeaveSoulShop.to_index()] = true;
         mask_raw[3 * NUM_ACTIONS + 24] = true;
         let mask_t = Tensor::from_slice(&mask_raw).view([4, NUM_ACTIONS as i64]);
-        let (lp, crit_logits, val4) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
+        let (lp, crit_logits, val5) = tch::no_grad(|| net.forward_all(&obs, &mask_t));
         assert_eq!(lp.size(), [4, NUM_ACTIONS as i64]);
-        assert_eq!(crit_logits.size(), [4, 4]);
-        assert_eq!(val4.size(), [4, 4]);
+        assert_eq!(crit_logits.size(), [4, 5]);
+        assert_eq!(val5.size(), [4, 5]);
         let probs = lp.exp();
         let row_sums =
             Vec::<f32>::try_from(&probs.sum_dim_intlist([-1].as_slice(), false, tch::Kind::Float))
@@ -1163,12 +1164,12 @@ mod tests {
         let (tri_lp, tri_v) = net.infer_batch_full(&tri_obs, &all_legal, 3);
         let cpu_net = cpu_net_from_model(&net);
         let mut cpu_lp = vec![0.0f32; NUM_ACTIONS * 3];
-        let mut cpu_v = [Val4::default(); 3];
+        let mut cpu_v = [Val5::default(); 3];
         cpu_net.infer_batch_full(&tri_obs, &all_legal, 3, &mut cpu_lp, &mut cpu_v);
 
         for (lp, v) in [(&tri_lp[..], &tri_v[..]), (&cpu_lp[..], &cpu_v[..])] {
-            assert_val4_close(v[0], v[1], 1e-4, "equiv slot");
-            assert_val4_close(v[0], v[2], 1e-4, "equiv offer");
+            assert_val5_close(v[0], v[1], 1e-4, "equiv slot");
+            assert_val5_close(v[0], v[2], 1e-4, "equiv offer");
             for action_type in 0..6 {
                 let a0 = 9 + action_type * 3;
                 let a2 = 9 + action_type * 3 + 2;
@@ -1544,7 +1545,7 @@ mod tests {
         pair.extend_from_slice(&clean);
         pair.extend_from_slice(&dirty);
         let (lp, v) = net.infer_batch_full(&pair, &mask, 2);
-        assert_val4_close(v[0], v[1], 1e-5, "tch val4 leak");
+        assert_val5_close(v[0], v[1], 1e-5, "tch val5 leak");
         for a in [44, 45, 47] {
             assert!(
                 (lp[a] - lp[NUM_ACTIONS + a]).abs() < 1e-5,
@@ -1556,9 +1557,9 @@ mod tests {
 
         let cpu_net = cpu_net_from_model(&net);
         let mut cpu_lp = vec![0.0f32; NUM_ACTIONS * 2];
-        let mut cpu_v = [Val4::default(); 2];
+        let mut cpu_v = [Val5::default(); 2];
         cpu_net.infer_batch_full(&pair, &mask, 2, &mut cpu_lp, &mut cpu_v);
-        assert_val4_close(cpu_v[0], cpu_v[1], 1e-5, "cpu val4 leak");
+        assert_val5_close(cpu_v[0], cpu_v[1], 1e-5, "cpu val5 leak");
         for a in [44, 45, 47] {
             assert!((cpu_lp[a] - cpu_lp[NUM_ACTIONS + a]).abs() < 1e-5);
         }
@@ -1589,12 +1590,12 @@ mod tests {
         bpair.extend_from_slice(&board_clean);
         bpair.extend_from_slice(&board_dirty);
         let (blp, bv) = net.infer_batch_full(&bpair, &bmask, 2);
-        assert_val4_close(bv[0], bv[1], 1e-5, "tch board val4 leak");
+        assert_val5_close(bv[0], bv[1], 1e-5, "tch board val5 leak");
         for s in 24..27 {
             assert!((blp[s] - blp[NUM_ACTIONS + s]).abs() < 1e-5);
         }
         cpu_net.infer_batch_full(&bpair, &bmask, 2, &mut cpu_lp, &mut cpu_v);
-        assert_val4_close(cpu_v[0], cpu_v[1], 1e-5, "cpu board val4 leak");
+        assert_val5_close(cpu_v[0], cpu_v[1], 1e-5, "cpu board val5 leak");
         for s in 24..27 {
             assert!((cpu_lp[s] - cpu_lp[NUM_ACTIONS + s]).abs() < 1e-5);
         }
@@ -1737,27 +1738,27 @@ mod tests {
 
         let (tch_lp, tch_v) = net.infer_batch_full(&obs_flat, &mask_flat, n);
         let mut cpu_lp = vec![0.0f32; n * NUM_ACTIONS];
-        let mut cpu_v = vec![Val4::default(); n];
+        let mut cpu_v = vec![Val5::default(); n];
         cpu_net.infer_batch_full(&obs_flat, &mask_flat, n, &mut cpu_lp, &mut cpu_v);
 
         let mut actor_lp = vec![0.0f32; n * NUM_ACTIONS];
         cpu_net.infer_batch_actor(&obs_flat, &mask_flat, n, &mut actor_lp);
-        let mut critic_v = vec![Val4::default(); n];
+        let mut critic_v = vec![Val5::default(); n];
         cpu_net.infer_batch_critic(&obs_flat, n, &mut critic_v);
 
         let mut single_scratch = CpuScratch::new();
         let mut single_lp = vec![0.0f32; NUM_ACTIONS];
 
         for i in 0..n {
-            assert_val4_close(tch_v[i], cpu_v[i], 1e-4, "tch vs cpu full");
-            assert_val4_close(tch_v[i], critic_v[i], 1e-4, "tch vs cpu critic");
+            assert_val5_close(tch_v[i], cpu_v[i], 1e-4, "tch vs cpu full");
+            assert_val5_close(tch_v[i], critic_v[i], 1e-4, "tch vs cpu critic");
             let sv = cpu_net.infer_full_one(
                 &obs_flat[i * OBS_DIM..(i + 1) * OBS_DIM],
                 &mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
                 &mut single_lp,
                 &mut single_scratch,
             );
-            assert_val4_close(tch_v[i], sv, 1e-4, "tch vs single");
+            assert_val5_close(tch_v[i], sv, 1e-4, "tch vs single");
 
             for (a, &slp) in single_lp.iter().enumerate() {
                 let idx = i * NUM_ACTIONS + a;
@@ -1790,11 +1791,11 @@ mod tests {
             blas_mask.extend_from_slice(&mask_flat);
         }
         let mut blas_lp = vec![0.0f32; blas_n * NUM_ACTIONS];
-        let mut blas_v = vec![Val4::default(); blas_n];
+        let mut blas_v = vec![Val5::default(); blas_n];
         cpu_net.infer_batch_full(&blas_obs, &blas_mask, blas_n, &mut blas_lp, &mut blas_v);
         for (i, &bv) in blas_v.iter().enumerate().take(blas_n) {
             let src = i % n;
-            assert_val4_close(tch_v[src], bv, 1e-4, "tch vs blas");
+            assert_val5_close(tch_v[src], bv, 1e-4, "tch vs blas");
             for a in 0..NUM_ACTIONS {
                 let b_idx = i * NUM_ACTIONS + a;
                 let s_idx = src * NUM_ACTIONS + a;
@@ -1824,10 +1825,10 @@ mod tests {
         let special_obs = &obs_flat[..3 * OBS_DIM];
         let (stch_lp, stch_v) = net.infer_batch_full(special_obs, &special_masks, 3);
         let mut scpu_lp = vec![0.0f32; 3 * NUM_ACTIONS];
-        let mut scpu_v = [Val4::default(); 3];
+        let mut scpu_v = [Val5::default(); 3];
         cpu_net.infer_batch_full(special_obs, &special_masks, 3, &mut scpu_lp, &mut scpu_v);
         let mut one_lp = vec![0.0f32; NUM_ACTIONS];
-        let mut one_v = [Val4::default(); 1];
+        let mut one_v = [Val5::default(); 1];
         cpu_net.infer_batch_full(
             &special_obs[..OBS_DIM],
             &special_masks[..NUM_ACTIONS],
@@ -1835,9 +1836,9 @@ mod tests {
             &mut one_lp,
             &mut one_v,
         );
-        assert_val4_close(stch_v[0], one_v[0], 1e-4, "special one");
+        assert_val5_close(stch_v[0], one_v[0], 1e-4, "special one");
         for i in 0..3 {
-            assert_val4_close(stch_v[i], scpu_v[i], 1e-4, "special batch");
+            assert_val5_close(stch_v[i], scpu_v[i], 1e-4, "special batch");
             for a in 0..NUM_ACTIONS {
                 let idx = i * NUM_ACTIONS + a;
                 if special_masks[idx] {
@@ -1943,10 +1944,10 @@ mod tests {
         // 1. ModelArch::DEFAULT CpuNet vs PolicyValueNet parity (< 1e-4).
         let (tch_lp, tch_v) = teacher.infer_batch_full(&obs_flat, &mask_flat, n);
         let mut t_lp = vec![0.0f32; n * NUM_ACTIONS];
-        let mut t_v = vec![Val4::default(); n];
+        let mut t_v = vec![Val5::default(); n];
         t_cpu.infer_batch_full(&obs_flat, &mask_flat, n, &mut t_lp, &mut t_v);
         for i in 0..n {
-            assert_val4_close(tch_v[i], t_v[i], 1e-4, "teacher tch vs cpu");
+            assert_val5_close(tch_v[i], t_v[i], 1e-4, "teacher tch vs cpu");
             for a in 0..NUM_ACTIONS {
                 let idx = i * NUM_ACTIONS + a;
                 if mask_flat[idx] {
@@ -1969,7 +1970,7 @@ mod tests {
 
         // 3. Isolated vs same-thread interleaved TEST_SMALL_ARCH / ModelArch::DEFAULT TLS inference parity (< 1e-5).
         let mut iso_s_lp = vec![0.0f32; n * NUM_ACTIONS];
-        let mut iso_s_v = vec![Val4::default(); n];
+        let mut iso_s_v = vec![Val5::default(); n];
         s_cpu.infer_batch_full(&obs_flat, &mask_flat, n, &mut iso_s_lp, &mut iso_s_v);
         let mut iso_s_one = vec![0.0f32; NUM_ACTIONS];
         let mut iso_t_one = vec![0.0f32; NUM_ACTIONS];
@@ -1985,9 +1986,9 @@ mod tests {
         );
 
         let mut int_s_lp = vec![0.0f32; n * NUM_ACTIONS];
-        let mut int_s_v = vec![Val4::default(); n];
+        let mut int_s_v = vec![Val5::default(); n];
         let mut int_t_lp = vec![0.0f32; n * NUM_ACTIONS];
-        let mut int_t_v = vec![Val4::default(); n];
+        let mut int_t_v = vec![Val5::default(); n];
         let mut int_s_one = vec![0.0f32; NUM_ACTIONS];
         let mut int_t_one = vec![0.0f32; NUM_ACTIONS];
 
@@ -2017,8 +2018,8 @@ mod tests {
         check_slice(&iso_s_lp, &int_s_lp, "student batch lp");
         check_slice(&t_lp, &int_t_lp, "teacher batch lp");
         for i in 0..n {
-            assert_val4_close(iso_s_v[i], int_s_v[i], 1e-5, "student batch val4");
-            assert_val4_close(t_v[i], int_t_v[i], 1e-5, "teacher batch val4");
+            assert_val5_close(iso_s_v[i], int_s_v[i], 1e-5, "student batch val5");
+            assert_val5_close(t_v[i], int_t_v[i], 1e-5, "teacher batch val5");
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2034,8 +2035,8 @@ mod tests {
         lp_orig[1] = -0.9;
         let mut lp_rel = lp_orig.clone();
         lp_rel[0] = -0.5 + 5e-7;
-        let crit_orig = [42.0f32, 0.8, 0.4, 0.25];
-        let crit_rel = [42.0f32 + 2e-7, 0.8, 0.4, 0.25];
+        let crit_orig = [42.0f32, 0.8, 0.5, 0.4, 0.25];
+        let crit_rel = [42.0f32 + 2e-7, 0.8, 0.5, 0.4, 0.25];
 
         let max_diff = check_pukey_parity(&mask, &lp_orig, &lp_rel, crit_orig, crit_rel).unwrap();
         assert!(max_diff <= 1e-6);
@@ -2046,7 +2047,7 @@ mod tests {
                 &mask,
                 &lp_orig,
                 &lp_rel,
-                [f32::NAN, 0.8, 0.4, 0.25],
+                [f32::NAN, 0.8, 0.5, 0.4, 0.25],
                 crit_rel
             )
             .is_err()
@@ -2057,7 +2058,7 @@ mod tests {
                 &lp_orig,
                 &lp_rel,
                 crit_orig,
-                [42.0, f32::NAN, 0.4, 0.25]
+                [42.0, f32::NAN, 0.5, 0.4, 0.25]
             )
             .is_err()
         );
@@ -2068,7 +2069,7 @@ mod tests {
                 &lp_orig,
                 &lp_rel,
                 crit_orig,
-                [42.0, 0.8, f32::INFINITY, 0.25]
+                [42.0, 0.8, 0.5, f32::INFINITY, 0.25]
             )
             .is_err()
         );

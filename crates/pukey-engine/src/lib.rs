@@ -149,7 +149,7 @@ impl ModelArch {
             .checked_add(linear(ent_in, eh)?)?
             .checked_add(linear(eh, 1)?)?;
 
-        let critic_heads = linear(hd, ch)?.checked_add(linear(ch, 4)?)?;
+        let critic_heads = linear(hd, ch)?.checked_add(linear(ch, 5)?)?;
 
         let header_bytes = 8u64 + 4 + 12 * 4;
         let csum_bytes = 8u64;
@@ -164,52 +164,63 @@ impl ModelArch {
 
 pub const W_CLEAR: f32 = 1.0;
 pub const W_ND: f32 = 0.15;
+pub const W_REM_ROUNDS: f32 = 0.15;
 pub const W_ROUND_WIN: f32 = 0.05;
 pub const W_TOAST: f32 = 0.0002;
+pub const INV_MAX_ROUNDS: f32 = 1.0 / 99.0;
 
-/// Undiscounted physical 4-component value vector `(C, N, W, M)`.
+/// Undiscounted physical 5-component value vector `(C, N, R, W, M)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Val4 {
+pub struct Val5 {
     /// Probability of clearing Round 99.
     pub c: f32,
     /// Probability of clearing Round 99 with zero further busts.
     pub n: f32,
+    /// Normalized expected remaining cleared rounds `E[rem_rounds] / 99.0`.
+    pub r: f32,
     /// Undiscounted probability of winning the current attempt.
     pub w: f32,
     /// `W * E[remaining toasts until attempt win | win]`.
     pub m: f32,
 }
 
-impl Val4 {
+impl Val5 {
     pub const ZERO: Self = Self {
         c: 0.0,
         n: 0.0,
+        r: 0.0,
         w: 0.0,
         m: 0.0,
     };
 
     #[inline]
     pub fn utility(self) -> f32 {
-        W_CLEAR * self.c + W_ND * self.n + W_ROUND_WIN * self.w - W_TOAST * self.m
+        W_CLEAR * self.c + W_ND * self.n + W_REM_ROUNDS * self.r + W_ROUND_WIN * self.w
+            - W_TOAST * self.m
     }
 
     #[inline]
     pub fn is_finite(self) -> bool {
-        self.c.is_finite() && self.n.is_finite() && self.w.is_finite() && self.m.is_finite()
+        self.c.is_finite()
+            && self.n.is_finite()
+            && self.r.is_finite()
+            && self.w.is_finite()
+            && self.m.is_finite()
     }
 
     #[inline]
-    pub const fn to_array(self) -> [f32; 4] {
-        [self.c, self.n, self.w, self.m]
+    pub const fn to_array(self) -> [f32; 5] {
+        [self.c, self.n, self.r, self.w, self.m]
     }
 
     #[inline]
-    pub const fn from_array(a: [f32; 4]) -> Self {
+    pub const fn from_array(a: [f32; 5]) -> Self {
         Self {
             c: a[0],
             n: a[1],
-            w: a[2],
-            m: a[3],
+            r: a[2],
+            w: a[3],
+            m: a[4],
         }
     }
 
@@ -218,23 +229,25 @@ impl Val4 {
         Self {
             c: self.c + weight * other.c,
             n: self.n + weight * other.n,
+            r: self.r + weight * other.r,
             w: self.w + weight * other.w,
             m: self.m + weight * other.m,
         }
     }
 }
 
-/// Converts raw critic logits `[z_c, z_n, z_w, z_t]` into structured `Val4`, guaranteeing
-/// `0 <= N <= min(C, W) <= 1` and `M >= 0`.
+/// Converts raw critic logits `[z_c, z_n, z_r, z_w, z_t]` into structured `Val5`, guaranteeing
+/// `0 <= N <= min(C, W) <= 1`, `0 <= R <= 1`, and `M >= 0`.
 #[inline]
-pub fn pack_val4_logits(logits: [f32; 4]) -> Val4 {
+pub fn pack_val5_logits(logits: [f32; 5]) -> Val5 {
     let sigmoid = |x: f32| 1.0f32 / (1.0f32 + (-x).exp());
     let softplus = |x: f32| x.max(0.0) + (-x.abs()).exp().ln_1p();
     let c = sigmoid(logits[0]);
     let n = c * sigmoid(logits[1]);
-    let w = n + (1.0 - n) * sigmoid(logits[2]);
-    let m = w * softplus(logits[3]);
-    Val4 { c, n, w, m }
+    let r = sigmoid(logits[2]);
+    let w = n + (1.0 - n) * sigmoid(logits[3]);
+    let m = w * softplus(logits[4]);
+    Val5 { c, n, r, w, m }
 }
 
 /// Exact swap-invariance predicate over glass slots `a` and `b` (`0..3`).

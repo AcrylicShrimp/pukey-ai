@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use pukey_cuda::{CudaEvent, CudaGraph, GraphPool, PinnedBoolBuf, PinnedF32Buf};
-use pukey_engine::Val4;
 use pukey_engine::search::{TreeSearch, WaveBatch, is_toast_action};
+use pukey_engine::{INV_MAX_ROUNDS, Val5};
 use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, Rng};
 use rayon::prelude::*;
 use std::io::Write;
@@ -21,7 +21,7 @@ use crate::optim::{EmaSwapGuard, FlatAdamW};
 const ACTOR_WD: f64 = 1.0e-4;
 const CRITIC_WD: f64 = 1.0e-2;
 const GRAD_CLIP_NORM: f64 = 0.5;
-const SELF_PLAY_CONCURRENCY: usize = 256;
+const SELF_PLAY_CONCURRENCY: usize = 512;
 
 #[derive(Clone)]
 pub struct TrainConfig {
@@ -53,6 +53,7 @@ pub(crate) struct CriticSample {
     pub(crate) obs: [f32; OBS_DIM],
     pub(crate) y_c: f32,
     pub(crate) y_n: f32,
+    pub(crate) y_r: f32,
     pub(crate) y_w: f32,
     pub(crate) y_t: f32,
     pub(crate) round: u8,
@@ -84,6 +85,7 @@ struct CollectedBatch {
     toasts_sum: usize,
     y_c_pos: usize,
     y_n_cond: usize,
+    waves: usize,
 }
 
 impl CollectedBatch {
@@ -99,11 +101,12 @@ impl CollectedBatch {
         self.toasts_sum += other.toasts_sum;
         self.y_c_pos += other.y_c_pos;
         self.y_n_cond += other.y_n_cond;
+        self.waves += other.waves;
     }
 }
 
-/// Computes exact undiscounted reverse-pass MC targets `(Y_C, Y_N, Y_W, Y_T)` matching the Bellman
-/// `Val4` recursion, emitting samples strictly for clean (`g = 0`) steps.
+/// Computes exact undiscounted reverse-pass MC targets `(Y_C, Y_N, Y_R, Y_W, Y_T)` matching the
+/// Bellman `Val5` recursion, emitting samples strictly for clean (`g = 0`) steps.
 pub(crate) fn compute_episode_mc_targets(
     trace: &[CriticTraceStep],
     final_cleared: bool,
@@ -112,6 +115,7 @@ pub(crate) fn compute_episode_mc_targets(
 ) -> (usize, usize) {
     let mut next_won = false;
     let mut next_rem_toasts = 0.0f32;
+    let mut next_rem_rounds = 0.0f32;
     let mut y_c_pos = 0usize;
     let mut y_n_cond = 0usize;
     let y_c = if final_cleared { 1.0f32 } else { 0.0f32 };
@@ -120,6 +124,7 @@ pub(crate) fn compute_episode_mc_targets(
         let (y_w, y_t) = if s.cleared || s.round_cleared {
             next_won = true;
             next_rem_toasts = s.toast_d;
+            next_rem_rounds = (next_rem_rounds + INV_MAX_ROUNDS).min(1.0);
             (1.0f32, s.toast_d)
         } else if s.player_busted || s.done {
             next_won = false;
@@ -147,6 +152,7 @@ pub(crate) fn compute_episode_mc_targets(
                 obs: s.obs,
                 y_c,
                 y_n,
+                y_r: next_rem_rounds,
                 y_w,
                 y_t,
                 round: s.round,
@@ -167,12 +173,14 @@ pub(crate) fn masked_actor_loss(log_probs: &Tensor, target_pi: &Tensor, valid: &
     (row_ce * &v).sum(Kind::Float) / v.sum(Kind::Float).clamp_min(1.0)
 }
 
-/// Masked FP32 4-head physical `Val4 = (C, N, W, M)` Critic loss.
+/// Masked FP32 5-head physical `Val5 = (C, N, R, W, M)` Critic loss.
 /// Empty conditional masks produce exact finite `0.0` loss via `denom = mask.sum().clamp_min(1.0)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn masked_critic_loss(
     logits: &Tensor,
     y_c: &Tensor,
     y_n: &Tensor,
+    y_r: &Tensor,
     y_w: &Tensor,
     y_t: &Tensor,
     valid: &Tensor,
@@ -180,10 +188,12 @@ pub(crate) fn masked_critic_loss(
     let z = logits.to_kind(Kind::Float);
     let z_c = z.select(1, 0);
     let z_n = z.select(1, 1);
-    let z_w = z.select(1, 2);
-    let z_t = z.select(1, 3);
+    let z_r = z.select(1, 2);
+    let z_w = z.select(1, 3);
+    let z_t = z.select(1, 4);
     let yc = y_c.to_kind(Kind::Float);
     let yn = y_n.to_kind(Kind::Float);
+    let yr = y_r.to_kind(Kind::Float);
     let yw = y_w.to_kind(Kind::Float);
     let yt = y_t.to_kind(Kind::Float);
     let v = valid.to_kind(Kind::Float);
@@ -193,16 +203,17 @@ pub(crate) fn masked_critic_loss(
     let m_w = &v - &v * &yn;
     let m_t = &v * &yw;
 
-    let l_c = (bce_with_logits_unreduced(&z_c, &yc) * m_c).sum(Kind::Float)
-        / m_c.sum(Kind::Float).clamp_min(1.0);
+    let denom_c = m_c.sum(Kind::Float).clamp_min(1.0);
+    let l_c = (bce_with_logits_unreduced(&z_c, &yc) * m_c).sum(Kind::Float) / &denom_c;
     let l_n = (bce_with_logits_unreduced(&z_n, &yn) * &m_n).sum(Kind::Float)
         / m_n.sum(Kind::Float).clamp_min(1.0);
+    let l_r = (bce_with_logits_unreduced(&z_r, &yr) * m_c).sum(Kind::Float) / denom_c;
     let l_w = (bce_with_logits_unreduced(&z_w, &yw) * &m_w).sum(Kind::Float)
         / m_w.sum(Kind::Float).clamp_min(1.0);
     let l_t = (((z_t.softplus() - &yt) * 0.1).square() * &m_t).sum(Kind::Float)
         / m_t.sum(Kind::Float).clamp_min(1.0);
 
-    l_c + l_n + l_w + l_t
+    l_c + l_n + l_r + l_w + l_t
 }
 
 fn validate_lr(name: &str, lr: f64) -> Result<()> {
@@ -276,6 +287,11 @@ struct TrainEp {
     trace: Vec<CriticTraceStep>,
     actor_samples: Vec<ActorSample>,
     search: Option<TreeSearch>,
+    local_batch: WaveBatch,
+    c_off: usize,
+    c_len: usize,
+    a_off: usize,
+    a_len: usize,
     finished: bool,
 }
 
@@ -313,6 +329,11 @@ impl TrainEp {
             trace: Vec::with_capacity(256),
             actor_samples: Vec::with_capacity(128),
             search: None,
+            local_batch: WaveBatch::new(),
+            c_off: 0,
+            c_len: 0,
+            a_off: 0,
+            a_len: 0,
             finished: false,
         }
     }
@@ -457,7 +478,7 @@ fn run_search_cpu_checked(
     sims: usize,
     gumbel_rng: Option<&mut Rng>,
     batch: &mut WaveBatch,
-    critic_out: &mut Vec<Val4>,
+    critic_out: &mut Vec<Val5>,
     actor_out: &mut Vec<f32>,
 ) -> Result<pukey_engine::search::SearchResult> {
     let mut tree = TreeSearch::new(data, state, sims, gumbel_rng);
@@ -469,7 +490,7 @@ fn run_search_cpu_checked(
         }
         let nc = batch.critic_rows();
         let na = batch.actor_rows();
-        critic_out.resize(nc, Val4::ZERO);
+        critic_out.resize(nc, Val5::ZERO);
         actor_out.resize(na * NUM_ACTIONS, 0.0);
         if nc > 0 {
             net.infer_batch_critic_seq(batch.critic_obs(), nc, &mut critic_out[..nc]);
@@ -493,6 +514,182 @@ fn run_search_cpu_checked(
     let res = tree.finish();
     validate_search_decision(&res)?;
     Ok(res)
+}
+
+enum PendingGroup {
+    Async,
+    SyncOverflow,
+}
+
+fn drain_finished_eps(group: &mut Vec<TrainEp>, completed: &mut Vec<(usize, CollectedBatch)>) {
+    let mut i = 0usize;
+    while i < group.len() {
+        if group[i].finished {
+            let ep = group.swap_remove(i);
+            let ep_idx = ep.ep_idx;
+            let mut local = CollectedBatch::default();
+            ep.finish_into(&mut local);
+            completed.push((ep_idx, local));
+        } else {
+            i += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_train_group(
+    data: &GameData,
+    group: &mut Vec<TrainEp>,
+    next_ep: &mut usize,
+    episodes: usize,
+    seed_base: u64,
+    sims: usize,
+    target_cap: usize,
+    completed: &mut Vec<(usize, CollectedBatch)>,
+) -> Result<(usize, usize)> {
+    while group.len() < target_cap && *next_ep < episodes {
+        let idx = *next_ep;
+        *next_ep += 1;
+        group.push(TrainEp::new(data, idx, seed_base.wrapping_add(idx as u64)));
+    }
+    if group.is_empty() {
+        return Ok((0, 0));
+    }
+    group.par_iter_mut().try_for_each(|ep| -> Result<()> {
+        ep.local_batch.clear();
+        ep.c_len = 0;
+        ep.a_len = 0;
+        loop {
+            if ep.finished {
+                return Ok(());
+            }
+            if ep.search.is_none() {
+                ep.fast_forward_forced(data);
+                if ep.finished {
+                    return Ok(());
+                }
+                ep.search = Some(TreeSearch::new(data, &ep.st, sims, ep.gumbel_rng.as_mut()));
+            }
+            let done_now = {
+                let tree = ep.search.as_mut().unwrap();
+                if !tree.is_done() {
+                    tree.prepare_wave(data, &mut ep.local_batch);
+                }
+                tree.is_done()
+            };
+            if done_now {
+                let res = ep.search.take().unwrap().finish();
+                validate_search_decision(&res)?;
+                let pi_opt = res.is_choice.then_some(res.pi_imp);
+                ep.record_step(data, res.action, pi_opt);
+                ep.local_batch.clear();
+                continue;
+            }
+            ep.c_len = ep.local_batch.critic_rows();
+            ep.a_len = ep.local_batch.actor_rows();
+            return Ok(());
+        }
+    })?;
+    drain_finished_eps(group, completed);
+    let mut total_nc = 0usize;
+    let mut total_na = 0usize;
+    for ep in group.iter_mut() {
+        ep.c_off = total_nc;
+        total_nc += ep.c_len;
+        ep.a_off = total_na;
+        total_na += ep.a_len;
+    }
+    Ok((total_nc, total_na))
+}
+
+fn submit_train_group_gpu(
+    srv: &mut GpuEvalServer,
+    slot: usize,
+    group: &[TrainEp],
+    total_nc: usize,
+    total_na: usize,
+    crit_buf: &mut Vec<Val5>,
+    act_buf: &mut Vec<f32>,
+) -> PendingGroup {
+    if total_nc <= crate::gpu_eval::MAX_GPU_BATCH && total_na <= crate::gpu_eval::MAX_GPU_BATCH {
+        let (c_dst, a_dst, m_dst) = srv.stage_wave_slot_mut(slot, total_nc, total_na);
+        for ep in group {
+            if ep.c_len > 0 {
+                c_dst[ep.c_off * OBS_DIM..(ep.c_off + ep.c_len) * OBS_DIM]
+                    .copy_from_slice(ep.local_batch.critic_obs());
+            }
+            if ep.a_len > 0 {
+                a_dst[ep.a_off * OBS_DIM..(ep.a_off + ep.a_len) * OBS_DIM]
+                    .copy_from_slice(ep.local_batch.actor_obs());
+                m_dst[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS]
+                    .copy_from_slice(ep.local_batch.actor_masks());
+            }
+        }
+        srv.submit_wave_slot(slot, total_nc, total_na);
+        PendingGroup::Async
+    } else {
+        srv.drain_wave_slots();
+        let mut c_flat = vec![0.0f32; total_nc * OBS_DIM];
+        let mut a_flat = vec![0.0f32; total_na * OBS_DIM];
+        let mut m_flat = vec![false; total_na * NUM_ACTIONS];
+        for ep in group {
+            if ep.c_len > 0 {
+                c_flat[ep.c_off * OBS_DIM..(ep.c_off + ep.c_len) * OBS_DIM]
+                    .copy_from_slice(ep.local_batch.critic_obs());
+            }
+            if ep.a_len > 0 {
+                a_flat[ep.a_off * OBS_DIM..(ep.a_off + ep.a_len) * OBS_DIM]
+                    .copy_from_slice(ep.local_batch.actor_obs());
+                m_flat[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS]
+                    .copy_from_slice(ep.local_batch.actor_masks());
+            }
+        }
+        crit_buf.resize(total_nc, Val5::ZERO);
+        act_buf.resize(total_na * NUM_ACTIONS, 0.0);
+        if total_nc > 0 {
+            srv.eval_critic_chunked(&c_flat, total_nc, &mut crit_buf[..total_nc]);
+        }
+        if total_na > 0 {
+            srv.eval_actor_chunked(
+                &a_flat,
+                &m_flat,
+                total_na,
+                &mut act_buf[..total_na * NUM_ACTIONS],
+            );
+        }
+        PendingGroup::SyncOverflow
+    }
+}
+
+fn apply_train_group(
+    data: &GameData,
+    group: &mut Vec<TrainEp>,
+    critic_out: &[Val5],
+    actor_out: &[f32],
+    completed: &mut Vec<(usize, CollectedBatch)>,
+) -> Result<()> {
+    if critic_out.iter().any(|v| !v.is_finite()) {
+        anyhow::bail!("non-finite critic output in GPU self-play wave");
+    }
+    if actor_out.iter().any(|x| !x.is_finite()) {
+        anyhow::bail!("non-finite actor output in GPU self-play wave");
+    }
+    group.par_iter_mut().try_for_each(|ep| -> Result<()> {
+        if let Some(tree) = ep.search.as_mut() {
+            let c_slice = &critic_out[ep.c_off..ep.c_off + ep.c_len];
+            let a_slice = &actor_out[ep.a_off * NUM_ACTIONS..(ep.a_off + ep.a_len) * NUM_ACTIONS];
+            tree.apply_wave(data, c_slice, a_slice);
+            if tree.is_done() {
+                let res = ep.search.take().unwrap().finish();
+                validate_search_decision(&res)?;
+                let pi_opt = res.is_choice.then_some(res.pi_imp);
+                ep.record_step(data, res.action, pi_opt);
+            }
+        }
+        Ok(())
+    })?;
+    drain_finished_eps(group, completed);
+    Ok(())
 }
 
 fn collect_gumbel_pvi_episodes(
@@ -545,93 +742,132 @@ fn collect_gumbel_pvi_episodes(
         return Ok(out);
     }
 
+    let WaveEvaluator::Gpu(srv) = evaluator else {
+        unreachable!();
+    };
     let slot_cap = episodes.min(SELF_PLAY_CONCURRENCY);
-    let mut active: Vec<TrainEp> = Vec::with_capacity(slot_cap);
+    let target_cap = slot_cap.div_ceil(2).max(1);
+    let mut groups: [Vec<TrainEp>; 2] = [
+        Vec::with_capacity(target_cap),
+        Vec::with_capacity(target_cap),
+    ];
+    let mut crit_bufs: [Vec<Val5>; 2] = [Vec::new(), Vec::new()];
+    let mut act_bufs: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+    let mut pending: [Option<PendingGroup>; 2] = [None, None];
     let mut completed: Vec<(usize, CollectedBatch)> = Vec::with_capacity(episodes);
     let mut next_ep = 0usize;
-    let mut batch = WaveBatch::new();
-    let mut critic_out: Vec<Val4> = Vec::new();
-    let mut actor_out: Vec<f32> = Vec::new();
-    let mut in_wave: Vec<usize> = Vec::with_capacity(slot_cap);
+    let mut waves = 0usize;
 
-    while !active.is_empty() || next_ep < episodes {
-        while active.len() < slot_cap && next_ep < episodes {
-            let idx = next_ep;
-            next_ep += 1;
-            active.push(TrainEp::new(data, idx, seed_base.wrapping_add(idx as u64)));
+    for slot in 0..2 {
+        let (nc, na) = prepare_train_group(
+            data,
+            &mut groups[slot],
+            &mut next_ep,
+            episodes,
+            seed_base,
+            sims,
+            target_cap,
+            &mut completed,
+        )?;
+        if !groups[slot].is_empty() && (nc > 0 || na > 0) {
+            pending[slot] = Some(submit_train_group_gpu(
+                srv,
+                slot,
+                &groups[slot],
+                nc,
+                na,
+                &mut crit_bufs[slot],
+                &mut act_bufs[slot],
+            ));
+            waves += 1;
         }
-        for ep in &mut active {
-            if ep.search.is_none() && !ep.finished {
-                ep.fast_forward_forced(data);
-                if !ep.finished {
-                    ep.search = Some(TreeSearch::new(data, &ep.st, sims, ep.gumbel_rng.as_mut()));
-                }
+    }
+
+    let mut cur = 0usize;
+    while pending[0].is_some() || pending[1].is_some() {
+        if pending[cur].is_none() {
+            cur = 1 - cur;
+        }
+        let mode = pending[cur].take().unwrap();
+        let other = 1 - cur;
+        if matches!(mode, PendingGroup::Async) {
+            srv.wait_wave_slot(cur, &mut crit_bufs[cur], &mut act_bufs[cur]);
+        }
+        if let Err(err) = apply_train_group(
+            data,
+            &mut groups[cur],
+            &crit_bufs[cur],
+            &act_bufs[cur],
+            &mut completed,
+        ) {
+            srv.drain_wave_slots();
+            return Err(err);
+        }
+
+        // Split tail stragglers across both ping-pong groups when the peer is idle.
+        if next_ep >= episodes
+            && pending[other].is_none()
+            && groups[other].is_empty()
+            && groups[cur].len() >= 2
+        {
+            let move_cnt = groups[cur].len() / 2;
+            let split_at = groups[cur].len() - move_cnt;
+            let tail: Vec<TrainEp> = groups[cur].drain(split_at..).collect();
+            groups[other].extend(tail);
+            let (onc, ona) = prepare_train_group(
+                data,
+                &mut groups[other],
+                &mut next_ep,
+                episodes,
+                seed_base,
+                sims,
+                target_cap,
+                &mut completed,
+            )?;
+            if !groups[other].is_empty() && (onc > 0 || ona > 0) {
+                pending[other] = Some(submit_train_group_gpu(
+                    srv,
+                    other,
+                    &groups[other],
+                    onc,
+                    ona,
+                    &mut crit_bufs[other],
+                    &mut act_bufs[other],
+                ));
+                waves += 1;
             }
         }
-        let mut i = 0usize;
-        while i < active.len() {
-            if active[i].finished {
-                let ep = active.swap_remove(i);
-                let ep_idx = ep.ep_idx;
-                let mut local = CollectedBatch::default();
-                ep.finish_into(&mut local);
-                completed.push((ep_idx, local));
-            } else {
-                i += 1;
-            }
+
+        let (nc, na) = prepare_train_group(
+            data,
+            &mut groups[cur],
+            &mut next_ep,
+            episodes,
+            seed_base,
+            sims,
+            target_cap,
+            &mut completed,
+        )?;
+        if !groups[cur].is_empty() && (nc > 0 || na > 0) {
+            pending[cur] = Some(submit_train_group_gpu(
+                srv,
+                cur,
+                &groups[cur],
+                nc,
+                na,
+                &mut crit_bufs[cur],
+                &mut act_bufs[cur],
+            ));
+            waves += 1;
         }
-        if active.is_empty() {
-            continue;
-        }
-        batch.clear();
-        in_wave.clear();
-        for (slot_idx, ep) in active.iter_mut().enumerate() {
-            if let Some(tree) = ep.search.as_mut() {
-                tree.prepare_wave(data, &mut batch);
-                in_wave.push(slot_idx);
-            }
-        }
-        if batch.critic_rows() > 0 || batch.actor_rows() > 0 {
-            evaluator.eval_wave_batch(&batch, &mut critic_out, &mut actor_out);
-            if critic_out.iter().any(|v| !v.is_finite()) {
-                anyhow::bail!("non-finite critic output in GPU self-play wave");
-            }
-            if actor_out.iter().any(|x| !x.is_finite()) {
-                anyhow::bail!("non-finite actor output in GPU self-play wave");
-            }
-        }
-        for &slot_idx in &in_wave {
-            let ep = &mut active[slot_idx];
-            let done_tree = {
-                let tree = ep.search.as_mut().unwrap();
-                tree.apply_wave(data, &critic_out, &actor_out);
-                tree.is_done()
-            };
-            if done_tree {
-                let res = ep.search.take().unwrap().finish();
-                validate_search_decision(&res)?;
-                let pi_opt = res.is_choice.then_some(res.pi_imp);
-                ep.record_step(data, res.action, pi_opt);
-            }
-        }
-        let mut j = 0usize;
-        while j < active.len() {
-            if active[j].finished {
-                let ep = active.swap_remove(j);
-                let ep_idx = ep.ep_idx;
-                let mut local = CollectedBatch::default();
-                ep.finish_into(&mut local);
-                completed.push((ep_idx, local));
-            } else {
-                j += 1;
-            }
-        }
+        cur = other;
     }
 
     completed.sort_unstable_by_key(|(idx, _)| *idx);
     for (_, part) in completed {
         out.merge(part);
     }
+    out.waves = waves;
     Ok(out)
 }
 
@@ -687,20 +923,24 @@ struct PviCudaGraphs {
     crt_obs_gpu: Tensor,
     crt_yc_gpu: Tensor,
     crt_yn_gpu: Tensor,
+    crt_yr_gpu: Tensor,
     crt_yw_gpu: Tensor,
     crt_yt_gpu: Tensor,
     crt_valid_gpu: Tensor,
     crt_loss_acc: Tensor,
-    act_obs_pin: PinnedF32Buf,
-    act_mask_pin: PinnedBoolBuf,
-    act_pi_pin: PinnedF32Buf,
-    act_valid_pin: PinnedF32Buf,
-    crt_obs_pin: PinnedF32Buf,
-    crt_yc_pin: PinnedF32Buf,
-    crt_yn_pin: PinnedF32Buf,
-    crt_yw_pin: PinnedF32Buf,
-    crt_yt_pin: PinnedF32Buf,
-    crt_valid_pin: PinnedF32Buf,
+    act_obs_pin: [PinnedF32Buf; 2],
+    act_mask_pin: [PinnedBoolBuf; 2],
+    act_pi_pin: [PinnedF32Buf; 2],
+    act_valid_pin: [PinnedF32Buf; 2],
+    act_h2d_ev: [CudaEvent; 2],
+    crt_obs_pin: [PinnedF32Buf; 2],
+    crt_yc_pin: [PinnedF32Buf; 2],
+    crt_yn_pin: [PinnedF32Buf; 2],
+    crt_yr_pin: [PinnedF32Buf; 2],
+    crt_yw_pin: [PinnedF32Buf; 2],
+    crt_yt_pin: [PinnedF32Buf; 2],
+    crt_valid_pin: [PinnedF32Buf; 2],
+    crt_h2d_ev: [CudaEvent; 2],
     actor_graph: CudaGraph,
     critic_graph: CudaGraph,
     done_ev: CudaEvent,
@@ -733,6 +973,7 @@ impl PviCudaGraphs {
         let crt_obs_gpu = Tensor::zeros([mbi, OBS_DIM as i64], (Kind::Float, dev));
         let crt_yc_gpu = Tensor::zeros([mbi], (Kind::Float, dev));
         let crt_yn_gpu = Tensor::zeros([mbi], (Kind::Float, dev));
+        let crt_yr_gpu = Tensor::zeros([mbi], (Kind::Float, dev));
         let crt_yw_gpu = Tensor::zeros([mbi], (Kind::Float, dev));
         let crt_yt_gpu = Tensor::zeros([mbi], (Kind::Float, dev));
         let crt_valid_gpu = Tensor::zeros([mbi], (Kind::Float, dev));
@@ -761,6 +1002,7 @@ impl PviCudaGraphs {
                 &logits,
                 &crt_yc_gpu,
                 &crt_yn_gpu,
+                &crt_yr_gpu,
                 &crt_yw_gpu,
                 &crt_yt_gpu,
                 &crt_valid_gpu,
@@ -780,10 +1022,13 @@ impl PviCudaGraphs {
             let _ = crt_loss_acc.shallow_clone().zero_();
         });
 
-        let mut act_mask_pin = PinnedBoolBuf::new(mb * NUM_ACTIONS);
-        for r in 0..mb {
-            act_mask_pin.as_mut_slice()[r * NUM_ACTIONS + 47] = true;
-        }
+        let mk_mask_pin = || {
+            let mut p = PinnedBoolBuf::new(mb * NUM_ACTIONS);
+            for r in 0..mb {
+                p.as_mut_slice()[r * NUM_ACTIONS + 47] = true;
+            }
+            p
+        };
 
         Self {
             dev_idx,
@@ -796,20 +1041,33 @@ impl PviCudaGraphs {
             crt_obs_gpu,
             crt_yc_gpu,
             crt_yn_gpu,
+            crt_yr_gpu,
             crt_yw_gpu,
             crt_yt_gpu,
             crt_valid_gpu,
             crt_loss_acc,
-            act_obs_pin: PinnedF32Buf::new(mb * OBS_DIM),
-            act_mask_pin,
-            act_pi_pin: PinnedF32Buf::new(mb * NUM_ACTIONS),
-            act_valid_pin: PinnedF32Buf::new(mb),
-            crt_obs_pin: PinnedF32Buf::new(mb * OBS_DIM),
-            crt_yc_pin: PinnedF32Buf::new(mb),
-            crt_yn_pin: PinnedF32Buf::new(mb),
-            crt_yw_pin: PinnedF32Buf::new(mb),
-            crt_yt_pin: PinnedF32Buf::new(mb),
-            crt_valid_pin: PinnedF32Buf::new(mb),
+            act_obs_pin: [
+                PinnedF32Buf::new(mb * OBS_DIM),
+                PinnedF32Buf::new(mb * OBS_DIM),
+            ],
+            act_mask_pin: [mk_mask_pin(), mk_mask_pin()],
+            act_pi_pin: [
+                PinnedF32Buf::new(mb * NUM_ACTIONS),
+                PinnedF32Buf::new(mb * NUM_ACTIONS),
+            ],
+            act_valid_pin: [PinnedF32Buf::new(mb), PinnedF32Buf::new(mb)],
+            act_h2d_ev: [CudaEvent::new(dev_idx), CudaEvent::new(dev_idx)],
+            crt_obs_pin: [
+                PinnedF32Buf::new(mb * OBS_DIM),
+                PinnedF32Buf::new(mb * OBS_DIM),
+            ],
+            crt_yc_pin: [PinnedF32Buf::new(mb), PinnedF32Buf::new(mb)],
+            crt_yn_pin: [PinnedF32Buf::new(mb), PinnedF32Buf::new(mb)],
+            crt_yr_pin: [PinnedF32Buf::new(mb), PinnedF32Buf::new(mb)],
+            crt_yw_pin: [PinnedF32Buf::new(mb), PinnedF32Buf::new(mb)],
+            crt_yt_pin: [PinnedF32Buf::new(mb), PinnedF32Buf::new(mb)],
+            crt_valid_pin: [PinnedF32Buf::new(mb), PinnedF32Buf::new(mb)],
+            crt_h2d_ev: [CudaEvent::new(dev_idx), CudaEvent::new(dev_idx)],
             actor_graph,
             critic_graph,
             done_ev: CudaEvent::new(dev_idx),
@@ -833,14 +1091,15 @@ impl PviCudaGraphs {
         let lrs = vec![lr; num_steps];
         let sched = actor_opt.build_step_schedule(&lrs);
         for (step, chunk) in indices.chunks(self.mb).enumerate() {
-            let obs_s = self.act_obs_pin.as_mut_slice();
-            let mask_s = self.act_mask_pin.as_mut_slice();
-            let pi_s = self.act_pi_pin.as_mut_slice();
-            let val_s = self.act_valid_pin.as_mut_slice();
-            obs_s.fill(0.0);
-            mask_s.fill(false);
-            pi_s.fill(0.0);
-            val_s.fill(0.0);
+            let slot = step & 1;
+            if step >= 2 {
+                // Ensure the H2D DMA issued 2 steps ago has drained before reusing pinned slot.
+                self.act_h2d_ev[slot].synchronize();
+            }
+            let obs_s = self.act_obs_pin[slot].as_mut_slice();
+            let mask_s = self.act_mask_pin[slot].as_mut_slice();
+            let pi_s = self.act_pi_pin[slot].as_mut_slice();
+            let val_s = self.act_valid_pin[slot].as_mut_slice();
             for (row, &si) in chunk.iter().enumerate() {
                 let s = &samples[si];
                 obs_s[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&s.obs);
@@ -848,23 +1107,26 @@ impl PviCudaGraphs {
                 pi_s[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&s.target_pi);
                 val_s[row] = 1.0;
             }
-            for row in chunk.len()..self.mb {
-                // Keep padding rows masked-valid on action 47 so log_softmax never emits NaN.
-                mask_s[row * NUM_ACTIONS + 47] = true;
+            if chunk.len() < self.mb {
+                obs_s[chunk.len() * OBS_DIM..].fill(0.0);
+                mask_s[chunk.len() * NUM_ACTIONS..].fill(false);
+                pi_s[chunk.len() * NUM_ACTIONS..].fill(0.0);
+                val_s[chunk.len()..].fill(0.0);
+                for row in chunk.len()..self.mb {
+                    // Keep padding rows masked-valid on action 47 so log_softmax never emits NaN.
+                    mask_s[row * NUM_ACTIONS + 47] = true;
+                }
             }
-            self.act_obs_pin
-                .copy_to_tensor_async(&self.act_obs_gpu, self.mb * OBS_DIM);
-            self.act_mask_pin
-                .copy_to_tensor_async(&self.act_mask_gpu, self.mb * NUM_ACTIONS);
-            self.act_pi_pin
-                .copy_to_tensor_async(&self.act_pi_gpu, self.mb * NUM_ACTIONS);
-            self.act_valid_pin
-                .copy_to_tensor_async(&self.act_valid_gpu, self.mb);
+            self.act_obs_pin[slot].copy_to_tensor_async(&self.act_obs_gpu, self.mb * OBS_DIM);
+            self.act_mask_pin[slot].copy_to_tensor_async(&self.act_mask_gpu, self.mb * NUM_ACTIONS);
+            self.act_pi_pin[slot].copy_to_tensor_async(&self.act_pi_gpu, self.mb * NUM_ACTIONS);
+            self.act_valid_pin[slot].copy_to_tensor_async(&self.act_valid_gpu, self.mb);
+            self.act_h2d_ev[slot].record_current(self.dev_idx);
             actor_opt.load_scheduled_step(&sched, step);
             self.actor_graph.replay();
-            self.done_ev.record_current(self.dev_idx);
-            self.done_ev.synchronize();
         }
+        self.done_ev.record_current(self.dev_idx);
+        self.done_ev.synchronize();
         f64::try_from(&self.act_loss_acc.to_device(Device::Cpu)).unwrap_or(f64::NAN)
             / (num_steps as f64)
     }
@@ -886,44 +1148,50 @@ impl PviCudaGraphs {
         let lrs = vec![lr; num_steps];
         let sched = critic_opt.build_step_schedule(&lrs);
         for (step, chunk) in indices.chunks(self.mb).enumerate() {
-            let obs_s = self.crt_obs_pin.as_mut_slice();
-            let yc_s = self.crt_yc_pin.as_mut_slice();
-            let yn_s = self.crt_yn_pin.as_mut_slice();
-            let yw_s = self.crt_yw_pin.as_mut_slice();
-            let yt_s = self.crt_yt_pin.as_mut_slice();
-            let val_s = self.crt_valid_pin.as_mut_slice();
-            obs_s.fill(0.0);
-            yc_s.fill(0.0);
-            yn_s.fill(0.0);
-            yw_s.fill(0.0);
-            yt_s.fill(0.0);
-            val_s.fill(0.0);
+            let slot = step & 1;
+            if step >= 2 {
+                // Ensure the H2D DMA issued 2 steps ago has drained before reusing pinned slot.
+                self.crt_h2d_ev[slot].synchronize();
+            }
+            let obs_s = self.crt_obs_pin[slot].as_mut_slice();
+            let yc_s = self.crt_yc_pin[slot].as_mut_slice();
+            let yn_s = self.crt_yn_pin[slot].as_mut_slice();
+            let yr_s = self.crt_yr_pin[slot].as_mut_slice();
+            let yw_s = self.crt_yw_pin[slot].as_mut_slice();
+            let yt_s = self.crt_yt_pin[slot].as_mut_slice();
+            let val_s = self.crt_valid_pin[slot].as_mut_slice();
             for (row, &si) in chunk.iter().enumerate() {
                 let s = &samples[si];
                 obs_s[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&s.obs);
                 yc_s[row] = s.y_c;
                 yn_s[row] = s.y_n;
+                yr_s[row] = s.y_r;
                 yw_s[row] = s.y_w;
                 yt_s[row] = s.y_t;
                 val_s[row] = 1.0;
             }
-            self.crt_obs_pin
-                .copy_to_tensor_async(&self.crt_obs_gpu, self.mb * OBS_DIM);
-            self.crt_yc_pin
-                .copy_to_tensor_async(&self.crt_yc_gpu, self.mb);
-            self.crt_yn_pin
-                .copy_to_tensor_async(&self.crt_yn_gpu, self.mb);
-            self.crt_yw_pin
-                .copy_to_tensor_async(&self.crt_yw_gpu, self.mb);
-            self.crt_yt_pin
-                .copy_to_tensor_async(&self.crt_yt_gpu, self.mb);
-            self.crt_valid_pin
-                .copy_to_tensor_async(&self.crt_valid_gpu, self.mb);
+            if chunk.len() < self.mb {
+                obs_s[chunk.len() * OBS_DIM..].fill(0.0);
+                yc_s[chunk.len()..].fill(0.0);
+                yn_s[chunk.len()..].fill(0.0);
+                yr_s[chunk.len()..].fill(0.0);
+                yw_s[chunk.len()..].fill(0.0);
+                yt_s[chunk.len()..].fill(0.0);
+                val_s[chunk.len()..].fill(0.0);
+            }
+            self.crt_obs_pin[slot].copy_to_tensor_async(&self.crt_obs_gpu, self.mb * OBS_DIM);
+            self.crt_yc_pin[slot].copy_to_tensor_async(&self.crt_yc_gpu, self.mb);
+            self.crt_yn_pin[slot].copy_to_tensor_async(&self.crt_yn_gpu, self.mb);
+            self.crt_yr_pin[slot].copy_to_tensor_async(&self.crt_yr_gpu, self.mb);
+            self.crt_yw_pin[slot].copy_to_tensor_async(&self.crt_yw_gpu, self.mb);
+            self.crt_yt_pin[slot].copy_to_tensor_async(&self.crt_yt_gpu, self.mb);
+            self.crt_valid_pin[slot].copy_to_tensor_async(&self.crt_valid_gpu, self.mb);
+            self.crt_h2d_ev[slot].record_current(self.dev_idx);
             critic_opt.load_scheduled_step(&sched, step);
             self.critic_graph.replay();
-            self.done_ev.record_current(self.dev_idx);
-            self.done_ev.synchronize();
         }
+        self.done_ev.record_current(self.dev_idx);
+        self.done_ev.synchronize();
         f64::try_from(&self.crt_loss_acc.to_device(Device::Cpu)).unwrap_or(f64::NAN)
             / (num_steps as f64)
     }
@@ -993,6 +1261,7 @@ fn train_critic_epoch_eager(
         let mut obs = vec![0.0f32; b * OBS_DIM];
         let mut yc = vec![0.0f32; b];
         let mut yn = vec![0.0f32; b];
+        let mut yr = vec![0.0f32; b];
         let mut yw = vec![0.0f32; b];
         let mut yt = vec![0.0f32; b];
         let valid = vec![1.0f32; b];
@@ -1001,6 +1270,7 @@ fn train_critic_epoch_eager(
             obs[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&s.obs);
             yc[row] = s.y_c;
             yn[row] = s.y_n;
+            yr[row] = s.y_r;
             yw[row] = s.y_w;
             yt[row] = s.y_t;
         }
@@ -1009,11 +1279,12 @@ fn train_critic_epoch_eager(
             .to_device(dev);
         let yc_t = Tensor::from_slice(&yc).to_device(dev);
         let yn_t = Tensor::from_slice(&yn).to_device(dev);
+        let yr_t = Tensor::from_slice(&yr).to_device(dev);
         let yw_t = Tensor::from_slice(&yw).to_device(dev);
         let yt_t = Tensor::from_slice(&yt).to_device(dev);
         let valid_t = Tensor::from_slice(&valid).to_device(dev);
         let logits = net.forward_critic_logits(&obs_t);
-        let loss = masked_critic_loss(&logits, &yc_t, &yn_t, &yw_t, &yt_t, &valid_t);
+        let loss = masked_critic_loss(&logits, &yc_t, &yn_t, &yr_t, &yw_t, &yt_t, &valid_t);
         loss_sum += f64::try_from(&loss.detach().to_device(Device::Cpu)).unwrap_or(f64::NAN);
         critic_opt.backward_step(&loss, lr, GRAD_CLIP_NORM);
         steps += 1;
@@ -1079,7 +1350,7 @@ fn validate_out_dir_checkpoint_paths(out_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Single-loop `Gumbel-PVI` trainer (zero PPO, zero distill, undiscounted `Val4 = (C, N, W, M)`).
+/// Single-loop `Gumbel-PVI` trainer (zero PPO, zero distill, undiscounted `Val5 = (C, N, R, W, M)`).
 pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -> Result<()> {
     validate_train_config(cfg)?;
     std::fs::create_dir_all(&cfg.out_dir)?;
@@ -1171,6 +1442,8 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
             }
         };
 
+        let col_secs = t0.elapsed().as_secs_f64();
+        let t_upd = Instant::now();
         let lr_a = cosine_lr(cfg.lr_actor, iter - 1, cfg.iters);
         let lr_c = cosine_lr(cfg.lr_critic, iter - 1, cfg.iters);
         let a_rounds: Vec<u8> = collected.actor_samples.iter().map(|s| s.round).collect();
@@ -1236,11 +1509,12 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
             format!("non-finite Gumbel-PVI model weights after update at iter {iter}")
         })?;
 
+        let upd_secs = t_upd.elapsed().as_secs_f64();
         let ep_f = collected.episodes.max(1) as f64;
         let mean_r = collected.round_sum as f64 / ep_f;
         let t_per_r = collected.toasts_sum as f64 / collected.round_sum.max(1) as f64;
         println!(
-            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={} crt={} y_c+={} y_n+={} | loss=({act_loss:.4}, {crt_loss:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s",
+            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={} crt={} y_c+={} y_n+={} | loss=({act_loss:.4}, {crt_loss:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s (col={col_secs:.2}s upd={upd_secs:.2}s waves={})",
             cfg.iters,
             collected.episodes,
             collected.incomplete,
@@ -1252,6 +1526,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
             collected.y_c_pos,
             collected.y_n_cond,
             t0.elapsed().as_secs_f64(),
+            collected.waves,
         );
 
         let should_eval = iter % cfg.eval_every == 0 || iter == cfg.iters;
@@ -1409,9 +1684,16 @@ mod tests {
         assert_eq!((s3.y_c, s3.y_n, s3.y_w, s3.y_t), (1.0, 1.0, 1.0, 2.0));
         assert_eq!((s2.y_c, s2.y_n, s2.y_w, s2.y_t), (1.0, 1.0, 1.0, 2.0));
         assert_eq!((s1.y_c, s1.y_n, s1.y_w, s1.y_t), (1.0, 0.0, 0.0, 0.0));
+        assert!((s6.y_r - INV_MAX_ROUNDS).abs() < 1e-7);
+        assert!((s5.y_r - 2.0 * INV_MAX_ROUNDS).abs() < 1e-7);
+        assert!((s4.y_r - 2.0 * INV_MAX_ROUNDS).abs() < 1e-7);
+        assert!((s3.y_r - 2.0 * INV_MAX_ROUNDS).abs() < 1e-7);
+        assert!((s2.y_r - 2.0 * INV_MAX_ROUNDS).abs() < 1e-7);
+        assert!((s1.y_r - 2.0 * INV_MAX_ROUNDS).abs() < 1e-7);
 
         for s in &out {
             assert!(0.0 <= s.y_n && s.y_n <= s.y_c);
+            assert!(0.0 <= s.y_r && s.y_r <= 1.0);
             assert!(s.y_w >= 0.0 && s.y_t >= 0.0);
         }
     }
@@ -1419,10 +1701,10 @@ mod tests {
     #[test]
     fn masked_critic_loss_handles_empty_conditional_masks_without_nan() {
         // Case 1: All Y_C = 0 and all Y_W = 0 (both conditional masks m_n and m_t are empty).
-        let logits = Tensor::zeros([4, 4], (Kind::Float, Device::Cpu)).set_requires_grad(true);
+        let logits = Tensor::zeros([4, 5], (Kind::Float, Device::Cpu)).set_requires_grad(true);
         let z4 = Tensor::zeros([4], (Kind::Float, Device::Cpu));
         let valid = Tensor::ones([4], (Kind::Float, Device::Cpu));
-        let loss = masked_critic_loss(&logits, &z4, &z4, &z4, &z4, &valid);
+        let loss = masked_critic_loss(&logits, &z4, &z4, &z4, &z4, &z4, &valid);
         let val = f64::try_from(&loss).unwrap();
         assert!(
             val.is_finite(),
@@ -1432,13 +1714,13 @@ mod tests {
         let g = logits.grad();
         assert!(bool::try_from(&g.isfinite().all()).unwrap());
         let g_n = Vec::<f32>::try_from(&g.select(1, 1)).unwrap();
-        let g_t = Vec::<f32>::try_from(&g.select(1, 3)).unwrap();
+        let g_t = Vec::<f32>::try_from(&g.select(1, 4)).unwrap();
         assert!(g_n.iter().all(|&x| x == 0.0));
         assert!(g_t.iter().all(|&x| x == 0.0));
 
         // Case 2: All valid = 0 (padded empty minibatch).
-        let logits2 = Tensor::zeros([4, 4], (Kind::Float, Device::Cpu)).set_requires_grad(true);
-        let loss2 = masked_critic_loss(&logits2, &z4, &z4, &z4, &z4, &z4);
+        let logits2 = Tensor::zeros([4, 5], (Kind::Float, Device::Cpu)).set_requires_grad(true);
+        let loss2 = masked_critic_loss(&logits2, &z4, &z4, &z4, &z4, &z4, &z4);
         assert_eq!(f64::try_from(&loss2).unwrap(), 0.0);
         loss2.backward();
         assert!(bool::try_from(&logits2.grad().eq(0.0).all()).unwrap());
