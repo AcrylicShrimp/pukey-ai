@@ -832,7 +832,10 @@ impl GpuSelfPlayPool {
             prep_secs += tp.elapsed().as_secs_f64();
             if !self.groups[slot].is_empty() {
                 debug_assert!(nc > 0 || na > 0);
-                if self.groups[slot].len() <= 32 && self.groups[slot].len() < self.target_cap {
+                if drain_to_empty
+                    && self.groups[slot].len() <= 32
+                    && self.groups[slot].len() < self.target_cap
+                {
                     tail_waves += 1;
                 }
                 let ts = Instant::now();
@@ -936,7 +939,10 @@ impl GpuSelfPlayPool {
             prep_secs += tp.elapsed().as_secs_f64();
             if !self.groups[cur].is_empty() {
                 debug_assert!(nc > 0 || na > 0);
-                if self.groups[cur].len() <= 32 && self.groups[cur].len() < self.target_cap {
+                if drain_to_empty
+                    && self.groups[cur].len() <= 32
+                    && self.groups[cur].len() < self.target_cap
+                {
                     tail_waves += 1;
                 }
                 let ts = Instant::now();
