@@ -164,9 +164,9 @@ impl ModelArch {
 
 pub const W_CLEAR: f32 = 1.0;
 pub const W_ND: f32 = 0.15;
-pub const W_REM_ROUNDS: f32 = 0.15;
+pub const W_REM_ROUNDS: f32 = 0.10;
 pub const W_ROUND_WIN: f32 = 0.05;
-pub const W_TOAST: f32 = 0.0002;
+pub const W_TOAST: f32 = 0.00035;
 pub const INV_MAX_ROUNDS: f32 = 1.0 / 99.0;
 
 /// Undiscounted physical 5-component value vector `(C, N, R, W, M)`.

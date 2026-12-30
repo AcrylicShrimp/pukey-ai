@@ -26,12 +26,10 @@ pub(crate) const MAX_EPISODE_STEPS_SAFETY: usize = 500_000;
 
 /// Returns `Some(action)` iff exactly one surviving equivalence class exists after applying
 /// `effective_action_mask` and slot-symmetry deduplication (matching `TreeSearch::new` 100%).
-pub fn sole_equiv_class_action(
-    data: &GameData,
+fn sole_equiv_class_action_from_eff(
     state: &ChallengeState,
-    legal_mask: &[bool; NUM_ACTIONS],
+    eff: &[bool; NUM_ACTIONS],
 ) -> Option<usize> {
-    let eff = effective_action_mask(data, state, legal_mask);
     let mut rep_opt: Option<usize> = None;
     for (act, &ok) in eff.iter().enumerate() {
         if !ok {
@@ -55,14 +53,24 @@ pub fn sole_equiv_class_action(
     rep_opt
 }
 
+pub fn sole_equiv_class_action(
+    data: &GameData,
+    state: &ChallengeState,
+    legal_mask: &[bool; NUM_ACTIONS],
+) -> Option<usize> {
+    let eff = effective_action_mask(data, state, legal_mask);
+    sole_equiv_class_action_from_eff(state, &eff)
+}
+
 pub(crate) fn select_policy_action(
     data: &GameData,
     state: &ChallengeState,
     lp: &[f32],
     mask: &[bool; NUM_ACTIONS],
 ) -> usize {
-    sole_equiv_class_action(data, state, mask)
-        .unwrap_or_else(|| select_greedy_action(state, lp, mask))
+    let eff = effective_action_mask(data, state, mask);
+    sole_equiv_class_action_from_eff(state, &eff)
+        .unwrap_or_else(|| select_greedy_action(state, lp, &eff))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -956,7 +964,7 @@ pub fn eval_greedy_policy_with_evaluator(
         evaluator.eval_actor_batch(&obs_buf, &mask_buf, n, &mut lp_buf);
         for (row, ep) in active.iter_mut().enumerate() {
             let lp = &lp_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
-            let act = select_greedy_action(&ep.st, lp, &ep.mask);
+            let act = select_policy_action(data, &ep.st, lp, &ep.mask);
             let trace = ep.ep_idx == 0 && trace_from_round.is_some_and(|r| ep.st.round >= r);
             ep.apply_action(data, act, trace);
         }
@@ -1188,7 +1196,7 @@ pub fn eval_search_with_evaluator(
                 srv.submit_wave_slot(slot, total_nc, total_na);
                 PendingEvalGroup::Async
             } else {
-                srv.drain_wave_slots();
+                srv.sync_wave_slots();
                 let mut c_flat = vec![0.0f32; total_nc * OBS_DIM];
                 let mut a_flat = vec![0.0f32; total_na * OBS_DIM];
                 let mut m_flat = vec![false; total_na * NUM_ACTIONS];
@@ -1758,7 +1766,7 @@ pub fn eval_cliff_with_evaluator(
                 ev.eval_actor_batch(&obs_buf, &mask_buf, n, &mut lp_buf);
                 for (row, ep) in active.iter_mut().enumerate() {
                     let lp = &lp_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
-                    let act = select_greedy_action(&ep.st, lp, &ep.mask);
+                    let act = select_policy_action(data, &ep.st, lp, &ep.mask);
                     ep.apply_action(data, act);
                 }
                 let mut j = 0usize;
@@ -2041,6 +2049,8 @@ struct ShopAudit {
     pol_leave_srch_buy_common: usize,
     pol_leave_srch_buy_unique: usize,
     pol_buy_srch_buy_diff: usize,
+    prior_n: usize,
+    prior_dis: usize,
     per_soul: Vec<[usize; 2]>,
 }
 
@@ -2060,6 +2070,8 @@ impl ShopAudit {
         self.pol_leave_srch_buy_common += other.pol_leave_srch_buy_common;
         self.pol_leave_srch_buy_unique += other.pol_leave_srch_buy_unique;
         self.pol_buy_srch_buy_diff += other.pol_buy_srch_buy_diff;
+        self.prior_n += other.prior_n;
+        self.prior_dis += other.prior_dis;
         self.ensure_len(other.per_soul.len());
         for (dst, src) in self.per_soul.iter_mut().zip(other.per_soul.iter()) {
             dst[0] += src[0];
@@ -2264,7 +2276,8 @@ pub fn diagnose_model(
                     } else {
                         let dec = run_search_cpu(data, &cpu_net, &st, sims, None);
                         let lp_pol = &dec.root_lp;
-                        let pol_act = select_greedy_action(&st, lp_pol, &mask);
+                        let eff = effective_action_mask(data, &st, &mask);
+                        let pol_act = select_greedy_action(&st, lp_pol, &eff);
                         let disagreed = pol_act != dec.action
                             && !((9..27).contains(&pol_act)
                                 && (9..27).contains(&dec.action)
@@ -2314,6 +2327,16 @@ pub fn diagnose_model(
                         regime.p_star_sum += p_star;
 
                         if st.phase == Phase::SoulShop {
+                            if let Some(top_prior) = dec.candidates.iter().max_by(|a, b| {
+                                a.prior
+                                    .total_cmp(&b.prior)
+                                    .then_with(|| b.action.cmp(&a.action))
+                            }) {
+                                mat.shop.prior_n += 1;
+                                if top_prior.action != dec.action {
+                                    mat.shop.prior_dis += 1;
+                                }
+                            }
                             let sr_idx = if st.shop_is_lose {
                                 3
                             } else if st.round <= 17 {
@@ -2429,12 +2452,19 @@ pub fn diagnose_model(
             println!("  {nm:11} | {}", sh.regimes[i].fmt_short());
         }
         println!(
-            "  Error types | Pol=BuyCom/Srch=Leave={} | Pol=BuyUnq/Srch=Leave={} | Pol=Leave/Srch=BuyCom={} | Pol=Leave/Srch=BuyUnq={} | BuyA!=BuyB={}",
+            "  Error types | Pol=BuyCom/Srch=Leave={} | Pol=BuyUnq/Srch=Leave={} | Pol=Leave/Srch=BuyCom={} | Pol=Leave/Srch=BuyUnq={} | BuyA!=BuyB={} | prior_dis={:.1}%({}/{})",
             sh.pol_buy_common_srch_leave,
             sh.pol_buy_unique_srch_leave,
             sh.pol_leave_srch_buy_common,
             sh.pol_leave_srch_buy_unique,
             sh.pol_buy_srch_buy_diff,
+            if sh.prior_n > 0 {
+                (sh.prior_dis as f64) * 100.0 / (sh.prior_n as f64)
+            } else {
+                0.0
+            },
+            sh.prior_dis,
+            sh.prior_n,
         );
         let mut soul_rows: Vec<(usize, usize, usize)> = sh
             .per_soul
@@ -3378,5 +3408,56 @@ mod tests {
         assert_eq!(summary.snapshots, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_policy_action_rejects_zero_info_check_on_multi_action_board() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let mut st = ChallengeState::new(&data, 3);
+        st.phase = Phase::TrickPhase;
+        st.active_fam_rules = 0;
+        st.player_alcohol = 10;
+        st.player_alcohol_max = 100;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 100;
+        st.glass_drinks = [d10, d10, d10];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [false; 3];
+        st.glass_mult = [1, 1, 1];
+        st.belief = BoardBelief::from_dealt([d10, d10, d10]);
+        assert!(!pukey_engine::search::fam_limit_in_round_table(&data, &st));
+        st.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_COOL_OFF as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+        let mut mask = [false; NUM_ACTIONS];
+        st.legal_action_mask(&data, &mut mask);
+        let check0 = Action::UseCheck(0).to_index();
+        assert!(mask[check0]);
+        assert!(mask[Action::UseCoolOff.to_index()]);
+        assert!(mask[Action::EndTrickPhase.to_index()]);
+        assert!(pukey_engine::search::is_zero_info_check(&data, &st, check0));
+        assert!(sole_equiv_class_action(&data, &st, &mask).is_none());
+
+        let mut lp = [-5.0f32; NUM_ACTIONS];
+        lp[check0] = 0.0;
+        lp[Action::UseCoolOff.to_index()] = -1.0;
+        lp[Action::EndTrickPhase.to_index()] = -2.0;
+
+        let chosen = select_policy_action(&data, &st, &lp, &mask);
+        assert!(
+            !pukey_engine::search::is_zero_info_check(&data, &st, chosen),
+            "select_policy_action picked zero-info Check action {chosen}"
+        );
+        assert_eq!(chosen, Action::UseCoolOff.to_index());
     }
 }

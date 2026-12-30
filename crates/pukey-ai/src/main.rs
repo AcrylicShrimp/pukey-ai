@@ -20,9 +20,7 @@ use tch::{Device, Tensor};
 use crate::eval::{
     AgentMode, diagnose_model, eval_agent, eval_cliff_snapshots, format_cliff_summary,
 };
-use crate::model::{
-    ModelArch, PolicyValueNet, cpu_net_from_model, select_device, select_greedy_action,
-};
+use crate::model::{ModelArch, PolicyValueNet, cpu_net_from_model, select_device};
 use crate::snapshot_bank::{
     generate_explore_random, load_cliff_bench_jsonl, save_cliff_bench_jsonl,
 };
@@ -63,15 +61,15 @@ enum Command {
         episodes_per_iter: usize,
         #[arg(long, default_value_t = DEFAULT_SEARCH_SIMS)]
         sims: usize,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 2)]
         epochs: usize,
         #[arg(long, default_value_t = 2048)]
         minibatch_size: usize,
         #[arg(long, default_value = "auto")]
         device: String,
-        #[arg(long, default_value_t = 2e-4)]
+        #[arg(long, default_value_t = 6e-5)]
         lr_actor: f64,
-        #[arg(long, default_value_t = 2e-4)]
+        #[arg(long, default_value_t = 6e-5)]
         lr_critic: f64,
         #[arg(long, default_value_t = 5)]
         eval_every: usize,
@@ -973,7 +971,7 @@ where
                             } else {
                                 st.write_obs(data, &mut obs);
                                 cpu_net.infer_actor_one_tls(&obs, &mask, &mut lp);
-                                select_greedy_action(&st, &lp, &mask)
+                                eval::select_policy_action(data, &st, &lp, &mask)
                             };
                         let cur_round = st.round;
                         let res = st.step(data, act);
@@ -2383,10 +2381,10 @@ mod tests {
                 assert_eq!(iters, 200);
                 assert_eq!(episodes_per_iter, 256);
                 assert_eq!(sims, DEFAULT_SEARCH_SIMS);
-                assert_eq!(epochs, 4);
+                assert_eq!(epochs, 2);
                 assert_eq!(minibatch_size, 2048);
-                assert_eq!(lr_actor, 2e-4);
-                assert_eq!(lr_critic, 2e-4);
+                assert_eq!(lr_actor, 6e-5);
+                assert_eq!(lr_critic, 6e-5);
             }
             _ => panic!("expected Command::Train"),
         }

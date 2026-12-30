@@ -18,11 +18,28 @@ use crate::gpu_eval::{CaptureMode, GpuEvalServer, WaveEvaluator};
 use crate::model::{PolicyValueNet, bce_with_logits_unreduced, cpu_net_from_model};
 use crate::optim::{EmaSwapGuard, FlatAdamW};
 
-const ACTOR_WD: f64 = 1.0e-4;
+const ACTOR_WD: f64 = 0.0;
 const CRITIC_WD: f64 = 1.0e-2;
 const GRAD_CLIP_NORM: f64 = 0.5;
 const SELF_PLAY_CONCURRENCY: usize = 1024;
 const PAR_GROUP_THRESHOLD: usize = 24;
+const MAX_STEPS_PER_EPOCH: usize = 512;
+const NUM_DECISION_PHASES: usize = 6;
+const CRITIC_LABEL_SMOOTH: f64 = 1.0e-4;
+const CRITIC_TOAST_SCALE: f64 = 1.0 / 40.0;
+
+#[inline]
+fn phase_index(phase: Phase) -> u8 {
+    match phase {
+        Phase::BoardReroll => 0,
+        Phase::TrickPhase => 1,
+        Phase::SelectGlass => 2,
+        Phase::DiscardExcess => 3,
+        Phase::FamRuleSuggest => 4,
+        Phase::SoulShop => 5,
+        Phase::Terminal { .. } => 0,
+    }
+}
 
 #[derive(Clone)]
 pub struct TrainConfig {
@@ -46,7 +63,7 @@ pub(crate) struct ActorSample {
     obs: [f32; OBS_DIM],
     mask: [bool; NUM_ACTIONS],
     target_pi: [f32; NUM_ACTIONS],
-    round: u8,
+    phase: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -57,13 +74,13 @@ pub(crate) struct CriticSample {
     pub(crate) y_r: f32,
     pub(crate) y_w: f32,
     pub(crate) y_t: f32,
-    pub(crate) round: u8,
+    pub(crate) phase: u8,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct CriticTraceStep {
     pub(crate) obs: [f32; OBS_DIM],
-    pub(crate) round: u8,
+    pub(crate) phase: u8,
     pub(crate) busts_so_far: u16,
     pub(crate) toast_d: f32,
     pub(crate) round_cleared: bool,
@@ -168,36 +185,43 @@ pub(crate) fn compute_episode_mc_targets(
                 y_r: next_rem_rounds,
                 y_w,
                 y_t,
-                round: s.round,
+                phase: s.phase,
             });
         }
     }
     (y_c_pos, y_n_cond)
 }
 
-/// Masked FP32 Actor cross-entropy loss against clean `g = 0` `pi_imp`.
-pub(crate) fn masked_actor_loss(log_probs: &Tensor, target_pi: &Tensor, valid: &Tensor) -> Tensor {
+/// Weighted FP32 Actor cross-entropy loss against clean `g = 0` `pi_imp`.
+pub(crate) fn masked_actor_loss(
+    log_probs: &Tensor,
+    target_pi: &Tensor,
+    weights: &Tensor,
+) -> Tensor {
     let lp = log_probs.to_kind(Kind::Float);
     let pi = target_pi.to_kind(Kind::Float);
-    let v = valid.to_kind(Kind::Float);
+    let w = weights.to_kind(Kind::Float);
+    let w_sum = w.sum(Kind::Float);
+    let denom = w_sum.where_scalarother(&w_sum.gt(0.0), 1.0);
     // Avoid `0.0 * (-1.0e9)` or `0.0 * (-inf)` contributions on masked actions.
     let safe_lp = lp.where_scalarother(&pi.gt(0.0), 0.0);
     let row_ce = -(pi * safe_lp).sum_dim_intlist([-1].as_slice(), false, Kind::Float);
-    (row_ce * &v).sum(Kind::Float) / v.sum(Kind::Float).clamp_min(1.0)
+    (row_ce * &w).sum(Kind::Float) / denom
 }
 
-/// Masked FP32 5-head physical `Val5 = (C, N, R, W, M)` Critic loss.
-/// Empty conditional masks produce exact finite `0.0` loss via `denom = mask.sum().clamp_min(1.0)`.
+/// Weighted FP32 5-head physical `Val5 = (C, N, R, W, M)` Critic loss with a single unified
+/// denominator across all 5 heads, `1e-4` smoothing on `C`/`N` targets only, and unsmoothed `0/1`
+/// conditional masks. Empty batches produce exact finite `0.0` loss.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn masked_critic_loss(
+pub(crate) fn masked_critic_loss_terms(
     logits: &Tensor,
     y_c: &Tensor,
     y_n: &Tensor,
     y_r: &Tensor,
     y_w: &Tensor,
     y_t: &Tensor,
-    valid: &Tensor,
-) -> Tensor {
+    weights: &Tensor,
+) -> (Tensor, [Tensor; 5]) {
     let z = logits.to_kind(Kind::Float);
     let z_c = z.select(1, 0);
     let z_n = z.select(1, 1);
@@ -209,24 +233,41 @@ pub(crate) fn masked_critic_loss(
     let yr = y_r.to_kind(Kind::Float);
     let yw = y_w.to_kind(Kind::Float);
     let yt = y_t.to_kind(Kind::Float);
-    let v = valid.to_kind(Kind::Float);
+    let w = weights.to_kind(Kind::Float);
 
-    let m_c = &v;
-    let m_n = &v * &yc;
-    let m_w = &v - &v * &yn;
-    let m_t = &v * &yw;
+    let w_sum = w.sum(Kind::Float);
+    let denom = w_sum.where_scalarother(&w_sum.gt(0.0), 1.0);
 
-    let denom_c = m_c.sum(Kind::Float).clamp_min(1.0);
-    let l_c = (bce_with_logits_unreduced(&z_c, &yc) * m_c).sum(Kind::Float) / &denom_c;
-    let l_n = (bce_with_logits_unreduced(&z_n, &yn) * &m_n).sum(Kind::Float)
-        / m_n.sum(Kind::Float).clamp_min(1.0);
-    let l_r = (bce_with_logits_unreduced(&z_r, &yr) * m_c).sum(Kind::Float) / denom_c;
-    let l_w = (bce_with_logits_unreduced(&z_w, &yw) * &m_w).sum(Kind::Float)
-        / m_w.sum(Kind::Float).clamp_min(1.0);
-    let l_t = (((z_t.softplus() - &yt) * 0.1).square() * &m_t).sum(Kind::Float)
-        / m_t.sum(Kind::Float).clamp_min(1.0);
+    let eps = CRITIC_LABEL_SMOOTH;
+    let yc_s = &yc * (1.0 - 2.0 * eps) + eps;
+    let yn_s = &yn * (1.0 - 2.0 * eps) + eps;
 
-    l_c + l_n + l_r + l_w + l_t
+    let m_n = &w * &yc;
+    let m_w = &w * (1.0 - &yn);
+    let m_t = &w * &yw;
+
+    let l_c = (bce_with_logits_unreduced(&z_c, &yc_s) * &w).sum(Kind::Float) / &denom;
+    let l_n = (bce_with_logits_unreduced(&z_n, &yn_s) * &m_n).sum(Kind::Float) / &denom;
+    let l_r = (bce_with_logits_unreduced(&z_r, &yr) * &w).sum(Kind::Float) / &denom;
+    let l_w = (bce_with_logits_unreduced(&z_w, &yw) * &m_w).sum(Kind::Float) / &denom;
+    let l_t =
+        (((z_t.softplus() - &yt) * CRITIC_TOAST_SCALE).square() * &m_t).sum(Kind::Float) / denom;
+
+    let total = &l_c + &l_n + &l_r + &l_w + &l_t;
+    (total, [l_c, l_n, l_r, l_w, l_t])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn masked_critic_loss(
+    logits: &Tensor,
+    y_c: &Tensor,
+    y_n: &Tensor,
+    y_r: &Tensor,
+    y_w: &Tensor,
+    y_t: &Tensor,
+    weights: &Tensor,
+) -> Tensor {
+    masked_critic_loss_terms(logits, y_c, y_n, y_r, y_w, y_t, weights).0
 }
 
 fn validate_lr(name: &str, lr: f64) -> Result<()> {
@@ -376,12 +417,13 @@ impl TrainEp {
     fn record_step(&mut self, data: &GameData, act: usize, choice_pi: Option<[f32; NUM_ACTIONS]>) {
         self.st.write_obs(data, &mut self.obs);
         self.st.legal_action_mask(data, &mut self.mask);
+        let phase = phase_index(self.st.phase);
         if let Some(pi_imp) = choice_pi {
             self.actor_samples.push(ActorSample {
                 obs: self.obs,
                 mask: self.mask,
                 target_pi: pi_imp,
-                round: self.st.round.min(255) as u8,
+                phase,
             });
         }
         let toast_d = if is_toast_action(&self.st, act) {
@@ -390,7 +432,6 @@ impl TrainEp {
         } else {
             0.0
         };
-        let round = self.st.round.min(255) as u8;
         let busts_so_far = self.st.total_busts;
         debug_assert_eq!(self.clean_mode, self.gumbel_rng.is_none());
         let clean_mc = self.clean_mode;
@@ -398,7 +439,7 @@ impl TrainEp {
         self.steps += 1;
         self.trace.push(CriticTraceStep {
             obs: self.obs,
-            round,
+            phase,
             busts_so_far,
             toast_d,
             round_cleared: res.round_cleared,
@@ -725,7 +766,7 @@ fn submit_train_group_gpu(
         srv.submit_wave_slot(slot, total_nc, total_na);
         PendingGroup::Async
     } else {
-        srv.drain_wave_slots();
+        srv.sync_wave_slots();
         let mut c_flat = vec![0.0f32; total_nc * OBS_DIM];
         let mut a_flat = vec![0.0f32; total_na * OBS_DIM];
         let mut m_flat = vec![false; total_na * NUM_ACTIONS];
@@ -904,7 +945,7 @@ fn collect_gumbel_pvi_episodes(
         ) {
             Ok(dims) => dims,
             Err(err) => {
-                srv.drain_wave_slots();
+                srv.discard_wave_slots();
                 return Err(err);
             }
         };
@@ -947,34 +988,45 @@ fn collect_gumbel_pvi_episodes(
     Ok(out)
 }
 
-/// Builds a round-stratified index schedule keeping every sample at least once while boosting
-/// early (`R1-9`) and mid-early (`R10-25`) regimes via uniform sampling without replacement so
-/// rare early deaths are well represented regardless of collection order.
-fn build_stratified_indices(rounds: &[u8], rng: &mut Rng) -> Vec<usize> {
-    let n = rounds.len();
+/// Computes sqrt-inverse phase weights `w[p] ∝ 1 / sqrt(n_p)` normalized so dataset mean
+/// weight equals `1.0`, balancing rare high-leverage phases (e.g., `SoulShop`) without duplication.
+fn compute_phase_weights(
+    phases: impl Iterator<Item = u8>,
+) -> ([f32; NUM_DECISION_PHASES], [usize; NUM_DECISION_PHASES]) {
+    let mut counts = [0usize; NUM_DECISION_PHASES];
+    for p in phases {
+        counts[p as usize] += 1;
+    }
+    let total: usize = counts.iter().sum();
+    let total_sqrt: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| (c as f64).sqrt())
+        .sum();
+    let mut weights = [0.0f32; NUM_DECISION_PHASES];
+    if total > 0 && total_sqrt > 0.0 {
+        for p in 0..NUM_DECISION_PHASES {
+            if counts[p] > 0 {
+                weights[p] = ((total as f64) / ((counts[p] as f64).sqrt() * total_sqrt)) as f32;
+            }
+        }
+    }
+    (weights, counts)
+}
+
+/// Samples a uniform without-replacement shuffled subset capped to `min(n, clamp(n/mb, 1, max_steps) * mb)`.
+fn sample_epoch_indices(n: usize, mb: usize, max_steps: usize, rng: &mut Rng) -> Vec<usize> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let steps = (n / mb).clamp(1, max_steps);
+    let used = n.min(steps * mb);
     let mut idxs: Vec<usize> = (0..n).collect();
-    let max_extra = n / 4;
-    let mut early = Vec::new();
-    let mut mid = Vec::new();
-    for (i, &r) in rounds.iter().enumerate() {
-        if r <= 9 {
-            early.push(i);
-        } else if (10..=25).contains(&r) {
-            mid.push(i);
-        }
-    }
-    for pool in [&mut early, &mut mid] {
-        let k = pool.len().min(max_extra);
-        for i in 0..k {
-            let j = i + rng.gen_range(pool.len() - i);
-            pool.swap(i, j);
-            idxs.push(pool[i]);
-        }
-    }
-    for i in (1..idxs.len()).rev() {
-        let j = rng.gen_range(i + 1);
+    for i in 0..used {
+        let j = i + rng.gen_range(n - i);
         idxs.swap(i, j);
     }
+    idxs.truncate(used);
     idxs
 }
 
@@ -985,7 +1037,7 @@ fn cosine_lr(base: f64, iter_idx: usize, total_iters: usize) -> f64 {
     }
     let prog = (iter_idx as f64) / ((total_iters - 1) as f64);
     let cos = 0.5 * (1.0 + (std::f64::consts::PI * prog).cos());
-    base * (0.1 + 0.9 * cos)
+    base * ((1.0 / 3.0) + (2.0 / 3.0) * cos)
 }
 
 struct PviCudaGraphs {
@@ -1004,6 +1056,7 @@ struct PviCudaGraphs {
     crt_yt_gpu: Tensor,
     crt_valid_gpu: Tensor,
     crt_loss_acc: Tensor,
+    crt_head_loss_acc: Tensor,
     act_obs_pin: [PinnedF32Buf; 2],
     act_mask_pin: [PinnedBoolBuf; 2],
     act_pi_pin: [PinnedF32Buf; 2],
@@ -1054,6 +1107,7 @@ impl PviCudaGraphs {
         let crt_yt_gpu = Tensor::zeros([mbi], (Kind::Float, dev));
         let crt_valid_gpu = Tensor::zeros([mbi], (Kind::Float, dev));
         let crt_loss_acc = Tensor::zeros([1], (Kind::Float, dev));
+        let crt_head_loss_acc = Tensor::zeros([5], (Kind::Float, dev));
 
         let a_snap = actor_opt.snapshot_state();
         let c_snap = critic_opt.snapshot_state();
@@ -1074,7 +1128,7 @@ impl PviCudaGraphs {
                 let _bf16 = pukey_cuda::AutocastBf16Guard::enter();
                 net.forward_critic_logits(&crt_obs_gpu)
             };
-            let loss = masked_critic_loss(
+            let (loss, head_losses) = masked_critic_loss_terms(
                 &logits,
                 &crt_yc_gpu,
                 &crt_yn_gpu,
@@ -1086,6 +1140,9 @@ impl PviCudaGraphs {
             tch::no_grad(|| {
                 let mut acc = crt_loss_acc.shallow_clone();
                 let _ = acc.g_add_(&loss);
+                let mut hacc = crt_head_loss_acc.shallow_clone();
+                let stacked = Tensor::stack(&head_losses, 0);
+                let _ = hacc.g_add_(&stacked);
             });
             critic_opt.backward_step_graphed(&loss, GRAD_CLIP_NORM);
         };
@@ -1096,6 +1153,7 @@ impl PviCudaGraphs {
         tch::no_grad(|| {
             let _ = act_loss_acc.shallow_clone().zero_();
             let _ = crt_loss_acc.shallow_clone().zero_();
+            let _ = crt_head_loss_acc.shallow_clone().zero_();
         });
 
         let mk_mask_pin = || {
@@ -1122,6 +1180,7 @@ impl PviCudaGraphs {
             crt_yt_gpu,
             crt_valid_gpu,
             crt_loss_acc,
+            crt_head_loss_acc,
             act_obs_pin: [
                 PinnedF32Buf::new(mb * OBS_DIM),
                 PinnedF32Buf::new(mb * OBS_DIM),
@@ -1154,12 +1213,13 @@ impl PviCudaGraphs {
         &mut self,
         samples: &[ActorSample],
         indices: &[usize],
+        phase_weights: &[f32; NUM_DECISION_PHASES],
         actor_opt: &mut FlatAdamW,
         lr: f64,
-    ) -> f64 {
+    ) -> (f64, usize) {
         let num_steps = indices.len().div_ceil(self.mb);
         if num_steps == 0 {
-            return 0.0;
+            return (0.0, 0);
         }
         tch::no_grad(|| {
             let _ = self.act_loss_acc.shallow_clone().zero_();
@@ -1181,7 +1241,7 @@ impl PviCudaGraphs {
                 obs_s[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&s.obs);
                 mask_s[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&s.mask);
                 pi_s[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&s.target_pi);
-                val_s[row] = 1.0;
+                val_s[row] = phase_weights[s.phase as usize];
             }
             if chunk.len() < self.mb {
                 obs_s[chunk.len() * OBS_DIM..].fill(0.0);
@@ -1203,23 +1263,26 @@ impl PviCudaGraphs {
         }
         self.done_ev.record_current(self.dev_idx);
         self.done_ev.synchronize();
-        f64::try_from(&self.act_loss_acc.to_device(Device::Cpu)).unwrap_or(f64::NAN)
-            / (num_steps as f64)
+        let loss = f64::try_from(&self.act_loss_acc.to_device(Device::Cpu)).unwrap_or(f64::NAN)
+            / (num_steps as f64);
+        (loss, num_steps)
     }
 
     fn train_critic_epoch(
         &mut self,
         samples: &[CriticSample],
         indices: &[usize],
+        phase_weights: &[f32; NUM_DECISION_PHASES],
         critic_opt: &mut FlatAdamW,
         lr: f64,
-    ) -> f64 {
+    ) -> (f64, [f64; 5], usize) {
         let num_steps = indices.len().div_ceil(self.mb);
         if num_steps == 0 {
-            return 0.0;
+            return (0.0, [0.0; 5], 0);
         }
         tch::no_grad(|| {
             let _ = self.crt_loss_acc.shallow_clone().zero_();
+            let _ = self.crt_head_loss_acc.shallow_clone().zero_();
         });
         let lrs = vec![lr; num_steps];
         let sched = critic_opt.build_step_schedule(&lrs);
@@ -1244,7 +1307,7 @@ impl PviCudaGraphs {
                 yr_s[row] = s.y_r;
                 yw_s[row] = s.y_w;
                 yt_s[row] = s.y_t;
-                val_s[row] = 1.0;
+                val_s[row] = phase_weights[s.phase as usize];
             }
             if chunk.len() < self.mb {
                 obs_s[chunk.len() * OBS_DIM..].fill(0.0);
@@ -1268,22 +1331,35 @@ impl PviCudaGraphs {
         }
         self.done_ev.record_current(self.dev_idx);
         self.done_ev.synchronize();
-        f64::try_from(&self.crt_loss_acc.to_device(Device::Cpu)).unwrap_or(f64::NAN)
-            / (num_steps as f64)
+        let inv = 1.0 / (num_steps as f64);
+        let loss =
+            f64::try_from(&self.crt_loss_acc.to_device(Device::Cpu)).unwrap_or(f64::NAN) * inv;
+        let heads_vec = Vec::<f32>::try_from(&self.crt_head_loss_acc.to_device(Device::Cpu))
+            .unwrap_or_else(|_| vec![f32::NAN; 5]);
+        let heads = [
+            f64::from(heads_vec[0]) * inv,
+            f64::from(heads_vec[1]) * inv,
+            f64::from(heads_vec[2]) * inv,
+            f64::from(heads_vec[3]) * inv,
+            f64::from(heads_vec[4]) * inv,
+        ];
+        (loss, heads, num_steps)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn train_actor_epoch_eager(
     net: &PolicyValueNet,
     actor_opt: &mut FlatAdamW,
     samples: &[ActorSample],
     indices: &[usize],
+    phase_weights: &[f32; NUM_DECISION_PHASES],
     mb: usize,
     lr: f64,
     dev: Device,
-) -> f64 {
+) -> (f64, usize) {
     if indices.is_empty() {
-        return 0.0;
+        return (0.0, 0);
     }
     let mut loss_sum = 0.0f64;
     let mut steps = 0usize;
@@ -1292,12 +1368,13 @@ fn train_actor_epoch_eager(
         let mut obs = vec![0.0f32; b * OBS_DIM];
         let mut mask = vec![false; b * NUM_ACTIONS];
         let mut pi = vec![0.0f32; b * NUM_ACTIONS];
-        let valid = vec![1.0f32; b];
+        let mut weights = vec![0.0f32; b];
         for (row, &si) in chunk.iter().enumerate() {
             let s = &samples[si];
             obs[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&s.obs);
             mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&s.mask);
             pi[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&s.target_pi);
+            weights[row] = phase_weights[s.phase as usize];
         }
         let obs_t = Tensor::from_slice(&obs)
             .view([b as i64, OBS_DIM as i64])
@@ -1308,29 +1385,32 @@ fn train_actor_epoch_eager(
         let pi_t = Tensor::from_slice(&pi)
             .view([b as i64, NUM_ACTIONS as i64])
             .to_device(dev);
-        let valid_t = Tensor::from_slice(&valid).to_device(dev);
+        let weights_t = Tensor::from_slice(&weights).to_device(dev);
         let lp = net.forward_actor(&obs_t, &mask_t);
-        let loss = masked_actor_loss(&lp, &pi_t, &valid_t);
+        let loss = masked_actor_loss(&lp, &pi_t, &weights_t);
         loss_sum += f64::try_from(&loss.detach().to_device(Device::Cpu)).unwrap_or(f64::NAN);
         actor_opt.backward_step(&loss, lr, GRAD_CLIP_NORM);
         steps += 1;
     }
-    loss_sum / (steps.max(1) as f64)
+    (loss_sum / (steps.max(1) as f64), steps)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn train_critic_epoch_eager(
     net: &PolicyValueNet,
     critic_opt: &mut FlatAdamW,
     samples: &[CriticSample],
     indices: &[usize],
+    phase_weights: &[f32; NUM_DECISION_PHASES],
     mb: usize,
     lr: f64,
     dev: Device,
-) -> f64 {
+) -> (f64, [f64; 5], usize) {
     if indices.is_empty() {
-        return 0.0;
+        return (0.0, [0.0; 5], 0);
     }
     let mut loss_sum = 0.0f64;
+    let mut head_sums = [0.0f64; 5];
     let mut steps = 0usize;
     for chunk in indices.chunks(mb) {
         let b = chunk.len();
@@ -1340,7 +1420,7 @@ fn train_critic_epoch_eager(
         let mut yr = vec![0.0f32; b];
         let mut yw = vec![0.0f32; b];
         let mut yt = vec![0.0f32; b];
-        let valid = vec![1.0f32; b];
+        let mut weights = vec![0.0f32; b];
         for (row, &si) in chunk.iter().enumerate() {
             let s = &samples[si];
             obs[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&s.obs);
@@ -1349,6 +1429,7 @@ fn train_critic_epoch_eager(
             yr[row] = s.y_r;
             yw[row] = s.y_w;
             yt[row] = s.y_t;
+            weights[row] = phase_weights[s.phase as usize];
         }
         let obs_t = Tensor::from_slice(&obs)
             .view([b as i64, OBS_DIM as i64])
@@ -1358,14 +1439,22 @@ fn train_critic_epoch_eager(
         let yr_t = Tensor::from_slice(&yr).to_device(dev);
         let yw_t = Tensor::from_slice(&yw).to_device(dev);
         let yt_t = Tensor::from_slice(&yt).to_device(dev);
-        let valid_t = Tensor::from_slice(&valid).to_device(dev);
+        let weights_t = Tensor::from_slice(&weights).to_device(dev);
         let logits = net.forward_critic_logits(&obs_t);
-        let loss = masked_critic_loss(&logits, &yc_t, &yn_t, &yr_t, &yw_t, &yt_t, &valid_t);
+        let (loss, head_losses) =
+            masked_critic_loss_terms(&logits, &yc_t, &yn_t, &yr_t, &yw_t, &yt_t, &weights_t);
         loss_sum += f64::try_from(&loss.detach().to_device(Device::Cpu)).unwrap_or(f64::NAN);
+        for (hs, ht) in head_sums.iter_mut().zip(head_losses.iter()) {
+            *hs += f64::try_from(&ht.detach().to_device(Device::Cpu)).unwrap_or(f64::NAN);
+        }
         critic_opt.backward_step(&loss, lr, GRAD_CLIP_NORM);
         steps += 1;
     }
-    loss_sum / (steps.max(1) as f64)
+    let inv = 1.0 / (steps.max(1) as f64);
+    for hs in &mut head_sums {
+        *hs *= inv;
+    }
+    (loss_sum * inv, head_sums, steps)
 }
 
 fn eval_net_baseline_search(
@@ -1494,27 +1583,31 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         let iter_seed = cfg
             .seed
             .wrapping_add((iter as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
-        let collected = match gpu_srv.as_mut() {
-            Some(srv) => {
-                let mut ev = WaveEvaluator::Gpu(srv);
-                collect_gumbel_pvi_episodes(
-                    data,
-                    &mut ev,
-                    cfg.episodes_per_iter,
-                    cfg.sims,
-                    iter_seed,
-                )?
-            }
-            None => {
-                let cpu_net = cpu_net_from_model(&net);
-                let mut ev = WaveEvaluator::Cpu(&cpu_net);
-                collect_gumbel_pvi_episodes(
-                    data,
-                    &mut ev,
-                    cfg.episodes_per_iter,
-                    cfg.sims,
-                    iter_seed,
-                )?
+        let collected = {
+            // Collect self-play with EMA weights so collection, eval, and checkpoints match.
+            let _ema = EmaSwapGuard::enter(&mut actor_opt, &mut critic_opt);
+            match gpu_srv.as_mut() {
+                Some(srv) => {
+                    let mut ev = WaveEvaluator::Gpu(srv);
+                    collect_gumbel_pvi_episodes(
+                        data,
+                        &mut ev,
+                        cfg.episodes_per_iter,
+                        cfg.sims,
+                        iter_seed,
+                    )?
+                }
+                None => {
+                    let cpu_net = cpu_net_from_model(&net);
+                    let mut ev = WaveEvaluator::Cpu(&cpu_net);
+                    collect_gumbel_pvi_episodes(
+                        data,
+                        &mut ev,
+                        cfg.episodes_per_iter,
+                        cfg.sims,
+                        iter_seed,
+                    )?
+                }
             }
         };
 
@@ -1522,38 +1615,95 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         let t_upd = Instant::now();
         let lr_a = cosine_lr(cfg.lr_actor, iter - 1, cfg.iters);
         let lr_c = cosine_lr(cfg.lr_critic, iter - 1, cfg.iters);
-        let a_rounds: Vec<u8> = collected.actor_samples.iter().map(|s| s.round).collect();
-        let c_rounds: Vec<u8> = collected.critic_samples.iter().map(|s| s.round).collect();
+        let (a_weights, a_counts) =
+            compute_phase_weights(collected.actor_samples.iter().map(|s| s.phase));
+        let (c_weights, _) =
+            compute_phase_weights(collected.critic_samples.iter().map(|s| s.phase));
+        let a_total = collected.actor_samples.len();
+        let shop_raw_pct = if a_total > 0 {
+            100.0 * a_counts[5] as f64 / a_total as f64
+        } else {
+            0.0
+        };
+        let shop_w_pct = if a_total > 0 {
+            let w_sum: f64 = a_counts
+                .iter()
+                .zip(a_weights.iter())
+                .map(|(&c, &w)| c as f64 * f64::from(w))
+                .sum();
+            if w_sum > 0.0 {
+                100.0 * (a_counts[5] as f64 * f64::from(a_weights[5])) / w_sum
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let (hr_num, hr_den) = collected
+            .critic_samples
+            .iter()
+            .fold((0.0f64, 0.0f64), |acc, s| {
+                let w = f64::from(c_weights[s.phase as usize]);
+                let y = f64::from(s.y_r);
+                let h = if y > 0.0 && y < 1.0 {
+                    -y * y.ln() - (1.0 - y) * (1.0 - y).ln()
+                } else {
+                    0.0
+                };
+                (acc.0 + w * h, acc.1 + w)
+            });
+        let h_r = if hr_den > 0.0 { hr_num / hr_den } else { 0.0 };
 
         let mut act_loss = 0.0f64;
         let mut crt_loss = 0.0f64;
+        let mut crt_heads = [0.0f64; 5];
         let mut act_epochs = 0usize;
         let mut crt_epochs = 0usize;
+        let mut a_steps = 0usize;
+        let mut c_steps = 0usize;
         for _ in 0..cfg.epochs {
             if !collected.actor_samples.is_empty() {
-                let a_idx = build_stratified_indices(&a_rounds, &mut rng);
-                act_loss += match pvi_graphs.as_mut() {
-                    Some(g) => {
-                        g.train_actor_epoch(&collected.actor_samples, &a_idx, &mut actor_opt, lr_a)
-                    }
+                let a_idx = sample_epoch_indices(
+                    collected.actor_samples.len(),
+                    mb,
+                    MAX_STEPS_PER_EPOCH,
+                    &mut rng,
+                );
+                let (al, st) = match pvi_graphs.as_mut() {
+                    Some(g) => g.train_actor_epoch(
+                        &collected.actor_samples,
+                        &a_idx,
+                        &a_weights,
+                        &mut actor_opt,
+                        lr_a,
+                    ),
                     None => train_actor_epoch_eager(
                         &net,
                         &mut actor_opt,
                         &collected.actor_samples,
                         &a_idx,
+                        &a_weights,
                         mb,
                         lr_a,
                         cfg.device,
                     ),
                 };
+                act_loss += al;
+                a_steps += st;
                 act_epochs += 1;
             }
             if !collected.critic_samples.is_empty() {
-                let c_idx = build_stratified_indices(&c_rounds, &mut rng);
-                crt_loss += match pvi_graphs.as_mut() {
+                let c_idx = sample_epoch_indices(
+                    collected.critic_samples.len(),
+                    mb,
+                    MAX_STEPS_PER_EPOCH,
+                    &mut rng,
+                );
+                let (cl, ch, st) = match pvi_graphs.as_mut() {
                     Some(g) => g.train_critic_epoch(
                         &collected.critic_samples,
                         &c_idx,
+                        &c_weights,
                         &mut critic_opt,
                         lr_c,
                     ),
@@ -1562,11 +1712,17 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
                         &mut critic_opt,
                         &collected.critic_samples,
                         &c_idx,
+                        &c_weights,
                         mb,
                         lr_c,
                         cfg.device,
                     ),
                 };
+                crt_loss += cl;
+                for (dst, src) in crt_heads.iter_mut().zip(ch.iter()) {
+                    *dst += *src;
+                }
+                c_steps += st;
                 crt_epochs += 1;
             }
         }
@@ -1574,16 +1730,25 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
             act_loss /= act_epochs as f64;
         }
         if crt_epochs > 0 {
-            crt_loss /= crt_epochs as f64;
+            let inv = 1.0 / (crt_epochs as f64);
+            crt_loss *= inv;
+            for h in &mut crt_heads {
+                *h *= inv;
+            }
         }
-        if !act_loss.is_finite() || !crt_loss.is_finite() {
+        if !act_loss.is_finite()
+            || !crt_loss.is_finite()
+            || !crt_heads.iter().all(|h| h.is_finite())
+        {
             anyhow::bail!(
-                "non-finite Gumbel-PVI loss at iter {iter}: act_loss={act_loss}, crt_loss={crt_loss}"
+                "non-finite Gumbel-PVI loss at iter {iter}: act_loss={act_loss}, crt_loss={crt_loss}, crt_heads={crt_heads:?}"
             );
         }
         net.check_finite().with_context(|| {
             format!("non-finite Gumbel-PVI model weights after update at iter {iter}")
         })?;
+        actor_opt.update_ema_inplace(crate::optim::ITER_EMA_ALPHA);
+        critic_opt.update_ema_inplace(crate::optim::ITER_EMA_ALPHA);
 
         let upd_secs = t_upd.elapsed().as_secs_f64();
         let ep_f = collected.episodes.max(1) as f64;
@@ -1592,8 +1757,9 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         let w_f = collected.waves.max(1) as f64;
         let avg_c = collected.total_crit_rows as f64 / w_f;
         let avg_a = collected.total_act_rows as f64 / w_f;
+        let r_ex = crt_heads[2] - h_r;
         println!(
-            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={} crt={} y_c+={} y_n+={} | loss=({act_loss:.4}, {crt_loss:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s (col={col_secs:.2}s[pa={:.2} s={:.2} w={:.2}] upd={upd_secs:.2}s waves={} tail={} avg_b={avg_c:.0}/{avg_a:.0})",
+            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={} crt={} y_c+={} y_n+={} steps=({a_steps},{c_steps}) shop={shop_raw_pct:.2}%/{shop_w_pct:.2}% | loss=({act_loss:.4}, {crt_loss:.4}) c_head=({:.4},{:.4},{r_ex:.4},{:.4},{:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s (col={col_secs:.2}s[pa={:.2} s={:.2} w={:.2}] upd={upd_secs:.2}s waves={} tail={} avg_b={avg_c:.0}/{avg_a:.0})",
             cfg.iters,
             collected.episodes,
             collected.incomplete,
@@ -1604,6 +1770,10 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
             collected.critic_samples.len(),
             collected.y_c_pos,
             collected.y_n_cond,
+            crt_heads[0],
+            crt_heads[1],
+            crt_heads[3],
+            crt_heads[4],
             t0.elapsed().as_secs_f64(),
             collected.pa_secs,
             collected.sub_secs,
@@ -1703,7 +1873,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     fn mk_step(
-        round: u8,
+        phase: u8,
         busts_so_far: u16,
         toast_d: f32,
         round_cleared: bool,
@@ -1714,7 +1884,7 @@ mod tests {
     ) -> CriticTraceStep {
         CriticTraceStep {
             obs: [0.0; OBS_DIM],
-            round,
+            phase,
             busts_so_far,
             toast_d,
             round_cleared,
@@ -1782,31 +1952,83 @@ mod tests {
     }
 
     #[test]
+    fn reverse_mc_targets_satisfy_r99_invariants() {
+        let trace_clear = vec![
+            mk_step(1, 0, 1.0, false, false, false, false, true),
+            mk_step(2, 0, 1.0, true, false, true, true, true),
+        ];
+        let mut out_c = Vec::new();
+        compute_episode_mc_targets(&trace_clear, true, 0, &mut out_c);
+        for s in &out_c {
+            assert!((99.0 * s.y_r - s.y_c).abs() < 1e-6);
+            assert_eq!(s.y_w, s.y_n);
+        }
+
+        let trace_bust = vec![
+            mk_step(1, 0, 1.0, false, false, false, false, true),
+            mk_step(2, 0, 1.0, false, true, true, false, true),
+        ];
+        let mut out_b = Vec::new();
+        compute_episode_mc_targets(&trace_bust, false, 1, &mut out_b);
+        for s in &out_b {
+            assert!((99.0 * s.y_r - s.y_c).abs() < 1e-6);
+            assert_eq!(s.y_w, s.y_n);
+        }
+    }
+
+    #[test]
     fn masked_critic_loss_handles_empty_conditional_masks_without_nan() {
         // Case 1: All Y_C = 0 and all Y_W = 0 (both conditional masks m_n and m_t are empty).
         let logits = Tensor::zeros([4, 5], (Kind::Float, Device::Cpu)).set_requires_grad(true);
         let z4 = Tensor::zeros([4], (Kind::Float, Device::Cpu));
-        let valid = Tensor::ones([4], (Kind::Float, Device::Cpu));
-        let loss = masked_critic_loss(&logits, &z4, &z4, &z4, &z4, &z4, &valid);
+        let weights = Tensor::ones([4], (Kind::Float, Device::Cpu));
+        let (loss, heads) = masked_critic_loss_terms(&logits, &z4, &z4, &z4, &z4, &z4, &weights);
         let val = f64::try_from(&loss).unwrap();
         assert!(
             val.is_finite(),
             "loss must be finite when m_n and m_t are empty, got {val}"
         );
+        // C head uses smoothed target eps = 1e-4, so at z_c = 0 loss is ln(2).
+        let lc = f64::try_from(&heads[0]).unwrap();
+        assert!((lc - 2.0f64.ln()).abs() < 1e-5, "lc={lc}");
         loss.backward();
         let g = logits.grad();
         assert!(bool::try_from(&g.isfinite().all()).unwrap());
+        let g_c = Vec::<f32>::try_from(&g.select(1, 0)).unwrap();
         let g_n = Vec::<f32>::try_from(&g.select(1, 1)).unwrap();
         let g_t = Vec::<f32>::try_from(&g.select(1, 4)).unwrap();
+        let expected_gc = (0.5 - CRITIC_LABEL_SMOOTH) / 4.0;
+        assert!(
+            g_c.iter()
+                .all(|&x| (f64::from(x) - expected_gc).abs() < 1e-6),
+            "unexpected g_c={g_c:?}"
+        );
         assert!(g_n.iter().all(|&x| x == 0.0));
         assert!(g_t.iter().all(|&x| x == 0.0));
 
-        // Case 2: All valid = 0 (padded empty minibatch).
+        // Case 2: All weights = 0 (padded empty minibatch).
         let logits2 = Tensor::zeros([4, 5], (Kind::Float, Device::Cpu)).set_requires_grad(true);
         let loss2 = masked_critic_loss(&logits2, &z4, &z4, &z4, &z4, &z4, &z4);
         assert_eq!(f64::try_from(&loss2).unwrap(), 0.0);
         loss2.backward();
         assert!(bool::try_from(&logits2.grad().eq(0.0).all()).unwrap());
+
+        // Case 3: Unified denominator scales sparse N head by w_i / sum(w), not 1 / sum(m_n).
+        let logits3 = Tensor::zeros([4, 5], (Kind::Float, Device::Cpu)).set_requires_grad(true);
+        let yc3 = Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0]);
+        let yn3 = Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0]);
+        let (loss3, heads3) =
+            masked_critic_loss_terms(&logits3, &yc3, &yn3, &z4, &z4, &z4, &weights);
+        let ln3 = f64::try_from(&heads3[1]).unwrap();
+        assert!(
+            (ln3 - 2.0f64.ln() / 4.0).abs() < 1e-5,
+            "expected unified denom N loss ln(2)/4, got {ln3}"
+        );
+        loss3.backward();
+        let g_n3 = Vec::<f32>::try_from(&logits3.grad().select(1, 1)).unwrap();
+        let expected_gn0 = (0.5 - (1.0 - CRITIC_LABEL_SMOOTH)) / 4.0;
+        assert!((f64::from(g_n3[0]) - expected_gn0).abs() < 1e-6);
+        assert!(g_n3[1..].iter().all(|&x| x == 0.0));
     }
 
     #[test]
@@ -1938,8 +2160,9 @@ mod tests {
             obs,
             mask,
             target_pi,
-            round: st.round as u8,
+            phase: phase_index(st.phase),
         }];
+        let (weights, _) = compute_phase_weights(samples.iter().map(|s| s.phase));
 
         let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         net.save(&latest).unwrap();
@@ -1947,25 +2170,29 @@ mod tests {
         let mut actor_opt = FlatAdamW::new(&net.actor_vs, ACTOR_WD);
         let mut critic_opt = FlatAdamW::new(&net.critic_vs, CRITIC_WD);
 
-        let loss = train_actor_epoch_eager(
+        let (loss, steps) = train_actor_epoch_eager(
             &net,
             &mut actor_opt,
             &samples,
             &[0],
+            &weights,
             32,
             f64::NAN,
             Device::Cpu,
         );
+        assert_eq!(steps, 1);
         assert!(
             loss.is_finite(),
             "loss before NaN step should be finite, got {loss}"
         );
+        // Online weights are poisoned, while EMA stays finite and untouched until update_ema_inplace.
         assert!(net.check_finite().is_err());
         {
             let _ema = EmaSwapGuard::enter(&mut actor_opt, &mut critic_opt);
-            assert!(net.check_finite().is_err());
-            assert!(net.save(&latest).is_err());
+            assert!(net.check_finite().is_ok());
         }
+        assert!(net.check_finite().is_err());
+        assert!(net.save(&latest).is_err());
         assert_eq!(std::fs::read(&latest).unwrap(), orig_bytes);
         let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
@@ -1978,40 +2205,34 @@ mod tests {
     }
 
     #[test]
-    fn stratified_indices_samples_across_full_pool_without_replacement() {
-        let mut rounds = Vec::new();
-        rounds.extend(std::iter::repeat_n(5u8, 16));
-        rounds.extend(std::iter::repeat_n(15u8, 16));
-        let n = rounds.len();
-        let mut saw_late_early = false;
-        let mut saw_late_mid = false;
+    fn phase_weights_and_epoch_step_cap_match_sqrt_balance_and_bounds() {
+        let mut phases = Vec::new();
+        phases.extend(std::iter::repeat_n(0u8, 100));
+        phases.extend(std::iter::repeat_n(5u8, 4));
+        let (weights, counts) = compute_phase_weights(phases.iter().copied());
+        assert_eq!(counts, [100, 0, 0, 0, 0, 4]);
+        let ratio = f64::from(weights[5]) / f64::from(weights[0]);
+        assert!((ratio - 5.0).abs() < 1e-5, "ratio={ratio}");
+        let mean_w: f64 = phases
+            .iter()
+            .map(|&p| f64::from(weights[p as usize]))
+            .sum::<f64>()
+            / (phases.len() as f64);
+        assert!((mean_w - 1.0).abs() < 1e-5, "mean_w={mean_w}");
 
-        for seed in 1..=32u64 {
-            let mut rng = Rng::new(seed);
-            let idxs = build_stratified_indices(&rounds, &mut rng);
-            assert_eq!(idxs.len(), n + 8 + 8);
-            let mut counts = vec![0usize; n];
-            for &idx in &idxs {
-                counts[idx] += 1;
-            }
-            for (i, &c) in counts.iter().enumerate() {
-                assert!((1..=2).contains(&c), "idx {i} count={c}");
-                if c == 2 && (8..16).contains(&i) {
-                    saw_late_early = true;
-                }
-                if c == 2 && (24..32).contains(&i) {
-                    saw_late_mid = true;
-                }
-            }
+        let mut rng = Rng::new(7);
+        assert!(sample_epoch_indices(0, 2048, MAX_STEPS_PER_EPOCH, &mut rng).is_empty());
+        let small = sample_epoch_indices(100, 2048, MAX_STEPS_PER_EPOCH, &mut rng);
+        assert_eq!(small.len(), 100);
+        let mid = sample_epoch_indices(5000, 2048, MAX_STEPS_PER_EPOCH, &mut rng);
+        assert_eq!(mid.len(), 4096);
+        let big = sample_epoch_indices(2_000_000, 2048, MAX_STEPS_PER_EPOCH, &mut rng);
+        assert_eq!(big.len(), MAX_STEPS_PER_EPOCH * 2048);
+        let mut seen = vec![false; 5000];
+        for idx in mid {
+            assert!(!seen[idx], "duplicate index {idx}");
+            seen[idx] = true;
         }
-        assert!(
-            saw_late_early,
-            "expected second-half R1-9 samples to be drawn"
-        );
-        assert!(
-            saw_late_mid,
-            "expected second-half R10-25 samples to be drawn"
-        );
     }
 
     #[test]

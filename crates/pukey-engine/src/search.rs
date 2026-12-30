@@ -13,7 +13,7 @@ const WAVE_WIDTH: usize = 8;
 const MAX_DEPTH: usize = 20;
 const C_VISIT: f32 = 50.0;
 const C_SCALE: f32 = 0.1;
-const Q_SPAN_FLOOR: f32 = 0.005;
+const Q_SPAN_FLOOR: f32 = 0.020;
 const Q_SPAN_CAP: f32 = 0.25;
 const RESETTING_SHOT_K: usize = 4;
 
@@ -246,7 +246,9 @@ fn expand_chance_outcomes(
             let Some(action) = Action::from_index(act) else {
                 panic!("invalid SoulShop action index {act}");
             };
-            let crn = event_crn(root_crn, st, depth, TAG_SHOP_DEAL);
+            // Fix depth=0 for shop exit deals so leaving immediately and leaving after buying
+            // share the same CRN hand/board roll.
+            let crn = event_crn(root_crn, st, 0, TAG_SHOP_DEAL);
             let remaining_offers = st.shop_offers.iter().filter(|o| o.is_some()).count();
             let exits_shop = matches!(action, Action::LeaveSoulShop)
                 || (matches!(action, Action::BuySoulOffer(_)) && remaining_offers == 1);
@@ -4696,6 +4698,49 @@ mod tests {
                 assert_eq!(c1.q_vec.w.to_bits(), c2.q_vec.w.to_bits());
                 assert_eq!(c1.q_vec.m.to_bits(), c2.q_vec.m.to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn soul_shop_crn_ignores_depth_between_leave_and_buy_then_leave() {
+        let data = GameData::load_default().unwrap();
+        let miser_idx = data
+            .souls
+            .iter()
+            .position(|s| s.soul_id == "SOULS_COMMON_MISER01")
+            .expect("SOULS_COMMON_MISER01 must exist");
+        let mut st = ChallengeState::new(&data, 777);
+        st.phase = Phase::SoulShop;
+        st.shop_is_lose = false;
+        st.shop_searches_left = 0;
+        st.trip_death_pending = false;
+        st.coins = 200;
+        st.shop_offers = [Some(miser_idx), Some(miser_idx), None];
+
+        let root_crn = st.root_crn_seed();
+        let leave_d1 =
+            expand_chance_outcomes(&data, &st, Action::LeaveSoulShop.to_index(), root_crn, 1);
+
+        let mut after_buy = st.clone();
+        after_buy.step(&data, Action::BuySoulOffer(0).to_index());
+        assert_eq!(after_buy.phase, Phase::SoulShop);
+        let leave_d2 = expand_chance_outcomes(
+            &data,
+            &after_buy,
+            Action::LeaveSoulShop.to_index(),
+            root_crn,
+            2,
+        );
+
+        assert_eq!(leave_d1.len(), leave_d2.len());
+        for ((w1, _, s1), (w2, _, s2)) in leave_d1.iter().zip(leave_d2.iter()) {
+            assert_eq!(w1.to_bits(), w2.to_bits());
+            assert_eq!(
+                s1.hand.iter().copied().collect::<Vec<_>>(),
+                s2.hand.iter().copied().collect::<Vec<_>>()
+            );
+            assert_eq!(s1.glass_drinks, s2.glass_drinks);
+            assert_eq!(s1.belief, s2.belief);
         }
     }
 }
