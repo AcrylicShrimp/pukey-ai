@@ -718,7 +718,8 @@ mod tests {
 
             // 3. WaveBatch round-trip via TreeSearch.
             let st = ChallengeState::new(&data, 7 + round as u64);
-            let mut tree = TreeSearch::new(&data, &st, 4, None);
+            let mut tree =
+                TreeSearch::new(&data, &st, pukey_engine::search::DEFAULT_SEARCH_SIMS, None);
             let mut batch = WaveBatch::new();
             tree.prepare_wave(&data, &mut batch);
             let mut w_crit = Vec::new();

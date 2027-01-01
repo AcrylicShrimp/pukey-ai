@@ -1,7 +1,10 @@
 use anyhow::{Context, Result};
 use pukey_cuda::{CudaEvent, CudaGraph, GraphPool, PinnedBoolBuf, PinnedF32Buf};
-use pukey_engine::search::{TreeSearch, WaveBatch, is_toast_action};
-use pukey_engine::{INV_MAX_ROUNDS, Val5};
+use pukey_engine::Val5;
+use pukey_engine::search::{
+    MIN_SEARCH_SIMS, TreeSearch, WaveBatch, is_toast_action, run_search_cpu_checked,
+    validate_search_decision,
+};
 use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Phase, Rng};
 use rayon::prelude::*;
 use std::io::Write;
@@ -23,30 +26,24 @@ const CRITIC_WD: f64 = 1.0e-2;
 const GRAD_CLIP_NORM: f64 = 0.5;
 const SELF_PLAY_CONCURRENCY: usize = 1024;
 const PAR_GROUP_THRESHOLD: usize = 24;
-const MAX_STEPS_PER_EPOCH: usize = 512;
-const NUM_DECISION_PHASES: usize = 6;
+const MAX_STEPS_PER_EPOCH: usize = 128;
+const CRITIC_REPLAY_ITERS: usize = 4;
+const CRITIC_MAX_SAMPLES_PER_EP: usize = 1024;
+const MAX_CRITIC_REPLAY_BYTES: usize = 4_000_000_000;
 const CRITIC_LABEL_SMOOTH: f64 = 1.0e-4;
 const CRITIC_TOAST_SCALE: f64 = 1.0 / 40.0;
 
-#[inline]
-fn phase_index(phase: Phase) -> u8 {
-    match phase {
-        Phase::BoardReroll => 0,
-        Phase::TrickPhase => 1,
-        Phase::SelectGlass => 2,
-        Phase::DiscardExcess => 3,
-        Phase::FamRuleSuggest => 4,
-        Phase::SoulShop => 5,
-        Phase::Terminal { .. } => 0,
-    }
-}
+const EVENT_TOAST: u8 = 1 << 0;
+const EVENT_ROUND_CLEARED: u8 = 1 << 1;
+const EVENT_PLAYER_BUSTED: u8 = 1 << 2;
+const EVENT_DONE: u8 = 1 << 3;
+const EVENT_CLEARED: u8 = 1 << 4;
 
 #[derive(Clone)]
 pub struct TrainConfig {
     pub iters: usize,
     pub episodes_per_iter: usize,
     pub sims: usize,
-    pub epochs: usize,
     pub minibatch_size: usize,
     pub device: Device,
     pub lr_actor: f64,
@@ -63,7 +60,6 @@ pub(crate) struct ActorSample {
     obs: [f32; OBS_DIM],
     mask: [bool; NUM_ACTIONS],
     target_pi: [f32; NUM_ACTIONS],
-    phase: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -74,35 +70,289 @@ pub(crate) struct CriticSample {
     pub(crate) y_r: f32,
     pub(crate) y_w: f32,
     pub(crate) y_t: f32,
-    pub(crate) phase: u8,
+    pub(crate) ht_weight: f32,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct CriticTraceStep {
-    pub(crate) obs: [f32; OBS_DIM],
-    pub(crate) phase: u8,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct McStepEvent {
     pub(crate) busts_so_far: u16,
-    pub(crate) toast_d: f32,
-    pub(crate) round_cleared: bool,
-    pub(crate) player_busted: bool,
-    pub(crate) done: bool,
-    pub(crate) cleared: bool,
-    pub(crate) clean_mc: bool,
+    pub(crate) flags: u8,
+}
+
+impl McStepEvent {
+    #[inline]
+    pub(crate) fn from_step(
+        busts_so_far: u16,
+        is_toast: bool,
+        res: &pukey_sim::StepResult,
+    ) -> Self {
+        let mut flags = 0u8;
+        if is_toast {
+            flags |= EVENT_TOAST;
+        }
+        if res.round_cleared {
+            flags |= EVENT_ROUND_CLEARED;
+        }
+        if res.player_busted {
+            flags |= EVENT_PLAYER_BUSTED;
+        }
+        if res.done {
+            flags |= EVENT_DONE;
+        }
+        if res.cleared {
+            flags |= EVENT_CLEARED;
+        }
+        Self {
+            busts_so_far,
+            flags,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct McStepTargets {
+    pub(crate) y_c: f32,
+    pub(crate) y_n: f32,
+    pub(crate) rem_rounds: u16,
+    pub(crate) y_w: f32,
+    pub(crate) y_t: u32,
+}
+
+pub(crate) struct McReverseAcc {
+    y_c: f32,
+    final_cleared: bool,
+    final_busts: u16,
+    next_won: bool,
+    next_rem_toasts: u32,
+    next_rem_rounds: u16,
+}
+
+impl McReverseAcc {
+    #[inline]
+    pub(crate) fn new(final_cleared: bool, final_busts: u16) -> Self {
+        Self {
+            y_c: if final_cleared { 1.0 } else { 0.0 },
+            final_cleared,
+            final_busts,
+            next_won: false,
+            next_rem_toasts: 0,
+            next_rem_rounds: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn step_rev(&mut self, ev: McStepEvent) -> McStepTargets {
+        let toast_d = u32::from((ev.flags & EVENT_TOAST) != 0);
+        let (y_w, y_t) = if (ev.flags & (EVENT_CLEARED | EVENT_ROUND_CLEARED)) != 0 {
+            self.next_won = true;
+            self.next_rem_toasts = toast_d;
+            self.next_rem_rounds = self.next_rem_rounds.saturating_add(1).min(99);
+            (1.0f32, toast_d)
+        } else if (ev.flags & (EVENT_PLAYER_BUSTED | EVENT_DONE)) != 0 {
+            self.next_won = false;
+            self.next_rem_toasts = 0;
+            (0.0f32, 0)
+        } else if self.next_won {
+            self.next_rem_toasts = self.next_rem_toasts.saturating_add(toast_d);
+            (1.0f32, self.next_rem_toasts)
+        } else {
+            (0.0f32, 0)
+        };
+        let y_n = if self.final_cleared && self.final_busts == ev.busts_so_far {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        McStepTargets {
+            y_c: self.y_c,
+            y_n,
+            rem_rounds: self.next_rem_rounds,
+            y_w,
+            y_t,
+        }
+    }
+}
+
+/// Unbiased uniform integer in `[0, upper)` via Lemire rejection sampling.
+#[inline]
+fn gen_range_unbiased(rng: &mut Rng, upper: usize) -> usize {
+    assert!(upper > 0, "gen_range_unbiased requires upper > 0");
+    let n = upper as u64;
+    if n == 1 {
+        return 0;
+    }
+    let threshold = n.wrapping_neg() % n;
+    loop {
+        let m = (rng.next_u64() as u128) * (n as u128);
+        if (m as u64) >= threshold {
+            return (m >> 64) as usize;
+        }
+    }
+}
+
+#[derive(Default)]
+struct CriticRingSlot {
+    chunks: Vec<Vec<CriticSample>>,
+    offsets: Vec<usize>,
+    len: usize,
+}
+
+struct CriticReplayRing {
+    slots: [CriticRingSlot; CRITIC_REPLAY_ITERS],
+    clean_steps_total: [u64; CRITIC_REPLAY_ITERS],
+    clean_steps_sq_sum: [f64; CRITIC_REPLAY_ITERS],
+    head: usize,
+    total_samples: usize,
+    total_ht_weight: f64,
+    row_scale: f32,
+}
+
+impl CriticReplayRing {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| CriticRingSlot::default()),
+            clean_steps_total: [0; CRITIC_REPLAY_ITERS],
+            clean_steps_sq_sum: [0.0; CRITIC_REPLAY_ITERS],
+            head: 0,
+            total_samples: 0,
+            total_ht_weight: 0.0,
+            row_scale: 1.0,
+        }
+    }
+
+    fn recompute_totals(&mut self) {
+        let mut total_samples = 0usize;
+        let mut total_ht_weight = 0.0f64;
+        for s in &self.slots {
+            total_samples += s.len;
+            for chunk in &s.chunks {
+                for row in chunk {
+                    total_ht_weight += f64::from(row.ht_weight);
+                }
+            }
+        }
+        self.total_samples = total_samples;
+        self.total_ht_weight = total_ht_weight;
+        self.row_scale = if total_samples > 0 && total_ht_weight > 0.0 {
+            (total_samples as f64 / total_ht_weight) as f32
+        } else {
+            0.0
+        };
+    }
+
+    /// Evicts the oldest FIFO slot before collecting the next iteration so peak memory stays
+    /// bounded to 3 resident slots plus active collection buffers.
+    fn evict_next_slot(&mut self) {
+        let slot = self.head;
+        self.slots[slot] = CriticRingSlot::default();
+        self.clean_steps_total[slot] = 0;
+        self.clean_steps_sq_sum[slot] = 0.0;
+        self.recompute_totals();
+    }
+
+    fn push_iter(
+        &mut self,
+        chunks: Vec<Vec<CriticSample>>,
+        clean_steps_total: u64,
+        clean_steps_sq_sum: f64,
+    ) {
+        let slot = self.head;
+        let non_empty = chunks.iter().filter(|c| !c.is_empty()).count();
+        let mut kept = Vec::with_capacity(non_empty);
+        let mut offsets = Vec::with_capacity(non_empty);
+        let mut len = 0usize;
+        for chunk in chunks {
+            if !chunk.is_empty() {
+                len += chunk.len();
+                kept.push(chunk);
+                offsets.push(len);
+            }
+        }
+        self.slots[slot] = CriticRingSlot {
+            chunks: kept,
+            offsets,
+            len,
+        };
+        self.clean_steps_total[slot] = clean_steps_total;
+        self.clean_steps_sq_sum[slot] = clean_steps_sq_sum;
+        self.head = (self.head + 1) % CRITIC_REPLAY_ITERS;
+        self.recompute_totals();
+    }
+
+    #[inline]
+    fn total_len(&self) -> usize {
+        self.total_samples
+    }
+
+    #[inline]
+    fn row_scale(&self) -> f32 {
+        self.row_scale
+    }
+
+    #[inline]
+    fn get(&self, mut flat_idx: usize) -> &CriticSample {
+        for s in &self.slots {
+            if flat_idx < s.len {
+                let c_idx = s.offsets.partition_point(|&end| end <= flat_idx);
+                let prev_end = if c_idx == 0 { 0 } else { s.offsets[c_idx - 1] };
+                return &s.chunks[c_idx][flat_idx - prev_end];
+            }
+            flat_idx -= s.len;
+        }
+        unreachable!("CriticReplayRing index out of bounds");
+    }
+
+    fn stats(&self) -> (f64, f64, f64) {
+        if self.total_samples == 0 || self.total_ht_weight <= 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let scale = 1.0 / self.total_ht_weight;
+        let mut h_r = 0.0f64;
+        let mut win_crt = 0.0f64;
+        for s in &self.slots {
+            for chunk in &s.chunks {
+                for row in chunk {
+                    let p = f64::from(row.ht_weight) * scale;
+                    let y = f64::from(row.y_r);
+                    if y > 0.0 && y < 1.0 {
+                        h_r += p * (-y * y.ln() - (1.0 - y) * (1.0 - y).ln());
+                    }
+                    win_crt += p * f64::from(row.y_c);
+                }
+            }
+        }
+        let sum_l: f64 = self.clean_steps_total.iter().sum::<u64>() as f64;
+        let sum_l_sq: f64 = self.clean_steps_sq_sum.iter().sum();
+        let n_eff_ep = if sum_l_sq > 0.0 {
+            (sum_l * sum_l) / sum_l_sq
+        } else {
+            0.0
+        };
+        (h_r, 100.0 * win_crt, n_eff_ep)
+    }
 }
 
 #[derive(Default)]
 struct CollectedBatch {
     actor_samples: Vec<ActorSample>,
-    critic_samples: Vec<CriticSample>,
+    critic_chunks: Vec<Vec<CriticSample>>,
+    critic_samples_len: usize,
+    shop_actor_samples: usize,
     episodes: usize,
     clears: usize,
+    clean_ep_count: usize,
+    clean_ep_clears: usize,
+    clean_ep_incomplete: usize,
+    explored_ep_count: usize,
+    explored_ep_clears: usize,
+    explored_ep_incomplete: usize,
     no_deaths: usize,
     incomplete: usize,
     turn80_entries: usize,
     round_sum: usize,
     toasts_sum: usize,
-    y_c_pos: usize,
-    y_n_cond: usize,
+    clean_steps_total: u64,
+    clean_steps_sq_sum: f64,
     waves: usize,
     total_crit_rows: usize,
     total_act_rows: usize,
@@ -115,16 +365,28 @@ struct CollectedBatch {
 impl CollectedBatch {
     fn merge(&mut self, mut other: Self) {
         self.actor_samples.append(&mut other.actor_samples);
-        self.critic_samples.append(&mut other.critic_samples);
+        for chunk in other.critic_chunks {
+            if !chunk.is_empty() {
+                self.critic_samples_len += chunk.len();
+                self.critic_chunks.push(chunk);
+            }
+        }
+        self.shop_actor_samples += other.shop_actor_samples;
         self.episodes += other.episodes;
         self.clears += other.clears;
+        self.clean_ep_count += other.clean_ep_count;
+        self.clean_ep_clears += other.clean_ep_clears;
+        self.clean_ep_incomplete += other.clean_ep_incomplete;
+        self.explored_ep_count += other.explored_ep_count;
+        self.explored_ep_clears += other.explored_ep_clears;
+        self.explored_ep_incomplete += other.explored_ep_incomplete;
         self.no_deaths += other.no_deaths;
         self.incomplete += other.incomplete;
         self.turn80_entries += other.turn80_entries;
         self.round_sum += other.round_sum;
         self.toasts_sum += other.toasts_sum;
-        self.y_c_pos += other.y_c_pos;
-        self.y_n_cond += other.y_n_cond;
+        self.clean_steps_total += other.clean_steps_total;
+        self.clean_steps_sq_sum += other.clean_steps_sq_sum;
         self.waves += other.waves;
         self.total_crit_rows += other.total_crit_rows;
         self.total_act_rows += other.total_act_rows;
@@ -135,64 +397,49 @@ impl CollectedBatch {
     }
 }
 
-/// Computes exact undiscounted reverse-pass MC targets `(Y_C, Y_N, Y_R, Y_W, Y_T)` matching the
-/// Bellman `Val5` recursion, emitting samples strictly for clean (`g = 0`) steps.
+/// Computes exact undiscounted reverse-pass MC targets `(Y_C, Y_N, Y_R, Y_W, Y_T)` over compact
+/// clean (`g = 0`) events, emitting Horvitz-Thompson weighted samples strictly for reservoir rows.
 pub(crate) fn compute_episode_mc_targets(
-    trace: &[CriticTraceStep],
+    events: &[McStepEvent],
+    res_obs: &mut [(usize, [f32; OBS_DIM])],
     final_cleared: bool,
     final_busts: u16,
     out: &mut Vec<CriticSample>,
-) -> (usize, usize) {
-    let mut next_won = false;
-    let mut next_rem_toasts = 0.0f32;
-    let mut next_rem_rounds = 0.0f32;
-    let mut y_c_pos = 0usize;
-    let mut y_n_cond = 0usize;
-    let y_c = if final_cleared { 1.0f32 } else { 0.0f32 };
+) {
+    let l_i = events.len();
+    let m_i = res_obs.len();
+    if l_i == 0 || m_i == 0 {
+        return;
+    }
+    res_obs.sort_unstable_by_key(|(idx, _)| *idx);
+    let ht_weight = (l_i as f64 / m_i as f64) as f32;
+    let mut acc = McReverseAcc::new(final_cleared, final_busts);
+    let mut cursor = m_i;
 
-    for s in trace.iter().rev() {
-        let (y_w, y_t) = if s.cleared || s.round_cleared {
-            next_won = true;
-            next_rem_toasts = s.toast_d;
-            next_rem_rounds = (next_rem_rounds + INV_MAX_ROUNDS).min(1.0);
-            (1.0f32, s.toast_d)
-        } else if s.player_busted || s.done {
-            next_won = false;
-            next_rem_toasts = 0.0;
-            (0.0f32, 0.0f32)
-        } else if next_won {
-            next_rem_toasts += s.toast_d;
-            (1.0f32, next_rem_toasts)
-        } else {
-            (0.0f32, 0.0f32)
-        };
-        if s.clean_mc {
-            let y_n = if final_cleared && final_busts == s.busts_so_far {
+    for (idx, &ev) in events.iter().enumerate().rev() {
+        let targets = acc.step_rev(ev);
+        if cursor > 0 && res_obs[cursor - 1].0 == idx {
+            cursor -= 1;
+            let y_r = if targets.rem_rounds >= 99 {
                 1.0f32
             } else {
-                0.0f32
+                (targets.rem_rounds as f64 / 99.0) as f32
             };
-            if final_cleared {
-                y_c_pos += 1;
-                if y_n > 0.5 {
-                    y_n_cond += 1;
-                }
-            }
             out.push(CriticSample {
-                obs: s.obs,
-                y_c,
-                y_n,
-                y_r: next_rem_rounds,
-                y_w,
-                y_t,
-                phase: s.phase,
+                obs: res_obs[cursor].1,
+                y_c: targets.y_c,
+                y_n: targets.y_n,
+                y_r,
+                y_w: targets.y_w,
+                y_t: targets.y_t as f32,
+                ht_weight,
             });
         }
     }
-    (y_c_pos, y_n_cond)
+    debug_assert_eq!(cursor, 0, "reservoir step index missing from events");
 }
 
-/// Weighted FP32 Actor cross-entropy loss against clean `g = 0` `pi_imp`.
+/// Weighted FP32 Actor cross-entropy loss normalized by valid row count `sum(w > 0)`.
 pub(crate) fn masked_actor_loss(
     log_probs: &Tensor,
     target_pi: &Tensor,
@@ -201,16 +448,16 @@ pub(crate) fn masked_actor_loss(
     let lp = log_probs.to_kind(Kind::Float);
     let pi = target_pi.to_kind(Kind::Float);
     let w = weights.to_kind(Kind::Float);
-    let w_sum = w.sum(Kind::Float);
-    let denom = w_sum.where_scalarother(&w_sum.gt(0.0), 1.0);
+    let valid_cnt = w.gt(0.0).to_kind(Kind::Float).sum(Kind::Float);
+    let denom = valid_cnt.where_scalarother(&valid_cnt.gt(0.0), 1.0);
     // Avoid `0.0 * (-1.0e9)` or `0.0 * (-inf)` contributions on masked actions.
     let safe_lp = lp.where_scalarother(&pi.gt(0.0), 0.0);
     let row_ce = -(pi * safe_lp).sum_dim_intlist([-1].as_slice(), false, Kind::Float);
     (row_ce * &w).sum(Kind::Float) / denom
 }
 
-/// Weighted FP32 5-head physical `Val5 = (C, N, R, W, M)` Critic loss with a single unified
-/// denominator across all 5 heads, `1e-4` smoothing on `C`/`N` targets only, and unsmoothed `0/1`
+/// Weighted FP32 5-head physical `Val5 = (C, N, R, W, M)` Critic loss normalized by valid row
+/// count `sum(w > 0)`, with `1e-4` smoothing on `C`/`N` targets only and unsmoothed `0/1`
 /// conditional masks. Empty batches produce exact finite `0.0` loss.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn masked_critic_loss_terms(
@@ -235,8 +482,8 @@ pub(crate) fn masked_critic_loss_terms(
     let yt = y_t.to_kind(Kind::Float);
     let w = weights.to_kind(Kind::Float);
 
-    let w_sum = w.sum(Kind::Float);
-    let denom = w_sum.where_scalarother(&w_sum.gt(0.0), 1.0);
+    let valid_cnt = w.gt(0.0).to_kind(Kind::Float).sum(Kind::Float);
+    let denom = valid_cnt.where_scalarother(&valid_cnt.gt(0.0), 1.0);
 
     let eps = CRITIC_LABEL_SMOOTH;
     let yc_s = &yc * (1.0 - 2.0 * eps) + eps;
@@ -250,8 +497,12 @@ pub(crate) fn masked_critic_loss_terms(
     let l_n = (bce_with_logits_unreduced(&z_n, &yn_s) * &m_n).sum(Kind::Float) / &denom;
     let l_r = (bce_with_logits_unreduced(&z_r, &yr) * &w).sum(Kind::Float) / &denom;
     let l_w = (bce_with_logits_unreduced(&z_w, &yw) * &m_w).sum(Kind::Float) / &denom;
-    let l_t =
-        (((z_t.softplus() - &yt) * CRITIC_TOAST_SCALE).square() * &m_t).sum(Kind::Float) / denom;
+    let l_t = {
+        // Mask before squaring so extreme finite z_t on zero-weight rows cannot turn inf * 0 into NaN.
+        let t_scaled = (z_t.softplus() - &yt) * CRITIC_TOAST_SCALE;
+        let safe_t_scaled = t_scaled.where_scalarother(&m_t.gt(0.0), 0.0);
+        (safe_t_scaled.square() * &m_t).sum(Kind::Float) / denom
+    };
 
     let total = &l_c + &l_n + &l_r + &l_w + &l_t;
     (total, [l_c, l_n, l_r, l_w, l_t])
@@ -279,6 +530,77 @@ fn validate_lr(name: &str, lr: f64) -> Result<()> {
     Ok(())
 }
 
+fn validate_critic_memory_budget(episodes_per_iter: usize, minibatch_size: usize) -> Result<()> {
+    let i64_max = i64::MAX as usize;
+    if minibatch_size > i64_max
+        || minibatch_size
+            .checked_mul(OBS_DIM)
+            .is_none_or(|v| v > i64_max)
+        || minibatch_size
+            .checked_mul(NUM_ACTIONS)
+            .is_none_or(|v| v > i64_max)
+    {
+        anyhow::bail!("minibatch_size={minibatch_size} exceeds tensor element limits");
+    }
+    let ev_cap_per_ep = MAX_EPISODE_STEPS_SAFETY
+        .checked_next_power_of_two()
+        .ok_or_else(|| anyhow::anyhow!("critic event capacity overflow"))?;
+    let ev_bytes_per_ep = ev_cap_per_ep
+        .checked_mul(std::mem::size_of::<McStepEvent>())
+        .ok_or_else(|| anyhow::anyhow!("critic event byte estimate overflow"))?;
+    let ep_sample_bytes = CRITIC_MAX_SAMPLES_PER_EP
+        .checked_mul(std::mem::size_of::<CriticSample>())
+        .ok_or_else(|| anyhow::anyhow!("critic per-episode sample byte overflow"))?;
+    let ep_res_bytes = CRITIC_MAX_SAMPLES_PER_EP
+        .checked_mul(std::mem::size_of::<(usize, [f32; OBS_DIM])>())
+        .ok_or_else(|| anyhow::anyhow!("critic reservoir byte estimate overflow"))?;
+    let chunk_meta_sz = std::mem::size_of::<Vec<CriticSample>>() + std::mem::size_of::<usize>();
+    let per_slot_ep_bytes = ep_sample_bytes
+        .checked_add(chunk_meta_sz)
+        .ok_or_else(|| anyhow::anyhow!("critic slot metadata byte overflow"))?;
+    let slot_bytes = episodes_per_iter
+        .checked_mul(per_slot_ep_bytes)
+        .ok_or_else(|| anyhow::anyhow!("critic slot byte estimate overflow"))?;
+    let staging_bytes = 3usize
+        .checked_mul(minibatch_size)
+        .and_then(|v| v.checked_mul(std::mem::size_of::<CriticSample>()))
+        .ok_or_else(|| anyhow::anyhow!("critic staging byte estimate overflow"))?;
+
+    // Phase A: collection after evict_next_slot (3 old slots + active/finishing current iter).
+    let per_active_ep_bytes = ev_bytes_per_ep
+        .checked_add(ep_res_bytes)
+        .and_then(|v| v.checked_add(ep_sample_bytes))
+        .and_then(|v| v.checked_add(2 * chunk_meta_sz))
+        .ok_or_else(|| anyhow::anyhow!("critic active episode byte overflow"))?;
+    let phase_a = (CRITIC_REPLAY_ITERS - 1)
+        .checked_mul(slot_bytes)
+        .and_then(|v| v.checked_add(episodes_per_iter.checked_mul(per_active_ep_bytes)?))
+        .and_then(|v| v.checked_add(staging_bytes))
+        .ok_or_else(|| anyhow::anyhow!("critic phase-A budget overflow"))?;
+
+    // Phase B: training epoch (4 full slots + index array + staging).
+    let max_ring_samples = CRITIC_REPLAY_ITERS
+        .checked_mul(episodes_per_iter)
+        .and_then(|v| v.checked_mul(CRITIC_MAX_SAMPLES_PER_EP))
+        .ok_or_else(|| anyhow::anyhow!("critic replay sample count overflow"))?;
+    let index_bytes = max_ring_samples
+        .checked_mul(std::mem::size_of::<usize>())
+        .ok_or_else(|| anyhow::anyhow!("critic index byte estimate overflow"))?;
+    let phase_b = CRITIC_REPLAY_ITERS
+        .checked_mul(slot_bytes)
+        .and_then(|v| v.checked_add(index_bytes))
+        .and_then(|v| v.checked_add(staging_bytes))
+        .ok_or_else(|| anyhow::anyhow!("critic phase-B budget overflow"))?;
+
+    let total_bytes = phase_a.max(phase_b);
+    if total_bytes > MAX_CRITIC_REPLAY_BYTES {
+        anyhow::bail!(
+            "critic replay memory budget exceeded: {total_bytes} bytes (phase_a={phase_a}, phase_b={phase_b}) > {MAX_CRITIC_REPLAY_BYTES} bytes for episodes_per_iter={episodes_per_iter}, minibatch_size={minibatch_size}"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_train_config(cfg: &TrainConfig) -> Result<()> {
     if cfg.iters == 0 {
         anyhow::bail!("--iters must be >= 1");
@@ -286,11 +608,8 @@ pub(crate) fn validate_train_config(cfg: &TrainConfig) -> Result<()> {
     if cfg.episodes_per_iter == 0 {
         anyhow::bail!("--episodes-per-iter must be >= 1");
     }
-    if cfg.sims == 0 {
-        anyhow::bail!("--sims must be >= 1");
-    }
-    if cfg.epochs == 0 {
-        anyhow::bail!("--epochs must be >= 1");
+    if cfg.sims < MIN_SEARCH_SIMS {
+        anyhow::bail!("--sims must be >= {MIN_SEARCH_SIMS} (got {})", cfg.sims);
     }
     if cfg.minibatch_size == 0 {
         anyhow::bail!("--minibatch-size must be >= 1");
@@ -298,6 +617,7 @@ pub(crate) fn validate_train_config(cfg: &TrainConfig) -> Result<()> {
     if cfg.eval_every == 0 {
         anyhow::bail!("--eval-every must be >= 1");
     }
+    validate_critic_memory_budget(cfg.episodes_per_iter, cfg.minibatch_size)?;
     validate_lr("lr-actor", cfg.lr_actor)?;
     validate_lr("lr-critic", cfg.lr_critic)?;
     Ok(())
@@ -328,8 +648,10 @@ fn write_json_atomic_file<T: serde::Serialize>(path: &Path, value: &T) -> Result
 
 struct TrainEp {
     ep_idx: usize,
+    is_explored: bool,
     st: ChallengeState,
     gumbel_rng: Option<Rng>,
+    reservoir_rng: Rng,
     switch_round: Option<usize>,
     clean_mode: bool,
     in_turn80: bool,
@@ -338,8 +660,10 @@ struct TrainEp {
     steps: usize,
     obs: [f32; OBS_DIM],
     mask: [bool; NUM_ACTIONS],
-    trace: Vec<CriticTraceStep>,
+    clean_events: Vec<McStepEvent>,
+    clean_res_obs: Vec<(usize, [f32; OBS_DIM])>,
     actor_samples: Vec<ActorSample>,
+    shop_actor_samples: usize,
     search: Option<TreeSearch>,
     search_active: bool,
     needs_apply: bool,
@@ -354,13 +678,13 @@ struct TrainEp {
 impl TrainEp {
     fn new(data: &GameData, ep_idx: usize, seed: u64) -> Self {
         let st = ChallengeState::new(data, seed);
-        let explored = ep_idx % 2 == 1;
-        let (gumbel_rng, switch_round, clean_mode) = if explored {
+        let is_explored = ep_idx % 2 == 1;
+        let (gumbel_rng, switch_round, clean_mode) = if is_explored {
             let mut rng = Rng::new(seed ^ 0xd1b5_4a32_d192_ed03);
             let sr = if rng.chance_f32(0.5) {
-                1 + rng.gen_range(18)
+                1 + gen_range_unbiased(&mut rng, 18)
             } else {
-                19 + rng.gen_range(81)
+                19 + gen_range_unbiased(&mut rng, 81)
             };
             if st.round >= sr {
                 (None, Some(sr), true)
@@ -372,8 +696,10 @@ impl TrainEp {
         };
         Self {
             ep_idx,
+            is_explored,
             st,
             gumbel_rng,
+            reservoir_rng: Rng::new(seed ^ 0x94d0_49bb_1331_11eb),
             switch_round,
             clean_mode,
             in_turn80: false,
@@ -382,8 +708,10 @@ impl TrainEp {
             steps: 0,
             obs: [0.0; OBS_DIM],
             mask: [false; NUM_ACTIONS],
-            trace: Vec::with_capacity(256),
+            clean_events: Vec::with_capacity(256),
+            clean_res_obs: Vec::with_capacity(256),
             actor_samples: Vec::with_capacity(128),
+            shop_actor_samples: 0,
             search: None,
             search_active: false,
             needs_apply: false,
@@ -417,37 +745,38 @@ impl TrainEp {
     fn record_step(&mut self, data: &GameData, act: usize, choice_pi: Option<[f32; NUM_ACTIONS]>) {
         self.st.write_obs(data, &mut self.obs);
         self.st.legal_action_mask(data, &mut self.mask);
-        let phase = phase_index(self.st.phase);
         if let Some(pi_imp) = choice_pi {
+            if self.st.phase == Phase::SoulShop {
+                self.shop_actor_samples += 1;
+            }
             self.actor_samples.push(ActorSample {
                 obs: self.obs,
                 mask: self.mask,
                 target_pi: pi_imp,
-                phase,
             });
         }
-        let toast_d = if is_toast_action(&self.st, act) {
+        let is_toast = is_toast_action(&self.st, act);
+        if is_toast {
             self.toasts += 1;
-            1.0
-        } else {
-            0.0
-        };
+        }
         let busts_so_far = self.st.total_busts;
         debug_assert_eq!(self.clean_mode, self.gumbel_rng.is_none());
         let clean_mc = self.clean_mode;
         let res = self.st.step(data, act);
         self.steps += 1;
-        self.trace.push(CriticTraceStep {
-            obs: self.obs,
-            phase,
-            busts_so_far,
-            toast_d,
-            round_cleared: res.round_cleared,
-            player_busted: res.player_busted,
-            done: res.done,
-            cleared: res.cleared,
-            clean_mc,
-        });
+        if clean_mc {
+            let t = self.clean_events.len();
+            self.clean_events
+                .push(McStepEvent::from_step(busts_so_far, is_toast, &res));
+            if self.clean_res_obs.len() < CRITIC_MAX_SAMPLES_PER_EP {
+                self.clean_res_obs.push((t, self.obs));
+            } else {
+                let j = gen_range_unbiased(&mut self.reservoir_rng, t + 1);
+                if j < CRITIC_MAX_SAMPLES_PER_EP {
+                    self.clean_res_obs[j] = (t, self.obs);
+                }
+            }
+        }
         self.update_mode_and_turn80();
         if res.done || self.steps >= MAX_EPISODE_STEPS_SAFETY {
             self.finished = true;
@@ -470,108 +799,61 @@ impl TrainEp {
         }
     }
 
-    fn finish_into(self, batch: &mut CollectedBatch) {
+    fn finish_into(mut self, batch: &mut CollectedBatch) {
         batch.episodes += 1;
         batch.turn80_entries += self.turn80_entries;
         batch.round_sum += self.st.round;
         batch.toasts_sum += self.toasts;
+        batch.shop_actor_samples += self.shop_actor_samples;
         batch.actor_samples.extend(self.actor_samples);
+        if self.is_explored {
+            batch.explored_ep_count += 1;
+        } else {
+            batch.clean_ep_count += 1;
+        }
         if self.st.is_terminal() {
             let cleared = matches!(self.st.phase, Phase::Terminal { cleared: true });
             if cleared {
+                if self.is_explored {
+                    batch.explored_ep_clears += 1;
+                } else {
+                    batch.clean_ep_clears += 1;
+                }
                 batch.clears += 1;
                 if self.st.total_busts == 0 {
                     batch.no_deaths += 1;
                 }
             }
-            let (yc, yn) = compute_episode_mc_targets(
-                &self.trace,
+            let l_i = self.clean_events.len() as u64;
+            batch.clean_steps_total += l_i;
+            batch.clean_steps_sq_sum += (l_i as f64) * (l_i as f64);
+            let mut local_critic = Vec::with_capacity(self.clean_res_obs.len());
+            compute_episode_mc_targets(
+                &self.clean_events,
+                &mut self.clean_res_obs,
                 cleared,
                 self.st.total_busts,
-                &mut batch.critic_samples,
+                &mut local_critic,
             );
-            batch.y_c_pos += yc;
-            batch.y_n_cond += yn;
+            debug_assert_eq!(local_critic.capacity(), local_critic.len());
+            if !local_critic.is_empty() {
+                batch.critic_samples_len += local_critic.len();
+                if batch.critic_chunks.capacity() == 0 {
+                    batch.critic_chunks.reserve_exact(1);
+                }
+                batch.critic_chunks.push(local_critic);
+            }
         } else {
-            // Catastrophic safety-cap episodes never contaminate critic MC targets.
+            // Catastrophic safety-cap episodes never contaminate critic MC targets, while still
+            // staying inside assigned cohort denominators.
             batch.incomplete += 1;
-        }
-    }
-}
-
-fn validate_search_decision(res: &pukey_engine::search::SearchResult) -> Result<()> {
-    if !res.root_eval.is_finite() {
-        anyhow::bail!("non-finite search root_eval: {:?}", res.root_eval);
-    }
-    for c in &res.candidates {
-        if !c.q_vec.is_finite() || !c.prob.is_finite() {
-            anyhow::bail!(
-                "non-finite search candidate action {}: q_vec={:?}, prob={}",
-                c.action,
-                c.q_vec,
-                c.prob
-            );
-        }
-    }
-    if res.is_choice {
-        let mut sum = 0.0f32;
-        for (a, &p) in res.pi_imp.iter().enumerate() {
-            if !p.is_finite() || p < 0.0 {
-                anyhow::bail!("invalid search pi_imp[{a}]={p}");
-            }
-            sum += p;
-        }
-        if !sum.is_finite() || (sum - 1.0).abs() > 1.0e-3 {
-            anyhow::bail!("search pi_imp sum out of bounds: {sum}");
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_search_cpu_checked(
-    data: &GameData,
-    net: &pukey_engine::cpu_infer::CpuNet,
-    state: &ChallengeState,
-    sims: usize,
-    gumbel_rng: Option<&mut Rng>,
-    batch: &mut WaveBatch,
-    critic_out: &mut Vec<Val5>,
-    actor_out: &mut Vec<f32>,
-) -> Result<pukey_engine::search::SearchResult> {
-    let mut tree = TreeSearch::new(data, state, sims, gumbel_rng);
-    while !tree.is_done() {
-        batch.clear();
-        tree.prepare_wave(data, batch);
-        if tree.is_done() {
-            break;
-        }
-        let nc = batch.critic_rows();
-        let na = batch.actor_rows();
-        critic_out.resize(nc, Val5::ZERO);
-        actor_out.resize(na * NUM_ACTIONS, 0.0);
-        if nc > 0 {
-            net.infer_batch_critic_seq(batch.critic_obs(), nc, &mut critic_out[..nc]);
-            if critic_out[..nc].iter().any(|v| !v.is_finite()) {
-                anyhow::bail!("non-finite critic output in CPU self-play wave");
+            if self.is_explored {
+                batch.explored_ep_incomplete += 1;
+            } else {
+                batch.clean_ep_incomplete += 1;
             }
         }
-        if na > 0 {
-            net.infer_batch_actor_seq(
-                batch.actor_obs(),
-                batch.actor_masks(),
-                na,
-                &mut actor_out[..na * NUM_ACTIONS],
-            );
-            if actor_out[..na * NUM_ACTIONS].iter().any(|x| !x.is_finite()) {
-                anyhow::bail!("non-finite actor output in CPU self-play wave");
-            }
-        }
-        tree.apply_wave(data, &critic_out[..nc], &actor_out[..na * NUM_ACTIONS]);
     }
-    let res = tree.finish();
-    validate_search_decision(&res)?;
-    Ok(res)
 }
 
 enum PendingGroup {
@@ -843,6 +1125,9 @@ fn collect_gumbel_pvi_episodes(
                 Ok(local)
             })
             .collect::<Result<Vec<_>>>()?;
+        let total_actor: usize = parts.iter().map(|p| p.actor_samples.len()).sum();
+        out.actor_samples = Vec::with_capacity(total_actor);
+        out.critic_chunks = Vec::with_capacity(episodes);
         for p in parts {
             out.merge(p);
         }
@@ -873,7 +1158,7 @@ fn collect_gumbel_pvi_episodes(
 
     for slot in 0..2 {
         let tpa = Instant::now();
-        let (nc, na) = apply_and_prepare_train_group(
+        let (nc, na) = match apply_and_prepare_train_group(
             data,
             &mut groups[slot],
             &[],
@@ -884,7 +1169,13 @@ fn collect_gumbel_pvi_episodes(
             sims,
             target_cap,
             &mut completed,
-        )?;
+        ) {
+            Ok(dims) => dims,
+            Err(err) => {
+                srv.discard_wave_slots();
+                return Err(err);
+            }
+        };
         pa_secs += tpa.elapsed().as_secs_f64();
         if !groups[slot].is_empty() {
             debug_assert!(nc > 0 || na > 0);
@@ -975,6 +1266,9 @@ fn collect_gumbel_pvi_episodes(
 
     assert_eq!(completed.len(), episodes, "GPU collect dropped episodes");
     completed.sort_unstable_by_key(|(idx, _)| *idx);
+    let total_actor: usize = completed.iter().map(|(_, p)| p.actor_samples.len()).sum();
+    out.actor_samples = Vec::with_capacity(total_actor);
+    out.critic_chunks = Vec::with_capacity(episodes);
     for (_, part) in completed {
         out.merge(part);
     }
@@ -988,32 +1282,6 @@ fn collect_gumbel_pvi_episodes(
     Ok(out)
 }
 
-/// Computes sqrt-inverse phase weights `w[p] ∝ 1 / sqrt(n_p)` normalized so dataset mean
-/// weight equals `1.0`, balancing rare high-leverage phases (e.g., `SoulShop`) without duplication.
-fn compute_phase_weights(
-    phases: impl Iterator<Item = u8>,
-) -> ([f32; NUM_DECISION_PHASES], [usize; NUM_DECISION_PHASES]) {
-    let mut counts = [0usize; NUM_DECISION_PHASES];
-    for p in phases {
-        counts[p as usize] += 1;
-    }
-    let total: usize = counts.iter().sum();
-    let total_sqrt: f64 = counts
-        .iter()
-        .filter(|&&c| c > 0)
-        .map(|&c| (c as f64).sqrt())
-        .sum();
-    let mut weights = [0.0f32; NUM_DECISION_PHASES];
-    if total > 0 && total_sqrt > 0.0 {
-        for p in 0..NUM_DECISION_PHASES {
-            if counts[p] > 0 {
-                weights[p] = ((total as f64) / ((counts[p] as f64).sqrt() * total_sqrt)) as f32;
-            }
-        }
-    }
-    (weights, counts)
-}
-
 /// Samples a uniform without-replacement shuffled subset capped to `min(n, clamp(n/mb, 1, max_steps) * mb)`.
 fn sample_epoch_indices(n: usize, mb: usize, max_steps: usize, rng: &mut Rng) -> Vec<usize> {
     if n == 0 {
@@ -1023,7 +1291,7 @@ fn sample_epoch_indices(n: usize, mb: usize, max_steps: usize, rng: &mut Rng) ->
     let used = n.min(steps * mb);
     let mut idxs: Vec<usize> = (0..n).collect();
     for i in 0..used {
-        let j = i + rng.gen_range(n - i);
+        let j = i + gen_range_unbiased(rng, n - i);
         idxs.swap(i, j);
     }
     idxs.truncate(used);
@@ -1213,7 +1481,6 @@ impl PviCudaGraphs {
         &mut self,
         samples: &[ActorSample],
         indices: &[usize],
-        phase_weights: &[f32; NUM_DECISION_PHASES],
         actor_opt: &mut FlatAdamW,
         lr: f64,
     ) -> (f64, usize) {
@@ -1241,7 +1508,7 @@ impl PviCudaGraphs {
                 obs_s[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&s.obs);
                 mask_s[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&s.mask);
                 pi_s[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&s.target_pi);
-                val_s[row] = phase_weights[s.phase as usize];
+                val_s[row] = 1.0;
             }
             if chunk.len() < self.mb {
                 obs_s[chunk.len() * OBS_DIM..].fill(0.0);
@@ -1270,9 +1537,8 @@ impl PviCudaGraphs {
 
     fn train_critic_epoch(
         &mut self,
-        samples: &[CriticSample],
+        ring: &CriticReplayRing,
         indices: &[usize],
-        phase_weights: &[f32; NUM_DECISION_PHASES],
         critic_opt: &mut FlatAdamW,
         lr: f64,
     ) -> (f64, [f64; 5], usize) {
@@ -1280,6 +1546,7 @@ impl PviCudaGraphs {
         if num_steps == 0 {
             return (0.0, [0.0; 5], 0);
         }
+        let row_scale = ring.row_scale();
         tch::no_grad(|| {
             let _ = self.crt_loss_acc.shallow_clone().zero_();
             let _ = self.crt_head_loss_acc.shallow_clone().zero_();
@@ -1300,14 +1567,14 @@ impl PviCudaGraphs {
             let yt_s = self.crt_yt_pin[slot].as_mut_slice();
             let val_s = self.crt_valid_pin[slot].as_mut_slice();
             for (row, &si) in chunk.iter().enumerate() {
-                let s = &samples[si];
+                let s = ring.get(si);
                 obs_s[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&s.obs);
                 yc_s[row] = s.y_c;
                 yn_s[row] = s.y_n;
                 yr_s[row] = s.y_r;
                 yw_s[row] = s.y_w;
                 yt_s[row] = s.y_t;
-                val_s[row] = phase_weights[s.phase as usize];
+                val_s[row] = s.ht_weight * row_scale;
             }
             if chunk.len() < self.mb {
                 obs_s[chunk.len() * OBS_DIM..].fill(0.0);
@@ -1353,7 +1620,6 @@ fn train_actor_epoch_eager(
     actor_opt: &mut FlatAdamW,
     samples: &[ActorSample],
     indices: &[usize],
-    phase_weights: &[f32; NUM_DECISION_PHASES],
     mb: usize,
     lr: f64,
     dev: Device,
@@ -1368,13 +1634,12 @@ fn train_actor_epoch_eager(
         let mut obs = vec![0.0f32; b * OBS_DIM];
         let mut mask = vec![false; b * NUM_ACTIONS];
         let mut pi = vec![0.0f32; b * NUM_ACTIONS];
-        let mut weights = vec![0.0f32; b];
+        let weights = vec![1.0f32; b];
         for (row, &si) in chunk.iter().enumerate() {
             let s = &samples[si];
             obs[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&s.obs);
             mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&s.mask);
             pi[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&s.target_pi);
-            weights[row] = phase_weights[s.phase as usize];
         }
         let obs_t = Tensor::from_slice(&obs)
             .view([b as i64, OBS_DIM as i64])
@@ -1399,9 +1664,8 @@ fn train_actor_epoch_eager(
 fn train_critic_epoch_eager(
     net: &PolicyValueNet,
     critic_opt: &mut FlatAdamW,
-    samples: &[CriticSample],
+    ring: &CriticReplayRing,
     indices: &[usize],
-    phase_weights: &[f32; NUM_DECISION_PHASES],
     mb: usize,
     lr: f64,
     dev: Device,
@@ -1409,6 +1673,7 @@ fn train_critic_epoch_eager(
     if indices.is_empty() {
         return (0.0, [0.0; 5], 0);
     }
+    let row_scale = ring.row_scale();
     let mut loss_sum = 0.0f64;
     let mut head_sums = [0.0f64; 5];
     let mut steps = 0usize;
@@ -1422,14 +1687,14 @@ fn train_critic_epoch_eager(
         let mut yt = vec![0.0f32; b];
         let mut weights = vec![0.0f32; b];
         for (row, &si) in chunk.iter().enumerate() {
-            let s = &samples[si];
+            let s = ring.get(si);
             obs[row * OBS_DIM..(row + 1) * OBS_DIM].copy_from_slice(&s.obs);
             yc[row] = s.y_c;
             yn[row] = s.y_n;
             yr[row] = s.y_r;
             yw[row] = s.y_w;
             yt[row] = s.y_t;
-            weights[row] = phase_weights[s.phase as usize];
+            weights[row] = s.ht_weight * row_scale;
         }
         let obs_t = Tensor::from_slice(&obs)
             .view([b as i64, OBS_DIM as i64])
@@ -1462,19 +1727,33 @@ fn eval_net_baseline_search(
     net: &PolicyValueNet,
     cfg: &TrainConfig,
     eval_seed: u64,
-) -> EvalSummary {
+) -> Result<EvalSummary> {
     match cfg.device {
         Device::Cuda(dev_idx) if pukey_cuda::is_available() => {
             let mut srv = GpuEvalServer::capture(dev_idx, net, CaptureMode::ActorCritic);
             let mut ev = WaveEvaluator::Gpu(&mut srv);
-            eval_search_with_evaluator(data, &mut ev, cfg.eval_episodes, cfg.sims, eval_seed, None)
-                .0
+            Ok(eval_search_with_evaluator(
+                data,
+                &mut ev,
+                cfg.eval_episodes,
+                cfg.sims,
+                eval_seed,
+                None,
+            )?
+            .0)
         }
         _ => {
             let cpu_net = cpu_net_from_model(net);
             let mut ev = WaveEvaluator::Cpu(&cpu_net);
-            eval_search_with_evaluator(data, &mut ev, cfg.eval_episodes, cfg.sims, eval_seed, None)
-                .0
+            Ok(eval_search_with_evaluator(
+                data,
+                &mut ev,
+                cfg.eval_episodes,
+                cfg.sims,
+                eval_seed,
+                None,
+            )?
+            .0)
         }
     }
 }
@@ -1528,37 +1807,54 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         }
     };
     let eval_seed = cfg.seed.wrapping_add(1_000_000);
-    let mut best_summary: Option<EvalSummary> = if let Some(resume_path) = resume
-        && cfg.eval_episodes > 0
-    {
+    let mut best_summary: Option<EvalSummary> = if cfg.eval_episodes > 0 {
+        let init_summary = eval_net_baseline_search(data, &net, cfg, eval_seed)?;
+        println!(
+            "  [init:{}] eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={:.2} t/R={:.2} wall={:.2}s",
+            init_summary.agent,
+            init_summary.episodes,
+            init_summary.incomplete,
+            init_summary.turn80_entries,
+            100.0 * init_summary.clear_rate,
+            100.0 * init_summary.zero_death_rate,
+            init_summary.mean_round,
+            init_summary.mean_turns_per_round,
+            init_summary.wall_secs,
+        );
+        let mut incumbent = is_valid_eval(&init_summary).then_some(init_summary);
         let best_path = cfg.out_dir.join("best.ot");
         if best_path.exists() {
-            let same_file = std::fs::canonicalize(resume_path)
-                .ok()
-                .zip(std::fs::canonicalize(&best_path).ok())
-                .is_some_and(|(a, b)| a == b);
-            let baseline = if same_file {
-                eval_net_baseline_search(data, &net, cfg, eval_seed)
-            } else {
+            let same_file = resume.is_some_and(|resume_path| {
+                std::fs::canonicalize(resume_path)
+                    .ok()
+                    .zip(std::fs::canonicalize(&best_path).ok())
+                    .is_some_and(|(a, b)| a == b)
+            });
+            if !same_file {
                 let best_net = PolicyValueNet::load_from_path(&best_path, cfg.device, None)?;
-                eval_net_baseline_search(data, &best_net, cfg, eval_seed)
-            };
-            println!(
-                "  [resume-best:{}] eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={:.2} t/R={:.2} wall={:.2}s",
-                baseline.agent,
-                baseline.episodes,
-                baseline.incomplete,
-                baseline.turn80_entries,
-                100.0 * baseline.clear_rate,
-                100.0 * baseline.zero_death_rate,
-                baseline.mean_round,
-                baseline.mean_turns_per_round,
-                baseline.wall_secs,
-            );
-            is_valid_eval(&baseline).then_some(baseline)
-        } else {
-            None
+                let existing_best = eval_net_baseline_search(data, &best_net, cfg, eval_seed)?;
+                println!(
+                    "  [existing-best:{}] eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={:.2} t/R={:.2} wall={:.2}s",
+                    existing_best.agent,
+                    existing_best.episodes,
+                    existing_best.incomplete,
+                    existing_best.turn80_entries,
+                    100.0 * existing_best.clear_rate,
+                    100.0 * existing_best.zero_death_rate,
+                    existing_best.mean_round,
+                    existing_best.mean_turns_per_round,
+                    existing_best.wall_secs,
+                );
+                if is_valid_eval(&existing_best)
+                    && incumbent
+                        .as_ref()
+                        .is_none_or(|b| is_better_eval(&existing_best, b))
+                {
+                    incumbent = Some(existing_best);
+                }
+            }
         }
+        incumbent
     } else {
         None
     };
@@ -1577,12 +1873,15 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
     };
 
     let mut rng = Rng::new(cfg.seed ^ 0x9e37_79b9_7f4a_7c15);
+    let mut critic_ring = CriticReplayRing::new();
 
     for iter in 1..=cfg.iters {
         let t0 = Instant::now();
         let iter_seed = cfg
             .seed
             .wrapping_add((iter as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+        // Evict the oldest FIFO slot before collecting so peak critic memory stays capped.
+        critic_ring.evict_next_slot();
         let collected = {
             // Collect self-play with EMA weights so collection, eval, and checkpoints match.
             let _ema = EmaSwapGuard::enter(&mut actor_opt, &mut critic_opt);
@@ -1615,127 +1914,57 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         let t_upd = Instant::now();
         let lr_a = cosine_lr(cfg.lr_actor, iter - 1, cfg.iters);
         let lr_c = cosine_lr(cfg.lr_critic, iter - 1, cfg.iters);
-        let (a_weights, a_counts) =
-            compute_phase_weights(collected.actor_samples.iter().map(|s| s.phase));
-        let (c_weights, _) =
-            compute_phase_weights(collected.critic_samples.iter().map(|s| s.phase));
         let a_total = collected.actor_samples.len();
+        let c_iter_len = collected.critic_samples_len;
         let shop_raw_pct = if a_total > 0 {
-            100.0 * a_counts[5] as f64 / a_total as f64
+            100.0 * collected.shop_actor_samples as f64 / a_total as f64
         } else {
             0.0
         };
-        let shop_w_pct = if a_total > 0 {
-            let w_sum: f64 = a_counts
-                .iter()
-                .zip(a_weights.iter())
-                .map(|(&c, &w)| c as f64 * f64::from(w))
-                .sum();
-            if w_sum > 0.0 {
-                100.0 * (a_counts[5] as f64 * f64::from(a_weights[5])) / w_sum
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-        let (hr_num, hr_den) = collected
-            .critic_samples
-            .iter()
-            .fold((0.0f64, 0.0f64), |acc, s| {
-                let w = f64::from(c_weights[s.phase as usize]);
-                let y = f64::from(s.y_r);
-                let h = if y > 0.0 && y < 1.0 {
-                    -y * y.ln() - (1.0 - y) * (1.0 - y).ln()
-                } else {
-                    0.0
-                };
-                (acc.0 + w * h, acc.1 + w)
-            });
-        let h_r = if hr_den > 0.0 { hr_num / hr_den } else { 0.0 };
+        critic_ring.push_iter(
+            collected.critic_chunks,
+            collected.clean_steps_total,
+            collected.clean_steps_sq_sum,
+        );
+        let (h_r, win_crt_pct, n_eff_ep) = critic_ring.stats();
 
-        let mut act_loss = 0.0f64;
-        let mut crt_loss = 0.0f64;
-        let mut crt_heads = [0.0f64; 5];
-        let mut act_epochs = 0usize;
-        let mut crt_epochs = 0usize;
-        let mut a_steps = 0usize;
-        let mut c_steps = 0usize;
-        for _ in 0..cfg.epochs {
-            if !collected.actor_samples.is_empty() {
-                let a_idx = sample_epoch_indices(
-                    collected.actor_samples.len(),
-                    mb,
-                    MAX_STEPS_PER_EPOCH,
-                    &mut rng,
-                );
-                let (al, st) = match pvi_graphs.as_mut() {
-                    Some(g) => g.train_actor_epoch(
-                        &collected.actor_samples,
-                        &a_idx,
-                        &a_weights,
-                        &mut actor_opt,
-                        lr_a,
-                    ),
-                    None => train_actor_epoch_eager(
-                        &net,
-                        &mut actor_opt,
-                        &collected.actor_samples,
-                        &a_idx,
-                        &a_weights,
-                        mb,
-                        lr_a,
-                        cfg.device,
-                    ),
-                };
-                act_loss += al;
-                a_steps += st;
-                act_epochs += 1;
-            }
-            if !collected.critic_samples.is_empty() {
-                let c_idx = sample_epoch_indices(
-                    collected.critic_samples.len(),
-                    mb,
-                    MAX_STEPS_PER_EPOCH,
-                    &mut rng,
-                );
-                let (cl, ch, st) = match pvi_graphs.as_mut() {
-                    Some(g) => g.train_critic_epoch(
-                        &collected.critic_samples,
-                        &c_idx,
-                        &c_weights,
-                        &mut critic_opt,
-                        lr_c,
-                    ),
-                    None => train_critic_epoch_eager(
-                        &net,
-                        &mut critic_opt,
-                        &collected.critic_samples,
-                        &c_idx,
-                        &c_weights,
-                        mb,
-                        lr_c,
-                        cfg.device,
-                    ),
-                };
-                crt_loss += cl;
-                for (dst, src) in crt_heads.iter_mut().zip(ch.iter()) {
-                    *dst += *src;
+        let (act_loss, a_steps) = if !collected.actor_samples.is_empty() {
+            let a_idx = sample_epoch_indices(a_total, mb, MAX_STEPS_PER_EPOCH, &mut rng);
+            match pvi_graphs.as_mut() {
+                Some(g) => {
+                    g.train_actor_epoch(&collected.actor_samples, &a_idx, &mut actor_opt, lr_a)
                 }
-                c_steps += st;
-                crt_epochs += 1;
+                None => train_actor_epoch_eager(
+                    &net,
+                    &mut actor_opt,
+                    &collected.actor_samples,
+                    &a_idx,
+                    mb,
+                    lr_a,
+                    cfg.device,
+                ),
             }
-        }
-        if act_epochs > 0 {
-            act_loss /= act_epochs as f64;
-        }
-        if crt_epochs > 0 {
-            let inv = 1.0 / (crt_epochs as f64);
-            crt_loss *= inv;
-            for h in &mut crt_heads {
-                *h *= inv;
+        } else {
+            (0.0, 0)
+        };
+        let (crt_loss, crt_heads, c_steps) = if critic_ring.total_len() > 0 {
+            let c_idx =
+                sample_epoch_indices(critic_ring.total_len(), mb, MAX_STEPS_PER_EPOCH, &mut rng);
+            match pvi_graphs.as_mut() {
+                Some(g) => g.train_critic_epoch(&critic_ring, &c_idx, &mut critic_opt, lr_c),
+                None => train_critic_epoch_eager(
+                    &net,
+                    &mut critic_opt,
+                    &critic_ring,
+                    &c_idx,
+                    mb,
+                    lr_c,
+                    cfg.device,
+                ),
             }
-        }
+        } else {
+            (0.0, [0.0; 5], 0)
+        };
         if !act_loss.is_finite()
             || !crt_loss.is_finite()
             || !crt_heads.iter().all(|h| h.is_finite())
@@ -1752,6 +1981,16 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
 
         let upd_secs = t_upd.elapsed().as_secs_f64();
         let ep_f = collected.episodes.max(1) as f64;
+        let clean_clr_pct = if collected.clean_ep_count > 0 {
+            100.0 * collected.clean_ep_clears as f64 / collected.clean_ep_count as f64
+        } else {
+            0.0
+        };
+        let exp_clr_pct = if collected.explored_ep_count > 0 {
+            100.0 * collected.explored_ep_clears as f64 / collected.explored_ep_count as f64
+        } else {
+            0.0
+        };
         let mean_r = collected.round_sum as f64 / ep_f;
         let t_per_r = collected.toasts_sum as f64 / collected.round_sum.max(1) as f64;
         let w_f = collected.waves.max(1) as f64;
@@ -1759,17 +1998,20 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         let avg_a = collected.total_act_rows as f64 / w_f;
         let r_ex = crt_heads[2] - h_r;
         println!(
-            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={} crt={} y_c+={} y_n+={} steps=({a_steps},{c_steps}) shop={shop_raw_pct:.2}%/{shop_w_pct:.2}% | loss=({act_loss:.4}, {crt_loss:.4}) c_head=({:.4},{:.4},{r_ex:.4},{:.4},{:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s (col={col_secs:.2}s[pa={:.2} s={:.2} w={:.2}] upd={upd_secs:.2}s waves={} tail={} avg_b={avg_c:.0}/{avg_a:.0})",
+            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% clean_clr={clean_clr_pct:.1}%({}/{},inc={}) exp_clr={exp_clr_pct:.1}%({}/{},inc={}) nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={a_total} crt={c_iter_len} ring={} win_crt={win_crt_pct:.1}% n_eff_ep={n_eff_ep:.1} steps=({a_steps},{c_steps}) shop={shop_raw_pct:.2}% | loss=({act_loss:.4}, {crt_loss:.4}) c_head=({:.4},{:.4},{r_ex:.4},{:.4},{:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s (col={col_secs:.2}s[pa={:.2} s={:.2} w={:.2}] upd={upd_secs:.2}s waves={} tail={} avg_b={avg_c:.0}/{avg_a:.0})",
             cfg.iters,
             collected.episodes,
             collected.incomplete,
             collected.turn80_entries,
             100.0 * collected.clears as f64 / ep_f,
+            collected.clean_ep_clears,
+            collected.clean_ep_count,
+            collected.clean_ep_incomplete,
+            collected.explored_ep_clears,
+            collected.explored_ep_count,
+            collected.explored_ep_incomplete,
             100.0 * collected.no_deaths as f64 / ep_f,
-            collected.actor_samples.len(),
-            collected.critic_samples.len(),
-            collected.y_c_pos,
-            collected.y_n_cond,
+            critic_ring.total_len(),
             crt_heads[0],
             crt_heads[1],
             crt_heads[3],
@@ -1785,7 +2027,6 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         let should_eval = iter % cfg.eval_every == 0 || iter == cfg.iters;
         if should_eval {
             let _ema = EmaSwapGuard::enter(&mut actor_opt, &mut critic_opt);
-            net.save(&cfg.out_dir.join("latest.ot"))?;
 
             if cfg.eval_episodes > 0 {
                 let (summary, cliff_opt) = match gpu_srv.as_mut() {
@@ -1798,16 +2039,18 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
                             cfg.sims,
                             eval_seed,
                             None,
-                        );
-                        let c = (!cfg.cliff_states.is_empty()).then(|| {
-                            eval_cliff_with_evaluator(
+                        )?;
+                        let c = if !cfg.cliff_states.is_empty() {
+                            Some(eval_cliff_with_evaluator(
                                 data,
                                 Some(&mut ev),
                                 &cfg.cliff_states,
                                 AgentMode::Search(cfg.sims),
                                 eval_seed,
-                            )
-                        });
+                            )?)
+                        } else {
+                            None
+                        };
                         (s, c)
                     }
                     None => {
@@ -1820,19 +2063,23 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
                             cfg.sims,
                             eval_seed,
                             None,
-                        );
-                        let c = (!cfg.cliff_states.is_empty()).then(|| {
-                            eval_cliff_with_evaluator(
+                        )?;
+                        let c = if !cfg.cliff_states.is_empty() {
+                            Some(eval_cliff_with_evaluator(
                                 data,
                                 Some(&mut ev),
                                 &cfg.cliff_states,
                                 AgentMode::Search(cfg.sims),
                                 eval_seed,
-                            )
-                        });
+                            )?)
+                        } else {
+                            None
+                        };
                         (s, c)
                     }
                 };
+                // Save latest.ot only after finite eval completes cleanly.
+                net.save(&cfg.out_dir.join("latest.ot"))?;
                 println!(
                     "  [eval:{}] eps={} inc={} t80={} clr={:.1}% nd={:.1}% mean_r={:.2} t/R={:.2} wall={:.2}s",
                     summary.agent,
@@ -1861,6 +2108,8 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
                     }
                     best_summary = Some(summary);
                 }
+            } else {
+                net.save(&cfg.out_dir.join("latest.ot"))?;
             }
         }
     }
@@ -1870,106 +2119,252 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pukey_sim::Action;
 
-    #[allow(clippy::too_many_arguments)]
-    fn mk_step(
-        phase: u8,
+    fn mk_event(
         busts_so_far: u16,
-        toast_d: f32,
+        toast: bool,
         round_cleared: bool,
         player_busted: bool,
         done: bool,
         cleared: bool,
-        clean_mc: bool,
-    ) -> CriticTraceStep {
-        CriticTraceStep {
-            obs: [0.0; OBS_DIM],
-            phase,
+    ) -> McStepEvent {
+        let mut flags = 0u8;
+        if toast {
+            flags |= EVENT_TOAST;
+        }
+        if round_cleared {
+            flags |= EVENT_ROUND_CLEARED;
+        }
+        if player_busted {
+            flags |= EVENT_PLAYER_BUSTED;
+        }
+        if done {
+            flags |= EVENT_DONE;
+        }
+        if cleared {
+            flags |= EVENT_CLEARED;
+        }
+        McStepEvent {
             busts_so_far,
-            toast_d,
-            round_cleared,
-            player_busted,
-            done,
-            cleared,
-            clean_mc,
+            flags,
         }
     }
 
     #[test]
-    fn reverse_mc_targets_match_bellman_across_win_bust_rematch_shop_and_gumbel_prefix() {
-        // Sequence:
-        // 0: Gumbel prefix R1 (excluded from critic targets)
-        // 1: Clean R1 toast, player busts (lost attempt)
-        // 2: Clean R1 Lose-Shop exit (attempt reset -> continuing to R1 retry win)
-        // 3: Clean R1 Draw rematch toast (toast_d = 1.0, continuing)
-        // 4: Clean R1 trick decision (toast_d = 0.0, continuing)
-        // 5: Clean R1 lethal toast (round_cleared = true, toast_d = 1.0)
-        // 6: Clean R2 clear (final cleared = true, total_busts = 1)
-        let trace = vec![
-            mk_step(1, 0, 1.0, false, false, false, false, false),
-            mk_step(1, 0, 1.0, false, true, false, false, true),
-            mk_step(1, 1, 0.0, false, false, false, false, true),
-            mk_step(1, 1, 1.0, false, false, false, false, true),
-            mk_step(1, 1, 0.0, false, false, false, false, true),
-            mk_step(1, 1, 1.0, true, false, false, false, true),
-            mk_step(2, 1, 1.0, true, false, true, true, true),
+    fn reverse_mc_targets_match_bellman_across_win_bust_rematch_and_shop() {
+        // Sequence of clean steps:
+        // 0: Clean R1 toast, player busts (lost attempt)
+        // 1: Clean R1 Lose-Shop exit (attempt reset -> continuing to R1 retry win)
+        // 2: Clean R1 Draw rematch toast (toast_d = 1.0, continuing)
+        // 3: Clean R1 trick decision (toast_d = 0.0, continuing)
+        // 4: Clean R1 lethal toast (round_cleared = true, toast_d = 1.0)
+        // 5: Clean R2 clear (final cleared = true, total_busts = 1)
+        let events = vec![
+            mk_event(0, true, false, true, false, false),
+            mk_event(1, false, false, false, false, false),
+            mk_event(1, true, false, false, false, false),
+            mk_event(1, false, false, false, false, false),
+            mk_event(1, true, true, false, false, false),
+            mk_event(1, true, true, false, true, true),
         ];
+        let mut res_obs: Vec<(usize, [f32; OBS_DIM])> = (0..events.len())
+            .map(|i| (i, [i as f32; OBS_DIM]))
+            .collect();
         let mut out = Vec::new();
-        let (yc_pos, yn_cond) = compute_episode_mc_targets(&trace, true, 1, &mut out);
-        assert_eq!(out.len(), 6, "Gumbel prefix step must be excluded");
-        assert_eq!(yc_pos, 6);
-        assert_eq!(
-            yn_cond, 5,
-            "steps with busts_so_far == final_busts (1) get Y_N = 1"
-        );
+        compute_episode_mc_targets(&events, &mut res_obs, true, 1, &mut out);
+        assert_eq!(out.len(), 6);
+        assert!(out.iter().all(|s| (s.ht_weight - 1.0).abs() < 1e-6));
 
-        // Output is reversed chronological order: [step6, step5, step4, step3, step2, step1].
-        let s6 = &out[0];
-        let s5 = &out[1];
-        let s4 = &out[2];
-        let s3 = &out[3];
-        let s2 = &out[4];
-        let s1 = &out[5];
+        // Output is reversed chronological order: [step5, step4, step3, step2, step1, step0].
+        let s5 = &out[0];
+        let s4 = &out[1];
+        let s3 = &out[2];
+        let s2 = &out[3];
+        let s1 = &out[4];
+        let s0 = &out[5];
 
-        assert_eq!((s6.y_c, s6.y_n, s6.y_w, s6.y_t), (1.0, 1.0, 1.0, 1.0));
         assert_eq!((s5.y_c, s5.y_n, s5.y_w, s5.y_t), (1.0, 1.0, 1.0, 1.0));
         assert_eq!((s4.y_c, s4.y_n, s4.y_w, s4.y_t), (1.0, 1.0, 1.0, 1.0));
-        assert_eq!((s3.y_c, s3.y_n, s3.y_w, s3.y_t), (1.0, 1.0, 1.0, 2.0));
+        assert_eq!((s3.y_c, s3.y_n, s3.y_w, s3.y_t), (1.0, 1.0, 1.0, 1.0));
         assert_eq!((s2.y_c, s2.y_n, s2.y_w, s2.y_t), (1.0, 1.0, 1.0, 2.0));
-        assert_eq!((s1.y_c, s1.y_n, s1.y_w, s1.y_t), (1.0, 0.0, 0.0, 0.0));
-        assert!((s6.y_r - INV_MAX_ROUNDS).abs() < 1e-7);
-        assert!((s5.y_r - 2.0 * INV_MAX_ROUNDS).abs() < 1e-7);
-        assert!((s4.y_r - 2.0 * INV_MAX_ROUNDS).abs() < 1e-7);
-        assert!((s3.y_r - 2.0 * INV_MAX_ROUNDS).abs() < 1e-7);
-        assert!((s2.y_r - 2.0 * INV_MAX_ROUNDS).abs() < 1e-7);
-        assert!((s1.y_r - 2.0 * INV_MAX_ROUNDS).abs() < 1e-7);
+        assert_eq!((s1.y_c, s1.y_n, s1.y_w, s1.y_t), (1.0, 1.0, 1.0, 2.0));
+        assert_eq!((s0.y_c, s0.y_n, s0.y_w, s0.y_t), (1.0, 0.0, 0.0, 0.0));
+        assert!((s5.y_r - (1.0 / 99.0)).abs() < 1e-7);
+        assert!((s4.y_r - (2.0 / 99.0)).abs() < 1e-7);
+        assert!((s3.y_r - (2.0 / 99.0)).abs() < 1e-7);
+        assert!((s2.y_r - (2.0 / 99.0)).abs() < 1e-7);
+        assert!((s1.y_r - (2.0 / 99.0)).abs() < 1e-7);
+        assert!((s0.y_r - (2.0 / 99.0)).abs() < 1e-7);
 
         for s in &out {
             assert!(0.0 <= s.y_n && s.y_n <= s.y_c);
             assert!(0.0 <= s.y_r && s.y_r <= 1.0);
             assert!(s.y_w >= 0.0 && s.y_t >= 0.0);
         }
+
+        // Exact integer round accumulation avoids f32 drift over 98 consecutive round clears.
+        let mut events_98 = Vec::with_capacity(98);
+        for i in 0..98 {
+            events_98.push(mk_event(0, true, true, false, i == 97, i == 97));
+        }
+        let mut res_98 = vec![(0, [0.0; OBS_DIM])];
+        let mut out_98 = Vec::new();
+        compute_episode_mc_targets(&events_98, &mut res_98, true, 0, &mut out_98);
+        assert_eq!(out_98.len(), 1);
+        assert_eq!(out_98[0].y_r, (98.0f64 / 99.0) as f32);
+    }
+
+    #[test]
+    fn reservoir_ht_mc_parity_matches_exact_episode_targets() {
+        let data = GameData::load_default().unwrap();
+        let l_i = 2500usize;
+        let mut events = Vec::with_capacity(l_i);
+        for i in 0..l_i {
+            let is_last = i + 1 == l_i;
+            events.push(mk_event(0, i % 3 == 0, is_last, false, is_last, is_last));
+        }
+        let mut full_res: Vec<(usize, [f32; OBS_DIM])> =
+            (0..l_i).map(|i| (i, [i as f32; OBS_DIM])).collect();
+        let mut full_out = Vec::new();
+        compute_episode_mc_targets(&events, &mut full_res, true, 0, &mut full_out);
+
+        let mut rng = Rng::new(777);
+        let mut sub_res: Vec<(usize, [f32; OBS_DIM])> =
+            Vec::with_capacity(CRITIC_MAX_SAMPLES_PER_EP);
+        for i in 0..l_i {
+            if sub_res.len() < CRITIC_MAX_SAMPLES_PER_EP {
+                sub_res.push((i, [i as f32; OBS_DIM]));
+            } else {
+                let j = gen_range_unbiased(&mut rng, i + 1);
+                if j < CRITIC_MAX_SAMPLES_PER_EP {
+                    sub_res[j] = (i, [i as f32; OBS_DIM]);
+                }
+            }
+        }
+        let mut sub_out = Vec::new();
+        compute_episode_mc_targets(&events, &mut sub_res, true, 0, &mut sub_out);
+        assert_eq!(sub_out.len(), CRITIC_MAX_SAMPLES_PER_EP);
+        let expected_ht = (l_i as f64 / CRITIC_MAX_SAMPLES_PER_EP as f64) as f32;
+        for s in &sub_out {
+            assert!((s.ht_weight - expected_ht).abs() < 1e-6);
+            let orig_idx = s.obs[0] as usize;
+            let ref_s = &full_out[l_i - 1 - orig_idx];
+            assert_eq!(s.y_c, ref_s.y_c);
+            assert_eq!(s.y_n, ref_s.y_n);
+            assert_eq!(s.y_r, ref_s.y_r);
+            assert_eq!(s.y_w, ref_s.y_w);
+            assert_eq!(s.y_t, ref_s.y_t);
+        }
+
+        // Drive real TrainEp::record_step + finish_into for L=0, L=1024, L=1025, and incomplete.
+        let mut ep_empty = TrainEp::new(&data, 0, 500);
+        ep_empty.st.phase = Phase::Terminal { cleared: false };
+        let mut b_empty = CollectedBatch::default();
+        ep_empty.finish_into(&mut b_empty);
+        assert_eq!(b_empty.critic_samples_len, 0);
+        assert!(b_empty.critic_chunks.is_empty());
+        assert_eq!(b_empty.clean_ep_count, 1);
+
+        let mut ep_inc = TrainEp::new(&data, 2, 501);
+        ep_inc.st.phase = Phase::BoardReroll;
+        let mut m = [false; NUM_ACTIONS];
+        ep_inc.st.legal_action_mask(&data, &mut m);
+        ep_inc.record_step(&data, 0, None);
+        assert!(!ep_inc.st.is_terminal());
+        let mut b_inc = CollectedBatch::default();
+        ep_inc.finish_into(&mut b_inc);
+        assert_eq!(b_inc.episodes, 1);
+        assert_eq!(b_inc.incomplete, 1);
+        assert_eq!(b_inc.clean_ep_count, 1);
+        assert_eq!(b_inc.clean_ep_incomplete, 1);
+        assert_eq!(b_inc.critic_samples_len, 0);
+
+        // Drive real TrainEp::record_step at the 1024 -> 1025 reservoir boundary with deterministic
+        // seeds covering max-valid slot replacement (935), keep-all (1024), and rejection of 0 (905).
+        assert_eq!(
+            gen_range_unbiased(&mut Rng::new(u64::MAX - 1), CRITIC_MAX_SAMPLES_PER_EP + 1),
+            905
+        );
+        for (seed, expected_slot) in [
+            (1625u64, Some(935usize)),
+            (1521u64, None),
+            (0x6b2f_b644_ecce_ee15u64, Some(905usize)),
+        ] {
+            let mut ep = TrainEp::new(&data, 4, seed);
+            ep.st.phase = Phase::BoardReroll;
+            ep.clean_events.resize(
+                CRITIC_MAX_SAMPLES_PER_EP,
+                mk_event(0, false, false, false, false, false),
+            );
+            ep.clean_res_obs = (0..CRITIC_MAX_SAMPLES_PER_EP)
+                .map(|i| (i, [i as f32; OBS_DIM]))
+                .collect();
+            let mut mask = [false; NUM_ACTIONS];
+            ep.st.legal_action_mask(&data, &mut mask);
+            let accept_act = Action::AcceptBoard.to_index();
+            assert!(mask[accept_act], "AcceptBoard must be legal in BoardReroll");
+            ep.record_step(&data, accept_act, None);
+            assert_eq!(ep.clean_events.len(), CRITIC_MAX_SAMPLES_PER_EP + 1);
+            assert_eq!(ep.clean_res_obs.len(), CRITIC_MAX_SAMPLES_PER_EP);
+            for (slot, &(step_idx, ref obs_row)) in ep.clean_res_obs.iter().enumerate() {
+                if Some(slot) == expected_slot {
+                    assert_eq!(
+                        step_idx, CRITIC_MAX_SAMPLES_PER_EP,
+                        "seed={seed:#x} slot={slot} was not replaced"
+                    );
+                    assert_eq!(*obs_row, ep.obs);
+                } else {
+                    assert_eq!(
+                        step_idx, slot,
+                        "seed={seed:#x} slot={slot} changed unexpectedly"
+                    );
+                    assert_eq!(obs_row[0], slot as f32);
+                }
+            }
+            ep.st.phase = Phase::Terminal { cleared: false };
+            let mut b = CollectedBatch::default();
+            ep.finish_into(&mut b);
+            assert_eq!(b.critic_samples_len, CRITIC_MAX_SAMPLES_PER_EP);
+            assert_eq!(b.critic_chunks.len(), 1);
+            assert_eq!(b.critic_chunks[0].len(), CRITIC_MAX_SAMPLES_PER_EP);
+            assert_eq!(b.critic_chunks[0].capacity(), CRITIC_MAX_SAMPLES_PER_EP);
+            assert_eq!(b.clean_steps_total, (CRITIC_MAX_SAMPLES_PER_EP + 1) as u64);
+            assert_eq!(b.clean_steps_sq_sum, 1_050_625.0);
+            let exp_ht =
+                ((CRITIC_MAX_SAMPLES_PER_EP + 1) as f64 / CRITIC_MAX_SAMPLES_PER_EP as f64) as f32;
+            assert!(
+                b.critic_chunks[0]
+                    .iter()
+                    .all(|s| (s.ht_weight - exp_ht).abs() < 1e-6),
+                "seed={seed:#x} expected ht_weight={exp_ht}"
+            );
+        }
     }
 
     #[test]
     fn reverse_mc_targets_satisfy_r99_invariants() {
         let trace_clear = vec![
-            mk_step(1, 0, 1.0, false, false, false, false, true),
-            mk_step(2, 0, 1.0, true, false, true, true, true),
+            mk_event(0, true, false, false, false, false),
+            mk_event(0, true, true, false, true, true),
         ];
+        let mut res_c = vec![(0, [0.0; OBS_DIM]), (1, [0.0; OBS_DIM])];
         let mut out_c = Vec::new();
-        compute_episode_mc_targets(&trace_clear, true, 0, &mut out_c);
+        compute_episode_mc_targets(&trace_clear, &mut res_c, true, 0, &mut out_c);
+        assert_eq!(out_c.len(), 2);
         for s in &out_c {
             assert!((99.0 * s.y_r - s.y_c).abs() < 1e-6);
             assert_eq!(s.y_w, s.y_n);
         }
 
         let trace_bust = vec![
-            mk_step(1, 0, 1.0, false, false, false, false, true),
-            mk_step(2, 0, 1.0, false, true, true, false, true),
+            mk_event(0, true, false, false, false, false),
+            mk_event(0, true, false, true, true, false),
         ];
+        let mut res_b = vec![(0, [0.0; OBS_DIM]), (1, [0.0; OBS_DIM])];
         let mut out_b = Vec::new();
-        compute_episode_mc_targets(&trace_bust, false, 1, &mut out_b);
+        compute_episode_mc_targets(&trace_bust, &mut res_b, false, 1, &mut out_b);
+        assert_eq!(out_b.len(), 2);
         for s in &out_b {
             assert!((99.0 * s.y_r - s.y_c).abs() < 1e-6);
             assert_eq!(s.y_w, s.y_n);
@@ -2013,22 +2408,89 @@ mod tests {
         loss2.backward();
         assert!(bool::try_from(&logits2.grad().eq(0.0).all()).unwrap());
 
-        // Case 3: Unified denominator scales sparse N head by w_i / sum(w), not 1 / sum(m_n).
+        // Case 3: Unified denominator scales sparse N head by w_i / valid_cnt.
         let logits3 = Tensor::zeros([4, 5], (Kind::Float, Device::Cpu)).set_requires_grad(true);
         let yc3 = Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0]);
         let yn3 = Tensor::from_slice(&[1.0f32, 0.0, 0.0, 0.0]);
-        let (loss3, heads3) =
-            masked_critic_loss_terms(&logits3, &yc3, &yn3, &z4, &z4, &z4, &weights);
+        let (_, heads3) = masked_critic_loss_terms(&logits3, &yc3, &yn3, &z4, &z4, &z4, &weights);
         let ln3 = f64::try_from(&heads3[1]).unwrap();
         assert!(
             (ln3 - 2.0f64.ln() / 4.0).abs() < 1e-5,
             "expected unified denom N loss ln(2)/4, got {ln3}"
         );
-        loss3.backward();
+        heads3[1].backward();
         let g_n3 = Vec::<f32>::try_from(&logits3.grad().select(1, 1)).unwrap();
         let expected_gn0 = (0.5 - (1.0 - CRITIC_LABEL_SMOOTH)) / 4.0;
         assert!((f64::from(g_n3[0]) - expected_gn0).abs() < 1e-6);
         assert!(g_n3[1..].iter().all(|&x| x == 0.0));
+
+        // Case 4: Non-uniform weights + padding divide by valid_cnt (2.0), NOT sum(weights) (6.0).
+        let logits4 = Tensor::zeros([4, 5], (Kind::Float, Device::Cpu)).set_requires_grad(true);
+        let w4 = Tensor::from_slice(&[5.0f32, 1.0, 0.0, 0.0]);
+        let (_, heads4) = masked_critic_loss_terms(&logits4, &z4, &z4, &z4, &z4, &z4, &w4);
+        let lc4 = f64::try_from(&heads4[0]).unwrap();
+        assert!(
+            (lc4 - 3.0 * 2.0f64.ln()).abs() < 1e-5,
+            "expected (5+1)/2 * ln(2), got {lc4}"
+        );
+
+        let lp_a = Tensor::from_slice(&[-1.0f32, -2.0, -3.0]).view([3, 1]);
+        let pi_a = Tensor::ones([3, 1], (Kind::Float, Device::Cpu));
+        let w_a = Tensor::from_slice(&[5.0f32, 1.0, 0.0]);
+        let a_loss = masked_actor_loss(&lp_a, &pi_a, &w_a);
+        let a_val = f64::try_from(&a_loss).unwrap();
+        assert!(
+            (a_val - 3.5).abs() < 1e-5,
+            "expected (5*1 + 1*2) / 2 = 3.5, got {a_val}"
+        );
+
+        // Non-uniform Critic gradients match w_i * (0.5 - eps) / valid_cnt.
+        heads4[0].backward();
+        let gc4 = Vec::<f32>::try_from(&logits4.grad().select(1, 0)).unwrap();
+        let unit = 0.5 - CRITIC_LABEL_SMOOTH;
+        assert!((f64::from(gc4[0]) - 5.0 * unit / 2.0).abs() < 1e-5);
+        assert!((f64::from(gc4[1]) - unit / 2.0).abs() < 1e-5);
+        assert_eq!(gc4[2], 0.0);
+        assert_eq!(gc4[3], 0.0);
+
+        // P2-3: extreme finite z_t = 1e21 separates w=0 (row 0 with y_w=1) and y_w=0 (row 1 with w=1).
+        let logits_ext =
+            Tensor::from_slice(&[0.0f32, 0.0, 0.0, 0.0, 1.0e21, 0.0, 0.0, 0.0, 0.0, 1.0e21])
+                .view([2, 5])
+                .set_requires_grad(true);
+        let z2 = Tensor::zeros([2], (Kind::Float, Device::Cpu));
+        let yw_ext = Tensor::from_slice(&[1.0f32, 0.0]);
+        let w_ext = Tensor::from_slice(&[0.0f32, 1.0]);
+        let (_, heads_ext) =
+            masked_critic_loss_terms(&logits_ext, &z2, &z2, &z2, &yw_ext, &z2, &w_ext);
+        assert_eq!(f64::try_from(&heads_ext[4]).unwrap(), 0.0);
+        heads_ext[4].backward();
+        let gt_ext = Vec::<f32>::try_from(&logits_ext.grad().select(1, 4)).unwrap();
+        assert_eq!(gt_ext, vec![0.0, 0.0]);
+
+        // Actor 0-row, all-zero weights, and pi=0 with lp=-inf stay finite 0.0.
+        let lp_inf = Tensor::from_slice(&[0.0f32, f32::NEG_INFINITY]).view([1, 2]);
+        let pi_inf = Tensor::from_slice(&[1.0f32, 0.0]).view([1, 2]);
+        let w_one = Tensor::ones([1], (Kind::Float, Device::Cpu));
+        assert_eq!(
+            f64::try_from(&masked_actor_loss(&lp_inf, &pi_inf, &w_one)).unwrap(),
+            0.0
+        );
+        let w_zero = Tensor::zeros([1], (Kind::Float, Device::Cpu));
+        assert_eq!(
+            f64::try_from(&masked_actor_loss(&lp_inf, &pi_inf, &w_zero)).unwrap(),
+            0.0
+        );
+        let empty_lp = Tensor::zeros([0, 2], (Kind::Float, Device::Cpu));
+        assert_eq!(
+            f64::try_from(&masked_actor_loss(
+                &empty_lp,
+                &empty_lp,
+                &Tensor::zeros([0], (Kind::Float, Device::Cpu))
+            ))
+            .unwrap(),
+            0.0
+        );
     }
 
     #[test]
@@ -2064,8 +2526,7 @@ mod tests {
         TrainConfig {
             iters: 1,
             episodes_per_iter: 1,
-            sims: 1,
-            epochs: 1,
+            sims: MIN_SEARCH_SIMS,
             minibatch_size: 32,
             device: Device::Cpu,
             lr_actor: 2e-4,
@@ -2079,9 +2540,20 @@ mod tests {
     }
 
     #[test]
-    fn validate_train_config_rejects_zero_params_and_invalid_lrs() {
+    fn validate_train_config_rejects_invalid_params_budget_and_lrs() {
         let base = base_test_train_config(std::env::temp_dir().join("pukey_cfg_validate_unused"));
         assert!(validate_train_config(&base).is_ok());
+        assert!(validate_critic_memory_budget(256, 2048).is_ok());
+        assert!(validate_critic_memory_budget(257, 2048).is_ok());
+        assert!(validate_critic_memory_budget(369, 2048).is_ok());
+        assert!(validate_critic_memory_budget(370, 2048).is_err());
+        assert!(validate_critic_memory_budget(256, 2_097_152).is_err());
+        assert!(validate_critic_memory_budget(usize::MAX, 2048).is_err());
+        assert!(validate_critic_memory_budget(1, usize::MAX).is_err());
+        assert!(validate_critic_memory_budget(1024, 2048).is_err());
+        assert_eq!(cosine_lr(2.4e-5, 0, 15), 2.4e-5);
+        assert!((cosine_lr(2.4e-5, 14, 15) - 8.0e-6).abs() < 1e-12);
+        assert_eq!(cosine_lr(2.4e-5, 0, 1), 2.4e-5);
 
         for mut cfg in [
             {
@@ -2096,12 +2568,7 @@ mod tests {
             },
             {
                 let mut c = base.clone();
-                c.sims = 0;
-                c
-            },
-            {
-                let mut c = base.clone();
-                c.epochs = 0;
+                c.sims = MIN_SEARCH_SIMS - 1;
                 c
             },
             {
@@ -2112,6 +2579,11 @@ mod tests {
             {
                 let mut c = base.clone();
                 c.eval_every = 0;
+                c
+            },
+            {
+                let mut c = base.clone();
+                c.episodes_per_iter = 1024;
                 c
             },
         ] {
@@ -2160,9 +2632,7 @@ mod tests {
             obs,
             mask,
             target_pi,
-            phase: phase_index(st.phase),
         }];
-        let (weights, _) = compute_phase_weights(samples.iter().map(|s| s.phase));
 
         let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         net.save(&latest).unwrap();
@@ -2175,7 +2645,6 @@ mod tests {
             &mut actor_opt,
             &samples,
             &[0],
-            &weights,
             32,
             f64::NAN,
             Device::Cpu,
@@ -2205,28 +2674,118 @@ mod tests {
     }
 
     #[test]
-    fn phase_weights_and_epoch_step_cap_match_sqrt_balance_and_bounds() {
-        let mut phases = Vec::new();
-        phases.extend(std::iter::repeat_n(0u8, 100));
-        phases.extend(std::iter::repeat_n(5u8, 4));
-        let (weights, counts) = compute_phase_weights(phases.iter().copied());
-        assert_eq!(counts, [100, 0, 0, 0, 0, 4]);
-        let ratio = f64::from(weights[5]) / f64::from(weights[0]);
-        assert!((ratio - 5.0).abs() < 1e-5, "ratio={ratio}");
-        let mean_w: f64 = phases
-            .iter()
-            .map(|&p| f64::from(weights[p as usize]))
+    fn critic_replay_ring_fifo_eviction_and_epoch_step_cap() {
+        let mut ring = CriticReplayRing::new();
+        let mk_sample = |tag: f32, ht_weight: f32| CriticSample {
+            obs: [tag; OBS_DIM],
+            y_c: if tag > 2.5 { 1.0 } else { 0.0 },
+            y_n: 0.0,
+            y_r: 0.5,
+            y_w: 0.0,
+            y_t: 0.0,
+            ht_weight,
+        };
+        // Distinct chunk lengths [1, 2, 0, 3, 4] matching clean_steps_total and clean_steps_sq_sum.
+        let lens = [1usize, 2, 0, 3, 4];
+        for (i, &len) in lens.iter().enumerate() {
+            let iter = i + 1;
+            ring.evict_next_slot();
+            let chunk: Vec<CriticSample> = if len > 0 {
+                (0..len).map(|_| mk_sample(iter as f32, 1.0)).collect()
+            } else {
+                Vec::new()
+            };
+            ring.push_iter(
+                if chunk.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![chunk]
+                },
+                len as u64,
+                (len * len) as f64,
+            );
+        }
+        // Only iters 2, 3, 4, 5 survive (2 + 0 + 3 + 4 = 9 rows total, iter=1 evicted).
+        assert_eq!(ring.total_len(), 9);
+        let tags: Vec<f32> = (0..ring.total_len()).map(|i| ring.get(i).obs[0]).collect();
+        assert!(!tags.contains(&1.0), "iter 1 must be evicted, got {tags:?}");
+        assert_eq!(tags.iter().filter(|&&t| t == 2.0).count(), 2);
+        assert_eq!(tags.iter().filter(|&&t| t == 4.0).count(), 3);
+        assert_eq!(tags.iter().filter(|&&t| t == 5.0).count(), 4);
+        let mean_w: f64 = (0..ring.total_len())
+            .map(|i| f64::from(ring.get(i).ht_weight * ring.row_scale()))
             .sum::<f64>()
-            / (phases.len() as f64);
+            / (ring.total_len() as f64);
         assert!((mean_w - 1.0).abs() < 1e-5, "mean_w={mean_w}");
+        let (h_r, win_crt, n_eff_ep) = ring.stats();
+        assert!((h_r - 2.0f64.ln()).abs() < 1e-6, "h_r={h_r}");
+        assert!((win_crt - (700.0 / 9.0)).abs() < 1e-4, "win_crt={win_crt}");
+        // sum_L = 9, sum_L^2 = 4 + 0 + 9 + 16 = 29 -> 81/29.
+        assert!(
+            (n_eff_ep - (81.0 / 29.0)).abs() < 1e-6,
+            "n_eff_ep={n_eff_ep}"
+        );
+
+        // Four consecutive empty pushes zero out ring stats cleanly.
+        for _ in 0..4 {
+            ring.evict_next_slot();
+            ring.push_iter(Vec::new(), 0, 0.0);
+        }
+        assert_eq!(ring.total_len(), 0);
+        assert_eq!(ring.stats(), (0.0, 0.0, 0.0));
+
+        // Multi-chunk single slot with non-uniform HT verifies chunk-boundary get(), row_scale(),
+        // and HT-weighted ring stats.
+        ring.evict_next_slot();
+        ring.push_iter(
+            vec![
+                vec![mk_sample(10.0, 3.0), mk_sample(1.0, 1.0)],
+                vec![mk_sample(12.0, 2.0)],
+            ],
+            5,
+            13.0,
+        );
+        assert_eq!(ring.total_len(), 3);
+        assert_eq!(ring.get(0).obs[0], 10.0);
+        assert_eq!(ring.get(1).obs[0], 1.0);
+        assert_eq!(ring.get(2).obs[0], 12.0);
+        assert!((ring.row_scale() - 0.5).abs() < 1e-6);
+        let (h_r_w, win_crt_w, n_eff_w) = ring.stats();
+        assert!((h_r_w - 2.0f64.ln()).abs() < 1e-6, "h_r_w={h_r_w}");
+        assert!(
+            (win_crt_w - (500.0 / 6.0)).abs() < 1e-6,
+            "win_crt_w={win_crt_w}"
+        );
+        assert!((n_eff_w - (25.0 / 13.0)).abs() < 1e-6, "n_eff_w={n_eff_w}");
+        ring.evict_next_slot();
+        ring.push_iter(Vec::new(), 0, 0.0);
+
+        // Exact chunk capacity check on 257 episodes (no Vec::append doubling).
+        let mut big_chunks = Vec::with_capacity(257);
+        for _ in 0..257 {
+            let c = vec![mk_sample(1.0, 1.0), mk_sample(1.0, 1.0)];
+            big_chunks.push(c);
+        }
+        ring.evict_next_slot();
+        ring.push_iter(big_chunks, 514, 257.0 * 4.0);
+        for slot in &ring.slots {
+            for c in &slot.chunks {
+                assert_eq!(c.capacity(), c.len());
+            }
+        }
 
         let mut rng = Rng::new(7);
         assert!(sample_epoch_indices(0, 2048, MAX_STEPS_PER_EPOCH, &mut rng).is_empty());
         let small = sample_epoch_indices(100, 2048, MAX_STEPS_PER_EPOCH, &mut rng);
         assert_eq!(small.len(), 100);
+        let mut seen_small = [false; 100];
+        for idx in small {
+            assert!(!seen_small[idx]);
+            seen_small[idx] = true;
+        }
         let mid = sample_epoch_indices(5000, 2048, MAX_STEPS_PER_EPOCH, &mut rng);
         assert_eq!(mid.len(), 4096);
-        let big = sample_epoch_indices(2_000_000, 2048, MAX_STEPS_PER_EPOCH, &mut rng);
+        let big = sample_epoch_indices(500_000, 2048, MAX_STEPS_PER_EPOCH, &mut rng);
         assert_eq!(big.len(), MAX_STEPS_PER_EPOCH * 2048);
         let mut seen = vec![false; 5000];
         for idx in mid {
@@ -2316,7 +2875,7 @@ mod tests {
 
         let mut cfg = base_test_train_config(dir.clone());
         cfg.eval_episodes = 2;
-        cfg.sims = 2;
+        cfg.sims = MIN_SEARCH_SIMS;
         cfg.lr_actor = 1e-12;
         cfg.lr_critic = 1e-12;
         let eval_seed = cfg.seed.wrapping_add(1_000_000);
@@ -2325,8 +2884,8 @@ mod tests {
         let net_a = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         tch::manual_seed(202);
         let net_b = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
-        let sum_a = eval_net_baseline_search(&data, &net_a, &cfg, eval_seed);
-        let sum_b = eval_net_baseline_search(&data, &net_b, &cfg, eval_seed);
+        let sum_a = eval_net_baseline_search(&data, &net_a, &cfg, eval_seed).unwrap();
+        let sum_b = eval_net_baseline_search(&data, &net_b, &cfg, eval_seed).unwrap();
         let (best_net, resume_net) = if is_better_eval(&sum_b, &sum_a) {
             (&net_b, &net_a)
         } else {
@@ -2342,12 +2901,42 @@ mod tests {
         std::fs::write(&metrics_path, sentinel).unwrap();
         let orig_best = std::fs::read(&best_path).unwrap();
 
+        // Resumed run preserves existing better/tied best.ot.
         run_training(&data, &cfg, Some(&resume_path)).unwrap();
 
         assert!(dir.join("latest.ot").exists());
         assert_eq!(std::fs::read(&best_path).unwrap(), orig_best);
         assert_eq!(std::fs::read(&metrics_path).unwrap(), sentinel);
 
+        // Fresh run (resume=None) also protects existing better/tied best.ot in out_dir (P1-2).
+        let fresh_dir =
+            std::env::temp_dir().join(format!("pukey_fresh_keep_best_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fresh_dir);
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        let fresh_best = fresh_dir.join("best.ot");
+        let fresh_metrics = fresh_dir.join("metrics.json");
+        best_net.save(&fresh_best).unwrap();
+        std::fs::write(&fresh_metrics, sentinel).unwrap();
+        let orig_fresh_best = std::fs::read(&fresh_best).unwrap();
+        let mut cfg_fresh = base_test_train_config(fresh_dir.clone());
+        cfg_fresh.eval_episodes = 2;
+        cfg_fresh.sims = MIN_SEARCH_SIMS;
+        cfg_fresh.lr_actor = 1e-12;
+        cfg_fresh.lr_critic = 1e-12;
+        run_training(&data, &cfg_fresh, None).unwrap();
+        assert_eq!(std::fs::read(&fresh_best).unwrap(), orig_fresh_best);
+        assert_eq!(std::fs::read(&fresh_metrics).unwrap(), sentinel);
+
+        // Deterministic promotion check: a strictly better checkpoint replaces weaker incumbent.
+        let mut worse_sum = sum_a.clone();
+        worse_sum.clear_rate = 0.0;
+        let mut better_sum = sum_a.clone();
+        better_sum.clear_rate = 1.0;
+        assert!(is_better_eval(&better_sum, &worse_sum));
+        assert!(!is_better_eval(&worse_sum, &better_sum));
+        assert!(!is_better_eval(&better_sum, &better_sum));
+
+        let _ = std::fs::remove_dir_all(&fresh_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2386,7 +2975,7 @@ mod tests {
         for eval_eps in [2usize, 0] {
             let mut cfg = base_test_train_config(d1.clone());
             cfg.eval_episodes = eval_eps;
-            cfg.sims = 2;
+            cfg.sims = MIN_SEARCH_SIMS;
             assert!(run_training(&data, &cfg, Some(&resume_path)).is_err());
             assert_eq!(std::fs::read(&latest1).unwrap(), orig_latest);
             assert_eq!(std::fs::read(&best1).unwrap(), orig_latest);
@@ -2576,7 +3165,7 @@ mod tests {
 
         let cpu_a = cpu_net_from_model(&net_a);
         let mut ev_a = WaveEvaluator::Cpu(&cpu_a);
-        let err_a_col = collect_gumbel_pvi_episodes(&data, &mut ev_a, 1, 1, 42)
+        let err_a_col = collect_gumbel_pvi_episodes(&data, &mut ev_a, 1, MIN_SEARCH_SIMS, 42)
             .err()
             .expect("expected actor non-finite error in collect_gumbel_pvi_episodes");
         assert!(
@@ -2584,7 +3173,7 @@ mod tests {
             "unexpected err_a_col: {err_a_col}"
         );
         let mut cfg_a = base_test_train_config(dir.clone());
-        cfg_a.sims = 1;
+        cfg_a.sims = MIN_SEARCH_SIMS;
         cfg_a.eval_episodes = 0;
         let err_a_tr = run_training(&data, &cfg_a, Some(&actor_inf_path)).unwrap_err();
         assert!(
@@ -2593,7 +3182,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(&latest_path).unwrap(), orig_latest);
 
-        // Repro B: root-only critic NaN masked after both children are visited (sims=2).
+        // Repro B: root-only critic NaN rejected immediately on wave 0.
         let root_nan_path = dir.join("root_nan.ot");
         let net_b = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         {
@@ -2640,7 +3229,7 @@ mod tests {
 
         let cpu_b = cpu_net_from_model(&net_b);
         let mut ev_b = WaveEvaluator::Cpu(&cpu_b);
-        let err_b_col = collect_gumbel_pvi_episodes(&data, &mut ev_b, 1, 2, 42)
+        let err_b_col = collect_gumbel_pvi_episodes(&data, &mut ev_b, 1, MIN_SEARCH_SIMS, 42)
             .err()
             .expect("expected root critic NaN error in collect_gumbel_pvi_episodes");
         assert!(
@@ -2648,7 +3237,7 @@ mod tests {
             "unexpected err_b_col: {err_b_col}"
         );
         let mut cfg_b = base_test_train_config(dir.clone());
-        cfg_b.sims = 2;
+        cfg_b.sims = MIN_SEARCH_SIMS;
         cfg_b.eval_episodes = 0;
         let err_b_tr = run_training(&data, &cfg_b, Some(&root_nan_path)).unwrap_err();
         assert!(
@@ -2656,6 +3245,32 @@ mod tests {
             "unexpected err_b_tr: {err_b_tr}"
         );
         assert_eq!(std::fs::read(&latest_path).unwrap(), orig_latest);
+
+        // P1-3: eval_episodes > 0 must also reject finite-weight non-finite models at existing
+        // best.ot without overwriting latest.ot or best.ot.
+        let best_path = dir.join("best.ot");
+        std::fs::copy(&actor_inf_path, &best_path).unwrap();
+        let orig_best = std::fs::read(&best_path).unwrap();
+        let ok_resume = dir.join("ok_resume.ot");
+        sentinel_net.save(&ok_resume).unwrap();
+        let mut cfg_eval = base_test_train_config(dir.clone());
+        cfg_eval.sims = MIN_SEARCH_SIMS;
+        cfg_eval.eval_episodes = 1;
+        let err_eval_best = run_training(&data, &cfg_eval, Some(&ok_resume)).unwrap_err();
+        assert!(
+            err_eval_best.to_string().contains("non-finite"),
+            "unexpected err_eval_best: {err_eval_best}"
+        );
+        assert_eq!(std::fs::read(&latest_path).unwrap(), orig_latest);
+        assert_eq!(std::fs::read(&best_path).unwrap(), orig_best);
+
+        let err_eval_fresh_best = run_training(&data, &cfg_eval, None).unwrap_err();
+        assert!(
+            err_eval_fresh_best.to_string().contains("non-finite"),
+            "unexpected err_eval_fresh_best: {err_eval_fresh_best}"
+        );
+        assert_eq!(std::fs::read(&latest_path).unwrap(), orig_latest);
+        assert_eq!(std::fs::read(&best_path).unwrap(), orig_best);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2672,16 +3287,18 @@ mod tests {
         let mut srv = GpuEvalServer::capture(0, &net, CaptureMode::ActorCritic);
 
         const EPS: usize = 16;
-        const SIMS: usize = 8;
+        const SIMS: usize = pukey_engine::search::DEFAULT_SEARCH_SIMS;
         const SEED: u64 = 42;
 
         let mut gpu_ev = WaveEvaluator::Gpu(&mut srv);
         let gpu_col = collect_gumbel_pvi_episodes(&data, &mut gpu_ev, EPS, SIMS, SEED).unwrap();
-        let (gpu_sum, _) = eval_search_with_evaluator(&data, &mut gpu_ev, EPS, SIMS, SEED, None);
+        let (gpu_sum, _) =
+            eval_search_with_evaluator(&data, &mut gpu_ev, EPS, SIMS, SEED, None).unwrap();
 
         let mut cpu_ev = WaveEvaluator::Cpu(&cpu_net);
         let cpu_col = collect_gumbel_pvi_episodes(&data, &mut cpu_ev, EPS, SIMS, SEED).unwrap();
-        let (cpu_sum, _) = eval_search_with_evaluator(&data, &mut cpu_ev, EPS, SIMS, SEED, None);
+        let (cpu_sum, _) =
+            eval_search_with_evaluator(&data, &mut cpu_ev, EPS, SIMS, SEED, None).unwrap();
 
         assert_eq!(gpu_col.episodes, EPS);
         assert_eq!(cpu_col.episodes, EPS);

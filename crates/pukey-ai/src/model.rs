@@ -987,8 +987,8 @@ impl PolicyValueNet {
         );
     }
 
-    /// Fused inference-only CUDA Critic forward writing packed `[B, 4]`
-    /// (`[C, N, W, M]`) directly into `out_crit`.
+    /// Fused inference-only CUDA Critic forward writing packed `[B, 5]`
+    /// (`[C, N, R, W, M]`) directly into `out_crit`.
     ///
     /// Precision contract: when `self.device().is_cuda()` and `pukey_cuda::has_fused_kernels()`
     /// are true, acquires `pukey_cuda::CudaAutocastDisableGuard::enter()` so all trunk/head

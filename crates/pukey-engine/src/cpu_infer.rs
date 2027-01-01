@@ -1673,6 +1673,34 @@ impl CpuNet {
         });
     }
 
+    /// Evaluates actor rows sequentially through the single-row path so results are bit-for-bit
+    /// identical regardless of batch size (used for `SoulShop` prefix/re-search parity).
+    pub fn infer_batch_actor_one_by_one(
+        &self,
+        obs_flat: &[f32],
+        mask_flat: &[bool],
+        batch: usize,
+        out_lp: &mut [f32],
+    ) {
+        if batch == 0 {
+            return;
+        }
+        assert!(obs_flat.len() >= batch * OBS_DIM);
+        assert!(mask_flat.len() >= batch * NUM_ACTIONS);
+        assert!(out_lp.len() >= batch * NUM_ACTIONS);
+
+        ONE_SCRATCH.with_borrow_mut(|sc| {
+            for i in 0..batch {
+                self.infer_actor_one(
+                    &obs_flat[i * OBS_DIM..(i + 1) * OBS_DIM],
+                    &mask_flat[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                    &mut out_lp[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                    sc,
+                );
+            }
+        });
+    }
+
     /// Single-thread batched actor inference (never enters Rayon; used inside outer-parallel search).
     pub fn infer_batch_actor_seq(
         &self,
@@ -1780,6 +1808,22 @@ impl CpuNet {
                     bs.critic_logits[b + 3],
                     bs.critic_logits[b + 4],
                 ]);
+            }
+        });
+    }
+
+    /// Evaluates critic rows sequentially through the single-row path so results are bit-for-bit
+    /// identical regardless of batch size (used for `SoulShop` prefix/re-search parity).
+    pub fn infer_batch_critic_one_by_one(&self, obs_flat: &[f32], batch: usize, out: &mut [Val5]) {
+        if batch == 0 {
+            return;
+        }
+        assert!(obs_flat.len() >= batch * OBS_DIM);
+        assert!(out.len() >= batch);
+
+        ONE_SCRATCH.with_borrow_mut(|sc| {
+            for i in 0..batch {
+                out[i] = self.infer_critic_one(&obs_flat[i * OBS_DIM..(i + 1) * OBS_DIM], sc);
             }
         });
     }
@@ -3165,5 +3209,87 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn soul_shop_cpu_one_by_one_preserves_buy_plan_across_research() {
+        let data = pukey_sim::GameData::load_default().unwrap();
+        let blessed = data
+            .find_soul_index_by_id("SOULS_COMMON_BLESSED01")
+            .expect("SOULS_COMMON_BLESSED01 must exist");
+        let drunkard = data
+            .find_soul_index_by_id("SOULS_COMMON_DRUNKARD01")
+            .expect("SOULS_COMMON_DRUNKARD01 must exist");
+
+        let mut net = CpuNet::new_deterministic_for_test_with_arch(ModelArch::DEFAULT);
+        net.actor_trunk.in_proj.b[0] = 2.0_f32.powi(-25);
+        net.actor_trunk.ffn1.gate_up.b[0] = 32.0;
+        net.actor_trunk.ffn1.gate_up.b[768] = 1.0 / 32.0;
+        net.actor_trunk.ffn1.down.w[0] = 1.0;
+        net.actor_trunk.ffn1.down.b[0] = -1.0;
+        net.actor_shop_decision.b[0] = 0.000004;
+        net.actor_shop_decision.w[512] = 1.0;
+
+        let mut st = pukey_sim::ChallengeState::new(&data, 1);
+        st.round = 1;
+        st.phase = pukey_sim::Phase::SoulShop;
+        st.shop_is_lose = false;
+        st.trip_death_pending = false;
+        st.shop_searches_left = 1;
+        st.coins = 100;
+        st.shop_offers = [Some(blessed), Some(drunkard), None];
+        st.validate(&data).unwrap();
+
+        // Confirm batching parity directly: 3-row one-by-one matches single-row seq bit-for-bit.
+        let mut st_child0 = st.clone();
+        st_child0.step(&data, pukey_sim::Action::BuySoulOffer(0).to_index());
+        let mut st_child1 = st.clone();
+        st_child1.step(&data, pukey_sim::Action::BuySoulOffer(1).to_index());
+        let mut obs3 = vec![0.0f32; 3 * OBS_DIM];
+        let mut mask3 = vec![false; 3 * NUM_ACTIONS];
+        for (i, s) in [&st, &st_child0, &st_child1].into_iter().enumerate() {
+            s.write_obs(&data, &mut obs3[i * OBS_DIM..(i + 1) * OBS_DIM]);
+            s.legal_action_mask(&data, &mut mask3[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]);
+        }
+        let mut lp_obo = vec![0.0f32; 3 * NUM_ACTIONS];
+        net.infer_batch_actor_one_by_one(&obs3, &mask3, 3, &mut lp_obo);
+        for i in 0..3 {
+            let mut lp_single = vec![0.0f32; NUM_ACTIONS];
+            net.infer_batch_actor_seq(
+                &obs3[i * OBS_DIM..(i + 1) * OBS_DIM],
+                &mask3[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS],
+                1,
+                &mut lp_single,
+            );
+            for a in 0..NUM_ACTIONS {
+                assert_eq!(
+                    lp_obo[i * NUM_ACTIONS + a].to_bits(),
+                    lp_single[a].to_bits(),
+                    "row {i} action {a} diverged between one_by_one and batch=1"
+                );
+            }
+        }
+
+        // Exact E01 counterexample: 3-row one-by-one matches single-row seq and agrees on Leave(47).
+        let r0 = crate::search::run_search_cpu(&data, &net, &st, 32, None);
+        assert_eq!(r0.action, pukey_sim::Action::LeaveSoulShop.to_index());
+        assert!(r0.shop_buy_plan.is_empty());
+
+        // Non-vacuous multi-buy plan check: raising buy bias slightly yields plan [0, 1], and
+        // stepping BuySoulOffer(0) + re-searching returns BuySoulOffer(1) (45, not 47).
+        let mut net_buy = net;
+        net_buy.actor_shop_decision.b[0] = 0.00002;
+        let r_buy = crate::search::run_search_cpu(&data, &net_buy, &st, 32, None);
+        assert_eq!(r_buy.shop_buy_plan, vec![0, 1]);
+        assert_eq!(r_buy.action, pukey_sim::Action::BuySoulOffer(0).to_index());
+        let mut st_after_buy0 = st.clone();
+        st_after_buy0.step(&data, r_buy.action);
+        let r_next = crate::search::run_search_cpu(&data, &net_buy, &st_after_buy0, 32, None);
+        assert_eq!(
+            r_next.action,
+            pukey_sim::Action::BuySoulOffer(1).to_index(),
+            "re-search after BuySoulOffer(0) disagreed with shop_buy_plan {:?}",
+            r_buy.shop_buy_plan
+        );
     }
 }

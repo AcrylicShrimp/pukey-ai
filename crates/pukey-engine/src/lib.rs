@@ -223,17 +223,6 @@ impl Val5 {
             m: a[4],
         }
     }
-
-    #[inline]
-    pub fn add_scaled(self, weight: f32, other: Self) -> Self {
-        Self {
-            c: self.c + weight * other.c,
-            n: self.n + weight * other.n,
-            r: self.r + weight * other.r,
-            w: self.w + weight * other.w,
-            m: self.m + weight * other.m,
-        }
-    }
 }
 
 /// Converts raw critic logits `[z_c, z_n, z_r, z_w, z_t]` into structured `Val5`, guaranteeing
@@ -307,24 +296,77 @@ pub fn are_slots_symmetric(st: &ChallengeState, a: usize, b: usize) -> bool {
     true
 }
 
-/// Returns all legal action indices equivalent to `act` under exact slot swap symmetry.
-pub fn symmetric_equiv_actions(state: &ChallengeState, mask: &[bool], act: usize) -> Vec<usize> {
-    if act >= mask.len() || act >= pukey_sim::NUM_ACTIONS || !mask[act] {
-        return Vec::new();
+#[inline]
+fn same_slot_equiv_class(state: &ChallengeState, a: usize, b: usize) -> bool {
+    if !(9..27).contains(&a) || !(9..27).contains(&b) {
+        return false;
     }
-    if !(9..27).contains(&act) {
-        return vec![act];
+    let base_a = 9 + ((a - 9) / 3) * 3;
+    let base_b = 9 + ((b - 9) / 3) * 3;
+    base_a == base_b && are_slots_symmetric(state, a - base_a, b - base_a)
+}
+
+/// Legal action indices belonging to one canonical swap-symmetry equivalence class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionClassMembers {
+    pub members: [usize; 3],
+    pub len: u8,
+}
+
+impl ActionClassMembers {
+    #[inline]
+    pub const fn rep(self) -> usize {
+        self.members[0]
     }
-    let base = 9 + ((act - 9) / 3) * 3;
-    let slot = act - base;
-    let mut out = Vec::with_capacity(3);
-    for s in 0..3 {
-        let idx = base + s;
-        if idx < mask.len() && mask[idx] && are_slots_symmetric(state, slot, s) {
-            out.push(idx);
+}
+
+/// Groups legal actions in `eff_mask` into canonical swap-symmetry equivalence classes in
+/// ascending representative order (single source of truth for search, root Gumbel, and eval).
+pub fn collect_action_class_members(
+    state: &ChallengeState,
+    eff_mask: &[bool],
+) -> Vec<ActionClassMembers> {
+    let valid_len = eff_mask.len().min(pukey_sim::NUM_ACTIONS);
+    let mut out: Vec<ActionClassMembers> = Vec::with_capacity(16);
+    for (act, &ok) in eff_mask[..valid_len].iter().enumerate() {
+        if !ok {
+            continue;
         }
+        if (9..27).contains(&act)
+            && let Some(entry) = out
+                .iter_mut()
+                .find(|entry| same_slot_equiv_class(state, entry.rep(), act))
+        {
+            let pos = entry.len as usize;
+            if pos < 3 {
+                entry.members[pos] = act;
+                entry.len += 1;
+            }
+            continue;
+        }
+        out.push(ActionClassMembers {
+            members: [act, 0, 0],
+            len: 1,
+        });
     }
     out
+}
+
+/// Returns `Some(rep)` iff `eff_mask` contains exactly one canonical equivalence class.
+pub fn sole_action_class_rep(state: &ChallengeState, eff_mask: &[bool]) -> Option<usize> {
+    let valid_len = eff_mask.len().min(pukey_sim::NUM_ACTIONS);
+    let mut rep_opt: Option<usize> = None;
+    for (act, &ok) in eff_mask[..valid_len].iter().enumerate() {
+        if !ok {
+            continue;
+        }
+        match rep_opt {
+            None => rep_opt = Some(act),
+            Some(rep) if same_slot_equiv_class(state, rep, act) => {}
+            Some(_) => return None,
+        }
+    }
+    rep_opt
 }
 
 /// Encodes equivalent slot actions (`9..27`) as a 3-bit slot mask (`0` for non-slot actions).
@@ -340,181 +382,212 @@ pub fn slot_equiv_mask(equiv: &[usize]) -> u8 {
     bits
 }
 
-type SlotSymClass = (usize, f32, usize, f32);
+/// Canonical equivalence class and pooled prior for a legal action family.
+#[derive(Clone, Copy, Debug)]
+pub struct ActionClass {
+    pub rep: usize,
+    pub members: [usize; 3],
+    pub members_len: u8,
+    pub equiv_mask: u8,
+    pub family_key: usize,
+    pub log_prior: f32,
+    pub prior: f32,
+}
+
+#[inline]
+pub fn action_family_key(act: usize) -> usize {
+    if (44..47).contains(&act) {
+        44
+    } else if (9..24).contains(&act) {
+        9 + ((act - 9) / 3) * 3
+    } else {
+        act
+    }
+}
 
 #[inline]
 fn sanitize_lp(lp: f32) -> f32 {
-    if lp.is_nan() { f32::NEG_INFINITY } else { lp }
+    if lp.is_finite() {
+        lp
+    } else {
+        f32::NEG_INFINITY
+    }
 }
 
 #[inline]
-fn logaddexp(a: f32, b: f32) -> f32 {
-    let a = sanitize_lp(a);
-    let b = sanitize_lp(b);
-    if a == f32::NEG_INFINITY {
+fn sanitize_lp_f64(lp: f64) -> f64 {
+    if lp.is_finite() {
+        lp
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+#[inline]
+pub(crate) fn logaddexp_f64(a: f64, b: f64) -> f64 {
+    let a = sanitize_lp_f64(a);
+    let b = sanitize_lp_f64(b);
+    if a == f64::NEG_INFINITY {
         return b;
     }
-    if b == f32::NEG_INFINITY {
+    if b == f64::NEG_INFINITY {
         return a;
     }
     let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
-    if hi.is_infinite() {
-        return hi;
-    }
     hi + (lo - hi).exp().ln_1p()
 }
 
-/// Picks the best slot action within `base..base+3`, aggregating probability mass in log-space
-/// over swap-symmetric slots (`are_slots_symmetric`) so split hidden-glass mass beats a
-/// lower-mass distinct slot without `exp()` underflow or `NaN` poisoning.
-fn collect_slot_sym_classes(
+/// Builds canonical action equivalence classes over `eff_mask` with shifted `f64` log-space priors.
+/// - Merges swap-symmetric slots strictly within `9..27` (`TrickPhase` & `SelectGlass`).
+/// - Never merges `SoulShop` offers `44..47` (they share only `family_key = 44`).
+/// - Representative `rep` is always the smallest legal action index in the class.
+/// - Subtracts the maximum finite raw log-prob before `logaddexp_f64` so large offsets never lose
+///   precision; falls back to uniform iff no legal action has a finite raw log-prob.
+pub fn build_action_classes(
     state: &ChallengeState,
+    eff_mask: &[bool],
     log_probs: &[f32],
-    mask: &[bool],
-    base: usize,
-) -> ([Option<SlotSymClass>; 3], f32, bool) {
-    let mut classes: [Option<SlotSymClass>; 3] = [None, None, None];
-    let mut total_lp = f32::NEG_INFINITY;
-    let mut has_any = false;
-    for s in 0..3 {
-        let idx = base + s;
-        if idx >= mask.len() || !mask[idx] {
-            continue;
-        }
-        let lp = sanitize_lp(log_probs[idx]);
-        total_lp = logaddexp(total_lp, lp);
-        has_any = true;
-        let mut matched = false;
-        for c in classes.iter_mut().flatten() {
-            if are_slots_symmetric(state, c.0, s) {
-                c.1 = logaddexp(c.1, lp);
-                if lp > c.3 {
-                    c.2 = idx;
-                    c.3 = lp;
-                }
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            for slot in &mut classes {
-                if slot.is_none() {
-                    *slot = Some((s, lp, idx, lp));
-                    break;
-                }
+) -> Vec<ActionClass> {
+    let valid_len = log_probs
+        .len()
+        .min(eff_mask.len())
+        .min(pukey_sim::NUM_ACTIONS);
+    let groups = collect_action_class_members(state, &eff_mask[..valid_len]);
+    if groups.is_empty() {
+        return Vec::new();
+    }
+    let mut raw_max = f64::NEG_INFINITY;
+    for g in &groups {
+        for &m in &g.members[..g.len as usize] {
+            let lp = f64::from(log_probs[m]);
+            if lp.is_finite() && lp > raw_max {
+                raw_max = lp;
             }
         }
     }
-    (classes, total_lp, has_any)
+    let n = groups.len();
+    if !raw_max.is_finite() {
+        let u_lp = -(n as f64).ln() as f32;
+        let u_p = (1.0f64 / (n as f64)) as f32;
+        return groups
+            .into_iter()
+            .map(|g| {
+                let rep = g.rep();
+                ActionClass {
+                    rep,
+                    members: g.members,
+                    members_len: g.len,
+                    equiv_mask: slot_equiv_mask(&g.members[..g.len as usize]),
+                    family_key: action_family_key(rep),
+                    log_prior: u_lp,
+                    prior: u_p,
+                }
+            })
+            .collect();
+    }
+
+    let mut class_rel_lps = Vec::with_capacity(n);
+    let mut log_z_rel = f64::NEG_INFINITY;
+    for g in &groups {
+        let mut clp_rel = f64::NEG_INFINITY;
+        for &m in &g.members[..g.len as usize] {
+            let lp = f64::from(log_probs[m]);
+            if lp.is_finite() {
+                clp_rel = logaddexp_f64(clp_rel, lp - raw_max);
+            }
+        }
+        log_z_rel = logaddexp_f64(log_z_rel, clp_rel);
+        class_rel_lps.push(clp_rel);
+    }
+    let mut out = Vec::with_capacity(n);
+    for (g, clp_rel) in groups.into_iter().zip(class_rel_lps) {
+        let rep = g.rep();
+        let (log_prior, prior) = if clp_rel.is_finite() && log_z_rel.is_finite() {
+            let lp = clp_rel - log_z_rel;
+            (lp as f32, lp.exp() as f32)
+        } else {
+            (f32::NEG_INFINITY, 0.0)
+        };
+        out.push(ActionClass {
+            rep,
+            members: g.members,
+            members_len: g.len,
+            equiv_mask: slot_equiv_mask(&g.members[..g.len as usize]),
+            family_key: action_family_key(rep),
+            log_prior,
+            prior,
+        });
+    }
+    out
 }
 
-fn check_flat_group(
-    log_probs: &[f32],
-    mask: &[bool],
-    start: usize,
-    len: usize,
-    best_lp: &mut f32,
-    has_best: &mut bool,
-    best_act: &mut usize,
-) {
-    let mut group_lp = f32::NEG_INFINITY;
-    let mut group_best = usize::MAX;
-    let mut group_best_lp = f32::NEG_INFINITY;
-    for offset in 0..len {
-        let idx = start + offset;
-        if idx < mask.len() && mask[idx] {
-            let lp = sanitize_lp(log_probs[idx]);
-            group_lp = logaddexp(group_lp, lp);
-            if group_best == usize::MAX || lp > group_best_lp {
-                group_best_lp = lp;
-                group_best = idx;
-            }
+/// Hierarchical clean (`g = 0`) class selection with shifted `f64` log-space family pooling.
+/// Picks the family with maximum pooled `log_pi` (tie-break smaller `family_key`), then the
+/// member class maximizing `(log_pi desc, action asc)`.
+pub(crate) fn select_clean_class_idx(
+    actions: &[usize],
+    family_keys: &[usize],
+    log_pi: &[f32],
+) -> usize {
+    let n = actions.len();
+    assert!(
+        n > 0 && family_keys.len() == n && log_pi.len() == n,
+        "select_clean_class_idx requires non-empty equal-length slices"
+    );
+    let mut max_lp = f64::NEG_INFINITY;
+    for &lp_raw in log_pi {
+        let lp = f64::from(lp_raw);
+        if lp.is_finite() && lp > max_lp {
+            max_lp = lp;
         }
     }
-    if group_best != usize::MAX && (!*has_best || group_lp > *best_lp) {
-        *best_lp = group_lp;
-        *has_best = true;
-        *best_act = group_best;
+    let mut fams: Vec<(usize, f64)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let fk = family_keys[i];
+        let lp_rel = if max_lp.is_finite() && log_pi[i].is_finite() {
+            f64::from(log_pi[i]) - max_lp
+        } else {
+            f64::NEG_INFINITY
+        };
+        if let Some((_, flp)) = fams.iter_mut().find(|(k, _)| *k == fk) {
+            *flp = logaddexp_f64(*flp, lp_rel);
+        } else {
+            fams.push((fk, lp_rel));
+        }
     }
+    let best_fk = fams
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(fk, _)| fk)
+        .unwrap_or(family_keys[0]);
+    (0..n)
+        .filter(|&i| family_keys[i] == best_fk)
+        .max_by(|&a, &b| {
+            sanitize_lp(log_pi[a])
+                .total_cmp(&sanitize_lp(log_pi[b]))
+                .then_with(|| actions[b].cmp(&actions[a]))
+        })
+        .unwrap_or(0)
 }
 
-/// Hierarchical 2-stage greedy selection on factorized log-probabilities with log-space
-/// symmetry-class probability pooling for `SelectGlass` and targeted `TrickPhase` families.
+/// Hierarchical 2-stage greedy selection on canonical action classes with log-space
+/// symmetry-class and family probability pooling.
 pub fn select_greedy_action(state: &ChallengeState, log_probs: &[f32], mask: &[bool]) -> usize {
-    let valid_len = log_probs.len().min(mask.len()).min(pukey_sim::NUM_ACTIONS);
-    let log_probs = &log_probs[..valid_len];
-    let mask = &mask[..valid_len];
-    let mut best_lp = f32::NEG_INFINITY;
-    let mut has_best = false;
-    let mut best_act = mask.iter().position(|&m| m).unwrap_or(0);
-
-    for idx in 0..9 {
-        check_flat_group(
-            log_probs,
-            mask,
-            idx,
-            1,
-            &mut best_lp,
-            &mut has_best,
-            &mut best_act,
-        );
+    let classes = build_action_classes(state, mask, log_probs);
+    if classes.is_empty() {
+        return 0;
     }
-    for fam in 0..5 {
-        let base = 9 + fam * 3;
-        let (classes, fam_lp, fam_has_any) = collect_slot_sym_classes(state, log_probs, mask, base);
-        if fam_has_any && (!has_best || fam_lp > best_lp) {
-            let mut best_cls: Option<(f32, usize)> = None;
-            for (_, cp, act, _) in classes.into_iter().flatten() {
-                if best_cls.is_none_or(|(bp, _)| cp > bp) {
-                    best_cls = Some((cp, act));
-                }
-            }
-            if let Some((_, act)) = best_cls {
-                best_lp = fam_lp;
-                has_best = true;
-                best_act = act;
-            }
-        }
+    let n = classes.len();
+    let mut actions = Vec::with_capacity(n);
+    let mut family_keys = Vec::with_capacity(n);
+    let mut log_priors = Vec::with_capacity(n);
+    for c in &classes {
+        actions.push(c.rep);
+        family_keys.push(c.family_key);
+        log_priors.push(c.log_prior);
     }
-    let (sg_classes, _, _) = collect_slot_sym_classes(state, log_probs, mask, 24);
-    for (_, cp, act, _) in sg_classes.into_iter().flatten() {
-        if !has_best || cp > best_lp {
-            best_lp = cp;
-            has_best = true;
-            best_act = act;
-        }
-    }
-    for idx in 27..44 {
-        check_flat_group(
-            log_probs,
-            mask,
-            idx,
-            1,
-            &mut best_lp,
-            &mut has_best,
-            &mut best_act,
-        );
-    }
-    check_flat_group(
-        log_probs,
-        mask,
-        44,
-        3,
-        &mut best_lp,
-        &mut has_best,
-        &mut best_act,
-    );
-    check_flat_group(
-        log_probs,
-        mask,
-        47,
-        1,
-        &mut best_lp,
-        &mut has_best,
-        &mut best_act,
-    );
-
-    best_act
+    let idx = select_clean_class_idx(&actions, &family_keys, &log_priors);
+    classes[idx].rep
 }
 
 #[cfg(test)]
@@ -545,7 +618,7 @@ mod tests {
         lp[26] = 0.31f32.ln();
         assert_eq!(select_greedy_action(&st, &lp, &mask), 25);
 
-        // Targeted TrickPhase family (e.g., Check: 9..12): same symmetry pooling picks class (1,2).
+        // Targeted TrickPhase family (e.g., Check: 9..12): smallest-index rep (10) represents (10,11).
         st.phase = Phase::TrickPhase;
         let mut mask_tr = [false; NUM_ACTIONS];
         mask_tr[9] = true;
@@ -555,7 +628,7 @@ mod tests {
         lp_tr[9] = 0.38f32.ln();
         lp_tr[10] = 0.30f32.ln();
         lp_tr[11] = 0.32f32.ln();
-        assert_eq!(select_greedy_action(&st, &lp_tr, &mask_tr), 11);
+        assert_eq!(select_greedy_action(&st, &lp_tr, &mask_tr), 10);
     }
 
     #[test]
@@ -597,13 +670,14 @@ mod tests {
         let act_nan = select_greedy_action(&st, &lp_nan, &mask_ss);
         assert!(mask_ss[act_nan], "expected legal action, got {act_nan}");
 
-        // 3. Mixed NaN + finite sibling in SelectGlass and TrickPhase selects the finite sibling.
+        // 3. Mixed NaN + finite sibling in SelectGlass and TrickPhase keeps symmetric class mass
+        // and returns its smallest-index representative.
         st.phase = Phase::SelectGlass;
         let mut lp_mixed_sg = [f32::NEG_INFINITY; NUM_ACTIONS];
         lp_mixed_sg[24] = -5.0;
         lp_mixed_sg[25] = f32::NAN;
         lp_mixed_sg[26] = -1.0;
-        assert_eq!(select_greedy_action(&st, &lp_mixed_sg, &mask_sg), 26);
+        assert_eq!(select_greedy_action(&st, &lp_mixed_sg, &mask_sg), 25);
 
         st.phase = Phase::TrickPhase;
         let mut mask_tr = [false; NUM_ACTIONS];
@@ -616,7 +690,35 @@ mod tests {
         lp_mixed_tr[9] = -5.0;
         lp_mixed_tr[10] = f32::NAN;
         lp_mixed_tr[11] = -0.5;
-        assert_eq!(select_greedy_action(&st, &lp_mixed_tr, &mask_tr), 11);
+        assert_eq!(select_greedy_action(&st, &lp_mixed_tr, &mask_tr), 10);
+    }
+
+    #[test]
+    fn select_greedy_action_pools_soul_shop_offers_hierarchically() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 4);
+        st.phase = Phase::SoulShop;
+        let mut mask = [false; NUM_ACTIONS];
+        mask[44] = true;
+        mask[45] = true;
+        mask[46] = true;
+        mask[47] = true;
+
+        // .2/.2/.2/.4: Buy family (0.60) beats Leave (0.40); ties break to smallest offer (44).
+        let mut lp_even = [-1.0e9f32; NUM_ACTIONS];
+        lp_even[44] = 0.20f32.ln();
+        lp_even[45] = 0.20f32.ln();
+        lp_even[46] = 0.20f32.ln();
+        lp_even[47] = 0.40f32.ln();
+        assert_eq!(select_greedy_action(&st, &lp_even, &mask), 44);
+
+        // .55/.03/.02/.40: Buy family (0.60) beats Leave (0.40); highest offer (44) wins.
+        let mut lp_skew = [-1.0e9f32; NUM_ACTIONS];
+        lp_skew[44] = 0.55f32.ln();
+        lp_skew[45] = 0.03f32.ln();
+        lp_skew[46] = 0.02f32.ln();
+        lp_skew[47] = 0.40f32.ln();
+        assert_eq!(select_greedy_action(&st, &lp_skew, &mask), 44);
     }
 
     #[test]
@@ -633,5 +735,105 @@ mod tests {
         long_mask[NUM_ACTIONS] = true;
         let long_lp = [0.0f32; NUM_ACTIONS + 1];
         assert_eq!(select_greedy_action(&st, &long_lp, &long_mask), 0);
+    }
+
+    #[test]
+    fn build_action_classes_normalizes_large_negative_logs_and_preserves_ratios() {
+        let data = GameData::load_default().unwrap();
+        let mouth = 0u8;
+        let hell = data.hellspirytus_idx as u8;
+        let mut st = ChallengeState::new(&data, 11);
+        st.phase = Phase::SelectGlass;
+        st.glass_drinks = [hell, mouth, mouth];
+        st.glass_opened = [true, false, false];
+        st.belief = BoardBelief::from_dealt([hell, mouth, mouth]);
+        st.belief.observe_original_slot(0, hell);
+
+        // Two non-symmetric legal actions at -1e9 must normalize to [0.5, 0.5] (sum 1.0, never 2.0).
+        st.phase = Phase::SoulShop;
+        let mut mask_ss = [false; NUM_ACTIONS];
+        mask_ss[44] = true;
+        mask_ss[47] = true;
+        let mut lp_ss = [f32::NEG_INFINITY; NUM_ACTIONS];
+        lp_ss[44] = -1.0e9;
+        lp_ss[47] = -1.0e9;
+        let cls_ss = build_action_classes(&st, &mask_ss, &lp_ss);
+        assert_eq!(cls_ss.len(), 2);
+        let sum_ss: f32 = cls_ss.iter().map(|c| c.prior).sum();
+        assert!((sum_ss - 1.0).abs() < 1e-6, "sum_ss={sum_ss}");
+        assert!((cls_ss[0].prior - 0.5).abs() < 1e-6);
+        assert!((cls_ss[1].prior - 0.5).abs() < 1e-6);
+
+        // Symmetric 2-slot class vs 1-slot class all at -1e9 must preserve 1/3 vs 2/3 ratio.
+        st.phase = Phase::SelectGlass;
+        let mut mask_sg = [false; NUM_ACTIONS];
+        mask_sg[24] = true;
+        mask_sg[25] = true;
+        mask_sg[26] = true;
+        let mut lp_sg = [f32::NEG_INFINITY; NUM_ACTIONS];
+        lp_sg[24] = -1.0e9;
+        lp_sg[25] = -1.0e9;
+        lp_sg[26] = -1.0e9;
+        let cls_sg = build_action_classes(&st, &mask_sg, &lp_sg);
+        assert_eq!(cls_sg.len(), 2);
+        assert_eq!(cls_sg[0].rep, 24);
+        assert_eq!(cls_sg[1].rep, 25);
+        assert!(
+            (cls_sg[0].prior - (1.0 / 3.0)).abs() < 1e-6,
+            "got {}",
+            cls_sg[0].prior
+        );
+        assert!(
+            (cls_sg[1].prior - (2.0 / 3.0)).abs() < 1e-6,
+            "got {}",
+            cls_sg[1].prior
+        );
+    }
+
+    #[test]
+    fn select_clean_class_idx_breaks_ties_by_action_and_sanitizes_nan() {
+        // Exact tie picks smaller action index.
+        assert_eq!(
+            select_clean_class_idx(&[44, 45, 47], &[44, 44, 47], &[-1.0, -1.0, -2.0]),
+            0
+        );
+        // +NaN log_pi never beats finite siblings.
+        assert_eq!(
+            select_clean_class_idx(&[44, 45, 47], &[44, 44, 47], &[f32::NAN, -5.0, -6.0]),
+            1
+        );
+        // Shifted f64 family pooling at -1e9 still favors 2-member Buy family over 1-member Leave.
+        assert_eq!(
+            select_clean_class_idx(&[44, 45, 47], &[44, 44, 47], &[-1.0e9, -1.0e9, -1.0e9]),
+            0
+        );
+    }
+
+    #[test]
+    fn collect_action_class_members_and_sole_rep_cover_symmetry_and_truncation() {
+        let data = GameData::load_default().unwrap();
+        let st = ChallengeState::new(&data, 1);
+
+        let mut short_mask = [false; 12];
+        short_mask[9] = true;
+        short_mask[10] = true;
+        short_mask[11] = true;
+        let members = collect_action_class_members(&st, &short_mask);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].rep(), 9);
+        assert_eq!(members[0].len, 3);
+        assert_eq!(sole_action_class_rep(&st, &short_mask), Some(9));
+
+        let truncated_10 = [true; 10];
+        assert!(sole_action_class_rep(&st, &truncated_10).is_none());
+
+        let mut empty = [false; NUM_ACTIONS];
+        assert!(collect_action_class_members(&st, &empty).is_empty());
+        assert_eq!(sole_action_class_rep(&st, &empty), None);
+
+        empty[9] = true;
+        empty[12] = true;
+        assert_eq!(collect_action_class_members(&st, &empty).len(), 2);
+        assert_eq!(sole_action_class_rep(&st, &empty), None);
     }
 }

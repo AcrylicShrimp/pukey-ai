@@ -1,6 +1,9 @@
+use anyhow::Result;
 use pukey_engine::Val5;
-use pukey_engine::search::{TreeSearch, WaveBatch, is_toast_action, run_search_cpu};
-use pukey_engine::{are_slots_symmetric, search::effective_action_mask};
+use pukey_engine::search::{
+    TreeSearch, WaveBatch, is_toast_action, run_search_cpu_checked, validate_search_decision,
+};
+use pukey_engine::{build_action_classes, search::effective_action_mask, sole_action_class_rep};
 use pukey_sim::action::CardKind;
 use pukey_sim::data::{NUM_ACTIVE_TRICKS, NUM_DRINKS, NUM_FAM_SKILLS, SoulCategory};
 use pukey_sim::state::{
@@ -19,6 +22,7 @@ use tch::Device;
 
 use crate::gpu_eval::{CaptureMode, GpuEvalServer, WaveEvaluator};
 use crate::model::{PolicyValueNet, cpu_net_from_model, select_greedy_action};
+use crate::train::{McReverseAcc, McStepEvent};
 
 /// Catastrophic step safety cap preventing infinite loops; never truncates normal rounds and
 /// keeps any incomplete episode inside evaluation denominators.
@@ -26,40 +30,13 @@ pub(crate) const MAX_EPISODE_STEPS_SAFETY: usize = 500_000;
 
 /// Returns `Some(action)` iff exactly one surviving equivalence class exists after applying
 /// `effective_action_mask` and slot-symmetry deduplication (matching `TreeSearch::new` 100%).
-fn sole_equiv_class_action_from_eff(
-    state: &ChallengeState,
-    eff: &[bool; NUM_ACTIONS],
-) -> Option<usize> {
-    let mut rep_opt: Option<usize> = None;
-    for (act, &ok) in eff.iter().enumerate() {
-        if !ok {
-            continue;
-        }
-        match rep_opt {
-            None => rep_opt = Some(act),
-            Some(rep) => {
-                if (9..27).contains(&act) && (9..27).contains(&rep) {
-                    let base = 9 + ((act - 9) / 3) * 3;
-                    if 9 + ((rep - 9) / 3) * 3 == base
-                        && are_slots_symmetric(state, rep - base, act - base)
-                    {
-                        continue;
-                    }
-                }
-                return None;
-            }
-        }
-    }
-    rep_opt
-}
-
 pub fn sole_equiv_class_action(
     data: &GameData,
     state: &ChallengeState,
     legal_mask: &[bool; NUM_ACTIONS],
 ) -> Option<usize> {
     let eff = effective_action_mask(data, state, legal_mask);
-    sole_equiv_class_action_from_eff(state, &eff)
+    sole_action_class_rep(state, &eff)
 }
 
 pub(crate) fn select_policy_action(
@@ -69,8 +46,7 @@ pub(crate) fn select_policy_action(
     mask: &[bool; NUM_ACTIONS],
 ) -> usize {
     let eff = effective_action_mask(data, state, mask);
-    sole_equiv_class_action_from_eff(state, &eff)
-        .unwrap_or_else(|| select_greedy_action(state, lp, &eff))
+    sole_action_class_rep(state, &eff).unwrap_or_else(|| select_greedy_action(state, lp, &eff))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,6 +71,7 @@ pub struct EvalSummary {
 
 pub(crate) fn is_valid_eval(summary: &EvalSummary) -> bool {
     summary.episodes > 0
+        && summary.incomplete == 0
         && summary.clear_rate.is_finite()
         && summary.zero_death_rate.is_finite()
         && summary.mean_round.is_finite()
@@ -907,10 +884,14 @@ pub fn eval_greedy_policy_with_evaluator(
     episodes: usize,
     base_seed: u64,
     trace_from_round: Option<usize>,
-) -> (EvalSummary, Vec<EpisodeDiag>) {
+) -> Result<(EvalSummary, Vec<EpisodeDiag>)> {
     let start = Instant::now();
     if episodes == 0 {
-        return finalize_eval_outputs("policy", Vec::new(), start.elapsed().as_secs_f64());
+        return Ok(finalize_eval_outputs(
+            "policy",
+            Vec::new(),
+            start.elapsed().as_secs_f64(),
+        ));
     }
 
     let slot_cap = if trace_from_round.is_some() {
@@ -962,6 +943,9 @@ pub fn eval_greedy_policy_with_evaluator(
             mask_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&ep.mask);
         }
         evaluator.eval_actor_batch(&obs_buf, &mask_buf, n, &mut lp_buf);
+        if lp_buf[..n * NUM_ACTIONS].iter().any(|x| !x.is_finite()) {
+            anyhow::bail!("non-finite actor output in greedy policy evaluation");
+        }
         for (row, ep) in active.iter_mut().enumerate() {
             let lp = &lp_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
             let act = select_policy_action(data, &ep.st, lp, &ep.mask);
@@ -978,7 +962,11 @@ pub fn eval_greedy_policy_with_evaluator(
         }
     }
 
-    finalize_eval_outputs("policy", done_out, start.elapsed().as_secs_f64())
+    Ok(finalize_eval_outputs(
+        "policy",
+        done_out,
+        start.elapsed().as_secs_f64(),
+    ))
 }
 
 /// Evaluates deterministic `g = 0` `Gumbel-CBMCTS` across `episodes` using a shared [`WaveEvaluator`].
@@ -989,32 +977,58 @@ pub fn eval_search_with_evaluator(
     sims: usize,
     base_seed: u64,
     trace_from_round: Option<usize>,
-) -> (EvalSummary, Vec<EpisodeDiag>) {
+) -> Result<(EvalSummary, Vec<EpisodeDiag>)> {
     let start = Instant::now();
     let label = format!("search-{sims}");
     if episodes == 0 {
-        return finalize_eval_outputs(&label, Vec::new(), start.elapsed().as_secs_f64());
+        return Ok(finalize_eval_outputs(
+            &label,
+            Vec::new(),
+            start.elapsed().as_secs_f64(),
+        ));
     }
 
-    if let WaveEvaluator::Cpu(cpu_net) = evaluator
-        && trace_from_round.is_none()
-    {
-        let outs: Vec<EvalEpOut> = (0..episodes)
-            .into_par_iter()
-            .map(|idx| {
-                let mut ep = EvalEp::new(data, idx, base_seed.wrapping_add(idx as u64));
-                while ep.done.is_none() {
-                    ep.fast_forward_forced(data, None);
-                    if ep.done.is_some() {
-                        break;
-                    }
-                    let res = run_search_cpu(data, cpu_net, &ep.st, sims, None);
-                    ep.apply_action(data, res.action, false);
+    if let WaveEvaluator::Cpu(cpu_net) = evaluator {
+        let run_one = |idx: usize, trace_from: Option<usize>| -> Result<EvalEpOut> {
+            let mut ep = EvalEp::new(data, idx, base_seed.wrapping_add(idx as u64));
+            let mut batch = WaveBatch::new();
+            let mut critic_out = Vec::new();
+            let mut actor_out = Vec::new();
+            while ep.done.is_none() {
+                ep.fast_forward_forced(data, trace_from);
+                if ep.done.is_some() {
+                    break;
                 }
-                ep.done.unwrap()
-            })
-            .collect();
-        return finalize_eval_outputs(&label, outs, start.elapsed().as_secs_f64());
+                let res = run_search_cpu_checked(
+                    data,
+                    cpu_net,
+                    &ep.st,
+                    sims,
+                    None,
+                    &mut batch,
+                    &mut critic_out,
+                    &mut actor_out,
+                )?;
+                let trace = ep.ep_idx == 0 && trace_from.is_some_and(|r| ep.st.round >= r);
+                ep.apply_action(data, res.action, trace);
+            }
+            Ok(ep.done.unwrap())
+        };
+        let outs: Vec<EvalEpOut> = if trace_from_round.is_some() {
+            (0..episodes)
+                .map(|idx| run_one(idx, trace_from_round))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            (0..episodes)
+                .into_par_iter()
+                .map(|idx| run_one(idx, None))
+                .collect::<Result<Vec<_>>>()?
+        };
+        return Ok(finalize_eval_outputs(
+            &label,
+            outs,
+            start.elapsed().as_secs_f64(),
+        ));
     }
 
     if let WaveEvaluator::Gpu(srv) = evaluator
@@ -1047,16 +1061,22 @@ pub fn eval_search_with_evaluator(
             sims: usize,
             target_cap: usize,
             done_out: &mut Vec<EvalEpOut>,
-        ) -> (usize, usize) {
+        ) -> Result<(usize, usize)> {
+            if critic_out.iter().any(|v| !v.is_finite()) {
+                anyhow::bail!("non-finite critic output in GPU search evaluation");
+            }
+            if actor_out.iter().any(|x| !x.is_finite()) {
+                anyhow::bail!("non-finite actor output in GPU search evaluation");
+            }
             while group.len() < target_cap && *next_ep < episodes {
                 let idx = *next_ep;
                 *next_ep += 1;
                 group.push(EvalEp::new(data, idx, base_seed.wrapping_add(idx as u64)));
             }
             if group.is_empty() {
-                return (0, 0);
+                return Ok((0, 0));
             }
-            let step_ep = |ep: &mut EvalEp| {
+            let step_ep = |ep: &mut EvalEp| -> Result<()> {
                 if ep.needs_apply {
                     ep.needs_apply = false;
                     if ep.search_active {
@@ -1067,6 +1087,7 @@ pub fn eval_search_with_evaluator(
                         tree.apply_wave(data, c_slice, a_slice);
                         if tree.is_done() {
                             let res = tree.finish_ref();
+                            validate_search_decision(&res)?;
                             ep.search_active = false;
                             ep.apply_action(data, res.action, false);
                         }
@@ -1077,12 +1098,12 @@ pub fn eval_search_with_evaluator(
                 ep.a_len = 0;
                 loop {
                     if ep.done.is_some() {
-                        return;
+                        return Ok(());
                     }
                     if !ep.search_active {
                         ep.fast_forward_forced(data, None);
                         if ep.done.is_some() {
-                            return;
+                            return Ok(());
                         }
                         if let Some(tree) = ep.search.as_mut() {
                             tree.reset(data, &ep.st, sims, None);
@@ -1100,6 +1121,7 @@ pub fn eval_search_with_evaluator(
                     };
                     if done_now {
                         let res = ep.search.as_ref().unwrap().finish_ref();
+                        validate_search_decision(&res)?;
                         ep.search_active = false;
                         ep.apply_action(data, res.action, false);
                         ep.local_batch.clear();
@@ -1113,6 +1135,7 @@ pub fn eval_search_with_evaluator(
                         };
                         if finished_now {
                             let res = ep.search.as_ref().unwrap().finish_ref();
+                            validate_search_decision(&res)?;
                             ep.search_active = false;
                             ep.apply_action(data, res.action, false);
                         }
@@ -1122,14 +1145,14 @@ pub fn eval_search_with_evaluator(
                     ep.c_len = ep.local_batch.critic_rows();
                     ep.a_len = ep.local_batch.actor_rows();
                     ep.needs_apply = true;
-                    return;
+                    return Ok(());
                 }
             };
             if group.len() >= PAR_GROUP_THRESHOLD {
-                group.par_iter_mut().for_each(step_ep);
+                group.par_iter_mut().try_for_each(step_ep)?;
             } else {
                 for ep in group.iter_mut() {
-                    step_ep(ep);
+                    step_ep(ep)?;
                 }
             }
             drain_done(group, done_out);
@@ -1141,7 +1164,7 @@ pub fn eval_search_with_evaluator(
                 ep.a_off = total_na;
                 total_na += ep.a_len;
             }
-            (total_nc, total_na)
+            Ok((total_nc, total_na))
         }
         fn submit_eval_group(
             srv: &mut crate::gpu_eval::GpuEvalServer,
@@ -1241,7 +1264,7 @@ pub fn eval_search_with_evaluator(
         let mut next_ep = 0usize;
 
         for slot in 0..2 {
-            let (nc, na) = apply_and_prepare_eval_group(
+            let (nc, na) = match apply_and_prepare_eval_group(
                 data,
                 &mut groups[slot],
                 &[],
@@ -1252,7 +1275,13 @@ pub fn eval_search_with_evaluator(
                 sims,
                 target_cap,
                 &mut done_out,
-            );
+            ) {
+                Ok(dims) => dims,
+                Err(err) => {
+                    srv.discard_wave_slots();
+                    return Err(err);
+                }
+            };
             if !groups[slot].is_empty() {
                 debug_assert!(nc > 0 || na > 0);
                 pending[slot] = Some(submit_eval_group(
@@ -1286,7 +1315,7 @@ pub fn eval_search_with_evaluator(
                 let tail = std::mem::take(&mut groups[other]);
                 groups[cur].extend(tail);
             }
-            let (nc, na) = apply_and_prepare_eval_group(
+            let (nc, na) = match apply_and_prepare_eval_group(
                 data,
                 &mut groups[cur],
                 &crit_bufs[cur],
@@ -1297,7 +1326,13 @@ pub fn eval_search_with_evaluator(
                 sims,
                 target_cap,
                 &mut done_out,
-            );
+            ) {
+                Ok(dims) => dims,
+                Err(err) => {
+                    srv.discard_wave_slots();
+                    return Err(err);
+                }
+            };
             if !groups[cur].is_empty() {
                 debug_assert!(nc > 0 || na > 0);
                 pending[cur] = Some(submit_eval_group(
@@ -1313,7 +1348,11 @@ pub fn eval_search_with_evaluator(
             cur = other;
         }
         assert_eq!(done_out.len(), episodes, "GPU eval dropped episodes");
-        return finalize_eval_outputs(&label, done_out, start.elapsed().as_secs_f64());
+        return Ok(finalize_eval_outputs(
+            &label,
+            done_out,
+            start.elapsed().as_secs_f64(),
+        ));
     }
 
     let slot_cap = if trace_from_round.is_some() {
@@ -1365,18 +1404,27 @@ pub fn eval_search_with_evaluator(
                 in_wave.push(slot_idx);
             }
         }
-        if batch.critic_rows() > 0 || batch.actor_rows() > 0 {
+        let nc = batch.critic_rows();
+        let na = batch.actor_rows();
+        if nc > 0 || na > 0 {
             evaluator.eval_wave_batch(&batch, &mut critic_out, &mut actor_out);
+            if critic_out[..nc].iter().any(|v| !v.is_finite()) {
+                anyhow::bail!("non-finite critic output in shared search evaluation");
+            }
+            if actor_out[..na * NUM_ACTIONS].iter().any(|x| !x.is_finite()) {
+                anyhow::bail!("non-finite actor output in shared search evaluation");
+            }
         }
         for &slot_idx in &in_wave {
             let ep = &mut active[slot_idx];
             let finished_act = {
                 let tree = ep.search.as_mut().unwrap();
-                tree.apply_wave(data, &critic_out, &actor_out);
+                tree.apply_wave(data, &critic_out[..nc], &actor_out[..na * NUM_ACTIONS]);
                 tree.is_done()
             };
             if finished_act {
                 let res = ep.search.take().unwrap().finish();
+                validate_search_decision(&res)?;
                 let trace = ep.ep_idx == 0 && trace_from_round.is_some_and(|r| ep.st.round >= r);
                 ep.apply_action(data, res.action, trace);
             }
@@ -1391,7 +1439,11 @@ pub fn eval_search_with_evaluator(
         }
     }
 
-    finalize_eval_outputs(&label, done_out, start.elapsed().as_secs_f64())
+    Ok(finalize_eval_outputs(
+        &label,
+        done_out,
+        start.elapsed().as_secs_f64(),
+    ))
 }
 
 pub fn eval_agent(
@@ -1402,7 +1454,7 @@ pub fn eval_agent(
     base_seed: u64,
     autopsy: bool,
     trace_from_round: Option<usize>,
-) -> EvalSummary {
+) -> Result<EvalSummary> {
     match mode {
         AgentMode::Random => {
             let start = Instant::now();
@@ -1435,7 +1487,7 @@ pub fn eval_agent(
                 })
                 .collect();
             let (summary, _) = finalize_eval_outputs("random", outs, start.elapsed().as_secs_f64());
-            summary
+            Ok(summary)
         }
         AgentMode::Policy => {
             let model = net.expect("policy mode requires model");
@@ -1449,7 +1501,7 @@ pub fn eval_agent(
                         episodes,
                         base_seed,
                         trace_from_round,
-                    )
+                    )?
                 }
                 _ => {
                     let cpu_net = cpu_net_from_model(model);
@@ -1460,13 +1512,13 @@ pub fn eval_agent(
                         episodes,
                         base_seed,
                         trace_from_round,
-                    )
+                    )?
                 }
             };
             if autopsy {
                 print_autopsy(data, &summary, &diags);
             }
-            summary
+            Ok(summary)
         }
         AgentMode::Search(sims) => {
             let model = net.expect("search mode requires model");
@@ -1481,7 +1533,7 @@ pub fn eval_agent(
                         sims,
                         base_seed,
                         trace_from_round,
-                    )
+                    )?
                 }
                 _ => {
                     let cpu_net = cpu_net_from_model(model);
@@ -1493,13 +1545,13 @@ pub fn eval_agent(
                         sims,
                         base_seed,
                         trace_from_round,
-                    )
+                    )?
                 }
             };
             if autopsy {
                 print_autopsy(data, &summary, &diags);
             }
-            summary
+            Ok(summary)
         }
     }
 }
@@ -1683,7 +1735,7 @@ pub fn eval_cliff_with_evaluator(
     snapshots: &[ChallengeState],
     mode: AgentMode,
     base_seed: u64,
-) -> CliffEvalSummary {
+) -> Result<CliffEvalSummary> {
     let start = Instant::now();
     let valid: Vec<(usize, &ChallengeState)> = snapshots
         .iter()
@@ -1691,7 +1743,7 @@ pub fn eval_cliff_with_evaluator(
         .filter(|(_, st)| !st.is_terminal())
         .collect();
     if valid.is_empty() {
-        return summarize_cliff(mode, &[], start.elapsed().as_secs_f64());
+        return Ok(summarize_cliff(mode, &[], start.elapsed().as_secs_f64()));
     }
 
     let outs: Vec<CliffEpOut> = match mode {
@@ -1764,6 +1816,9 @@ pub fn eval_cliff_with_evaluator(
                     mask_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS].copy_from_slice(&ep.mask);
                 }
                 ev.eval_actor_batch(&obs_buf, &mask_buf, n, &mut lp_buf);
+                if lp_buf[..n * NUM_ACTIONS].iter().any(|x| !x.is_finite()) {
+                    anyhow::bail!("non-finite actor output in cliff policy evaluation");
+                }
                 for (row, ep) in active.iter_mut().enumerate() {
                     let lp = &lp_buf[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
                     let act = select_policy_action(data, &ep.st, lp, &ep.mask);
@@ -1785,19 +1840,31 @@ pub fn eval_cliff_with_evaluator(
             if let WaveEvaluator::Cpu(cpu_net) = ev {
                 valid
                     .par_iter()
-                    .map(|&(idx, orig)| {
+                    .map(|&(idx, orig)| -> Result<CliffEpOut> {
                         let mut ep = CliffEp::new(orig, idx, base_seed);
+                        let mut batch = WaveBatch::new();
+                        let mut critic_out = Vec::new();
+                        let mut actor_out = Vec::new();
                         while ep.done.is_none() {
                             ep.fast_forward_forced(data);
                             if ep.done.is_some() {
                                 break;
                             }
-                            let res = run_search_cpu(data, cpu_net, &ep.st, sims, None);
+                            let res = run_search_cpu_checked(
+                                data,
+                                cpu_net,
+                                &ep.st,
+                                sims,
+                                None,
+                                &mut batch,
+                                &mut critic_out,
+                                &mut actor_out,
+                            )?;
                             ep.apply_action(data, res.action);
                         }
-                        ep.done.unwrap()
+                        Ok(ep.done.unwrap())
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>>>()?
             } else {
                 let slot_cap = valid.len().min(256);
                 let mut active: Vec<CliffEp> = Vec::with_capacity(slot_cap);
@@ -1841,18 +1908,31 @@ pub fn eval_cliff_with_evaluator(
                             in_wave.push(slot_idx);
                         }
                     }
-                    if batch.critic_rows() > 0 || batch.actor_rows() > 0 {
+                    let nc = batch.critic_rows();
+                    let na = batch.actor_rows();
+                    if nc > 0 || na > 0 {
                         ev.eval_wave_batch(&batch, &mut critic_out, &mut actor_out);
+                        if critic_out[..nc].iter().any(|v| !v.is_finite()) {
+                            anyhow::bail!("non-finite critic output in cliff search evaluation");
+                        }
+                        if actor_out[..na * NUM_ACTIONS].iter().any(|x| !x.is_finite()) {
+                            anyhow::bail!("non-finite actor output in cliff search evaluation");
+                        }
                     }
                     for &slot_idx in &in_wave {
                         let ep = &mut active[slot_idx];
                         let finished_act = {
                             let tree = ep.search.as_mut().unwrap();
-                            tree.apply_wave(data, &critic_out, &actor_out);
+                            tree.apply_wave(
+                                data,
+                                &critic_out[..nc],
+                                &actor_out[..na * NUM_ACTIONS],
+                            );
                             tree.is_done()
                         };
                         if finished_act {
                             let res = ep.search.take().unwrap().finish();
+                            validate_search_decision(&res)?;
                             ep.apply_action(data, res.action);
                         }
                     }
@@ -1870,7 +1950,7 @@ pub fn eval_cliff_with_evaluator(
         }
     };
 
-    summarize_cliff(mode, &outs, start.elapsed().as_secs_f64())
+    Ok(summarize_cliff(mode, &outs, start.elapsed().as_secs_f64()))
 }
 
 pub fn eval_cliff_snapshots(
@@ -1879,12 +1959,12 @@ pub fn eval_cliff_snapshots(
     snapshots: &[ChallengeState],
     mode: AgentMode,
     base_seed: u64,
-) -> CliffEvalSummary {
+) -> Result<CliffEvalSummary> {
     if matches!(mode, AgentMode::Random) {
         return eval_cliff_with_evaluator(data, None, snapshots, mode, base_seed);
     }
     if !snapshots.iter().any(|st| !st.is_terminal()) {
-        return summarize_cliff(mode, &[], 0.0);
+        return Ok(summarize_cliff(mode, &[], 0.0));
     }
     let model = net.expect("non-random cliff eval mode requires model");
     match (mode, model.device()) {
@@ -1970,6 +2050,25 @@ impl CalibAgg {
         self.sum_abs_m += (pm - ym).abs();
     }
 
+    fn merge(&mut self, other: &Self) {
+        self.n += other.n;
+        self.sum_c += other.sum_c;
+        self.sum_yc += other.sum_yc;
+        self.sum_brier_c += other.sum_brier_c;
+        self.sum_n += other.sum_n;
+        self.sum_yn += other.sum_yn;
+        self.sum_brier_n += other.sum_brier_n;
+        self.sum_r += other.sum_r;
+        self.sum_yr += other.sum_yr;
+        self.sum_abs_r += other.sum_abs_r;
+        self.sum_w += other.sum_w;
+        self.sum_yw += other.sum_yw;
+        self.sum_brier_w += other.sum_brier_w;
+        self.sum_m += other.sum_m;
+        self.sum_ym += other.sum_ym;
+        self.sum_abs_m += other.sum_abs_m;
+    }
+
     fn format_row(&self, label: &str) -> String {
         if self.n == 0 {
             return format!("  {label:7} | n=     0 |");
@@ -2001,19 +2100,16 @@ impl CalibAgg {
 struct CalibStep {
     round: usize,
     pre_lp: i32,
-    busts_so_far: u16,
-    toast_d: f32,
     pred: Val5,
-    round_cleared: bool,
-    player_busted: bool,
-    done: bool,
-    cleared: bool,
+    event: McStepEvent,
 }
 
 #[derive(Clone, Copy, Default)]
 struct PhaseOracleCell {
     n: usize,
-    dis: usize,
+    dis_hier: usize,
+    dis_flat: usize,
+    hier_vs_flat: usize,
     kl_sum: f64,
     p_star_sum: f64,
 }
@@ -2021,7 +2117,9 @@ struct PhaseOracleCell {
 impl PhaseOracleCell {
     fn merge(&mut self, other: &Self) {
         self.n += other.n;
-        self.dis += other.dis;
+        self.dis_hier += other.dis_hier;
+        self.dis_flat += other.dis_flat;
+        self.hier_vs_flat += other.hier_vs_flat;
         self.kl_sum += other.kl_sum;
         self.p_star_sum += other.p_star_sum;
     }
@@ -2032,13 +2130,62 @@ impl PhaseOracleCell {
         }
         let nf = self.n as f64;
         format!(
-            "{:5.1}%({:5}) kl={:.3} p*={:.2}",
-            (self.dis as f64) * 100.0 / nf,
+            "h={:5.1}% f={:5.1}% hf={:4.1}%({:5}) kl={:.3} p*={:.2}",
+            (self.dis_hier as f64) * 100.0 / nf,
+            (self.dis_flat as f64) * 100.0 / nf,
+            (self.hier_vs_flat as f64) * 100.0 / nf,
             self.n,
             self.kl_sum / nf,
             self.p_star_sum / nf,
         )
     }
+}
+
+fn accumulate_calib_trace(
+    trace: &[CalibStep],
+    final_cleared: bool,
+    final_busts: u16,
+    bins: &mut [CalibAgg; 9],
+) {
+    let mut acc = McReverseAcc::new(final_cleared, final_busts);
+    for s in trace.iter().rev() {
+        let t = acc.step_rev(s.event);
+        let yc = f64::from(t.y_c);
+        let yn = f64::from(t.y_n);
+        let rem_rounds = f64::from(t.rem_rounds);
+        let yw = f64::from(t.y_w);
+        let ym = yw * f64::from(t.y_t);
+        let r_bin = match s.round {
+            1..=8 => 0,
+            9 => 1,
+            10..=18 => 2,
+            19..=50 => 3,
+            51..=80 => 4,
+            _ => 5,
+        };
+        bins[r_bin].push(s.pred, yc, yn, rem_rounds, yw, ym);
+        bins[if s.pre_lp == 0 { 6 } else { 7 }].push(s.pred, yc, yn, rem_rounds, yw, ym);
+        bins[8].push(s.pred, yc, yn, rem_rounds, yw, ym);
+    }
+}
+
+fn select_flat_prior_action(
+    state: &ChallengeState,
+    eff: &[bool; NUM_ACTIONS],
+    lp: &[f32],
+) -> usize {
+    let classes = build_action_classes(state, eff, lp);
+    if classes.is_empty() {
+        return 0;
+    }
+    classes
+        .into_iter()
+        .max_by(|a, b| {
+            a.log_prior
+                .total_cmp(&b.log_prior)
+                .then_with(|| b.rep.cmp(&a.rep))
+        })
+        .map_or(0, |c| c.rep)
 }
 
 #[derive(Default)]
@@ -2049,8 +2196,6 @@ struct ShopAudit {
     pol_leave_srch_buy_common: usize,
     pol_leave_srch_buy_unique: usize,
     pol_buy_srch_buy_diff: usize,
-    prior_n: usize,
-    prior_dis: usize,
     per_soul: Vec<[usize; 2]>,
 }
 
@@ -2070,8 +2215,6 @@ impl ShopAudit {
         self.pol_leave_srch_buy_common += other.pol_leave_srch_buy_common;
         self.pol_leave_srch_buy_unique += other.pol_leave_srch_buy_unique;
         self.pol_buy_srch_buy_diff += other.pol_buy_srch_buy_diff;
-        self.prior_n += other.prior_n;
-        self.prior_dis += other.prior_dis;
         self.ensure_len(other.per_soul.len());
         for (dst, src) in self.per_soul.iter_mut().zip(other.per_soul.iter()) {
             dst[0] += src[0];
@@ -2109,7 +2252,7 @@ pub fn diagnose_model(
     search_episodes: usize,
     sims: usize,
     base_seed: u64,
-) {
+) -> Result<()> {
     let cpu_net = cpu_net_from_model(net);
 
     if episodes > 0 {
@@ -2127,7 +2270,7 @@ pub fn diagnose_model(
         let mut mask_buf = Vec::new();
         let mut lp_vec = Vec::new();
         let mut val_vec = Vec::new();
-        let mut bins: Vec<CalibAgg> = vec![CalibAgg::default(); 9];
+        let mut bins: [CalibAgg; 9] = std::array::from_fn(|_| CalibAgg::default());
         let mut completed_cnt = 0usize;
         let mut incomplete_cnt = 0usize;
         let mut cleared_cnt = 0usize;
@@ -2149,6 +2292,12 @@ pub fn diagnose_model(
                     states[ep_idx].legal_action_mask(data, m);
                 });
             cpu_net.infer_batch_full(&obs_buf, &mask_buf, n, &mut lp_vec, &mut val_vec);
+            if lp_vec[..n * NUM_ACTIONS].iter().any(|x| !x.is_finite()) {
+                anyhow::bail!("non-finite actor output in diagnose policy calibration");
+            }
+            if val_vec[..n].iter().any(|v| !v.is_finite()) {
+                anyhow::bail!("non-finite critic output in diagnose policy calibration");
+            }
             let mut next_active = Vec::with_capacity(n);
             for (row, &ep_idx) in active.iter().enumerate() {
                 let st = &states[ep_idx];
@@ -2165,20 +2314,15 @@ pub fn diagnose_model(
                     &lp_vec[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS],
                     mask_arr,
                 );
-                let toast_d = if is_toast_action(st, act) { 1.0 } else { 0.0 };
+                let is_toast = is_toast_action(st, act);
                 let res = states[ep_idx].step(data, act);
                 steps_taken[ep_idx] += 1;
                 turn80[ep_idx].observe(&states[ep_idx]);
                 traces[ep_idx].push(CalibStep {
                     round,
                     pre_lp,
-                    busts_so_far,
-                    toast_d,
                     pred: val_vec[row],
-                    round_cleared: res.round_cleared,
-                    player_busted: res.player_busted,
-                    done: res.done,
-                    cleared: res.cleared,
+                    event: McStepEvent::from_step(busts_so_far, is_toast, &res),
                 });
                 if res.done {
                     completed_cnt += 1;
@@ -2188,52 +2332,12 @@ pub fn diagnose_model(
                             nd_cnt += 1;
                         }
                     }
-                    let final_busts = states[ep_idx].total_busts;
-                    let yc = if res.cleared { 1.0f64 } else { 0.0f64 };
-                    let mut next_won = false;
-                    let mut next_rem_toasts = 0.0f32;
-                    let mut next_rem_rounds = 0.0f64;
-                    for s in traces[ep_idx].iter().rev() {
-                        let (yw, yt) = if s.cleared || s.round_cleared {
-                            next_won = true;
-                            next_rem_toasts = s.toast_d;
-                            next_rem_rounds = (next_rem_rounds + 1.0).min(99.0);
-                            (1.0f64, s.toast_d as f64)
-                        } else if s.player_busted || s.done {
-                            next_won = false;
-                            next_rem_toasts = 0.0;
-                            (0.0f64, 0.0f64)
-                        } else if next_won {
-                            next_rem_toasts += s.toast_d;
-                            (1.0f64, next_rem_toasts as f64)
-                        } else {
-                            (0.0f64, 0.0f64)
-                        };
-                        let yn = if res.cleared && final_busts == s.busts_so_far {
-                            1.0f64
-                        } else {
-                            0.0f64
-                        };
-                        let ym = yw * yt;
-                        let r_bin = match s.round {
-                            1..=8 => 0,
-                            9 => 1,
-                            10..=18 => 2,
-                            19..=50 => 3,
-                            51..=80 => 4,
-                            _ => 5,
-                        };
-                        bins[r_bin].push(s.pred, yc, yn, next_rem_rounds, yw, ym);
-                        bins[if s.pre_lp == 0 { 6 } else { 7 }].push(
-                            s.pred,
-                            yc,
-                            yn,
-                            next_rem_rounds,
-                            yw,
-                            ym,
-                        );
-                        bins[8].push(s.pred, yc, yn, next_rem_rounds, yw, ym);
-                    }
+                    accumulate_calib_trace(
+                        &traces[ep_idx],
+                        res.cleared,
+                        states[ep_idx].total_busts,
+                        &mut bins,
+                    );
                     traces[ep_idx].clear();
                 } else if steps_taken[ep_idx] >= MAX_EPISODE_STEPS_SAFETY {
                     incomplete_cnt += 1;
@@ -2261,153 +2365,225 @@ pub fn diagnose_model(
     }
 
     if search_episodes > 0 {
-        let per_ep: Vec<OracleMatrix> = (0..search_episodes)
+        let per_ep: Vec<(OracleMatrix, [CalibAgg; 9], bool, bool, bool, usize)> = (0
+            ..search_episodes)
             .into_par_iter()
-            .map(|e| {
-                let mut st = ChallengeState::new(data, base_seed.wrapping_add(e as u64));
-                let mut mask = [false; NUM_ACTIONS];
-                let mut mat = OracleMatrix::default();
-                mat.shop.ensure_len(data.souls.len());
-                let mut steps = 0usize;
-                while !st.is_terminal() && steps < MAX_EPISODE_STEPS_SAFETY {
-                    st.legal_action_mask(data, &mut mask);
-                    let act = if let Some(forced) = sole_equiv_class_action(data, &st, &mask) {
-                        forced
-                    } else {
-                        let dec = run_search_cpu(data, &cpu_net, &st, sims, None);
-                        let lp_pol = &dec.root_lp;
-                        let eff = effective_action_mask(data, &st, &mask);
-                        let pol_act = select_greedy_action(&st, lp_pol, &eff);
-                        let disagreed = pol_act != dec.action
-                            && !((9..27).contains(&pol_act)
-                                && (9..27).contains(&dec.action)
-                                && 9 + ((pol_act - 9) / 3) * 3 == 9 + ((dec.action - 9) / 3) * 3
-                                && are_slots_symmetric(
-                                    &st,
-                                    (pol_act - 9) % 3,
-                                    (dec.action - 9) % 3,
-                                ));
-                        let kl = dec
-                            .pi_imp
-                            .iter()
-                            .enumerate()
-                            .filter(|&(_, &ps)| ps > 1e-7)
-                            .map(|(a, &ps)| (ps as f64) * ((ps as f64).ln() - (lp_pol[a] as f64)))
-                            .sum::<f64>()
-                            .max(0.0);
-                        let p_star = lp_pol[dec.action].exp() as f64;
-                        let ph_idx = match st.phase {
-                            Phase::BoardReroll => 0,
-                            Phase::TrickPhase => 1,
-                            Phase::SelectGlass => 2,
-                            Phase::DiscardExcess => 3,
-                            Phase::FamRuleSuggest => 4,
-                            Phase::SoulShop => 5,
-                            Phase::Terminal { .. } => 0,
-                        };
-                        let z_idx = usize::from(st.lp != 0);
-                        let cell = &mut mat.cells[ph_idx][z_idx];
-                        cell.n += 1;
-                        if disagreed {
-                            cell.dis += 1;
+            .map(
+                |e| -> Result<(OracleMatrix, [CalibAgg; 9], bool, bool, bool, usize)> {
+                    let mut st = ChallengeState::new(data, base_seed.wrapping_add(e as u64));
+                    let mut obs = [0.0f32; OBS_DIM];
+                    let mut mask = [false; NUM_ACTIONS];
+                    let mut pred_buf = [Val5::ZERO; 1];
+                    let mut batch = WaveBatch::new();
+                    let mut c_buf = Vec::new();
+                    let mut a_buf = Vec::new();
+                    let mut trace: Vec<CalibStep> = Vec::with_capacity(256);
+                    let mut turn80 = Turn80Tracker::default();
+                    turn80.observe(&st);
+                    let mut mat = OracleMatrix::default();
+                    mat.shop.ensure_len(data.souls.len());
+                    let mut steps = 0usize;
+                    let mut done = false;
+                    let mut cleared = false;
+                    while !st.is_terminal() && steps < MAX_EPISODE_STEPS_SAFETY {
+                        let round = st.round;
+                        let pre_lp = st.lp;
+                        let busts_so_far = st.total_busts;
+                        st.write_obs(data, &mut obs);
+                        st.legal_action_mask(data, &mut mask);
+                        cpu_net.infer_batch_critic_seq(&obs, 1, &mut pred_buf);
+                        if !pred_buf[0].is_finite() {
+                            anyhow::bail!(
+                                "non-finite critic output in diagnose clean-search calibration"
+                            );
                         }
-                        cell.kl_sum += kl;
-                        cell.p_star_sum += p_star;
-
-                        let regime = if st.round <= 18 {
-                            &mut mat.early
+                        let act = if let Some(forced) = sole_equiv_class_action(data, &st, &mask) {
+                            forced
                         } else {
-                            &mut mat.late
-                        };
-                        regime.n += 1;
-                        if disagreed {
-                            regime.dis += 1;
-                        }
-                        regime.kl_sum += kl;
-                        regime.p_star_sum += p_star;
-
-                        if st.phase == Phase::SoulShop {
-                            if let Some(top_prior) = dec.candidates.iter().max_by(|a, b| {
-                                a.prior
-                                    .total_cmp(&b.prior)
-                                    .then_with(|| b.action.cmp(&a.action))
-                            }) {
-                                mat.shop.prior_n += 1;
-                                if top_prior.action != dec.action {
-                                    mat.shop.prior_dis += 1;
-                                }
-                            }
-                            let sr_idx = if st.shop_is_lose {
-                                3
-                            } else if st.round <= 17 {
-                                0
-                            } else if st.round <= 50 {
-                                1
-                            } else {
-                                2
+                            let dec = run_search_cpu_checked(
+                                data, &cpu_net, &st, sims, None, &mut batch, &mut c_buf, &mut a_buf,
+                            )?;
+                            let lp_pol = &dec.root_lp;
+                            let eff = effective_action_mask(data, &st, &mask);
+                            let hier_act = select_greedy_action(&st, lp_pol, &eff);
+                            let flat_act = select_flat_prior_action(&st, &eff, lp_pol);
+                            let dis_hier = hier_act != dec.action;
+                            let dis_flat = flat_act != dec.action;
+                            let hier_vs_flat = hier_act != flat_act;
+                            let kl = dec
+                                .pi_imp
+                                .iter()
+                                .enumerate()
+                                .filter(|&(_, &ps)| ps > 1e-7)
+                                .map(|(a, &ps)| {
+                                    (ps as f64) * ((ps as f64).ln() - (lp_pol[a] as f64))
+                                })
+                                .sum::<f64>()
+                                .max(0.0);
+                            let p_star = lp_pol[dec.action].exp() as f64;
+                            let ph_idx = match st.phase {
+                                Phase::BoardReroll => 0,
+                                Phase::TrickPhase => 1,
+                                Phase::SelectGlass => 2,
+                                Phase::DiscardExcess => 3,
+                                Phase::FamRuleSuggest => 4,
+                                Phase::SoulShop => 5,
+                                Phase::Terminal { .. } => 0,
                             };
-                            let sc = &mut mat.shop.regimes[sr_idx];
-                            sc.n += 1;
-                            if disagreed {
-                                sc.dis += 1;
-                            }
-                            sc.kl_sum += kl;
-                            sc.p_star_sum += p_star;
-                            if disagreed {
-                                let leave = Action::LeaveSoulShop.to_index();
-                                let pol_slot = (44..47).contains(&pol_act).then_some(pol_act - 44);
-                                let srch_slot =
-                                    (44..47).contains(&dec.action).then_some(dec.action - 44);
-                                match (pol_slot, srch_slot) {
-                                    (Some(ps), None) if dec.action == leave => {
-                                        if let Some(s_idx) = st.shop_offers[ps] {
-                                            if data.souls[s_idx].category == SoulCategory::Common {
-                                                mat.shop.pol_buy_common_srch_leave += 1;
-                                            } else {
-                                                mat.shop.pol_buy_unique_srch_leave += 1;
+                            let z_idx = usize::from(st.lp != 0);
+                            let cell = &mut mat.cells[ph_idx][z_idx];
+                            cell.n += 1;
+                            cell.dis_hier += usize::from(dis_hier);
+                            cell.dis_flat += usize::from(dis_flat);
+                            cell.hier_vs_flat += usize::from(hier_vs_flat);
+                            cell.kl_sum += kl;
+                            cell.p_star_sum += p_star;
+
+                            let regime = if st.round <= 18 {
+                                &mut mat.early
+                            } else {
+                                &mut mat.late
+                            };
+                            regime.n += 1;
+                            regime.dis_hier += usize::from(dis_hier);
+                            regime.dis_flat += usize::from(dis_flat);
+                            regime.hier_vs_flat += usize::from(hier_vs_flat);
+                            regime.kl_sum += kl;
+                            regime.p_star_sum += p_star;
+
+                            if st.phase == Phase::SoulShop {
+                                let sr_idx = if st.shop_is_lose {
+                                    3
+                                } else if st.round <= 17 {
+                                    0
+                                } else if st.round <= 50 {
+                                    1
+                                } else {
+                                    2
+                                };
+                                let sc = &mut mat.shop.regimes[sr_idx];
+                                sc.n += 1;
+                                sc.dis_hier += usize::from(dis_hier);
+                                sc.dis_flat += usize::from(dis_flat);
+                                sc.hier_vs_flat += usize::from(hier_vs_flat);
+                                sc.kl_sum += kl;
+                                sc.p_star_sum += p_star;
+                                if dis_hier {
+                                    let leave = Action::LeaveSoulShop.to_index();
+                                    let pol_slot =
+                                        (44..47).contains(&hier_act).then_some(hier_act - 44);
+                                    let srch_slot =
+                                        (44..47).contains(&dec.action).then_some(dec.action - 44);
+                                    match (pol_slot, srch_slot) {
+                                        (Some(ps), None) if dec.action == leave => {
+                                            if let Some(s_idx) = st.shop_offers[ps] {
+                                                if data.souls[s_idx].category
+                                                    == SoulCategory::Common
+                                                {
+                                                    mat.shop.pol_buy_common_srch_leave += 1;
+                                                } else {
+                                                    mat.shop.pol_buy_unique_srch_leave += 1;
+                                                }
+                                                mat.shop.per_soul[s_idx][0] += 1;
                                             }
-                                            mat.shop.per_soul[s_idx][0] += 1;
                                         }
-                                    }
-                                    (None, Some(ss)) if pol_act == leave => {
-                                        if let Some(s_idx) = st.shop_offers[ss] {
-                                            if data.souls[s_idx].category == SoulCategory::Common {
-                                                mat.shop.pol_leave_srch_buy_common += 1;
-                                            } else {
-                                                mat.shop.pol_leave_srch_buy_unique += 1;
+                                        (None, Some(ss)) if hier_act == leave => {
+                                            if let Some(s_idx) = st.shop_offers[ss] {
+                                                if data.souls[s_idx].category
+                                                    == SoulCategory::Common
+                                                {
+                                                    mat.shop.pol_leave_srch_buy_common += 1;
+                                                } else {
+                                                    mat.shop.pol_leave_srch_buy_unique += 1;
+                                                }
+                                                mat.shop.per_soul[s_idx][1] += 1;
                                             }
-                                            mat.shop.per_soul[s_idx][1] += 1;
                                         }
+                                        (Some(ps), Some(ss)) => {
+                                            mat.shop.pol_buy_srch_buy_diff += 1;
+                                            if let Some(s_idx) = st.shop_offers[ps] {
+                                                mat.shop.per_soul[s_idx][0] += 1;
+                                            }
+                                            if let Some(s_idx) = st.shop_offers[ss] {
+                                                mat.shop.per_soul[s_idx][1] += 1;
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    (Some(ps), Some(ss)) => {
-                                        mat.shop.pol_buy_srch_buy_diff += 1;
-                                        if let Some(s_idx) = st.shop_offers[ps] {
-                                            mat.shop.per_soul[s_idx][0] += 1;
-                                        }
-                                        if let Some(s_idx) = st.shop_offers[ss] {
-                                            mat.shop.per_soul[s_idx][1] += 1;
-                                        }
-                                    }
-                                    _ => {}
                                 }
                             }
+                            dec.action
+                        };
+                        let is_toast = is_toast_action(&st, act);
+                        let res = st.step(data, act);
+                        steps += 1;
+                        turn80.observe(&st);
+                        trace.push(CalibStep {
+                            round,
+                            pre_lp,
+                            pred: pred_buf[0],
+                            event: McStepEvent::from_step(busts_so_far, is_toast, &res),
+                        });
+                        if res.done {
+                            done = true;
+                            cleared = res.cleared;
+                            break;
                         }
-                        pol_act
-                    };
-                    st.step(data, act);
-                    steps += 1;
-                }
-                mat
-            })
-            .collect();
+                    }
+                    let mut ep_bins: [CalibAgg; 9] = std::array::from_fn(|_| CalibAgg::default());
+                    if done {
+                        accumulate_calib_trace(&trace, cleared, st.total_busts, &mut ep_bins);
+                    }
+                    Ok((
+                        mat,
+                        ep_bins,
+                        done,
+                        cleared,
+                        cleared && st.total_busts == 0,
+                        turn80.entries,
+                    ))
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
 
         let mut total = OracleMatrix::default();
-        for m in &per_ep {
+        let mut s_bins: [CalibAgg; 9] = std::array::from_fn(|_| CalibAgg::default());
+        let mut s_completed = 0usize;
+        let mut s_cleared = 0usize;
+        let mut s_nd = 0usize;
+        let mut s_t80 = 0usize;
+        for (m, b, done, clr, nd, t80) in &per_ep {
             total.merge(m);
+            for i in 0..9 {
+                s_bins[i].merge(&b[i]);
+            }
+            if *done {
+                s_completed += 1;
+                if *clr {
+                    s_cleared += 1;
+                }
+                if *nd {
+                    s_nd += 1;
+                }
+            }
+            s_t80 += *t80;
+        }
+        let s_inc = search_episodes.saturating_sub(s_completed);
+        let s_denom = search_episodes.max(1) as f64;
+        println!(
+            "=== VAL5 CRITIC CALIBRATION (CLEAN-SEARCH) (sims={sims}, eps={s_completed}/{search_episodes}, inc={s_inc}, t80={s_t80}, seed={base_seed}, clr={:.1}%, nd={:.1}%) ===",
+            (s_cleared as f64) * 100.0 / s_denom,
+            (s_nd as f64) * 100.0 / s_denom,
+        );
+        let labels = [
+            "R1-8", "R9*", "R10-18", "R19-50", "R51-80", "R81-99", "LP=0", "LP>=1", "ALL",
+        ];
+        for (i, label) in labels.iter().enumerate() {
+            println!("{}", s_bins[i].format_row(label));
         }
 
         println!(
-            "=== POLICY vs GUMBEL-CBMCTS (sims={sims}, eps={search_episodes}, seed={base_seed}) ==="
+            "=== POLICY vs GUMBEL-CBMCTS (sims={sims}, eps={search_episodes}, seed={base_seed}; h=search_vs_hier, f=search_vs_flat_prior, hf=hier_vs_flat) ==="
         );
         let phase_names = [
             "BoardReroll",
@@ -2446,25 +2622,31 @@ pub fn diagnose_model(
             total.late.fmt_short(),
         );
         let sh = &total.shop;
+        let hb_sl = sh.pol_buy_common_srch_leave + sh.pol_buy_unique_srch_leave;
+        let hl_sb = sh.pol_leave_srch_buy_common + sh.pol_leave_srch_buy_unique;
+        let mut sh_all = PhaseOracleCell::default();
+        for r in &sh.regimes {
+            sh_all.merge(r);
+        }
         println!("=== SOULSHOP DISAGREEMENT BREAKDOWN ===");
         let sh_names = ["Win R1-17", "Win R18-50", "Win R51-99", "Lose Shop"];
         for (i, nm) in sh_names.iter().enumerate() {
             println!("  {nm:11} | {}", sh.regimes[i].fmt_short());
         }
         println!(
-            "  Error types | Pol=BuyCom/Srch=Leave={} | Pol=BuyUnq/Srch=Leave={} | Pol=Leave/Srch=BuyCom={} | Pol=Leave/Srch=BuyUnq={} | BuyA!=BuyB={} | prior_dis={:.1}%({}/{})",
+            "  Cross-tab   | hB->sL={hb_sl} (com={}, unq={}) | hL->sB={hl_sb} (com={}, unq={}) | BuyA!=BuyB={} | flat_dis={:.1}%({}/{})",
             sh.pol_buy_common_srch_leave,
             sh.pol_buy_unique_srch_leave,
             sh.pol_leave_srch_buy_common,
             sh.pol_leave_srch_buy_unique,
             sh.pol_buy_srch_buy_diff,
-            if sh.prior_n > 0 {
-                (sh.prior_dis as f64) * 100.0 / (sh.prior_n as f64)
+            if sh_all.n > 0 {
+                (sh_all.dis_flat as f64) * 100.0 / (sh_all.n as f64)
             } else {
                 0.0
             },
-            sh.prior_dis,
-            sh.prior_n,
+            sh_all.dis_flat,
+            sh_all.n,
         );
         let mut soul_rows: Vec<(usize, usize, usize)> = sh
             .per_soul
@@ -2482,6 +2664,7 @@ pub fn diagnose_model(
             );
         }
     }
+    Ok(())
 }
 
 fn print_autopsy(data: &GameData, summary: &EvalSummary, diags: &[EpisodeDiag]) {
@@ -3098,19 +3281,27 @@ mod tests {
         let data = GameData::load_default().unwrap();
         let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
 
-        let empty_rand = eval_cliff_snapshots(&data, None, &[], AgentMode::Random, 42);
+        let empty_rand = eval_cliff_snapshots(&data, None, &[], AgentMode::Random, 42).unwrap();
         assert_eq!(empty_rand.agent, "random");
         assert_eq!(empty_rand.snapshots, 0);
         assert_eq!(empty_rand.rescue_clear_rate, 0.0);
         assert!(empty_rand.wall_secs.is_finite());
 
-        let empty_pol = eval_cliff_snapshots(&data, Some(&net), &[], AgentMode::Policy, 42);
+        let empty_pol =
+            eval_cliff_snapshots(&data, Some(&net), &[], AgentMode::Policy, 42).unwrap();
         assert_eq!(empty_pol.snapshots, 0);
 
         let mut term = ChallengeState::new(&data, 1);
         term.phase = Phase::Terminal { cleared: false };
-        let only_term = eval_cliff_snapshots(&data, Some(&net), &[term], AgentMode::Search(4), 42);
-        assert_eq!(only_term.agent, "search-4");
+        let only_term = eval_cliff_snapshots(
+            &data,
+            Some(&net),
+            &[term],
+            AgentMode::Search(pukey_engine::search::MIN_SEARCH_SIMS),
+            42,
+        )
+        .unwrap();
+        assert_eq!(only_term.agent, "search-25");
         assert_eq!(only_term.snapshots, 0);
 
         let line = format_cliff_summary(&empty_rand);
@@ -3132,16 +3323,30 @@ mod tests {
             })
             .collect();
 
-        let p1 = eval_cliff_snapshots(&data, Some(&net), &snaps, AgentMode::Policy, 12345);
-        let p2 = eval_cliff_snapshots(&data, Some(&net), &snaps, AgentMode::Policy, 12345);
+        let p1 = eval_cliff_snapshots(&data, Some(&net), &snaps, AgentMode::Policy, 12345).unwrap();
+        let p2 = eval_cliff_snapshots(&data, Some(&net), &snaps, AgentMode::Policy, 12345).unwrap();
         assert_eq!(p1.snapshots, snaps.len());
         assert_eq!(p1.rescue_clear_rate, p2.rescue_clear_rate);
         assert_eq!(p1.clean_rescue_rate, p2.clean_rescue_rate);
         assert_eq!(p1.round_survival_rate, p2.round_survival_rate);
         assert_eq!(p1.mean_rounds_gained, p2.mean_rounds_gained);
 
-        let s1 = eval_cliff_snapshots(&data, Some(&net), &snaps, AgentMode::Search(4), 12345);
-        let s2 = eval_cliff_snapshots(&data, Some(&net), &snaps, AgentMode::Search(4), 12345);
+        let s1 = eval_cliff_snapshots(
+            &data,
+            Some(&net),
+            &snaps,
+            AgentMode::Search(pukey_engine::search::MIN_SEARCH_SIMS),
+            12345,
+        )
+        .unwrap();
+        let s2 = eval_cliff_snapshots(
+            &data,
+            Some(&net),
+            &snaps,
+            AgentMode::Search(pukey_engine::search::MIN_SEARCH_SIMS),
+            12345,
+        )
+        .unwrap();
         assert_eq!(s1.snapshots, snaps.len());
         assert_eq!(s1.rescue_clear_rate, s2.rescue_clear_rate);
         assert_eq!(s1.clean_rescue_rate, s2.clean_rescue_rate);
@@ -3184,7 +3389,8 @@ mod tests {
             std::slice::from_ref(&snap_clear),
             AgentMode::Random,
             77,
-        );
+        )
+        .unwrap();
         assert_eq!(clear_only.snapshots, 1);
         assert_eq!(clear_only.round_survival_rate, 1.0);
         assert!(clear_only.mean_rounds_gained >= 1.0);
@@ -3195,12 +3401,14 @@ mod tests {
             std::slice::from_ref(&snap_bust),
             AgentMode::Random,
             77,
-        );
+        )
+        .unwrap();
         assert_eq!(bust_only.snapshots, 1);
         assert_eq!(bust_only.round_survival_rate, 0.0);
 
         let mixed =
-            eval_cliff_snapshots(&data, None, &[snap_clear, snap_bust], AgentMode::Random, 77);
+            eval_cliff_snapshots(&data, None, &[snap_clear, snap_bust], AgentMode::Random, 77)
+                .unwrap();
         assert_eq!(mixed.snapshots, 2);
         assert!((mixed.round_survival_rate - 0.5).abs() < 1e-12);
     }
@@ -3224,9 +3432,14 @@ mod tests {
         let mut st_80 = ChallengeState::new(&data, 21);
         st_80.turn_in_round = 80;
 
-        for mode in [AgentMode::Random, AgentMode::Policy, AgentMode::Search(4)] {
+        for mode in [
+            AgentMode::Random,
+            AgentMode::Policy,
+            AgentMode::Search(pukey_engine::search::DEFAULT_SEARCH_SIMS),
+        ] {
             let s =
-                eval_cliff_snapshots(&data, Some(&net), &[st_79.clone(), st_80.clone()], mode, 11);
+                eval_cliff_snapshots(&data, Some(&net), &[st_79.clone(), st_80.clone()], mode, 11)
+                    .unwrap();
             assert_eq!(s.snapshots, 2, "turn>=80 must remain inside denominator");
             assert_eq!(s.incomplete, 0);
             assert!(
@@ -3244,11 +3457,14 @@ mod tests {
         let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu_net = cpu_net_from_model(&net);
         let mut ev = WaveEvaluator::Cpu(&cpu_net);
-        let (batched8, b8_diags) = eval_greedy_policy_with_evaluator(&data, &mut ev, 8, 777, None);
+        let (batched8, b8_diags) =
+            eval_greedy_policy_with_evaluator(&data, &mut ev, 8, 777, None).unwrap();
         let (unbatched7, u7_diags) =
-            eval_greedy_policy_with_evaluator(&data, &mut ev, 7, 777, None);
-        let (traced, _) = eval_greedy_policy_with_evaluator(&data, &mut ev, 1, 777, Some(999));
-        let (single0, s0_diags) = eval_greedy_policy_with_evaluator(&data, &mut ev, 1, 777, None);
+            eval_greedy_policy_with_evaluator(&data, &mut ev, 7, 777, None).unwrap();
+        let (traced, _) =
+            eval_greedy_policy_with_evaluator(&data, &mut ev, 1, 777, Some(999)).unwrap();
+        let (single0, s0_diags) =
+            eval_greedy_policy_with_evaluator(&data, &mut ev, 1, 777, None).unwrap();
         assert_eq!(batched8.episodes, 8);
         assert_eq!(unbatched7.episodes, 7);
         for d7 in &u7_diags {
@@ -3363,15 +3579,25 @@ mod tests {
     #[test]
     fn eval_near_u64_max_seed_wraps_without_overflow() {
         let data = GameData::load_default().unwrap();
-        let rand_sum = eval_agent(&data, AgentMode::Random, None, 2, u64::MAX, false, None);
+        let rand_sum =
+            eval_agent(&data, AgentMode::Random, None, 2, u64::MAX, false, None).unwrap();
         assert_eq!(rand_sum.episodes, 2);
 
         let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
         let cpu_net = cpu_net_from_model(&net);
         let mut ev = WaveEvaluator::Cpu(&cpu_net);
-        let (pol_sum, _) = eval_greedy_policy_with_evaluator(&data, &mut ev, 2, u64::MAX, None);
+        let (pol_sum, _) =
+            eval_greedy_policy_with_evaluator(&data, &mut ev, 2, u64::MAX, None).unwrap();
         assert_eq!(pol_sum.episodes, 2);
-        let (srch_sum, _) = eval_search_with_evaluator(&data, &mut ev, 2, 1, u64::MAX, None);
+        let (srch_sum, _) = eval_search_with_evaluator(
+            &data,
+            &mut ev,
+            2,
+            pukey_engine::search::MIN_SEARCH_SIMS,
+            u64::MAX,
+            None,
+        )
+        .unwrap();
         assert_eq!(srch_sum.episodes, 2);
     }
 
@@ -3404,7 +3630,7 @@ mod tests {
         loaded[0].legal_action_mask(&data, &mut mask);
         assert!(!mask[Action::UseDoubleFist.to_index()]);
 
-        let summary = eval_cliff_snapshots(&data, None, &loaded, AgentMode::Random, 1);
+        let summary = eval_cliff_snapshots(&data, None, &loaded, AgentMode::Random, 1).unwrap();
         assert_eq!(summary.snapshots, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3459,5 +3685,236 @@ mod tests {
             "select_policy_action picked zero-info Check action {chosen}"
         );
         assert_eq!(chosen, Action::UseCoolOff.to_index());
+    }
+
+    #[test]
+    fn incomplete_summary_with_higher_score_rejected_by_validity_and_ranking() {
+        let base = EvalSummary {
+            agent: "search-32".to_string(),
+            episodes: 10,
+            incomplete: 0,
+            turn80_entries: 0,
+            episodes_with_turn80: 0,
+            mean_round: 50.0,
+            median_round: 50.0,
+            max_round: 99,
+            clear_rate: 0.5,
+            zero_death_rate: 0.2,
+            mean_final_level: 10.0,
+            mean_final_coins: 100.0,
+            mean_lp_remaining: 1.0,
+            mean_turns_per_round: 10.0,
+            total_steps: 500,
+            wall_secs: 1.0,
+        };
+        let inc_higher = EvalSummary {
+            incomplete: 1,
+            clear_rate: 0.9,
+            zero_death_rate: 0.9,
+            mean_round: 99.0,
+            ..base.clone()
+        };
+        assert!(!is_valid_eval(&inc_higher));
+        assert!(!is_better_eval(&inc_higher, &base));
+        assert!(is_better_eval(&base, &inc_higher));
+    }
+
+    #[test]
+    fn eval_cliff_and_diagnose_reject_non_finite_finite_weight_models() {
+        let data = GameData::load_default().unwrap();
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
+        {
+            let mut vars_a = net.actor_vs.variables_.lock().unwrap();
+            let mut vars_c = net.critic_vs.variables_.lock().unwrap();
+            tch::no_grad(|| {
+                for var in vars_a
+                    .named_variables
+                    .values_mut()
+                    .chain(vars_c.named_variables.values_mut())
+                {
+                    let _ = var.fill_(0.0);
+                }
+                let b = vars_a.named_variables.get_mut("actor.board.bias").unwrap();
+                let _ = b.narrow(0, 0, 1).fill_(f32::MAX as f64);
+                let _ = b.narrow(0, 1, 1).fill_(-(f32::MAX as f64));
+            });
+        }
+        assert!(net.check_finite().is_ok());
+        let cpu = cpu_net_from_model(&net);
+        let mut ev = WaveEvaluator::Cpu(&cpu);
+        let snap = ChallengeState::new(&data, 1);
+
+        assert!(eval_greedy_policy_with_evaluator(&data, &mut ev, 1, 1, None).is_err());
+        assert!(
+            eval_search_with_evaluator(
+                &data,
+                &mut ev,
+                1,
+                pukey_engine::search::MIN_SEARCH_SIMS,
+                1,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            eval_search_with_evaluator(
+                &data,
+                &mut ev,
+                1,
+                pukey_engine::search::MIN_SEARCH_SIMS,
+                1,
+                Some(1)
+            )
+            .is_err()
+        );
+        assert!(
+            eval_cliff_with_evaluator(
+                &data,
+                Some(&mut ev),
+                std::slice::from_ref(&snap),
+                AgentMode::Policy,
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            eval_cliff_with_evaluator(
+                &data,
+                Some(&mut ev),
+                std::slice::from_ref(&snap),
+                AgentMode::Search(pukey_engine::search::MIN_SEARCH_SIMS),
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            diagnose_model(&data, &net, 1, 0, pukey_engine::search::MIN_SEARCH_SIMS, 1).is_err()
+        );
+        assert!(
+            diagnose_model(&data, &net, 0, 1, pukey_engine::search::MIN_SEARCH_SIMS, 1).is_err()
+        );
+
+        // Finite-weight Critic overflow model must also be rejected across search, cliff, and diagnose.
+        let ov_net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
+        {
+            let mut vars_c = ov_net.critic_vs.variables_.lock().unwrap();
+            tch::no_grad(|| {
+                for var in vars_c.named_variables.values_mut() {
+                    let _ = var.fill_(0.0);
+                }
+                let _ = vars_c
+                    .named_variables
+                    .get_mut("critic.trunk.final_ln.bias")
+                    .unwrap()
+                    .narrow(0, 0, 1)
+                    .fill_(2.0);
+                let _ = vars_c
+                    .named_variables
+                    .get_mut("critic.head_fc1.weight")
+                    .unwrap()
+                    .narrow(0, 0, 1)
+                    .narrow(1, 0, 1)
+                    .fill_(f32::MAX as f64);
+            });
+        }
+        assert!(ov_net.check_finite().is_ok());
+        let ov_cpu = cpu_net_from_model(&ov_net);
+        let mut ov_ev = WaveEvaluator::Cpu(&ov_cpu);
+        assert!(
+            eval_search_with_evaluator(
+                &data,
+                &mut ov_ev,
+                1,
+                pukey_engine::search::MIN_SEARCH_SIMS,
+                1,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            eval_search_with_evaluator(
+                &data,
+                &mut ov_ev,
+                1,
+                pukey_engine::search::MIN_SEARCH_SIMS,
+                1,
+                Some(1)
+            )
+            .is_err()
+        );
+        assert!(
+            eval_cliff_with_evaluator(
+                &data,
+                Some(&mut ov_ev),
+                std::slice::from_ref(&snap),
+                AgentMode::Search(pukey_engine::search::MIN_SEARCH_SIMS),
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            diagnose_model(
+                &data,
+                &ov_net,
+                1,
+                0,
+                pukey_engine::search::MIN_SEARCH_SIMS,
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            diagnose_model(
+                &data,
+                &ov_net,
+                0,
+                1,
+                pukey_engine::search::MIN_SEARCH_SIMS,
+                1
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn accumulate_calib_trace_matches_shared_mc_targets_and_diagnose_smokes() {
+        let data = GameData::load_default().unwrap();
+        let mut trace = Vec::with_capacity(98);
+        let mut events = Vec::with_capacity(98);
+        for i in 0..98 {
+            let ev = McStepEvent::from_step(
+                0,
+                true,
+                &StepResult {
+                    round_cleared: true,
+                    round_advanced: i < 97,
+                    player_busted: false,
+                    done: i == 97,
+                    cleared: i == 97,
+                    round_reached: i + 1,
+                    reward: 0.0,
+                },
+            );
+            events.push(ev);
+            trace.push(CalibStep {
+                round: i + 1,
+                pre_lp: 1,
+                pred: Val5::ZERO,
+                event: ev,
+            });
+        }
+        let mut bins: [CalibAgg; 9] = std::array::from_fn(|_| CalibAgg::default());
+        accumulate_calib_trace(&trace, true, 0, &mut bins);
+        let mut res_obs = vec![(0, [0.0; OBS_DIM])];
+        let mut mc_out = Vec::new();
+        crate::train::compute_episode_mc_targets(&events, &mut res_obs, true, 0, &mut mc_out);
+        assert_eq!(bins[8].n, 98);
+        assert_eq!(mc_out.len(), 1);
+        assert_eq!(mc_out[0].y_r, (98.0f64 / 99.0) as f32);
+        // Sum of remaining rounds 1..=98 is 98*99/2 = 4851.
+        assert!((bins[8].sum_yr - 4851.0).abs() < 1e-9);
+
+        let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
+        diagnose_model(&data, &net, 1, 1, pukey_engine::search::MIN_SEARCH_SIMS, 42).unwrap();
     }
 }

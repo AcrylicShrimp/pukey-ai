@@ -4,17 +4,17 @@ use pukey_sim::state::{ChallengeState, FAM_LIMIT, Phase};
 use pukey_sim::{GameData, Rng};
 
 use crate::cpu_infer::CpuNet;
-use crate::{INV_MAX_ROUNDS, Val5, are_slots_symmetric, slot_equiv_mask};
+use crate::{
+    INV_MAX_ROUNDS, Val5, action_family_key, build_action_classes, collect_action_class_members,
+    logaddexp_f64, select_clean_class_idx,
+};
 
+pub const MIN_SEARCH_SIMS: usize = 25;
 pub const DEFAULT_SEARCH_SIMS: usize = 32;
 
-const ROOT_TOP_K: usize = 8;
 const WAVE_WIDTH: usize = 8;
 const MAX_DEPTH: usize = 20;
-const C_VISIT: f32 = 50.0;
-const C_SCALE: f32 = 0.1;
-const Q_SPAN_FLOOR: f32 = 0.020;
-const Q_SPAN_CAP: f32 = 0.25;
+const SEARCH_BETA: f32 = 50.0;
 const RESETTING_SHOT_K: usize = 4;
 
 const TAG_REROLL: u64 = 0x1111;
@@ -73,20 +73,6 @@ fn obs_bits_eq(a: &[f32; OBS_DIM], b_flat: &[f32]) -> bool {
     a.iter()
         .zip(b_flat.iter())
         .all(|(x, y)| x.to_bits() == y.to_bits())
-}
-
-#[inline]
-fn sanitize_lp(lp: f32) -> f32 {
-    if lp.is_finite() { lp } else { -1.0e9 }
-}
-
-#[inline]
-fn logaddexp(a: f32, b: f32) -> f32 {
-    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
-    if !hi.is_finite() {
-        return hi;
-    }
-    hi + (lo - hi).exp().ln_1p()
 }
 
 /// Exact mandatory-discard dominance: returns all legal actions for card types with
@@ -497,7 +483,8 @@ struct GOutcome {
     val: Val5,
     visits: u32,
     in_flight: u32,
-    resolved: bool,
+    fully_expanded: bool,
+    exact_terminal: bool,
 }
 
 struct GEdge {
@@ -505,12 +492,13 @@ struct GEdge {
     members: [usize; 3],
     members_len: u8,
     equiv_mask: u8,
+    family_key: usize,
     prior: f32,
-    prior_logit: f32,
-    gumbel: f32,
+    log_prior: f32,
     expanded: bool,
     expanding_in_wave: bool,
-    fully_resolved: bool,
+    fully_expanded: bool,
+    exact_terminal: bool,
     q_vec: Val5,
     q: f32,
     visits: u32,
@@ -525,11 +513,31 @@ struct GNode {
     v_mix_vec: Val5,
     actor_expanded: bool,
     actor_expanding_in_wave: bool,
-    fully_resolved: bool,
+    fully_expanded: bool,
+    exact_terminal: bool,
     total_visits: u32,
     in_flight: u32,
     edges_start: u32,
     edges_len: u16,
+}
+
+struct ShopEdge {
+    action: usize,
+    child_shop: Option<usize>,
+    exits_start: u32,
+    exits_len: u32,
+}
+
+struct ShopNode {
+    state: ChallengeState,
+    eff_mask: [bool; NUM_ACTIONS],
+    a_idx: Option<usize>,
+    edges_start: u32,
+    edges_len: u16,
+    chosen_q_vec: Val5,
+    chosen_exact_terminal: bool,
+    chosen_plan: [usize; 3],
+    chosen_plan_len: u8,
 }
 
 #[inline]
@@ -645,8 +653,8 @@ enum WaveJob {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SearchPhase {
     InitRoot,
-    PreExpand,
-    Halving,
+    Eq14,
+    ShopPrefix,
     Done,
 }
 
@@ -659,89 +667,21 @@ fn build_edges_into(
 ) -> (u32, u16) {
     let start = u32::try_from(edges_out.len()).expect("edge arena overflow");
     let eff_mask = effective_action_mask(data, st, legal_mask);
-    let mut class_members: [([usize; 3], u8, f32); NUM_ACTIONS] = [([0; 3], 0, 0.0); NUM_ACTIONS];
-    let mut cm_len = 0usize;
-    for act in 0..NUM_ACTIONS {
-        if !eff_mask[act] {
-            continue;
-        }
-        let act_lp = sanitize_lp(lp[act]);
-        if (9..27).contains(&act) {
-            let base = 9 + ((act - 9) / 3) * 3;
-            let slot = act - base;
-            let mut matched = false;
-            for entry in &mut class_members[..cm_len] {
-                let rep = entry.0[0];
-                if (9..27).contains(&rep) && 9 + ((rep - 9) / 3) * 3 == base {
-                    let rep_slot = rep - base;
-                    if are_slots_symmetric(st, rep_slot, slot) {
-                        let pos = entry.1 as usize;
-                        if pos < 3 {
-                            entry.0[pos] = act;
-                            entry.1 += 1;
-                        }
-                        entry.2 = logaddexp(entry.2, act_lp);
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if !matched {
-                class_members[cm_len] = ([act, 0, 0], 1, act_lp);
-                cm_len += 1;
-            }
-        } else {
-            class_members[cm_len] = ([act, 0, 0], 1, act_lp);
-            cm_len += 1;
-        }
-    }
-
-    if cm_len == 0 {
-        return (start, 0);
-    }
-
-    let mut max_lp = f32::NEG_INFINITY;
-    for &(_, _, clp) in &class_members[..cm_len] {
-        if clp > max_lp {
-            max_lp = clp;
-        }
-    }
-    let mut sum_e = 0.0f32;
-    let mut priors = [0.0f32; NUM_ACTIONS];
-    for (i, &(_, _, clp)) in class_members[..cm_len].iter().enumerate() {
-        let e = if max_lp.is_finite() {
-            (clp - max_lp).exp()
-        } else {
-            1.0
-        };
-        priors[i] = e;
-        sum_e += e;
-    }
-    if !sum_e.is_finite() || sum_e <= 0.0 {
-        let u = 1.0 / (cm_len as f32);
-        priors[..cm_len].fill(u);
-    } else {
-        let inv = 1.0 / sum_e;
-        for p in &mut priors[..cm_len] {
-            *p *= inv;
-        }
-    }
-
-    edges_out.reserve(cm_len);
-    for (i, &(members, members_len, _)) in class_members[..cm_len].iter().enumerate() {
-        let prior = priors[i];
-        let p_clamped = prior.max(1.0e-12);
+    let classes = build_action_classes(st, &eff_mask, lp);
+    edges_out.reserve(classes.len());
+    for c in classes {
         edges_out.push(GEdge {
-            action: members[0],
-            members,
-            members_len,
-            equiv_mask: slot_equiv_mask(&members[..members_len as usize]),
-            prior,
-            prior_logit: p_clamped.ln(),
-            gumbel: 0.0,
+            action: c.rep,
+            members: c.members,
+            members_len: c.members_len,
+            equiv_mask: c.equiv_mask,
+            family_key: c.family_key,
+            prior: c.prior,
+            log_prior: c.log_prior,
             expanded: false,
             expanding_in_wave: false,
-            fully_resolved: false,
+            fully_expanded: false,
+            exact_terminal: false,
             q_vec: Val5::ZERO,
             q: 0.0,
             visits: 0,
@@ -750,7 +690,10 @@ fn build_edges_into(
             outcomes_len: 0,
         });
     }
-    (start, u16::try_from(cm_len).expect("edge count overflow"))
+    (
+        start,
+        u16::try_from(edges_out.len() - start as usize).expect("edge count overflow"),
+    )
 }
 
 fn sample_gumbel_open(rng: &mut Rng) -> f32 {
@@ -758,129 +701,176 @@ fn sample_gumbel_open(rng: &mut Rng) -> f32 {
     (-(-u.ln()).ln()) as f32
 }
 
-fn softmax_into(scores: &[f32], out: &mut [f32]) {
-    let n = scores.len();
-    debug_assert!(out.len() >= n);
+/// Computes fixed-beta (`SEARCH_BETA = 50.0`) improved policy `(log_pi, pi)` in shifted `f64`
+/// log-space. When Q values are all equal or contain any non-finite value, copies `(log_priors,
+/// priors)` verbatim so zero re-normalization drift can disagree with `select_greedy_action`.
+fn compute_improved_policy_into(
+    log_priors: &[f32],
+    priors: &[f32],
+    q_vals: &[f32],
+    visits: &[u32],
+    v_mix_u: f32,
+    log_pi_out: &mut [f32],
+    pi_out: &mut [f32],
+) {
+    let n = log_priors.len();
+    debug_assert!(priors.len() >= n && log_pi_out.len() >= n && pi_out.len() >= n);
     if n == 0 {
         return;
     }
-    let mut m = f32::NEG_INFINITY;
-    for &s in scores {
-        if s > m {
-            m = s;
-        }
-    }
-    let mut sum = 0.0f32;
-    for (dst, &s) in out[..n].iter_mut().zip(scores.iter()) {
-        let e = if m.is_finite() && s.is_finite() {
-            (s - m).exp()
-        } else {
-            0.0
-        };
-        *dst = e;
-        sum += e;
-    }
-    if sum > 0.0 && sum.is_finite() {
-        let inv = 1.0 / sum;
-        for p in &mut out[..n] {
-            *p *= inv;
-        }
-    } else {
-        let u = 1.0 / (n as f32);
-        out[..n].fill(u);
-    }
-}
-
-/// Computes Danihelka et al. (ICLR 2022) `prior_logit + sigma(completedQ)` scores and clean
-/// `g = 0` improved policy `pi_imp` over all surviving equivalence classes at `node`.
-fn improved_policy(node: &GNode, all_edges: &[GEdge]) -> ([f32; NUM_ACTIONS], [f32; NUM_ACTIONS]) {
-    let edges = node_edges(node, all_edges);
-    let n = edges.len();
-    debug_assert!(n <= NUM_ACTIONS);
-    let mut pi = [0.0f32; NUM_ACTIONS];
-    let mut scores = [0.0f32; NUM_ACTIONS];
-    if n == 0 {
-        return (pi, scores);
-    }
-    let v_mix_u = node.v_mix_vec.utility();
     let mut cq = [0.0f32; NUM_ACTIONS];
     let mut q_max = f32::NEG_INFINITY;
-    let mut max_n = 0u32;
-    for (i, e) in edges.iter().enumerate() {
-        let val = if e.visits > 0 { e.q } else { v_mix_u };
+    let mut all_finite = true;
+    for i in 0..n {
+        let val = if visits[i] > 0 { q_vals[i] } else { v_mix_u };
+        if !val.is_finite() {
+            all_finite = false;
+        }
         cq[i] = val;
         if val > q_max {
             q_max = val;
         }
-        if e.visits > max_n {
-            max_n = e.visits;
+    }
+    let all_equal_q = cq[..n].iter().all(|&v| v == cq[0]);
+    if !all_finite || !q_max.is_finite() || all_equal_q {
+        log_pi_out[..n].copy_from_slice(log_priors);
+        pi_out[..n].copy_from_slice(&priors[..n]);
+        return;
+    }
+    let mut lp_max = f64::NEG_INFINITY;
+    for &lp in &log_priors[..n] {
+        let lpf = f64::from(lp);
+        if lpf.is_finite() && lpf > lp_max {
+            lp_max = lpf;
         }
     }
-    if !cq[..n].iter().all(|v| v.is_finite()) {
-        for (i, e) in edges.iter().enumerate() {
-            scores[i] = e.prior_logit;
-        }
-        softmax_into(&scores[..n], &mut pi[..n]);
-        return (pi, scores);
+    if !lp_max.is_finite() {
+        let u = (1.0f64 / (n as f64)) as f32;
+        let u_lp = -(n as f64).ln() as f32;
+        log_pi_out[..n].fill(u_lp);
+        pi_out[..n].fill(u);
+        return;
     }
-    let q_floor = q_max - Q_SPAN_CAP;
-    let mut q_min = f32::INFINITY;
-    for &val in &cq[..n] {
-        let c = val.max(q_floor);
-        if c < q_min {
-            q_min = c;
+    let mut scores = [f64::NEG_INFINITY; NUM_ACTIONS];
+    let mut score_max = f64::NEG_INFINITY;
+    let beta = f64::from(SEARCH_BETA);
+    let q_max_f64 = f64::from(q_max);
+    for i in 0..n {
+        if log_priors[i].is_finite() {
+            let s = (f64::from(log_priors[i]) - lp_max) + beta * (f64::from(cq[i]) - q_max_f64);
+            scores[i] = s;
+            if s.is_finite() && s > score_max {
+                score_max = s;
+            }
         }
     }
-    let span = (q_max - q_min).clamp(Q_SPAN_FLOOR, Q_SPAN_CAP);
-    let scale = (C_VISIT + max_n as f32) * C_SCALE / span;
+    if !score_max.is_finite() {
+        let u = (1.0f64 / (n as f64)) as f32;
+        let u_lp = -(n as f64).ln() as f32;
+        log_pi_out[..n].fill(u_lp);
+        pi_out[..n].fill(u);
+        return;
+    }
+    let mut log_z_rel = f64::NEG_INFINITY;
+    for &s in &scores[..n] {
+        if s.is_finite() {
+            log_z_rel = logaddexp_f64(log_z_rel, s - score_max);
+        }
+    }
+    if log_z_rel.is_finite() {
+        for i in 0..n {
+            if scores[i].is_finite() {
+                let lp = (scores[i] - score_max) - log_z_rel;
+                log_pi_out[i] = lp as f32;
+                pi_out[i] = lp.exp() as f32;
+            } else {
+                log_pi_out[i] = f32::NEG_INFINITY;
+                pi_out[i] = 0.0;
+            }
+        }
+    } else {
+        let u = (1.0f64 / (n as f64)) as f32;
+        let u_lp = -(n as f64).ln() as f32;
+        log_pi_out[..n].fill(u_lp);
+        pi_out[..n].fill(u);
+    }
+}
 
-    for (i, e) in edges.iter().enumerate() {
-        let sigma = scale * (cq[i].max(q_floor) - q_min);
-        scores[i] = e.prior_logit + sigma;
+/// Computes fixed-beta improved policy `(log_pi, pi)` over all surviving classes at `node`.
+fn improved_policy(node: &GNode, all_edges: &[GEdge]) -> ([f32; NUM_ACTIONS], [f32; NUM_ACTIONS]) {
+    let edges = node_edges(node, all_edges);
+    let n = edges.len();
+    debug_assert!(n <= NUM_ACTIONS);
+    let mut log_pi = [f32::NEG_INFINITY; NUM_ACTIONS];
+    let mut pi = [0.0f32; NUM_ACTIONS];
+    if n == 0 {
+        return (log_pi, pi);
     }
-    softmax_into(&scores[..n], &mut pi[..n]);
-    (pi, scores)
+    let mut log_priors = [f32::NEG_INFINITY; NUM_ACTIONS];
+    let mut priors = [0.0f32; NUM_ACTIONS];
+    let mut q_vals = [0.0f32; NUM_ACTIONS];
+    let mut visits = [0u32; NUM_ACTIONS];
+    for (i, e) in edges.iter().enumerate() {
+        log_priors[i] = e.log_prior;
+        priors[i] = e.prior;
+        q_vals[i] = e.q;
+        visits[i] = e.visits;
+    }
+    compute_improved_policy_into(
+        &log_priors[..n],
+        &priors[..n],
+        &q_vals[..n],
+        &visits[..n],
+        node.v_mix_vec.utility(),
+        &mut log_pi[..n],
+        &mut pi[..n],
+    );
+    (log_pi, pi)
 }
 
 /// Exact Mctx raw-prior-weighted mixed value over visited actions (never uses `improved_policy`).
 fn recompute_node_v_mix(node: &mut GNode, all_edges: &[GEdge]) {
-    let mut sum_p = 0.0f32;
-    let mut weighted = Val5::ZERO;
+    let mut sum_p = 0.0f64;
+    let mut c = 0.0f64;
+    let mut n = 0.0f64;
+    let mut r = 0.0f64;
+    let mut w = 0.0f64;
+    let mut m = 0.0f64;
     let mut n_tot = 0u32;
     for e in node_edges(node, all_edges) {
         if e.visits > 0 {
-            sum_p += e.prior;
-            weighted = weighted.add_scaled(e.prior, e.q_vec);
+            let p = f64::from(e.prior);
+            sum_p += p;
+            c += p * f64::from(e.q_vec.c);
+            n += p * f64::from(e.q_vec.n);
+            r += p * f64::from(e.q_vec.r);
+            w += p * f64::from(e.q_vec.w);
+            m += p * f64::from(e.q_vec.m);
             n_tot += e.visits;
         }
     }
+    let v_init = node.v_init_vec;
     node.v_mix_vec = if n_tot == 0 || sum_p <= 1.0e-12 {
-        node.v_init_vec
+        v_init
     } else {
         let inv_p = 1.0 / sum_p;
-        let q_bar = Val5 {
-            c: weighted.c * inv_p,
-            n: weighted.n * inv_p,
-            r: weighted.r * inv_p,
-            w: weighted.w * inv_p,
-            m: weighted.m * inv_p,
-        };
-        let nf = n_tot as f32;
+        let nf = n_tot as f64;
         let inv = 1.0 / (1.0 + nf);
         Val5 {
-            c: (node.v_init_vec.c + nf * q_bar.c) * inv,
-            n: (node.v_init_vec.n + nf * q_bar.n) * inv,
-            r: (node.v_init_vec.r + nf * q_bar.r) * inv,
-            w: (node.v_init_vec.w + nf * q_bar.w) * inv,
-            m: (node.v_init_vec.m + nf * q_bar.m) * inv,
+            c: ((f64::from(v_init.c) + nf * (c * inv_p)) * inv) as f32,
+            n: ((f64::from(v_init.n) + nf * (n * inv_p)) * inv) as f32,
+            r: ((f64::from(v_init.r) + nf * (r * inv_p)) * inv) as f32,
+            w: ((f64::from(v_init.w) + nf * (w * inv_p)) * inv) as f32,
+            m: ((f64::from(v_init.m) + nf * (m * inv_p)) * inv) as f32,
         }
     };
 }
 
-/// Returns the best resolved action index once every legal action of `node` is fully resolved.
-fn best_resolved_edge_idx(node: &GNode, all_edges: &[GEdge]) -> Option<usize> {
+/// Returns the best exact-terminal action index iff every leaf under `node` is exact terminal.
+/// Critic-evaluated leaves (`WinLeaf`, `BustLeaf`, depth-cutoff `Continuing`) never trigger this.
+fn best_exact_terminal_edge_idx(node: &GNode, all_edges: &[GEdge]) -> Option<usize> {
     let edges = node_edges(node, all_edges);
-    if !node.fully_resolved
+    if !node.exact_terminal
         || edges.is_empty()
         || !edges.iter().all(|e| e.q.is_finite() && e.q_vec.is_finite())
     {
@@ -890,41 +880,75 @@ fn best_resolved_edge_idx(node: &GNode, all_edges: &[GEdge]) -> Option<usize> {
         edges[a]
             .q
             .total_cmp(&edges[b].q)
-            .then_with(|| edges[a].prior_logit.total_cmp(&edges[b].prior_logit))
+            .then_with(|| edges[a].log_prior.total_cmp(&edges[b].log_prior))
             .then_with(|| edges[b].action.cmp(&edges[a].action))
     })
 }
 
-/// Optimal tie-set policy over a fully resolved node (prior-softmax strictly across max-Q actions).
-fn resolved_policy(node: &GNode, all_edges: &[GEdge], best_idx: usize) -> [f32; NUM_ACTIONS] {
-    let edges = node_edges(node, all_edges);
-    let n = edges.len();
-    debug_assert!(n <= NUM_ACTIONS);
-    let max_q = edges[best_idx].q;
-    let mut opt_indices = [0usize; NUM_ACTIONS];
-    let mut opt_logits = [0.0f32; NUM_ACTIONS];
-    let mut opt_len = 0usize;
-    for (i, e) in edges.iter().enumerate() {
-        if e.q == max_q {
-            opt_indices[opt_len] = i;
-            opt_logits[opt_len] = e.prior_logit;
-            opt_len += 1;
+/// Optimal tie-set policy over exact-terminal max-Q actions.
+/// Copies canonical class priors verbatim when every class ties at `max_q` (no re-normalization),
+/// and recomputes priors from `raw_lp` restricted to optimal class members otherwise so large
+/// negative raw offsets never lose symmetric-slot multiplicity in `f32` rounding.
+#[allow(clippy::too_many_arguments)]
+fn exact_terminal_policy_into(
+    state: &ChallengeState,
+    raw_lp: &[f32; NUM_ACTIONS],
+    members: &[([usize; 3], u8)],
+    log_priors: &[f32],
+    priors: &[f32],
+    q_vals: &[f32],
+    log_pi_out: &mut [f32],
+    pi_out: &mut [f32],
+) {
+    let n = q_vals.len();
+    debug_assert_eq!(members.len(), n);
+    debug_assert_eq!(log_priors.len(), n);
+    debug_assert_eq!(priors.len(), n);
+    if n == 0 {
+        return;
+    }
+    let max_q = q_vals
+        .iter()
+        .copied()
+        .max_by(|a, b| a.total_cmp(b))
+        .unwrap();
+    if q_vals.iter().all(|&q| q == max_q) {
+        log_pi_out[..n].copy_from_slice(&log_priors[..n]);
+        pi_out[..n].copy_from_slice(&priors[..n]);
+        return;
+    }
+
+    let mut opt_mask = [false; NUM_ACTIONS];
+    for (i, &q) in q_vals.iter().enumerate() {
+        if q == max_q {
+            let (ms, ml) = members[i];
+            for &m in &ms[..ml as usize] {
+                opt_mask[m] = true;
+            }
         }
     }
-    let mut opt_probs = [0.0f32; NUM_ACTIONS];
-    softmax_into(&opt_logits[..opt_len], &mut opt_probs[..opt_len]);
-    let mut pi = [0.0f32; NUM_ACTIONS];
-    for i in 0..opt_len {
-        pi[opt_indices[i]] = opt_probs[i];
+    let opt_classes = build_action_classes(state, &opt_mask, raw_lp);
+    log_pi_out[..n].fill(f32::NEG_INFINITY);
+    pi_out[..n].fill(0.0);
+    let mut opt_iter = opt_classes.into_iter();
+    for (i, &q) in q_vals.iter().enumerate() {
+        if q == max_q {
+            let c = opt_iter
+                .next()
+                .expect("optimal class count must match max-Q classes");
+            debug_assert_eq!(c.members, members[i].0);
+            debug_assert_eq!(c.members_len, members[i].1);
+            log_pi_out[i] = c.log_prior;
+            pi_out[i] = c.prior;
+        }
     }
-    pi
+    debug_assert!(opt_iter.next().is_none());
 }
 
 /// Returns the value propagated from a child node to its parent during Bellman backup.
-/// Once every legal action of a node is fully resolved, propagate the exact best action Q instead
-/// of the stale critic-blended `v_mix_vec` (which remains strictly for unvisited Q completion).
+/// Propagates exact best action Q only when every leaf in the child subtree is exact terminal.
 fn node_backup_val(node: &GNode, all_edges: &[GEdge]) -> Val5 {
-    best_resolved_edge_idx(node, all_edges)
+    best_exact_terminal_edge_idx(node, all_edges)
         .map_or(node.v_mix_vec, |i| node_edges(node, all_edges)[i].q_vec)
 }
 
@@ -1168,14 +1192,14 @@ fn recompute_edge_q(edge: &mut GEdge, all_outcomes: &[GOutcome]) {
     edge.q = q.utility();
 }
 
-/// Interior deterministic Eq. 14 action selection matching `pi_imp`, skipping fully resolved arms.
+/// Interior deterministic Eq. 14 action selection matching `pi_imp`, skipping fully expanded arms.
 fn select_interior_edge_eq14(node: &GNode, all_edges: &[GEdge]) -> Option<usize> {
-    let (pi_imp, _) = improved_policy(node, all_edges);
+    let (_, pi_imp) = improved_policy(node, all_edges);
     let denom = 1.0 + (node.total_visits + node.in_flight) as f32;
     let mut best_idx: Option<usize> = None;
     let mut best_score = f32::NEG_INFINITY;
     for (i, e) in node_edges(node, all_edges).iter().enumerate() {
-        if e.fully_resolved {
+        if e.fully_expanded {
             continue;
         }
         let score = pi_imp[i] - ((e.visits + e.in_flight) as f32) / denom;
@@ -1187,7 +1211,7 @@ fn select_interior_edge_eq14(node: &GNode, all_edges: &[GEdge]) -> Option<usize>
     best_idx
 }
 
-/// Conditional probability-matching selector restricted strictly to unresolved continuing outcomes.
+/// Conditional probability-matching selector restricted strictly to unexpanded continuing outcomes.
 fn select_chance_outcome(
     nodes: &[GNode],
     edge: &GEdge,
@@ -1197,9 +1221,9 @@ fn select_chance_outcome(
     let mut w_cont_sum = 0.0f64;
     let mut cont_visits_sum = 0u32;
     for o in outcomes {
-        if !o.resolved
+        if !o.fully_expanded
             && let Some(cid) = o.child_node
-            && !nodes[cid].fully_resolved
+            && !nodes[cid].fully_expanded
         {
             w_cont_sum += o.weight;
             cont_visits_sum += o.visits + o.in_flight;
@@ -1212,13 +1236,13 @@ fn select_chance_outcome(
     let mut best_idx: Option<usize> = None;
     let mut best_score = f64::NEG_INFINITY;
     for (i, o) in outcomes.iter().enumerate() {
-        if o.resolved {
+        if o.fully_expanded {
             continue;
         }
         let Some(cid) = o.child_node else {
             continue;
         };
-        if nodes[cid].fully_resolved {
+        if nodes[cid].fully_expanded {
             continue;
         }
         let p_cond = o.weight / w_cont_sum;
@@ -1419,7 +1443,8 @@ fn materialize_outcomes_into(
                     val,
                     visits: 0,
                     in_flight: 0,
-                    resolved: true,
+                    fully_expanded: true,
+                    exact_terminal: true,
                 });
             }
             OutcomeSpec::CriticLeaf {
@@ -1457,7 +1482,8 @@ fn materialize_outcomes_into(
                     val,
                     visits: 0,
                     in_flight: 0,
-                    resolved: true,
+                    fully_expanded: true,
+                    exact_terminal: false,
                 });
             }
             OutcomeSpec::NewChild {
@@ -1480,7 +1506,7 @@ fn materialize_outcomes_into(
                     }
                     _ => (false, 0, 0),
                 };
-                let resolved = actor_expanded && edges_len == 0;
+                let full_exp = actor_expanded && edges_len == 0;
                 let cid = nodes.len();
                 nodes.push(GNode {
                     state,
@@ -1488,7 +1514,8 @@ fn materialize_outcomes_into(
                     v_mix_vec: cv,
                     actor_expanded,
                     actor_expanding_in_wave: false,
-                    fully_resolved: resolved,
+                    fully_expanded: full_exp,
+                    exact_terminal: false,
                     total_visits: 0,
                     in_flight: 0,
                     edges_start,
@@ -1503,7 +1530,8 @@ fn materialize_outcomes_into(
                     val: backup_continuing_val(cv, toast_d),
                     visits: 0,
                     in_flight: 0,
-                    resolved,
+                    fully_expanded: full_exp,
+                    exact_terminal: false,
                 });
             }
         }
@@ -1561,14 +1589,14 @@ pub struct TreeSearch {
     edges: Vec<GEdge>,
     outcomes: Vec<GOutcome>,
     pending_states: Vec<ChallengeState>,
-    active: Vec<usize>,
-    num_rounds: usize,
-    round_idx: usize,
-    targets: [usize; ROOT_TOP_K],
-    done: [usize; ROOT_TOP_K],
-    rr_cursor: usize,
     pending_jobs: Vec<WaveJob>,
     forced_action: Option<usize>,
+    shop_nodes: Vec<ShopNode>,
+    shop_edges: Vec<ShopEdge>,
+    shop_exits: Vec<GOutcome>,
+    shop_exit_c_idx: Vec<Option<usize>>,
+    shop_prepared: bool,
+    shop_result: Option<SearchResult>,
 }
 
 impl TreeSearch {
@@ -1587,7 +1615,7 @@ impl TreeSearch {
             root_lp: [-1.0e9; NUM_ACTIONS],
             root_crn: 0,
             root_gumbels: Vec::new(),
-            class_reps: Vec::with_capacity(16),
+            class_reps: Vec::with_capacity(24),
             has_gumbel: false,
             sims: 0,
             spent: 0,
@@ -1596,14 +1624,14 @@ impl TreeSearch {
             edges: Vec::new(),
             outcomes: Vec::new(),
             pending_states: Vec::new(),
-            active: Vec::new(),
-            num_rounds: 0,
-            round_idx: 0,
-            targets: [0; ROOT_TOP_K],
-            done: [0; ROOT_TOP_K],
-            rr_cursor: 0,
             pending_jobs: Vec::new(),
             forced_action: None,
+            shop_nodes: Vec::new(),
+            shop_edges: Vec::new(),
+            shop_exits: Vec::new(),
+            shop_exit_c_idx: Vec::new(),
+            shop_prepared: false,
+            shop_result: None,
         };
         tree.reset(data, state, sims, gumbel_rng);
         tree
@@ -1617,37 +1645,31 @@ impl TreeSearch {
         sims: usize,
         mut gumbel_rng: Option<&mut Rng>,
     ) {
+        assert!(
+            sims >= MIN_SEARCH_SIMS,
+            "TreeSearch requires sims >= {MIN_SEARCH_SIMS}, got {sims}"
+        );
         self.nodes.clear();
         self.edges.clear();
         self.outcomes.clear();
         self.pending_states.clear();
         self.pending_jobs.clear();
-        self.active.clear();
         self.class_reps.clear();
         self.root_gumbels.clear();
+        self.shop_nodes.clear();
+        self.shop_edges.clear();
+        self.shop_exits.clear();
+        self.shop_exit_c_idx.clear();
+        self.shop_prepared = false;
+        self.shop_result = None;
 
         state.clone_into(&mut self.root_state);
         self.root_mask = [false; NUM_ACTIONS];
         self.root_state.legal_action_mask(data, &mut self.root_mask);
         let eff_mask = effective_action_mask(data, &self.root_state, &self.root_mask);
         self.has_gumbel = gumbel_rng.is_some();
-        for (act, &ok) in eff_mask.iter().enumerate() {
-            if !ok {
-                continue;
-            }
-            if (9..27).contains(&act) {
-                let base = 9 + ((act - 9) / 3) * 3;
-                let slot = act - base;
-                let dup = self.class_reps.iter().any(|&rep| {
-                    (9..27).contains(&rep)
-                        && 9 + ((rep - 9) / 3) * 3 == base
-                        && are_slots_symmetric(&self.root_state, rep - base, slot)
-                });
-                if dup {
-                    continue;
-                }
-            }
-            self.class_reps.push(act);
+        for c in collect_action_class_members(&self.root_state, &eff_mask) {
+            self.class_reps.push(c.rep());
             if let Some(rng) = gumbel_rng.as_mut() {
                 self.root_gumbels.push(sample_gumbel_open(rng));
             }
@@ -1660,14 +1682,11 @@ impl TreeSearch {
         self.spent = 0;
         self.phase = if num_classes == 0 {
             SearchPhase::Done
+        } else if self.root_state.phase == Phase::SoulShop {
+            SearchPhase::ShopPrefix
         } else {
             SearchPhase::InitRoot
         };
-        self.num_rounds = 0;
-        self.round_idx = 0;
-        self.targets = [0; ROOT_TOP_K];
-        self.done = [0; ROOT_TOP_K];
-        self.rr_cursor = 0;
     }
 
     #[inline]
@@ -1675,69 +1694,365 @@ impl TreeSearch {
         self.phase == SearchPhase::Done
     }
 
-    fn init_halving_round(&mut self) {
-        let a_len = self.active.len();
-        debug_assert!(a_len <= ROOT_TOP_K);
-        if a_len <= 1 || self.spent >= self.sims {
-            self.phase = SearchPhase::Done;
-            return;
-        }
-        let root_edges = node_edges(&self.nodes[0], &self.edges);
-        let mut unresolved_pos = [0usize; ROOT_TOP_K];
-        let mut u_len = 0usize;
-        for pos in 0..a_len {
-            if !root_edges[self.active[pos]].fully_resolved {
-                unresolved_pos[u_len] = pos;
-                u_len += 1;
+    fn build_shop_node(
+        &mut self,
+        data: &GameData,
+        st: &ChallengeState,
+        batch: &mut WaveBatch,
+    ) -> usize {
+        let mut legal_mask = [false; NUM_ACTIONS];
+        st.legal_action_mask(data, &mut legal_mask);
+        let eff_mask = effective_action_mask(data, st, &legal_mask);
+        let mut legal_acts = [0usize; 4];
+        let mut la_len = 0usize;
+        for (a, &ok) in eff_mask.iter().enumerate() {
+            if ok {
+                legal_acts[la_len] = a;
+                la_len += 1;
             }
         }
-        if u_len == 0 {
-            self.phase = SearchPhase::Done;
-            return;
-        }
-        let rem_sims = self.sims - self.spent;
-        let is_last = self.round_idx + 1 >= self.num_rounds || a_len == 2;
-        let rounds_left = self.num_rounds.saturating_sub(self.round_idx).max(1);
-        let round_budget = if is_last {
-            rem_sims
+        let a_idx = if la_len >= 2 {
+            let mut obs = [0.0f32; OBS_DIM];
+            st.write_obs(data, &mut obs);
+            Some(batch.push_actor(&obs, &legal_mask))
         } else {
-            (rem_sims / rounds_left).max(1)
+            None
         };
-        let per_arm = round_budget / u_len;
-        let rem = round_budget % u_len;
-        self.targets[..a_len].fill(0);
-        for (idx, &pos) in unresolved_pos[..u_len].iter().enumerate() {
-            self.targets[pos] = per_arm + usize::from(idx < rem);
+        let nid = self.shop_nodes.len();
+        self.shop_nodes.push(ShopNode {
+            state: st.clone(),
+            eff_mask,
+            a_idx,
+            edges_start: 0,
+            edges_len: 0,
+            chosen_q_vec: Val5::ZERO,
+            chosen_exact_terminal: false,
+            chosen_plan: [0; 3],
+            chosen_plan_len: 0,
+        });
+
+        let remaining_offers = st.shop_offers.iter().filter(|o| o.is_some()).count();
+        let mut local_edges = Vec::with_capacity(la_len);
+        let mut obs = [0.0f32; OBS_DIM];
+        for &act in &legal_acts[..la_len] {
+            let action = Action::from_index(act).expect("valid SoulShop action");
+            let exits_shop = matches!(action, Action::LeaveSoulShop)
+                || (matches!(action, Action::BuySoulOffer(_)) && remaining_offers == 1);
+            if exits_shop {
+                let branches = expand_chance_outcomes(data, st, act, self.root_crn, 0);
+                let exits_start = u32::try_from(self.shop_exits.len()).expect("shop exit overflow");
+                let exits_len = u32::try_from(branches.len()).expect("shop exit count overflow");
+                for (weight, weight_lo, next_st) in branches {
+                    if matches!(next_st.phase, Phase::Terminal { cleared: true }) {
+                        self.shop_exits.push(GOutcome {
+                            weight,
+                            weight_lo,
+                            toast_d: 0.0,
+                            kind: OutcomeKind::Fixed,
+                            child_node: None,
+                            val: Val5 {
+                                c: 1.0,
+                                n: 1.0,
+                                r: INV_MAX_ROUNDS,
+                                w: 1.0,
+                                m: 0.0,
+                            },
+                            visits: 0,
+                            in_flight: 0,
+                            fully_expanded: true,
+                            exact_terminal: true,
+                        });
+                        self.shop_exit_c_idx.push(None);
+                    } else if matches!(next_st.phase, Phase::Terminal { cleared: false }) {
+                        self.shop_exits.push(GOutcome {
+                            weight,
+                            weight_lo,
+                            toast_d: 0.0,
+                            kind: OutcomeKind::Fixed,
+                            child_node: None,
+                            val: Val5::ZERO,
+                            visits: 0,
+                            in_flight: 0,
+                            fully_expanded: true,
+                            exact_terminal: true,
+                        });
+                        self.shop_exit_c_idx.push(None);
+                    } else {
+                        next_st.write_obs(data, &mut obs);
+                        let c_idx = batch.push_critic(&obs);
+                        self.shop_exits.push(GOutcome {
+                            weight,
+                            weight_lo,
+                            toast_d: 0.0,
+                            kind: OutcomeKind::Continuing,
+                            child_node: None,
+                            val: Val5::ZERO,
+                            visits: 0,
+                            in_flight: 0,
+                            fully_expanded: true,
+                            exact_terminal: false,
+                        });
+                        self.shop_exit_c_idx.push(Some(c_idx));
+                    }
+                }
+                local_edges.push(ShopEdge {
+                    action: act,
+                    child_shop: None,
+                    exits_start,
+                    exits_len,
+                });
+            } else {
+                let mut next_st = st.clone();
+                next_st.step(data, act);
+                assert_eq!(
+                    next_st.phase,
+                    Phase::SoulShop,
+                    "non-final shop buy must stay in SoulShop"
+                );
+                let cid = self.build_shop_node(data, &next_st, batch);
+                local_edges.push(ShopEdge {
+                    action: act,
+                    child_shop: Some(cid),
+                    exits_start: 0,
+                    exits_len: 0,
+                });
+            }
         }
-        self.done[..a_len].fill(0);
-        self.rr_cursor = 0;
-        self.phase = SearchPhase::Halving;
+        let edges_start = u32::try_from(self.shop_edges.len()).expect("shop edge overflow");
+        let edges_len = u16::try_from(local_edges.len()).expect("shop edge count overflow");
+        self.shop_edges.extend(local_edges);
+        self.shop_nodes[nid].edges_start = edges_start;
+        self.shop_nodes[nid].edges_len = edges_len;
+        nid
     }
 
-    fn finish_halving_round(&mut self) {
-        let is_last = self.round_idx + 1 >= self.num_rounds || self.active.len() == 2;
-        if is_last || self.active.len() <= 1 || self.spent >= self.sims {
-            self.phase = SearchPhase::Done;
-            return;
+    fn apply_shop_prefix(&mut self, critic_out: &[Val5], actor_out: &[f32]) {
+        for (o, &c_opt) in self.shop_exits.iter_mut().zip(self.shop_exit_c_idx.iter()) {
+            if let Some(ci) = c_opt {
+                o.val = critic_out[ci];
+            }
         }
-        let (_, scores) = improved_policy(&self.nodes[0], &self.edges);
-        let root_edges = node_edges(&self.nodes[0], &self.edges);
-        self.active.sort_by(|&a, &b| {
-            let sa = root_edges[a].gumbel + scores[a];
-            let sb = root_edges[b].gumbel + scores[b];
-            sb.total_cmp(&sa)
-                .then_with(|| root_edges[b].q.total_cmp(&root_edges[a].q))
-                .then_with(|| {
-                    root_edges[b]
-                        .prior_logit
-                        .total_cmp(&root_edges[a].prior_logit)
-                })
-                .then_with(|| root_edges[a].action.cmp(&root_edges[b].action))
+        let mut root_pi_imp = [0.0f32; NUM_ACTIONS];
+        let mut root_candidates = Vec::new();
+        let mut root_chosen_action = 0usize;
+        let mut root_eval = Val5::ZERO;
+        let mut root_is_choice = false;
+
+        const SHOP_VISITS: [u32; 4] = [1; 4];
+        let n_nodes = self.shop_nodes.len();
+        for nid in (0..n_nodes).rev() {
+            let es = self.shop_nodes[nid].edges_start as usize;
+            let el = self.shop_nodes[nid].edges_len as usize;
+            let mut actions = [0usize; 4];
+            let mut family_keys = [0usize; 4];
+            let mut log_priors = [f32::NEG_INFINITY; 4];
+            let mut priors = [0.0f32; 4];
+            let mut members = [([0usize; 3], 0u8); 4];
+            let mut q_vecs = [Val5::ZERO; 4];
+            let mut q_vals = [0.0f32; 4];
+            let mut exacts = [false; 4];
+            let mut child_opts = [None; 4];
+
+            for i in 0..el {
+                let e = &self.shop_edges[es + i];
+                let child_opt = e.child_shop;
+                let (q_vec, exact_term) = if let Some(cid) = child_opt {
+                    (
+                        self.shop_nodes[cid].chosen_q_vec,
+                        self.shop_nodes[cid].chosen_exact_terminal,
+                    )
+                } else {
+                    let xs = e.exits_start as usize;
+                    let xl = e.exits_len as usize;
+                    let outs = &self.shop_exits[xs..xs + xl];
+                    let qv = Val5 {
+                        c: weighted_mean_f32(outs, |v| v.c),
+                        n: weighted_mean_f32(outs, |v| v.n),
+                        r: weighted_mean_f32(outs, |v| v.r),
+                        w: weighted_mean_f32(outs, |v| v.w),
+                        m: weighted_mean_f32(outs, |v| v.m),
+                    };
+                    (
+                        qv,
+                        !outs.is_empty() && outs.iter().all(|o| o.exact_terminal),
+                    )
+                };
+                actions[i] = e.action;
+                q_vecs[i] = q_vec;
+                q_vals[i] = q_vec.utility();
+                exacts[i] = exact_term;
+                child_opts[i] = child_opt;
+            }
+
+            let mut lp = [-1.0e9f32; NUM_ACTIONS];
+            if let Some(ai) = self.shop_nodes[nid].a_idx {
+                let start = ai * NUM_ACTIONS;
+                lp.copy_from_slice(&actor_out[start..start + NUM_ACTIONS]);
+            } else if el > 0 {
+                let u_lp = -(el as f32).ln();
+                for &act in &actions[..el] {
+                    lp[act] = u_lp;
+                }
+            }
+            if nid == 0 {
+                self.root_lp = lp;
+            }
+            let classes = build_action_classes(
+                &self.shop_nodes[nid].state,
+                &self.shop_nodes[nid].eff_mask,
+                &lp,
+            );
+            debug_assert_eq!(classes.len(), el);
+            for (i, c) in classes.iter().enumerate() {
+                debug_assert_eq!(
+                    c.rep, actions[i],
+                    "shop edges stay in ascending class order"
+                );
+                family_keys[i] = c.family_key;
+                log_priors[i] = c.log_prior;
+                priors[i] = c.prior;
+                members[i] = (c.members, c.members_len);
+            }
+            let all_exact = el > 0
+                && exacts[..el].iter().all(|&x| x)
+                && q_vals[..el].iter().all(|v| v.is_finite())
+                && q_vecs[..el].iter().all(|v| v.is_finite());
+            let mut final_log_pi = [f32::NEG_INFINITY; 4];
+            let mut final_pi = [0.0f32; 4];
+            if all_exact {
+                exact_terminal_policy_into(
+                    &self.shop_nodes[nid].state,
+                    &lp,
+                    &members[..el],
+                    &log_priors[..el],
+                    &priors[..el],
+                    &q_vals[..el],
+                    &mut final_log_pi[..el],
+                    &mut final_pi[..el],
+                );
+            } else {
+                compute_improved_policy_into(
+                    &log_priors[..el],
+                    &priors[..el],
+                    &q_vals[..el],
+                    &SHOP_VISITS[..el],
+                    0.0,
+                    &mut final_log_pi[..el],
+                    &mut final_pi[..el],
+                );
+            }
+            let clean_idx =
+                select_clean_class_idx(&actions[..el], &family_keys[..el], &final_log_pi[..el]);
+            let clean_action = actions[clean_idx];
+            let mut plan = [0usize; 3];
+            let mut plan_len = 0u8;
+            if let Some(Action::BuySoulOffer(slot)) = Action::from_index(clean_action) {
+                plan[0] = slot;
+                plan_len = 1;
+                if let Some(cid) = child_opts[clean_idx] {
+                    let cp_len = self.shop_nodes[cid].chosen_plan_len as usize;
+                    plan[1..1 + cp_len]
+                        .copy_from_slice(&self.shop_nodes[cid].chosen_plan[..cp_len]);
+                    plan_len = (1 + cp_len) as u8;
+                }
+            }
+            let node = &mut self.shop_nodes[nid];
+            node.chosen_q_vec = q_vecs[clean_idx];
+            node.chosen_exact_terminal = exacts[clean_idx];
+            node.chosen_plan = plan;
+            node.chosen_plan_len = plan_len;
+
+            if nid == 0 {
+                root_is_choice = el > 1;
+                let chosen_idx = if !root_is_choice {
+                    0
+                } else if self.has_gumbel {
+                    debug_assert_eq!(el, self.root_gumbels.len());
+                    let mut best_i = 0usize;
+                    let mut best_s = f32::NEG_INFINITY;
+                    let mut found = false;
+                    for i in 0..el {
+                        if final_pi[i] > 0.0 && final_log_pi[i].is_finite() {
+                            let s = final_log_pi[i] + self.root_gumbels[i];
+                            if !found || s > best_s || (s == best_s && actions[i] < actions[best_i])
+                            {
+                                best_s = s;
+                                best_i = i;
+                                found = true;
+                            }
+                        }
+                    }
+                    if found { best_i } else { 0 }
+                } else {
+                    clean_idx
+                };
+                root_chosen_action = actions[chosen_idx];
+                root_eval = q_vecs[chosen_idx];
+                for (i, c) in classes.iter().enumerate() {
+                    let share = final_pi[i] / (c.members_len.max(1) as f32);
+                    for &m in &c.members[..c.members_len as usize] {
+                        root_pi_imp[m] = share;
+                    }
+                }
+                let fam_prob = |fk: usize| -> f32 {
+                    let mut sum = 0.0f32;
+                    for i in 0..el {
+                        if family_keys[i] == fk {
+                            sum += final_pi[i];
+                        }
+                    }
+                    sum
+                };
+                root_candidates = classes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| ActionCandidate {
+                        action: c.rep,
+                        equiv_mask: c.equiv_mask,
+                        prior: c.prior,
+                        prob: final_pi[i],
+                        q_vec: q_vecs[i],
+                        visits: 1,
+                    })
+                    .collect();
+                root_candidates.sort_by(|a, b| {
+                    (b.action == root_chosen_action)
+                        .cmp(&(a.action == root_chosen_action))
+                        .then_with(|| {
+                            fam_prob(action_family_key(b.action))
+                                .total_cmp(&fam_prob(action_family_key(a.action)))
+                        })
+                        .then_with(|| b.prob.total_cmp(&a.prob))
+                        .then_with(|| a.action.cmp(&b.action))
+                });
+            }
+        }
+
+        let mut shop_buy_plan = Vec::new();
+        if let Some(Action::BuySoulOffer(slot)) = Action::from_index(root_chosen_action) {
+            shop_buy_plan.push(slot);
+            let es = self.shop_nodes[0].edges_start as usize;
+            let el = self.shop_nodes[0].edges_len as usize;
+            if let Some(cid) = self.shop_edges[es..es + el]
+                .iter()
+                .find(|e| e.action == root_chosen_action)
+                .and_then(|e| e.child_shop)
+            {
+                let cp_len = self.shop_nodes[cid].chosen_plan_len as usize;
+                shop_buy_plan.extend_from_slice(&self.shop_nodes[cid].chosen_plan[..cp_len]);
+            }
+        }
+
+        self.shop_result = Some(SearchResult {
+            action: root_chosen_action,
+            pi_imp: root_pi_imp,
+            root_lp: self.root_lp,
+            root_eval,
+            candidates: root_candidates,
+            shop_buy_plan,
+            is_choice: root_is_choice,
         });
-        let keep = self.active.len().div_ceil(2).max(1);
-        self.active.truncate(keep);
-        self.round_idx += 1;
-        self.init_halving_round();
+        self.phase = SearchPhase::Done;
     }
 
     /// Appends all NN requests needed for the next wave of this tree into `batch`.
@@ -1750,6 +2065,18 @@ impl TreeSearch {
         let mut sim_mask = [false; NUM_ACTIONS];
 
         match self.phase {
+            SearchPhase::ShopPrefix => {
+                if !self.shop_prepared {
+                    self.shop_prepared = true;
+                    let root_st = self.root_state.clone();
+                    self.build_shop_node(data, &root_st, batch);
+                    let had_nn = self.shop_nodes.iter().any(|n| n.a_idx.is_some())
+                        || self.shop_exit_c_idx.iter().any(|c| c.is_some());
+                    if !had_nn {
+                        self.apply_shop_prefix(&[], &[]);
+                    }
+                }
+            }
             SearchPhase::InitRoot => {
                 self.root_state.write_obs(data, &mut obs);
                 let c_idx = batch.push_critic(&obs);
@@ -1759,10 +2086,13 @@ impl TreeSearch {
                     None
                 };
                 let mut pre_expand = Vec::new();
-                if !self.class_reps.is_empty()
-                    && self.class_reps.len() <= ROOT_TOP_K
-                    && self.sims >= self.class_reps.len()
-                {
+                if !self.class_reps.is_empty() {
+                    debug_assert!(
+                        self.sims >= self.class_reps.len(),
+                        "sims {} < class_reps {}",
+                        self.sims,
+                        self.class_reps.len()
+                    );
                     pre_expand.reserve(self.class_reps.len());
                     for &act in &self.class_reps {
                         let specs = build_expand_edge_specs(
@@ -1783,115 +2113,18 @@ impl TreeSearch {
                     pre_expand,
                 });
             }
-            SearchPhase::PreExpand => {
-                self.pending_jobs.reserve(self.active.len());
-                for i in 0..self.active.len() {
-                    let arm_idx = self.active[i];
-                    let e_abs = abs_edge_idx(&self.nodes[0], arm_idx);
-                    if !self.edges[e_abs].expanded && self.spent < self.sims {
-                        self.nodes[0].in_flight += 1;
-                        self.edges[e_abs].in_flight += 1;
-                        self.spent += 1;
-                        let mut path = PathBuf::new();
-                        path.push(0, arm_idx, NO_OUTCOME);
-                        let job = build_expand_edge_job(
-                            data,
-                            &self.nodes,
-                            &mut self.edges,
-                            self.root_crn,
-                            0,
-                            arm_idx,
-                            1,
-                            path,
-                            batch,
-                            &mut self.pending_states,
-                        );
-                        self.pending_jobs.push(job);
-                    }
-                }
-                if self.pending_jobs.is_empty() {
-                    self.init_halving_round();
-                    if self.phase == SearchPhase::Halving {
-                        self.prepare_wave(data, batch);
-                    }
-                }
-            }
-            SearchPhase::Halving => {
-                let a_len = self.active.len();
-                debug_assert!(a_len <= ROOT_TOP_K);
-                let mut leftover = 0usize;
-                let mut open_pos = [0usize; ROOT_TOP_K];
-                let mut open_len = 0usize;
-                {
-                    let root_edges = node_edges(&self.nodes[0], &self.edges);
-                    for pos in 0..a_len {
-                        if root_edges[self.active[pos]].fully_resolved {
-                            leftover += self.targets[pos].saturating_sub(self.done[pos]);
-                            self.targets[pos] = self.done[pos];
-                        } else {
-                            open_pos[open_len] = pos;
-                            open_len += 1;
-                        }
-                    }
-                }
-                if leftover > 0 && open_len > 0 {
-                    for k in 0..leftover {
-                        self.targets[open_pos[k % open_len]] += 1;
-                    }
-                }
-                if !self.done[..a_len]
-                    .iter()
-                    .zip(self.targets[..a_len].iter())
-                    .any(|(&d, &t)| d < t)
-                    || self.spent >= self.sims
-                {
-                    self.finish_halving_round();
-                    if self.phase == SearchPhase::Halving {
-                        self.prepare_wave(data, batch);
-                    }
-                    return;
-                }
-
+            SearchPhase::Eq14 => {
                 self.pending_jobs.reserve(WAVE_WIDTH);
-                let mut spins = 0usize;
                 let mut hit_wave_conflict = false;
-
                 while self.pending_jobs.len() < WAVE_WIDTH
                     && self.spent < self.sims
-                    && spins < a_len
                     && !hit_wave_conflict
                 {
-                    let pos = self.rr_cursor % a_len;
-                    self.rr_cursor += 1;
-                    let arm_idx = self.active[pos];
-                    if node_edges(&self.nodes[0], &self.edges)[arm_idx].fully_resolved {
-                        let extra = self.targets[pos].saturating_sub(self.done[pos]);
-                        self.targets[pos] = self.done[pos];
-                        if extra > 0 {
-                            let root_edges = node_edges(&self.nodes[0], &self.edges);
-                            let mut rem_open = [0usize; ROOT_TOP_K];
-                            let mut rem_len = 0usize;
-                            for p in 0..a_len {
-                                if !root_edges[self.active[p]].fully_resolved {
-                                    rem_open[rem_len] = p;
-                                    rem_len += 1;
-                                }
-                            }
-                            if rem_len > 0 {
-                                for k in 0..extra {
-                                    self.targets[rem_open[k % rem_len]] += 1;
-                                }
-                            }
-                        }
-                        spins += 1;
-                        continue;
-                    }
-                    if self.done[pos] >= self.targets[pos] {
-                        spins += 1;
-                        continue;
-                    }
-                    spins = 0;
-
+                    let Some(arm_idx) = select_interior_edge_eq14(&self.nodes[0], &self.edges)
+                    else {
+                        self.nodes[0].fully_expanded = true;
+                        break;
+                    };
                     let mut path = PathBuf::new();
                     let mut cur_node = 0usize;
                     let mut cur_edge = arm_idx;
@@ -1941,7 +2174,7 @@ impl TreeSearch {
                                 &mut self.outcomes,
                                 path.as_slice(),
                             );
-                            self.edges[e_abs].fully_resolved = true;
+                            self.edges[e_abs].fully_expanded = true;
                             break None;
                         };
                         let o_abs = abs_outcome_idx(&self.edges[e_abs], o_idx);
@@ -1984,7 +2217,7 @@ impl TreeSearch {
                                 &mut self.outcomes,
                                 path.as_slice(),
                             );
-                            self.nodes[child_id].fully_resolved = true;
+                            self.nodes[child_id].fully_expanded = true;
                             break None;
                         };
                         cur_node = child_id;
@@ -1992,27 +2225,35 @@ impl TreeSearch {
                     };
 
                     if let Some(job) = maybe_job {
-                        self.done[pos] += 1;
                         self.spent += 1;
                         self.pending_jobs.push(job);
                     }
                 }
-
-                if self.pending_jobs.is_empty() {
-                    debug_assert!(!hit_wave_conflict, "empty wave cannot conflict with itself");
-                    self.finish_halving_round();
-                    if self.phase == SearchPhase::Halving {
-                        self.prepare_wave(data, batch);
-                    }
+                if self.pending_jobs.is_empty()
+                    && (self.spent >= self.sims
+                        || self.nodes[0].fully_expanded
+                        || !hit_wave_conflict)
+                {
+                    self.phase = SearchPhase::Done;
                 }
             }
             SearchPhase::Done => {}
         }
-        debug_assert!(!self.pending_jobs.is_empty() || self.phase == SearchPhase::Done);
+        debug_assert!(
+            !self.pending_jobs.is_empty()
+                || self.phase == SearchPhase::ShopPrefix
+                || self.phase == SearchPhase::Done
+        );
     }
 
     /// Applies NN outputs for the previously prepared wave and performs exact bottom-up backups.
     pub fn apply_wave(&mut self, data: &GameData, critic_out: &[Val5], actor_out: &[f32]) {
+        if self.phase == SearchPhase::ShopPrefix {
+            if self.shop_prepared {
+                self.apply_shop_prefix(critic_out, actor_out);
+            }
+            return;
+        }
         if self.pending_jobs.is_empty() {
             return;
         }
@@ -2024,11 +2265,10 @@ impl TreeSearch {
             lp
         };
 
-        let mut backup_paths = [PathBuf::new(); 16];
-        let mut bp_len = 0usize;
+        let mut backup_paths: Vec<PathBuf> = Vec::with_capacity(jobs.len());
         let mut st_drain = self.pending_states.drain(..);
         let mut init_root_done = false;
-        let mut init_root_halving = false;
+        let mut init_root_eq14 = false;
 
         for job in jobs.drain(..) {
             match job {
@@ -2048,13 +2288,6 @@ impl TreeSearch {
                             &lp,
                             &mut self.edges,
                         );
-                        if self.has_gumbel {
-                            debug_assert_eq!(el as usize, self.root_gumbels.len());
-                            let slice = &mut self.edges[es as usize..es as usize + el as usize];
-                            for (e, &g) in slice.iter_mut().zip(self.root_gumbels.iter()) {
-                                e.gumbel = g;
-                            }
-                        }
                         (true, es, el)
                     } else {
                         let mut forced_lp = [-1.0e9f32; NUM_ACTIONS];
@@ -2079,50 +2312,25 @@ impl TreeSearch {
                         );
                         (true, es, el)
                     };
-                    let fully_resolved = edges_len == 0;
+                    let full_exp = edges_len == 0;
                     self.nodes.push(GNode {
                         state: self.root_state.clone(),
                         v_init_vec: root_v,
                         v_mix_vec: root_v,
                         actor_expanded,
                         actor_expanding_in_wave: false,
-                        fully_resolved,
+                        fully_expanded: full_exp,
+                        exact_terminal: false,
                         total_visits: 0,
                         in_flight: 0,
                         edges_start,
                         edges_len,
                     });
 
-                    if edges_len == 0 || self.sims == 0 {
-                        self.active.clear();
+                    if edges_len == 0 {
                         self.phase = SearchPhase::Done;
                         init_root_done = true;
                         break;
-                    }
-                    if edges_len == 1 {
-                        self.active.clear();
-                        self.active.push(0);
-                        self.num_rounds = 1;
-                        self.round_idx = 0;
-                    } else {
-                        let root_edges = node_edges(&self.nodes[0], &self.edges);
-                        let mut order = [0usize; NUM_ACTIONS];
-                        let e_len = root_edges.len();
-                        for (i, slot) in order[..e_len].iter_mut().enumerate() {
-                            *slot = i;
-                        }
-                        order[..e_len].sort_by(|&a, &b| {
-                            let ea = &root_edges[a];
-                            let eb = &root_edges[b];
-                            (eb.gumbel + eb.prior_logit)
-                                .total_cmp(&(ea.gumbel + ea.prior_logit))
-                                .then_with(|| ea.action.cmp(&eb.action))
-                        });
-                        let k_cap = e_len.min(ROOT_TOP_K).min(self.sims);
-                        self.active.clear();
-                        self.active.extend_from_slice(&order[..k_cap]);
-                        self.num_rounds = (k_cap as f32).log2().ceil().max(1.0) as usize;
-                        self.round_idx = 0;
                     }
                     if !pre_expand.is_empty() {
                         for (act, specs) in pre_expand {
@@ -2146,23 +2354,24 @@ impl TreeSearch {
                             edge.outcomes_len = o_len;
                             edge.expanded = true;
                             edge.visits = 1;
-                            edge.fully_resolved = edge_outcomes(edge, &self.outcomes)
-                                .iter()
-                                .all(|o| o.resolved);
+                            let outs = edge_outcomes(edge, &self.outcomes);
+                            edge.fully_expanded = outs.iter().all(|o| o.fully_expanded);
+                            edge.exact_terminal =
+                                !outs.is_empty() && outs.iter().all(|o| o.exact_terminal);
                             recompute_edge_q(edge, &self.outcomes);
                             self.nodes[0].total_visits += 1;
                             self.spent += 1;
                         }
-                        let all_edges_resolved = node_edges(&self.nodes[0], &self.edges)
-                            .iter()
-                            .all(|ed| ed.fully_resolved);
+                        let root_edges = node_edges(&self.nodes[0], &self.edges);
+                        let all_full = root_edges.iter().all(|ed| ed.fully_expanded);
+                        let all_exact =
+                            !root_edges.is_empty() && root_edges.iter().all(|ed| ed.exact_terminal);
                         let root = &mut self.nodes[0];
-                        root.fully_resolved = root.actor_expanded && all_edges_resolved;
+                        root.fully_expanded = root.actor_expanded && all_full;
+                        root.exact_terminal = root.actor_expanded && all_exact;
                         recompute_node_v_mix(root, &self.edges);
-                        init_root_halving = true;
-                    } else {
-                        self.phase = SearchPhase::PreExpand;
                     }
+                    init_root_eq14 = true;
                     init_root_done = true;
                     break;
                 }
@@ -2188,12 +2397,10 @@ impl TreeSearch {
                     edge.outcomes_start = o_start;
                     edge.outcomes_len = o_len;
                     edge.expanded = true;
-                    edge.fully_resolved = edge_outcomes(edge, &self.outcomes)
-                        .iter()
-                        .all(|o| o.resolved);
-                    debug_assert!(bp_len < backup_paths.len());
-                    backup_paths[bp_len] = path;
-                    bp_len += 1;
+                    let outs = edge_outcomes(edge, &self.outcomes);
+                    edge.fully_expanded = outs.iter().all(|o| o.fully_expanded);
+                    edge.exact_terminal = !outs.is_empty() && outs.iter().all(|o| o.exact_terminal);
+                    backup_paths.push(path);
                 }
                 WaveJob::ExpandNodeActor {
                     path,
@@ -2210,15 +2417,14 @@ impl TreeSearch {
                         &lp,
                         &mut self.edges,
                     );
-                    let fully_resolved = el == 0;
+                    let full_exp = el == 0;
                     let node = &mut self.nodes[child_id];
                     node.edges_start = es;
                     node.edges_len = el;
                     node.actor_expanded = true;
-                    node.fully_resolved = fully_resolved;
-                    debug_assert!(bp_len < backup_paths.len());
-                    backup_paths[bp_len] = path;
-                    bp_len += 1;
+                    node.fully_expanded = full_exp;
+                    node.exact_terminal = false;
+                    backup_paths.push(path);
                 }
             }
         }
@@ -2227,15 +2433,18 @@ impl TreeSearch {
         jobs.clear();
         self.pending_jobs = jobs;
         if init_root_done {
-            if init_root_halving {
-                self.init_halving_round();
+            if init_root_eq14 {
+                self.phase = if self.spent >= self.sims || self.nodes[0].fully_expanded {
+                    SearchPhase::Done
+                } else {
+                    SearchPhase::Eq14
+                };
             }
             return;
         }
 
         // Clear all virtual in_flight reservations before exact bottom-up backup.
-        let bp_slice = &backup_paths[..bp_len];
-        for path in bp_slice {
+        for path in &backup_paths {
             unwind_in_flight(
                 &mut self.nodes,
                 &mut self.edges,
@@ -2246,13 +2455,15 @@ impl TreeSearch {
         debug_assert_eq!(self.nodes[0].in_flight, 0);
 
         // Exact depth-grouped pure-tree Bellman backup: recomputes each touched edge/node once per level.
-        let max_len = bp_slice.iter().map(|p| p.len as usize).max().unwrap_or(0);
+        let max_len = backup_paths
+            .iter()
+            .map(|p| p.len as usize)
+            .max()
+            .unwrap_or(0);
         for d in (0..max_len).rev() {
-            let mut touched_edges = [(0usize, 0usize); 16];
-            let mut te_len = 0usize;
-            let mut touched_nodes = [0usize; 16];
-            let mut tn_len = 0usize;
-            for path in bp_slice {
+            let mut touched_edges: Vec<(usize, usize)> = Vec::with_capacity(backup_paths.len());
+            let mut touched_nodes: Vec<usize> = Vec::with_capacity(backup_paths.len());
+            for path in &backup_paths {
                 if (path.len as usize) <= d {
                     continue;
                 }
@@ -2263,123 +2474,69 @@ impl TreeSearch {
                 let e_abs = abs_edge_idx(&self.nodes[n_id], e_idx);
                 if o_idx != NO_OUTCOME {
                     let o_abs = abs_outcome_idx(&self.edges[e_abs], o_idx as usize);
-                    let (child_vmix, child_resolved) = match self.outcomes[o_abs].child_node {
-                        Some(cid) => (
-                            Some(node_backup_val(&self.nodes[cid], &self.edges)),
-                            self.nodes[cid].fully_resolved,
-                        ),
-                        None => (None, true),
-                    };
+                    let child_info = self.outcomes[o_abs].child_node.map(|cid| {
+                        (
+                            node_backup_val(&self.nodes[cid], &self.edges),
+                            self.nodes[cid].fully_expanded,
+                            self.nodes[cid].exact_terminal,
+                        )
+                    });
                     let o = &mut self.outcomes[o_abs];
-                    if let Some(vm) = child_vmix
-                        && o.kind == OutcomeKind::Continuing
-                    {
-                        o.val = backup_continuing_val(vm, o.toast_d);
+                    if let Some((bval, cf, ce)) = child_info {
+                        if o.kind == OutcomeKind::Continuing {
+                            o.val = backup_continuing_val(bval, o.toast_d);
+                        }
+                        o.fully_expanded = cf;
+                        o.exact_terminal = ce;
+                    } else {
+                        o.fully_expanded = true;
+                        o.exact_terminal = o.kind == OutcomeKind::Fixed;
                     }
-                    o.resolved = child_resolved;
                     o.visits += 1;
                 }
                 self.edges[e_abs].visits += 1;
                 self.nodes[n_id].total_visits += 1;
-                if !touched_edges[..te_len].contains(&(n_id, e_idx)) {
-                    touched_edges[te_len] = (n_id, e_idx);
-                    te_len += 1;
+                if !touched_edges.contains(&(n_id, e_idx)) {
+                    touched_edges.push((n_id, e_idx));
                 }
-                if !touched_nodes[..tn_len].contains(&n_id) {
-                    touched_nodes[tn_len] = n_id;
-                    tn_len += 1;
+                if !touched_nodes.contains(&n_id) {
+                    touched_nodes.push(n_id);
                 }
             }
-            for &(n_id, e_idx) in &touched_edges[..te_len] {
+            for &(n_id, e_idx) in &touched_edges {
                 let e_abs = abs_edge_idx(&self.nodes[n_id], e_idx);
                 let edge = &mut self.edges[e_abs];
                 recompute_edge_q(edge, &self.outcomes);
-                edge.fully_resolved = edge.expanded
-                    && edge_outcomes(edge, &self.outcomes)
-                        .iter()
-                        .all(|o| o.resolved);
+                let outs = edge_outcomes(edge, &self.outcomes);
+                edge.fully_expanded = edge.expanded && outs.iter().all(|o| o.fully_expanded);
+                edge.exact_terminal =
+                    edge.expanded && !outs.is_empty() && outs.iter().all(|o| o.exact_terminal);
             }
-            for &n_id in &touched_nodes[..tn_len] {
-                let all_edges_resolved = node_edges(&self.nodes[n_id], &self.edges)
-                    .iter()
-                    .all(|ed| ed.fully_resolved);
+            for &n_id in &touched_nodes {
+                let es = node_edges(&self.nodes[n_id], &self.edges);
+                let all_full = es.iter().all(|ed| ed.fully_expanded);
+                let all_exact = !es.is_empty() && es.iter().all(|ed| ed.exact_terminal);
                 let n = &mut self.nodes[n_id];
-                n.fully_resolved = n.actor_expanded && all_edges_resolved;
+                n.fully_expanded = n.actor_expanded && all_full;
+                n.exact_terminal = n.actor_expanded && all_exact;
                 recompute_node_v_mix(n, &self.edges);
             }
         }
 
-        if self.phase == SearchPhase::PreExpand {
-            self.init_halving_round();
-        } else if self.phase == SearchPhase::Halving {
-            let a_len = self.active.len();
-            if !self.done[..a_len]
-                .iter()
-                .zip(self.targets[..a_len].iter())
-                .any(|(&d, &t)| d < t)
-                || self.spent >= self.sims
-            {
-                self.finish_halving_round();
-            }
+        if self.phase == SearchPhase::Eq14
+            && (self.spent >= self.sims || self.nodes[0].fully_expanded)
+        {
+            self.phase = SearchPhase::Done;
         }
-    }
-
-    fn build_shop_buy_plan(&self, best_action: usize) -> Vec<usize> {
-        if self.root_state.phase != Phase::SoulShop || self.nodes.is_empty() {
-            return Vec::new();
-        }
-        let mut plan = Vec::new();
-        let mut cur_node = 0usize;
-        let mut cur_action = best_action;
-        while let Some(Action::BuySoulOffer(slot)) = Action::from_index(cur_action) {
-            plan.push(slot);
-            let Some(edge) = node_edges(&self.nodes[cur_node], &self.edges)
-                .iter()
-                .find(|e| e.action == cur_action)
-            else {
-                break;
-            };
-            let outs = edge_outcomes(edge, &self.outcomes);
-            if !edge.expanded || outs.len() != 1 {
-                break;
-            }
-            let Some(cid) = outs[0].child_node else {
-                break;
-            };
-            let child = &self.nodes[cid];
-            let child_edges = node_edges(child, &self.edges);
-            if child.state.phase != Phase::SoulShop
-                || !child.actor_expanded
-                || child_edges.is_empty()
-            {
-                break;
-            }
-            let best_idx = best_resolved_edge_idx(child, &self.edges).unwrap_or_else(|| {
-                let (_, scores) = improved_policy(child, &self.edges);
-                (0..child_edges.len())
-                    .max_by(|&a, &b| {
-                        scores[a]
-                            .total_cmp(&scores[b])
-                            .then_with(|| child_edges[a].q.total_cmp(&child_edges[b].q))
-                            .then_with(|| {
-                                child_edges[a]
-                                    .prior_logit
-                                    .total_cmp(&child_edges[b].prior_logit)
-                            })
-                            .then_with(|| child_edges[b].action.cmp(&child_edges[a].action))
-                    })
-                    .unwrap()
-            });
-            cur_action = child_edges[best_idx].action;
-            cur_node = cid;
-        }
-        plan
     }
 
     /// Borrows the completed search and produces the final action, clean `pi_imp`, and candidates
     /// without dropping allocated tree arenas (enabling reuse via [`Self::reset`]).
     pub fn finish_ref(&self) -> SearchResult {
         debug_assert!(self.pending_jobs.is_empty());
+        if let Some(ref sr) = self.shop_result {
+            return sr.clone();
+        }
         if self.nodes.is_empty() || self.nodes[0].edges_len == 0 {
             let root_eval = if matches!(self.root_state.phase, Phase::Terminal { cleared: true }) {
                 Val5 {
@@ -2405,14 +2562,35 @@ impl TreeSearch {
 
         let root = &self.nodes[0];
         let root_edges = node_edges(root, &self.edges);
-        let (imp_pi_cls, scores) = improved_policy(root, &self.edges);
-        let resolved_best = best_resolved_edge_idx(root, &self.edges);
-        let pi_cls = if let Some(best_res) = resolved_best {
-            resolved_policy(root, &self.edges, best_res)
-        } else {
-            imp_pi_cls
-        };
-        let is_choice = root_edges.len() > 1;
+        let n = root_edges.len();
+        let mut actions = [0usize; NUM_ACTIONS];
+        let mut family_keys = [0usize; NUM_ACTIONS];
+        let mut log_priors = [f32::NEG_INFINITY; NUM_ACTIONS];
+        let mut priors = [0.0f32; NUM_ACTIONS];
+        let mut members = [([0usize; 3], 0u8); NUM_ACTIONS];
+        let mut q_vals = [0.0f32; NUM_ACTIONS];
+        for (i, e) in root_edges.iter().enumerate() {
+            actions[i] = e.action;
+            family_keys[i] = e.family_key;
+            log_priors[i] = e.log_prior;
+            priors[i] = e.prior;
+            members[i] = (e.members, e.members_len);
+            q_vals[i] = e.q;
+        }
+        let (mut log_pi_cls, mut pi_cls) = improved_policy(root, &self.edges);
+        if best_exact_terminal_edge_idx(root, &self.edges).is_some() {
+            exact_terminal_policy_into(
+                &root.state,
+                &self.root_lp,
+                &members[..n],
+                &log_priors[..n],
+                &priors[..n],
+                &q_vals[..n],
+                &mut log_pi_cls[..n],
+                &mut pi_cls[..n],
+            );
+        }
+        let is_choice = n > 1;
 
         let mut pi_imp = [0.0f32; NUM_ACTIONS];
         for (i, e) in root_edges.iter().enumerate() {
@@ -2424,40 +2602,39 @@ impl TreeSearch {
 
         let best_idx = if !is_choice {
             0
-        } else if !self.has_gumbel
-            && let Some(best_res) = resolved_best
-        {
-            best_res
-        } else {
-            let mut all_idx = [0usize; NUM_ACTIONS];
-            let pool: &[usize] = if self.active.is_empty() {
-                for (i, slot) in all_idx[..root_edges.len()].iter_mut().enumerate() {
-                    *slot = i;
+        } else if self.has_gumbel {
+            debug_assert_eq!(n, self.root_gumbels.len());
+            let mut pick = 0usize;
+            let mut best_score = f32::NEG_INFINITY;
+            let mut found = false;
+            for (i, e) in root_edges.iter().enumerate() {
+                if pi_cls[i] > 0.0 && log_pi_cls[i].is_finite() {
+                    let s = log_pi_cls[i] + self.root_gumbels[i];
+                    if !found
+                        || s > best_score
+                        || (s == best_score && e.action < root_edges[pick].action)
+                    {
+                        best_score = s;
+                        pick = i;
+                        found = true;
+                    }
                 }
-                &all_idx[..root_edges.len()]
-            } else {
-                &self.active
-            };
-            pool.iter()
-                .copied()
-                .max_by(|&a, &b| {
-                    let sa = root_edges[a].gumbel + scores[a];
-                    let sb = root_edges[b].gumbel + scores[b];
-                    sa.total_cmp(&sb)
-                        .then_with(|| root_edges[a].q.total_cmp(&root_edges[b].q))
-                        .then_with(|| {
-                            root_edges[a]
-                                .prior_logit
-                                .total_cmp(&root_edges[b].prior_logit)
-                        })
-                        .then_with(|| root_edges[b].action.cmp(&root_edges[a].action))
-                })
-                .unwrap_or(0)
+            }
+            if found { pick } else { 0 }
+        } else {
+            select_clean_class_idx(&actions[..n], &family_keys[..n], &log_pi_cls[..n])
         };
 
         let best_action = root_edges[best_idx].action;
-        let shop_buy_plan = self.build_shop_buy_plan(best_action);
-
+        let fam_prob = |fk: usize| -> f32 {
+            let mut sum = 0.0f32;
+            for i in 0..n {
+                if family_keys[i] == fk {
+                    sum += pi_cls[i];
+                }
+            }
+            sum
+        };
         let mut candidates: Vec<ActionCandidate> = root_edges
             .iter()
             .enumerate()
@@ -2477,9 +2654,11 @@ impl TreeSearch {
         candidates.sort_by(|a, b| {
             (b.action == best_action)
                 .cmp(&(a.action == best_action))
+                .then_with(|| {
+                    fam_prob(action_family_key(b.action))
+                        .total_cmp(&fam_prob(action_family_key(a.action)))
+                })
                 .then_with(|| b.prob.total_cmp(&a.prob))
-                .then_with(|| b.q_vec.utility().total_cmp(&a.q_vec.utility()))
-                .then_with(|| b.prior.total_cmp(&a.prior))
                 .then_with(|| a.action.cmp(&b.action))
         });
 
@@ -2495,7 +2674,7 @@ impl TreeSearch {
             root_lp: self.root_lp,
             root_eval,
             candidates,
-            shop_buy_plan,
+            shop_buy_plan: Vec::new(),
             is_choice,
         }
     }
@@ -2550,6 +2729,101 @@ where
     tree.finish()
 }
 
+/// Validates finiteness and probability-sum invariants on a finished [`SearchResult`].
+pub fn validate_search_decision(res: &SearchResult) -> anyhow::Result<()> {
+    if !res.root_eval.is_finite() {
+        anyhow::bail!("non-finite search root_eval: {:?}", res.root_eval);
+    }
+    if res.root_lp.iter().any(|x| !x.is_finite()) {
+        anyhow::bail!("non-finite search root_lp");
+    }
+    for c in &res.candidates {
+        if !c.q_vec.is_finite() || !c.prob.is_finite() || !c.prior.is_finite() {
+            anyhow::bail!(
+                "non-finite search candidate action {}: q_vec={:?}, prob={}, prior={}",
+                c.action,
+                c.q_vec,
+                c.prob,
+                c.prior
+            );
+        }
+    }
+    let mut sum = 0.0f64;
+    for (a, &p) in res.pi_imp.iter().enumerate() {
+        if !p.is_finite() || p < 0.0 {
+            anyhow::bail!("invalid search pi_imp[{a}]={p}");
+        }
+        sum += f64::from(p);
+    }
+    let expected_sum = if res.candidates.is_empty() { 0.0 } else { 1.0 };
+    if !sum.is_finite() || (sum - expected_sum).abs() > 1.0e-5 {
+        anyhow::bail!("search pi_imp sum out of bounds: {sum} (expected {expected_sum})");
+    }
+    Ok(())
+}
+
+/// Runs a complete pure-tree `Gumbel-CBMCTS` search on a pure-Rust [`CpuNet`], rejecting any
+/// non-finite raw wave output or invalid final decision before returning.
+#[allow(clippy::too_many_arguments)]
+pub fn run_search_cpu_checked(
+    data: &GameData,
+    net: &CpuNet,
+    state: &ChallengeState,
+    sims: usize,
+    gumbel_rng: Option<&mut Rng>,
+    batch: &mut WaveBatch,
+    critic_out: &mut Vec<Val5>,
+    actor_out: &mut Vec<f32>,
+) -> anyhow::Result<SearchResult> {
+    let shop_one_by_one = state.phase == Phase::SoulShop;
+    let mut tree = TreeSearch::new(data, state, sims, gumbel_rng);
+    while !tree.is_done() {
+        batch.clear();
+        tree.prepare_wave(data, batch);
+        if tree.is_done() {
+            break;
+        }
+        let nc = batch.critic_rows();
+        let na = batch.actor_rows();
+        critic_out.resize(nc, Val5::ZERO);
+        actor_out.resize(na * NUM_ACTIONS, 0.0);
+        if nc > 0 {
+            if shop_one_by_one {
+                net.infer_batch_critic_one_by_one(batch.critic_obs(), nc, &mut critic_out[..nc]);
+            } else {
+                net.infer_batch_critic_seq(batch.critic_obs(), nc, &mut critic_out[..nc]);
+            }
+            if critic_out[..nc].iter().any(|v| !v.is_finite()) {
+                anyhow::bail!("non-finite critic output in CPU search wave");
+            }
+        }
+        if na > 0 {
+            if shop_one_by_one {
+                net.infer_batch_actor_one_by_one(
+                    batch.actor_obs(),
+                    batch.actor_masks(),
+                    na,
+                    &mut actor_out[..na * NUM_ACTIONS],
+                );
+            } else {
+                net.infer_batch_actor_seq(
+                    batch.actor_obs(),
+                    batch.actor_masks(),
+                    na,
+                    &mut actor_out[..na * NUM_ACTIONS],
+                );
+            }
+            if actor_out[..na * NUM_ACTIONS].iter().any(|x| !x.is_finite()) {
+                anyhow::bail!("non-finite actor output in CPU search wave");
+            }
+        }
+        tree.apply_wave(data, &critic_out[..nc], &actor_out[..na * NUM_ACTIONS]);
+    }
+    let res = tree.finish();
+    validate_search_decision(&res)?;
+    Ok(res)
+}
+
 /// Runs a complete pure-tree `Gumbel-CBMCTS` search on a pure-Rust [`CpuNet`].
 pub fn run_search_cpu(
     data: &GameData,
@@ -2558,35 +2832,39 @@ pub fn run_search_cpu(
     sims: usize,
     gumbel_rng: Option<&mut Rng>,
 ) -> SearchResult {
+    let shop_one_by_one = state.phase == Phase::SoulShop;
     run_search_with(
         data,
         state,
         sims,
         gumbel_rng,
-        |obs, n, out| net.infer_batch_critic_seq(obs, n, out),
-        |obs, mask, n, out| net.infer_batch_actor_seq(obs, mask, n, out),
+        |obs, n, out| {
+            if shop_one_by_one {
+                net.infer_batch_critic_one_by_one(obs, n, out);
+            } else {
+                net.infer_batch_critic_seq(obs, n, out);
+            }
+        },
+        |obs, mask, n, out| {
+            if shop_one_by_one {
+                net.infer_batch_actor_one_by_one(obs, mask, n, out);
+            } else {
+                net.infer_batch_actor_seq(obs, mask, n, out);
+            }
+        },
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::are_slots_symmetric;
     use pukey_sim::BoardBelief;
     use pukey_sim::state::{
-        FAM_DOUBLE, HandBuf, HandCard, TRICK_BREAKTHROUGH, TRICK_CHECK, TRICK_COOL_OFF,
-        TRICK_DEMONS_BLESSING,
+        FAM_DOUBLE, HandBuf, HandCard, TRICK_BELL_OF_CONFUSION, TRICK_BREAKTHROUGH, TRICK_CHECK,
+        TRICK_COOL_OFF, TRICK_DEMONS_BLESSING, TRICK_DOUBLE_FIST, TRICK_HEAVEN_OR_HELL,
+        TRICK_PUKEY_KISS,
     };
-
-    #[test]
-    fn symmetric_equiv_actions_rejects_oob_and_truncated_masks() {
-        use crate::symmetric_equiv_actions;
-        let data = GameData::load_default().unwrap();
-        let st = ChallengeState::new(&data, 1);
-        assert!(symmetric_equiv_actions(&st, &[true; NUM_ACTIONS], NUM_ACTIONS).is_empty());
-        assert!(symmetric_equiv_actions(&st, &[false; NUM_ACTIONS], 24).is_empty());
-        assert!(symmetric_equiv_actions(&st, &[true; 10], 10).is_empty());
-        assert_eq!(symmetric_equiv_actions(&st, &[true; 12], 9).len(), 3);
-    }
 
     #[test]
     fn are_slots_symmetric_checks_rule_mult_and_exact_world_counts() {
@@ -2720,7 +2998,14 @@ mod tests {
         assert!(mask_same[Action::UseCheck(0).to_index()]);
         let eff_same = effective_action_mask(&data, &st_same, &mask_same);
         assert!(!eff_same[9] && !eff_same[10] && !eff_same[11]);
-        let res_same = run_search_with(&data, &st_same, 16, None, const_critic, high_check_actor);
+        let res_same = run_search_with(
+            &data,
+            &st_same,
+            DEFAULT_SEARCH_SIMS,
+            None,
+            const_critic,
+            high_check_actor,
+        );
         assert_eq!(res_same.pi_imp[9..=11], [0.0, 0.0, 0.0]);
         assert!(
             !res_same
@@ -2733,7 +3018,14 @@ mod tests {
         let mut b_det = BoardBelief::from_dealt([d10, d10, d20]);
         b_det.observe_original_slot(0, d20);
         let st_det = mk_state([d20, d10, d10], [true, false, false], b_det);
-        let res_det = run_search_with(&data, &st_det, 16, None, const_critic, high_check_actor);
+        let res_det = run_search_with(
+            &data,
+            &st_det,
+            DEFAULT_SEARCH_SIMS,
+            None,
+            const_critic,
+            high_check_actor,
+        );
         assert_eq!(res_det.pi_imp[9..=11], [0.0, 0.0, 0.0]);
 
         // 3. Unopened uncertain [10, 10, 20]: Check kept.
@@ -2905,12 +3197,13 @@ mod tests {
             members: [action, 0, 0],
             members_len: 1,
             equiv_mask: 0,
+            family_key: action_family_key(action),
             prior,
-            prior_logit: prior.ln(),
-            gumbel: 0.0,
+            log_prior: prior.ln(),
             expanded: true,
             expanding_in_wave: false,
-            fully_resolved: false,
+            fully_expanded: false,
+            exact_terminal: false,
             q_vec: Val5 {
                 c: q,
                 n: 0.0,
@@ -2931,7 +3224,8 @@ mod tests {
             v_mix_vec: Val5::ZERO,
             actor_expanded: true,
             actor_expanding_in_wave: false,
-            fully_resolved: false,
+            fully_expanded: false,
+            exact_terminal: false,
             total_visits: 2,
             in_flight: 0,
             edges_start: 0,
@@ -2955,7 +3249,8 @@ mod tests {
             v_mix_vec: Val5::ZERO,
             actor_expanded: true,
             actor_expanding_in_wave: false,
-            fully_resolved: false,
+            fully_expanded: false,
+            exact_terminal: false,
             total_visits: 0,
             in_flight: 0,
             edges_start: 0,
@@ -2972,7 +3267,8 @@ mod tests {
                 val: Val5::ZERO,
                 visits: 0,
                 in_flight: 0,
-                resolved: true,
+                fully_expanded: true,
+                exact_terminal: true,
             },
             GOutcome {
                 weight: 0.3,
@@ -2989,7 +3285,8 @@ mod tests {
                 },
                 visits: 0,
                 in_flight: 0,
-                resolved: false,
+                fully_expanded: false,
+                exact_terminal: false,
             },
             GOutcome {
                 weight: 0.1,
@@ -3000,7 +3297,8 @@ mod tests {
                 val: Val5::ZERO,
                 visits: 0,
                 in_flight: 0,
-                resolved: false,
+                fully_expanded: false,
+                exact_terminal: false,
             },
         ];
         let mut edge = GEdge {
@@ -3008,12 +3306,13 @@ mod tests {
             members: [0, 0, 0],
             members_len: 1,
             equiv_mask: 0,
+            family_key: action_family_key(0),
             prior: 1.0,
-            prior_logit: 0.0,
-            gumbel: 0.0,
+            log_prior: 0.0,
             expanded: true,
             expanding_in_wave: false,
-            fully_resolved: false,
+            fully_expanded: false,
+            exact_terminal: false,
             q_vec: Val5::ZERO,
             q: 0.0,
             visits: 0,
@@ -3064,7 +3363,7 @@ mod tests {
             "consecutive rerolls must not repeat identical CRN samples"
         );
 
-        // Exact budget test on sims < ROOT_TOP_K (TrickPhase with many legal cards).
+        // Exact budget test at MIN_SEARCH_SIMS (TrickPhase with multiple legal cards).
         let mut st_tr = ChallengeState::new(&data, 702);
         st_tr.phase = Phase::TrickPhase;
         st_tr.player_alcohol = 50;
@@ -3092,7 +3391,7 @@ mod tests {
                 sealed: false,
             },
         ]);
-        let mut tree = TreeSearch::new(&data, &st_tr, 3, None);
+        let mut tree = TreeSearch::new(&data, &st_tr, MIN_SEARCH_SIMS, None);
         let mut batch = WaveBatch::new();
         while !tree.is_done() {
             batch.clear();
@@ -3115,9 +3414,17 @@ mod tests {
             let a_out = vec![0.0f32; na * NUM_ACTIONS];
             tree.apply_wave(&data, &c_out, &a_out);
         }
-        assert!(tree.spent <= 3, "tree spent {} > sims 3", tree.spent);
+        assert!(
+            tree.spent <= MIN_SEARCH_SIMS,
+            "tree spent {} > sims {MIN_SEARCH_SIMS}",
+            tree.spent
+        );
         assert_eq!(tree.nodes[0].in_flight, 0);
         let res = tree.finish();
+        assert!(
+            res.candidates.iter().all(|c| c.visits >= 1),
+            "all root classes must be expanded at sims={MIN_SEARCH_SIMS}"
+        );
         let sum_pi: f32 = res.pi_imp.iter().sum();
         assert!((sum_pi - 1.0).abs() < 1e-5, "sum_pi={sum_pi}");
     }
@@ -3145,7 +3452,7 @@ mod tests {
         let res = run_search_with(
             &data,
             &st_lethal,
-            16,
+            DEFAULT_SEARCH_SIMS,
             None,
             |_obs, n, out| {
                 out[..n].fill(Val5 {
@@ -3193,7 +3500,7 @@ mod tests {
         let res_r99 = run_search_with(
             &data,
             &st_r99,
-            16,
+            DEFAULT_SEARCH_SIMS,
             None,
             |_obs, n, out| out[..n].fill(Val5::ZERO),
             |_obs, mask, n, out| {
@@ -3240,7 +3547,7 @@ mod tests {
         let res_td = run_search_with(
             &td_data,
             &st_shop,
-            8,
+            DEFAULT_SEARCH_SIMS,
             None,
             |_obs, n, out| {
                 out[..n].fill(Val5 {
@@ -3319,93 +3626,84 @@ mod tests {
         st.coins = 500;
         st.free_changes_left = 0;
         st.reroll_count = 0;
+        let eval_c = |_obs: &[f32], n: usize, out: &mut [Val5]| {
+            out[..n].fill(Val5 {
+                c: 0.5,
+                n: 0.4,
+                r: 0.3,
+                w: 0.6,
+                m: 1.0,
+            });
+        };
+        let eval_a = |_obs: &[f32], mask: &[bool], n: usize, out: &mut [f32]| {
+            for row in 0..n {
+                let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                o.fill(-1.0e9);
+                for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                    .iter()
+                    .enumerate()
+                {
+                    if ok {
+                        o[i] = 0.0;
+                    }
+                }
+            }
+        };
+        let clean = run_search_with(&data, &st, MIN_SEARCH_SIMS, None, eval_c, eval_a);
         let mut seen = [false; 2];
         for seed in 1..40u64 {
             let mut rng = Rng::new(seed);
-            let res = run_search_with(
-                &data,
-                &st,
-                2,
-                Some(&mut rng),
-                |_obs, n, out| {
-                    out[..n].fill(Val5 {
-                        c: 0.5,
-                        n: 0.4,
-                        r: 0.3,
-                        w: 0.6,
-                        m: 1.0,
-                    });
-                },
-                |_obs, mask, n, out| {
-                    for row in 0..n {
-                        let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
-                        o.fill(-1.0e9);
-                        for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
-                            .iter()
-                            .enumerate()
-                        {
-                            if ok {
-                                o[i] = 0.0;
-                            }
-                        }
-                    }
-                },
-            );
+            let res = run_search_with(&data, &st, MIN_SEARCH_SIMS, Some(&mut rng), eval_c, eval_a);
             assert!(res.action < 2);
             seen[res.action] = true;
             let sum: f32 = res.pi_imp.iter().sum();
             assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
-            assert!(
-                (res.pi_imp[0] - 0.5).abs() < 1e-5,
-                "clean pi_imp must ignore gumbel noise"
-            );
+            // Gumbel noise must NEVER affect search waves, pi_imp, or Q estimates (bit-exact).
+            for a in 0..NUM_ACTIONS {
+                assert_eq!(res.pi_imp[a].to_bits(), clean.pi_imp[a].to_bits());
+            }
+            assert_eq!(res.candidates.len(), clean.candidates.len());
+            for c in &res.candidates {
+                let cc = clean
+                    .candidates
+                    .iter()
+                    .find(|x| x.action == c.action)
+                    .unwrap();
+                assert_eq!(c.visits, cc.visits);
+                assert_eq!(c.prior.to_bits(), cc.prior.to_bits());
+                assert_eq!(c.prob.to_bits(), cc.prob.to_bits());
+                assert_eq!(c.q_vec.c.to_bits(), cc.q_vec.c.to_bits());
+                assert_eq!(c.q_vec.n.to_bits(), cc.q_vec.n.to_bits());
+                assert_eq!(c.q_vec.r.to_bits(), cc.q_vec.r.to_bits());
+                assert_eq!(c.q_vec.w.to_bits(), cc.q_vec.w.to_bits());
+                assert_eq!(c.q_vec.m.to_bits(), cc.q_vec.m.to_bits());
+            }
         }
         assert!(
             seen[0] && seen[1],
-            "expected gumbel noise to explore both actions at sims=2"
+            "expected gumbel noise to explore both actions at sims={MIN_SEARCH_SIMS}"
         );
 
-        let mut seen8 = [false; 2];
+        let mut seen32 = [false; 2];
         for seed in 1..40u64 {
             let mut rng = Rng::new(seed);
             let res = run_search_with(
                 &data,
                 &st,
-                8,
+                DEFAULT_SEARCH_SIMS,
                 Some(&mut rng),
-                |_obs, n, out| {
-                    out[..n].fill(Val5 {
-                        c: 0.5,
-                        n: 0.4,
-                        r: 0.3,
-                        w: 0.6,
-                        m: 1.0,
-                    });
-                },
-                |_obs, mask, n, out| {
-                    for row in 0..n {
-                        let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
-                        o.fill(-1.0e9);
-                        for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
-                            .iter()
-                            .enumerate()
-                        {
-                            if ok {
-                                o[i] = 0.0;
-                            }
-                        }
-                    }
-                },
+                eval_c,
+                eval_a,
             );
             assert!(res.action < 2);
-            seen8[res.action] = true;
+            seen32[res.action] = true;
             let sum: f32 = res.pi_imp.iter().sum();
             assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
             assert!(res.pi_imp.iter().all(|&p| p >= 0.0 && p.is_finite()));
         }
         assert!(
-            seen8[0] && seen8[1],
-            "expected gumbel noise to explore both actions at sims=8"
+            seen32[0] && seen32[1],
+            "expected gumbel noise to explore both actions at sims={DEFAULT_SEARCH_SIMS}"
         );
     }
 
@@ -3429,7 +3727,7 @@ mod tests {
         let res = run_search_with(
             &data,
             &st,
-            16,
+            DEFAULT_SEARCH_SIMS,
             None,
             |obs, n, out| {
                 for row in 0..n {
@@ -3499,7 +3797,7 @@ mod tests {
         let res = run_search_with(
             &data,
             &st,
-            4,
+            DEFAULT_SEARCH_SIMS,
             None,
             |_obs, n, out| {
                 critic_calls += n;
@@ -3528,7 +3826,7 @@ mod tests {
         );
         assert_eq!(
             critic_calls, 1,
-            "only root InitRoot should invoke critic when PreExpand emits Fixed-only outcomes"
+            "only root InitRoot should invoke critic when initial root expansion emits Fixed-only outcomes"
         );
         assert_eq!(res.root_eval, Val5::ZERO);
         assert_eq!(res.candidates.len(), 3);
@@ -3644,73 +3942,37 @@ mod tests {
     }
 
     #[test]
-    fn sims_one_trick_phase_preserves_top_prior_action() {
+    #[should_panic(expected = "TreeSearch requires sims >= 25")]
+    fn sims_below_min_panics() {
         let data = GameData::load_default().unwrap();
-        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
-        let mut st = ChallengeState::new(&data, 1);
-        st.round = 1;
-        st.phase = Phase::TrickPhase;
-        st.player_alcohol = 14;
-        st.player_alcohol_max = 15;
-        st.lp = 0;
-        st.max_lp = 0;
-        st.fam_alcohol = 0;
-        st.fam_alcohol_max = 9;
-        st.glass_drinks = [d10, d10, d10];
-        st.glass_intact = [true; 3];
-        st.glass_opened = [true; 3];
-        st.glass_mult = [1; 3];
-        st.belief = BoardBelief::from_dealt([d10, d10, d10]);
-        st.hand = HandBuf::from_slice(&[HandCard {
-            kind: CardKind::Active(TRICK_COOL_OFF as u8),
-            remain_turns: -1,
-            sealed: false,
-        }]);
-
-        let cool_act = Action::UseCoolOff.to_index();
-        let end_act = Action::EndTrickPhase.to_index();
-        let res = run_search_with(
-            &data,
-            &st,
-            1,
-            None,
-            |_obs, n, out| out[..n].fill(Val5::ZERO),
-            |_obs, _mask, n, out| {
-                for row in 0..n {
-                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
-                    o.fill(-1.0e9);
-                    o[cool_act] = 0.99f32.ln();
-                    o[end_act] = 0.01f32.ln();
-                }
-            },
-        );
-        assert_eq!(res.action, cool_act);
+        let st = ChallengeState::new(&data, 1);
+        let _ = TreeSearch::new(&data, &st, MIN_SEARCH_SIMS - 1, None);
     }
 
     #[test]
-    fn halving_uses_full_budget_on_small_sims_and_resolved_arm_reallocation() {
+    fn all_root_expanded_budget_bounded_and_exact_terminal_reallocation() {
         let data = GameData::load_default().unwrap();
         let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
         let hell = data.hellspirytus_idx as u8;
 
-        // Case 1: sims=4, 3 non-terminal classes -> spends all 4 sims (not 3).
-        let mut st4 = ChallengeState::new(&data, 1);
-        st4.phase = Phase::SelectGlass;
-        st4.player_alcohol = 0;
-        st4.player_alcohol_max = 100;
-        st4.fam_alcohol = 0;
-        st4.fam_alcohol_max = 100;
-        st4.glass_drinks = [d10, d10, d10];
-        st4.glass_intact = [true; 3];
-        st4.glass_opened = [true; 3];
-        st4.glass_mult = [1, 2, 3];
-        st4.belief = BoardBelief::from_dealt([d10, d10, d10]);
-        let mut tree4 = TreeSearch::new(&data, &st4, 4, None);
+        // Case 1: sims=MIN_SEARCH_SIMS (25), 3 non-terminal classes -> spends all 25 sims.
+        let mut st25 = ChallengeState::new(&data, 1);
+        st25.phase = Phase::SelectGlass;
+        st25.player_alcohol = 0;
+        st25.player_alcohol_max = 100;
+        st25.fam_alcohol = 0;
+        st25.fam_alcohol_max = 100;
+        st25.glass_drinks = [d10, d10, d10];
+        st25.glass_intact = [true; 3];
+        st25.glass_opened = [true; 3];
+        st25.glass_mult = [1, 2, 3];
+        st25.belief = BoardBelief::from_dealt([d10, d10, d10]);
+        let mut tree25 = TreeSearch::new(&data, &st25, MIN_SEARCH_SIMS, None);
         let mut batch = WaveBatch::new();
-        while !tree4.is_done() {
+        while !tree25.is_done() {
             batch.clear();
-            tree4.prepare_wave(&data, &mut batch);
-            if tree4.is_done() {
+            tree25.prepare_wave(&data, &mut batch);
+            if tree25.is_done() {
                 break;
             }
             let c_out = vec![
@@ -3724,11 +3986,14 @@ mod tests {
                 batch.critic_rows()
             ];
             let a_out = vec![0.0f32; batch.actor_rows() * NUM_ACTIONS];
-            tree4.apply_wave(&data, &c_out, &a_out);
+            tree25.apply_wave(&data, &c_out, &a_out);
         }
-        assert_eq!(tree4.spent, 4, "expected full budget 4 spent");
+        assert_eq!(
+            tree25.spent, MIN_SEARCH_SIMS,
+            "expected full budget 25 spent"
+        );
 
-        // Case 2: sims=32, 1 lethal resolved arm + 1 unresolved arm -> reallocates past 17 sims.
+        // Case 2: sims=32, 1 lethal fixed arm + 1 unresolved arm -> reallocates past 17 sims.
         let mut st32 = ChallengeState::new(&data, 2);
         st32.phase = Phase::SelectGlass;
         st32.round = 99;
@@ -3769,6 +4034,298 @@ mod tests {
             "expected resolved arm budget reallocated to unresolved arm, got spent={}",
             tree32.spent
         );
+    }
+
+    #[test]
+    fn p0_win_leaf_does_not_trigger_exact_terminal_hard_policy() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 1;
+        st.phase = Phase::SelectGlass;
+        st.player_alcohol = 0;
+        st.player_alcohol_max = 100;
+        st.fam_alcohol = 9;
+        st.fam_alcohol_max = 10;
+        st.active_fam_rules = 0;
+        st.hand = HandBuf::new();
+        st.glass_drinks = [d10, d10, d10];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [true; 3];
+        st.glass_mult = [1, 2, 3];
+        st.belief = BoardBelief::from_dealt([d10, d10, d10]);
+
+        let res = run_search_with(
+            &data,
+            &st,
+            DEFAULT_SEARCH_SIMS,
+            None,
+            |obs, n, out| {
+                for row in 0..n {
+                    // Emit 0.00001 Critic noise distinguishing the 3 WinLeaf outcomes.
+                    let c = 0.5 + 1.0e-5 * obs[row * OBS_DIM + 25];
+                    out[row] = Val5 {
+                        c,
+                        n: 0.0,
+                        r: 0.0,
+                        w: 0.0,
+                        m: 0.0,
+                    };
+                }
+            },
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    for (i, &ok) in mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS]
+                        .iter()
+                        .enumerate()
+                    {
+                        if ok {
+                            o[i] = 0.0;
+                        }
+                    }
+                }
+            },
+        );
+        // Ensure distinct Q values actually exist so this test is non-vacuous.
+        let q_bits: Vec<u32> = res
+            .candidates
+            .iter()
+            .map(|c| c.q_vec.utility().to_bits())
+            .collect();
+        assert!(
+            q_bits.windows(2).any(|w| w[0] != w[1]),
+            "expected distinct WinLeaf Q values across candidates, got {q_bits:?}"
+        );
+        // WinLeaf relies on Critic prediction, so policy must stay smooth (~1/3 each), never 0/1.
+        for s in 0..3 {
+            let p = res.pi_imp[24 + s];
+            assert!(
+                (0.30..=0.36).contains(&p),
+                "expected smooth policy on WinLeaf noise, got pi[{}]={p}",
+                24 + s
+            );
+        }
+    }
+
+    #[test]
+    fn soul_shop_prefix_6perm_zero_intermediate_critic_and_plan_parity() {
+        let data = GameData::load_default().unwrap();
+        let mut st = ChallengeState::new(&data, 904);
+        st.phase = Phase::SoulShop;
+        st.shop_is_lose = false;
+        st.shop_searches_left = 1;
+        st.coins = 999;
+        let affordable: Vec<usize> = (0..data.souls.len())
+            .filter(|&i| {
+                if data.souls[i].required_coin <= 0 || data.souls[i].required_coin > 200 {
+                    return false;
+                }
+                let mut probe = st.clone();
+                probe.shop_offers = [Some(i), None, None];
+                probe.validate(&data).is_ok()
+            })
+            .take(3)
+            .collect();
+        assert_eq!(affordable.len(), 3);
+        st.shop_offers = [
+            Some(affordable[0]),
+            Some(affordable[1]),
+            Some(affordable[2]),
+        ];
+        st.validate(&data).unwrap();
+
+        let eval_critic = |obs: &[f32], n: usize, out: &mut [Val5]| {
+            for row in 0..n {
+                // Shop phase one-hot is index 5: ensure zero intermediate SoulShop Critic calls.
+                assert!(
+                    obs[row * OBS_DIM + 5] < 0.5,
+                    "SoulShop Critic must never be queried"
+                );
+                let coins = obs[row * OBS_DIM + 25];
+                let c = (1.0 - coins).clamp(0.1, 0.9);
+                out[row] = Val5 {
+                    c,
+                    n: c * 0.5,
+                    r: 0.3,
+                    w: 0.7,
+                    m: 1.0,
+                };
+            }
+        };
+        let eval_actor = |_obs: &[f32], mask: &[bool], n: usize, out: &mut [f32]| {
+            for row in 0..n {
+                let m = &mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                let legal_cnt = m.iter().filter(|&&ok| ok).count();
+                assert!(
+                    legal_cnt >= 2,
+                    "Actor must only be queried for >=2 legal actions, got {legal_cnt}"
+                );
+                let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                o.fill(-1.0e9);
+                for (i, &ok) in m.iter().enumerate() {
+                    if ok {
+                        o[i] = 0.0;
+                    }
+                }
+            }
+        };
+
+        // 1. All 6 buy orders of [0,1,2] share bit-exact exit obs bits & weights inside one prepared tree.
+        let mut tree6 = TreeSearch::new(&data, &st, DEFAULT_SEARCH_SIMS, None);
+        let mut batch6 = WaveBatch::new();
+        tree6.prepare_wave(&data, &mut batch6);
+        let final_buy_edges: Vec<&ShopEdge> = tree6
+            .shop_edges
+            .iter()
+            .filter(|e| {
+                e.child_shop.is_none()
+                    && matches!(Action::from_index(e.action), Some(Action::BuySoulOffer(_)))
+            })
+            .collect();
+        assert_eq!(final_buy_edges.len(), 6);
+        let exit_sig = |edge: &ShopEdge| -> Vec<(u64, Vec<u32>)> {
+            let xs = edge.exits_start as usize;
+            let xl = edge.exits_len as usize;
+            (xs..xs + xl)
+                .map(|xi| {
+                    let w_bits = tree6.shop_exits[xi].weight.to_bits();
+                    let ci = tree6.shop_exit_c_idx[xi].expect("win shop exit queries critic");
+                    let obs_bits = batch6.critic_obs()[ci * OBS_DIM..(ci + 1) * OBS_DIM]
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect();
+                    (w_bits, obs_bits)
+                })
+                .collect()
+        };
+        let sig0 = exit_sig(final_buy_edges[0]);
+        for (idx, edge) in final_buy_edges.iter().enumerate().skip(1) {
+            assert_eq!(
+                exit_sig(edge),
+                sig0,
+                "final Buy edge {idx} exit obs/weight signature diverged"
+            );
+        }
+        // Also verify raw expanded hand/board parity across all 6 permutations.
+        let perms = [
+            [0usize, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let root_crn = st.root_crn_seed();
+        let mut perm_ref = None;
+        for perm in perms {
+            let mut cur = st.clone();
+            cur.step(&data, Action::BuySoulOffer(perm[0]).to_index());
+            cur.step(&data, Action::BuySoulOffer(perm[1]).to_index());
+            let outs = expand_chance_outcomes(
+                &data,
+                &cur,
+                Action::BuySoulOffer(perm[2]).to_index(),
+                root_crn,
+                0,
+            );
+            let snap: Vec<(u64, Vec<HandCard>, [u8; 3])> = outs
+                .iter()
+                .map(|(w, _, s)| {
+                    (
+                        w.to_bits(),
+                        s.hand.iter().copied().collect(),
+                        s.glass_drinks,
+                    )
+                })
+                .collect();
+            if let Some(ref r) = perm_ref {
+                assert_eq!(&snap, r, "6-perm raw exit state diverged on {perm:?}");
+            } else {
+                perm_ref = Some(snap);
+            }
+        }
+
+        // 2. shop_buy_plan matches step-by-step clean re-search 100%, with 0 SoulShop Critic calls.
+        let mut critic_shop_calls = 0usize;
+        let mut res = run_search_with(
+            &data,
+            &st,
+            DEFAULT_SEARCH_SIMS,
+            None,
+            |obs, n, out| {
+                for row in 0..n {
+                    // Check phase == BoardReroll (obs[0] == 1.0) or non-SoulShop.
+                    if obs[row * OBS_DIM + 5] > 0.5 {
+                        critic_shop_calls += 1;
+                    }
+                }
+                eval_critic(obs, n, out);
+            },
+            eval_actor,
+        );
+        assert_eq!(critic_shop_calls, 0);
+        let plan = res.shop_buy_plan.clone();
+        assert_eq!(plan.len(), 3);
+        let mut walk = st.clone();
+        for (idx, &slot) in plan.iter().enumerate() {
+            assert_eq!(
+                res.action,
+                Action::BuySoulOffer(slot).to_index(),
+                "step {idx} disagreed with shop_buy_plan {plan:?}"
+            );
+            walk.step(&data, res.action);
+            if walk.phase == Phase::SoulShop {
+                res = run_search_with(
+                    &data,
+                    &walk,
+                    DEFAULT_SEARCH_SIMS,
+                    None,
+                    eval_critic,
+                    eval_actor,
+                );
+            }
+        }
+
+        // 3. Equal Q with .2/.2/.2/.4 prior orders candidates [44, 45, 46, 47] and picks 44.
+        let eq_res = run_search_with(
+            &data,
+            &st,
+            DEFAULT_SEARCH_SIMS,
+            None,
+            |_obs, n, out| {
+                out[..n].fill(Val5 {
+                    c: 0.5,
+                    n: 0.25,
+                    r: 0.3,
+                    w: 0.7,
+                    m: 1.0,
+                });
+            },
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let m = &mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    if m[44] && m[45] && m[46] && m[47] {
+                        o[44] = 0.20f32.ln();
+                        o[45] = 0.20f32.ln();
+                        o[46] = 0.20f32.ln();
+                        o[47] = 0.40f32.ln();
+                    } else {
+                        for (i, &ok) in m.iter().enumerate() {
+                            if ok {
+                                o[i] = 0.0;
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        let order: Vec<usize> = eq_res.candidates.iter().map(|c| c.action).collect();
+        assert_eq!(order, vec![44, 45, 46, 47]);
+        assert_eq!(eq_res.action, 44);
     }
 
     #[test]
@@ -3987,7 +4544,7 @@ mod tests {
         let res = run_search_with(
             &data,
             &st,
-            3,
+            DEFAULT_SEARCH_SIMS,
             None,
             |_obs, n, out| {
                 out[..n].fill(Val5 {
@@ -4196,6 +4753,33 @@ mod tests {
         );
     }
 
+    fn run_depth1_search_with<FC, FA>(
+        data: &GameData,
+        state: &ChallengeState,
+        mut eval_critic: FC,
+        mut eval_actor: FA,
+    ) -> SearchResult
+    where
+        FC: FnMut(&[f32], usize, &mut [Val5]),
+        FA: FnMut(&[f32], &[bool], usize, &mut [f32]),
+    {
+        let mut tree = TreeSearch::new(data, state, MIN_SEARCH_SIMS, None);
+        let mut batch = WaveBatch::new();
+        tree.prepare_wave(data, &mut batch);
+        let nc = batch.critic_rows();
+        let na = batch.actor_rows();
+        let mut critic_out = vec![Val5::ZERO; nc];
+        let mut actor_out = vec![0.0f32; na * NUM_ACTIONS];
+        if nc > 0 {
+            eval_critic(batch.critic_obs(), nc, &mut critic_out);
+        }
+        if na > 0 {
+            eval_actor(batch.actor_obs(), batch.actor_masks(), na, &mut actor_out);
+        }
+        tree.apply_wave(data, &critic_out, &actor_out);
+        tree.finish()
+    }
+
     #[test]
     fn fam_change_exact_f64_weights_preserve_root_eval_c_bits() {
         let data = GameData::load_default().unwrap();
@@ -4209,11 +4793,9 @@ mod tests {
         st.pending_fam_base_cost = 100;
         st.validate(&data).unwrap();
 
-        let res = run_search_with(
+        let res = run_depth1_search_with(
             &data,
             &st,
-            1,
-            None,
             |obs, n, out| {
                 for (row, dst) in out.iter_mut().enumerate().take(n) {
                     let base = row * OBS_DIM;
@@ -4246,11 +4828,9 @@ mod tests {
         // default [1,3,8,19,9], moved ID 3 [1,8,19,9,3], and reversed order all round identically
         // to the exact midpoint tie-to-even 0x3ecccccc.
         let eval_midpoint = |d: &GameData| -> u32 {
-            let r = run_search_with(
+            let r = run_depth1_search_with(
                 d,
                 &st,
-                1,
-                None,
                 |obs, n, out| {
                     for (row, dst) in out.iter_mut().enumerate().take(n) {
                         let base = row * OBS_DIM;
@@ -4322,11 +4902,9 @@ mod tests {
                            hi: f32,
                            lo: f32|
          -> u32 {
-            let res = run_search_with(
+            let res = run_depth1_search_with(
                 d,
                 st,
-                1,
-                None,
                 |obs, n, out| {
                     for (row, dst) in out.iter_mut().enumerate().take(n) {
                         let base = row * OBS_DIM;
@@ -4491,11 +5069,9 @@ mod tests {
         let eval_critic = |alc: i32, critic_b: bool, hi: f32, lo: f32| -> u32 {
             let mut s = st.clone();
             s.fam_alcohol = alc;
-            let res = run_search_with(
+            let res = run_depth1_search_with(
                 &data,
                 &s,
-                1,
-                None,
                 |obs, n, out| {
                     for (row, dst) in out.iter_mut().enumerate().take(n) {
                         let base = row * OBS_DIM;
@@ -4574,11 +5150,28 @@ mod tests {
         st_shop.coins = 500;
         st_shop.phase = Phase::SoulShop;
         st_shop.shop_is_lose = false;
+        st_shop.shop_searches_left = 1;
+        st_shop.trip_death_pending = false;
         st_shop.shop_offers = [
+            data.find_soul_index_by_id("SOULS_COMMON_BLESSED01"),
             data.find_soul_index_by_id("SOULS_COMMON_DRUNKARD01"),
-            data.find_soul_index_by_id("SOULS_UNIQUE_WRATH01"),
             None,
         ];
+        st_shop.validate(&data).unwrap();
+
+        let mut st_shop_forced = ChallengeState::new(&data, 78);
+        st_shop_forced.round = 2;
+        st_shop_forced.coins = 0;
+        st_shop_forced.phase = Phase::SoulShop;
+        st_shop_forced.shop_is_lose = false;
+        st_shop_forced.shop_searches_left = 1;
+        st_shop_forced.trip_death_pending = false;
+        st_shop_forced.shop_offers = [
+            data.find_soul_index_by_id("SOULS_COMMON_BLESSED01"),
+            None,
+            None,
+        ];
+        st_shop_forced.validate(&data).unwrap();
 
         let critic = |obs: &[f32], n: usize, out: &mut [Val5]| {
             for i in 0..n {
@@ -4628,77 +5221,145 @@ mod tests {
             }
         };
 
-        let states = [st_trick, st_select, st_board, st_shop];
-        let mut reusable = TreeSearch::new(&data, &states[0], 16, None);
+        let states = [
+            st_shop.clone(),
+            st_trick,
+            st_select,
+            st_board,
+            st_shop_forced,
+        ];
+        let mut reusable = TreeSearch::new(&data, &states[0], DEFAULT_SEARCH_SIMS, None);
         let mut batch = WaveBatch::new();
         let mut c_out = Vec::new();
         let mut a_out = Vec::new();
+        let mut peak_nodes_cap = 0usize;
+        let mut peak_edges_cap = 0usize;
+        let mut peak_shop_cap = 0usize;
 
         for (idx, st) in states.iter().enumerate() {
-            let mut rng_re = (idx == 2).then(|| Rng::new(9001));
-            let mut rng_fr = (idx == 2).then(|| Rng::new(9001));
-            reusable.reset(&data, st, 16, rng_re.as_mut());
-            while !reusable.is_done() {
-                batch.clear();
-                reusable.prepare_wave(&data, &mut batch);
-                if reusable.is_done() {
-                    break;
+            for explored in [false, true] {
+                let mut rng_re = explored.then(|| Rng::new(9001 + idx as u64));
+                let mut rng_fr = explored.then(|| Rng::new(9001 + idx as u64));
+                reusable.reset(&data, st, DEFAULT_SEARCH_SIMS, rng_re.as_mut());
+                assert!(reusable.nodes.capacity() >= peak_nodes_cap);
+                assert!(reusable.edges.capacity() >= peak_edges_cap);
+                assert!(reusable.shop_nodes.capacity() >= peak_shop_cap);
+                while !reusable.is_done() {
+                    batch.clear();
+                    reusable.prepare_wave(&data, &mut batch);
+                    if reusable.is_done() {
+                        break;
+                    }
+                    let nc = batch.critic_rows();
+                    let na = batch.actor_rows();
+                    c_out.resize(nc, Val5::ZERO);
+                    a_out.resize(na * NUM_ACTIONS, 0.0);
+                    if nc > 0 {
+                        critic(batch.critic_obs(), nc, &mut c_out[..nc]);
+                    }
+                    if na > 0 {
+                        actor(
+                            batch.actor_obs(),
+                            batch.actor_masks(),
+                            na,
+                            &mut a_out[..na * NUM_ACTIONS],
+                        );
+                    }
+                    reusable.apply_wave(&data, &c_out[..nc], &a_out[..na * NUM_ACTIONS]);
+                    assert!(reusable.nodes.iter().all(|n| n.in_flight == 0));
                 }
-                let nc = batch.critic_rows();
-                let na = batch.actor_rows();
-                c_out.resize(nc, Val5::ZERO);
-                a_out.resize(na * NUM_ACTIONS, 0.0);
-                if nc > 0 {
-                    critic(batch.critic_obs(), nc, &mut c_out[..nc]);
-                }
-                if na > 0 {
-                    actor(
-                        batch.actor_obs(),
-                        batch.actor_masks(),
-                        na,
-                        &mut a_out[..na * NUM_ACTIONS],
+                peak_nodes_cap = peak_nodes_cap.max(reusable.nodes.capacity());
+                peak_edges_cap = peak_edges_cap.max(reusable.edges.capacity());
+                peak_shop_cap = peak_shop_cap.max(reusable.shop_nodes.capacity());
+                let r_reuse = reusable.finish_ref();
+                let r_fresh = run_search_with(
+                    &data,
+                    st,
+                    DEFAULT_SEARCH_SIMS,
+                    rng_fr.as_mut(),
+                    critic,
+                    actor,
+                );
+
+                assert_eq!(r_reuse.action, r_fresh.action, "state {idx} exp={explored}");
+                assert_eq!(
+                    r_reuse.is_choice, r_fresh.is_choice,
+                    "state {idx} exp={explored} is_choice"
+                );
+                assert_eq!(
+                    r_reuse.shop_buy_plan, r_fresh.shop_buy_plan,
+                    "state {idx} exp={explored} shop_buy_plan"
+                );
+                assert_eq!(r_reuse.root_eval.c.to_bits(), r_fresh.root_eval.c.to_bits());
+                assert_eq!(r_reuse.root_eval.n.to_bits(), r_fresh.root_eval.n.to_bits());
+                assert_eq!(r_reuse.root_eval.r.to_bits(), r_fresh.root_eval.r.to_bits());
+                assert_eq!(r_reuse.root_eval.w.to_bits(), r_fresh.root_eval.w.to_bits());
+                assert_eq!(r_reuse.root_eval.m.to_bits(), r_fresh.root_eval.m.to_bits());
+                for a in 0..NUM_ACTIONS {
+                    assert_eq!(
+                        r_reuse.root_lp[a].to_bits(),
+                        r_fresh.root_lp[a].to_bits(),
+                        "state {idx} exp={explored} root_lp[{a}]"
+                    );
+                    assert_eq!(
+                        r_reuse.pi_imp[a].to_bits(),
+                        r_fresh.pi_imp[a].to_bits(),
+                        "state {idx} exp={explored} pi_imp[{a}]"
                     );
                 }
-                reusable.apply_wave(&data, &c_out[..nc], &a_out[..na * NUM_ACTIONS]);
-            }
-            let r_reuse = reusable.finish_ref();
-            let r_fresh = run_search_with(&data, st, 16, rng_fr.as_mut(), critic, actor);
-
-            assert_eq!(r_reuse.action, r_fresh.action, "state {idx} action");
-            assert_eq!(
-                r_reuse.is_choice, r_fresh.is_choice,
-                "state {idx} is_choice"
-            );
-            assert_eq!(
-                r_reuse.shop_buy_plan, r_fresh.shop_buy_plan,
-                "state {idx} shop_buy_plan"
-            );
-            assert_eq!(r_reuse.root_eval.c.to_bits(), r_fresh.root_eval.c.to_bits());
-            assert_eq!(r_reuse.root_eval.n.to_bits(), r_fresh.root_eval.n.to_bits());
-            assert_eq!(r_reuse.root_eval.r.to_bits(), r_fresh.root_eval.r.to_bits());
-            assert_eq!(r_reuse.root_eval.w.to_bits(), r_fresh.root_eval.w.to_bits());
-            assert_eq!(r_reuse.root_eval.m.to_bits(), r_fresh.root_eval.m.to_bits());
-            for a in 0..NUM_ACTIONS {
-                assert_eq!(
-                    r_reuse.pi_imp[a].to_bits(),
-                    r_fresh.pi_imp[a].to_bits(),
-                    "state {idx} pi_imp[{a}]"
-                );
-            }
-            assert_eq!(r_reuse.candidates.len(), r_fresh.candidates.len());
-            for (c1, c2) in r_reuse.candidates.iter().zip(r_fresh.candidates.iter()) {
-                assert_eq!(c1.action, c2.action);
-                assert_eq!(c1.equiv_mask, c2.equiv_mask);
-                assert_eq!(c1.visits, c2.visits);
-                assert_eq!(c1.prior.to_bits(), c2.prior.to_bits());
-                assert_eq!(c1.prob.to_bits(), c2.prob.to_bits());
-                assert_eq!(c1.q_vec.c.to_bits(), c2.q_vec.c.to_bits());
-                assert_eq!(c1.q_vec.n.to_bits(), c2.q_vec.n.to_bits());
-                assert_eq!(c1.q_vec.r.to_bits(), c2.q_vec.r.to_bits());
-                assert_eq!(c1.q_vec.w.to_bits(), c2.q_vec.w.to_bits());
-                assert_eq!(c1.q_vec.m.to_bits(), c2.q_vec.m.to_bits());
+                assert_eq!(r_reuse.candidates.len(), r_fresh.candidates.len());
+                for (c1, c2) in r_reuse.candidates.iter().zip(r_fresh.candidates.iter()) {
+                    assert_eq!(c1.action, c2.action);
+                    assert_eq!(c1.equiv_mask, c2.equiv_mask);
+                    assert_eq!(c1.visits, c2.visits);
+                    assert_eq!(c1.prior.to_bits(), c2.prior.to_bits());
+                    assert_eq!(c1.prob.to_bits(), c2.prob.to_bits());
+                    assert_eq!(c1.q_vec.c.to_bits(), c2.q_vec.c.to_bits());
+                    assert_eq!(c1.q_vec.n.to_bits(), c2.q_vec.n.to_bits());
+                    assert_eq!(c1.q_vec.r.to_bits(), c2.q_vec.r.to_bits());
+                    assert_eq!(c1.q_vec.w.to_bits(), c2.q_vec.w.to_bits());
+                    assert_eq!(c1.q_vec.m.to_bits(), c2.q_vec.m.to_bits());
+                }
             }
         }
+
+        // Shared-WaveBatch check (a): identical second tree deduplicates 100% of rows yet had_nn==true.
+        batch.clear();
+        let mut t1 = TreeSearch::new(&data, &st_shop, DEFAULT_SEARCH_SIMS, None);
+        let mut t2 = TreeSearch::new(&data, &st_shop, DEFAULT_SEARCH_SIMS, None);
+        t1.prepare_wave(&data, &mut batch);
+        let c1 = batch.critic_rows();
+        let a1 = batch.actor_rows();
+        t2.prepare_wave(&data, &mut batch);
+        assert_eq!(batch.critic_rows(), c1);
+        assert_eq!(batch.actor_rows(), a1);
+        assert!(!t2.is_done());
+        c_out.resize(c1, Val5::ZERO);
+        a_out.resize(a1 * NUM_ACTIONS, 0.0);
+        critic(batch.critic_obs(), c1, &mut c_out);
+        actor(batch.actor_obs(), batch.actor_masks(), a1, &mut a_out);
+        t1.apply_wave(&data, &c_out, &a_out);
+        t2.apply_wave(&data, &c_out, &a_out);
+        assert_eq!(t1.finish().action, t2.finish().action);
+
+        // Shared-WaveBatch check (b): forced TripDeath p=1.0 shop completes in prepare_wave (had_nn==false).
+        let mut td_data = data.clone();
+        td_data.trip_death_chance = 1.0;
+        let mut st_td = ChallengeState::new(&td_data, 79);
+        st_td.phase = Phase::SoulShop;
+        st_td.shop_is_lose = true;
+        st_td.trip_death_pending = true;
+        st_td.shop_searches_left = 1;
+        st_td.coins = 0;
+        st_td.shop_offers = [None, None, None];
+        batch.clear();
+        let mut t_td = TreeSearch::new(&td_data, &st_td, DEFAULT_SEARCH_SIMS, None);
+        t_td.prepare_wave(&td_data, &mut batch);
+        assert_eq!(batch.critic_rows(), 0);
+        assert_eq!(batch.actor_rows(), 0);
+        assert!(t_td.is_done());
+        t_td.apply_wave(&td_data, &[], &[]);
+        assert_eq!(t_td.finish().root_eval, Val5::ZERO);
     }
 
     #[test]
@@ -4742,5 +5403,726 @@ mod tests {
             assert_eq!(s1.glass_drinks, s2.glass_drinks);
             assert_eq!(s1.belief, s2.belief);
         }
+    }
+
+    #[test]
+    fn exact_terminal_policy_handles_large_negative_logs_and_double_fist_r99() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d20 = data.find_drink_index_by_id(20).unwrap() as u8;
+        let mut st_dir = ChallengeState::new(&data, 1);
+        st_dir.phase = Phase::SelectGlass;
+        st_dir.glass_drinks = [d10, d10, d20];
+        st_dir.glass_intact = [true; 3];
+        st_dir.glass_opened = [true; 3];
+        st_dir.glass_mult = [1, 2, 1];
+        st_dir.belief = BoardBelief::from_dealt([d10, d10, d20]);
+        st_dir.belief.observe_original_slot(0, d10);
+        st_dir.belief.observe_original_slot(1, d10);
+        st_dir.belief.observe_original_slot(2, d20);
+        let mut dir_mask = [false; NUM_ACTIONS];
+        st_dir.legal_action_mask(&data, &mut dir_mask);
+        let dir_eff = effective_action_mask(&data, &st_dir, &dir_mask);
+        for neg in [-1_000.0f32, -1.0e6, -1.0e9] {
+            let mut raw_lp = [-1.0e9f32; NUM_ACTIONS];
+            raw_lp[24] = neg;
+            raw_lp[25] = neg;
+            raw_lp[26] = 0.0;
+            let classes = build_action_classes(&st_dir, &dir_eff, &raw_lp);
+            assert_eq!(classes.len(), 3);
+            let members: Vec<_> = classes.iter().map(|c| (c.members, c.members_len)).collect();
+            let log_priors: Vec<_> = classes.iter().map(|c| c.log_prior).collect();
+            let priors: Vec<_> = classes.iter().map(|c| c.prior).collect();
+            let mut log_pi = [0.0f32; 3];
+            let mut pi = [0.0f32; 3];
+            exact_terminal_policy_into(
+                &st_dir,
+                &raw_lp,
+                &members,
+                &log_priors,
+                &priors,
+                &[1.0, 1.0, 0.0],
+                &mut log_pi,
+                &mut pi,
+            );
+            assert!((pi[0] - 0.5).abs() < 1e-6, "neg={neg} pi={pi:?}");
+            assert!((pi[1] - 0.5).abs() < 1e-6, "neg={neg} pi={pi:?}");
+            assert_eq!(pi[2], 0.0);
+            let sum: f32 = pi.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-6, "neg={neg} sum={sum}");
+        }
+
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 99;
+        st.player_level = 20;
+        st.player_alcohol = 30;
+        st.player_alcohol_max = 34;
+        st.lp = 0;
+        st.max_lp = 3;
+        st.total_busts = 3;
+        st.fam_alcohol = 384;
+        st.fam_alcohol_max = 387;
+        st.active_fam_rules = 0;
+        st.hand = HandBuf::new();
+        st.glass_drinks = [d10, d10, d20];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [true; 3];
+        st.glass_mult = [1, 2, 1];
+        st.belief = BoardBelief::from_dealt([d10, d10, d20]);
+        st.belief.observe_original_slot(0, d10);
+        st.belief.observe_original_slot(1, d10);
+        st.belief.observe_original_slot(2, d20);
+        st.phase = Phase::SelectGlass;
+        st.double_fist_remaining = 2;
+        st.double_fist_proc_pct = 0;
+        st.first_player_pick = None;
+
+        let mut is_root = true;
+        let res = run_search_with(
+            &data,
+            &st,
+            MIN_SEARCH_SIMS,
+            None,
+            |_obs, n, out| out[..n].fill(Val5::ZERO),
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let m = &mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    if is_root && m[24] && m[25] && m[26] {
+                        o[24] = -1.0e9;
+                        o[25] = -1.0e9;
+                        o[26] = 0.0;
+                        is_root = false;
+                    } else {
+                        for (a, &ok) in m.iter().enumerate() {
+                            if ok {
+                                o[a] = 0.0;
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        validate_search_decision(&res).unwrap();
+        assert!(
+            (res.pi_imp[24] - 0.5).abs() < 1e-6,
+            "pi_imp={:?} cands={:?}",
+            &res.pi_imp[24..27],
+            res.candidates
+        );
+        assert!(
+            (res.pi_imp[25] - 0.5).abs() < 1e-6,
+            "pi_imp={:?} cands={:?}",
+            &res.pi_imp[24..27],
+            res.candidates
+        );
+        assert_eq!(res.pi_imp[26], 0.0);
+    }
+
+    #[test]
+    fn clean_selection_tie_breaks_by_action_and_handles_nan_q_and_equal_q_parity() {
+        let data = GameData::load_default().unwrap();
+        let blessed = data
+            .find_soul_index_by_id("SOULS_COMMON_BLESSED01")
+            .unwrap();
+        let drunkard = data
+            .find_soul_index_by_id("SOULS_COMMON_DRUNKARD01")
+            .unwrap();
+        let miser = data.find_soul_index_by_id("SOULS_COMMON_MISER01").unwrap();
+
+        // E03a: exact dyadic score tie (50 * 2^-7 = 0.390625) with higher Q on 45 picks 44.
+        let mut lp_out = [0.0f32; 3];
+        let mut pi_out = [0.0f32; 3];
+        let log_priors = [0.0f32, -0.390625, -2.0];
+        let priors = [0.0f32.exp(), (-0.390625f32).exp(), (-2.0f32).exp()];
+        compute_improved_policy_into(
+            &log_priors,
+            &priors,
+            &[0.0, 0.0078125, 0.0],
+            &[1, 1, 1],
+            0.0,
+            &mut lp_out,
+            &mut pi_out,
+        );
+        assert_eq!(lp_out[0].to_bits(), lp_out[1].to_bits());
+        assert_eq!(
+            select_clean_class_idx(&[44, 45, 47], &[44, 44, 47], &lp_out),
+            0
+        );
+
+        // E03b: +NaN in q_vals falls back to prior and picks 44 (never 45).
+        let u_p = 1.0f32 / 3.0;
+        let u_lp = u_p.ln();
+        compute_improved_policy_into(
+            &[u_lp, u_lp, u_lp],
+            &[u_p, u_p, u_p],
+            &[0.0, f32::NAN, 0.0],
+            &[1, 1, 1],
+            0.0,
+            &mut lp_out,
+            &mut pi_out,
+        );
+        assert_eq!(lp_out, [u_lp, u_lp, u_lp]);
+        assert_eq!(
+            select_clean_class_idx(&[44, 45, 47], &[44, 44, 47], &lp_out),
+            0
+        );
+
+        // E04: equal Q on exact bit pattern [0.10, 0.37, 0.03, 0.50].map(ln).
+        // Under shifted f64 logsumexp, Leave (exp(0xbf317218)) strictly exceeds the Buy sum,
+        // so both select_greedy_action and run_search_with agree on 47 with zero drift.
+        let mut st = ChallengeState::new(&data, 905);
+        st.phase = Phase::SoulShop;
+        st.shop_is_lose = false;
+        st.trip_death_pending = false;
+        st.shop_searches_left = 1;
+        st.coins = 999;
+        st.shop_offers = [Some(blessed), Some(drunkard), Some(miser)];
+        st.validate(&data).unwrap();
+
+        let mut raw_lp = [-1.0e9f32; NUM_ACTIONS];
+        raw_lp[44] = f32::from_bits(0xc013_5d8e);
+        raw_lp[45] = f32::from_bits(0xbf7e_8751);
+        raw_lp[46] = f32::from_bits(0xc060_6b72);
+        raw_lp[47] = f32::from_bits(0xbf31_7218);
+        let mut mask = [false; NUM_ACTIONS];
+        st.legal_action_mask(&data, &mut mask);
+        let eff = effective_action_mask(&data, &st, &mask);
+        let greedy = crate::select_greedy_action(&st, &raw_lp, &eff);
+        assert_eq!(greedy, 47);
+        let srch = run_search_with(
+            &data,
+            &st,
+            DEFAULT_SEARCH_SIMS,
+            None,
+            |_obs, n, out| {
+                out[..n].fill(Val5 {
+                    c: 0.5,
+                    n: 0.25,
+                    r: 0.3,
+                    w: 0.7,
+                    m: 1.0,
+                });
+            },
+            |_obs, m_flat, n, out| {
+                for row in 0..n {
+                    let m = &m_flat[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    if m[44] && m[45] && m[46] && m[47] {
+                        o[44] = raw_lp[44];
+                        o[45] = raw_lp[45];
+                        o[46] = raw_lp[46];
+                        o[47] = raw_lp[47];
+                    } else {
+                        for (a, &ok) in m.iter().enumerate() {
+                            if ok {
+                                o[a] = 0.0;
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        assert_eq!(srch.action, greedy);
+
+        // Equal-Q [0.25, 0.125, 0.125, 0.50].map(f32::ln): f32::ln rounds Leave slightly above
+        // the Buy sum in exact f64, so both greedy and search pick 47 and preserve prior bits.
+        let mut tie_lp = [-1.0e9f32; NUM_ACTIONS];
+        tie_lp[44] = 0.25f32.ln();
+        tie_lp[45] = 0.125f32.ln();
+        tie_lp[46] = 0.125f32.ln();
+        tie_lp[47] = 0.50f32.ln();
+        let greedy_tie = crate::select_greedy_action(&st, &tie_lp, &eff);
+        assert_eq!(greedy_tie, 47);
+        let cls_tie = build_action_classes(&st, &eff, &tie_lp);
+        let srch_tie = run_search_with(
+            &data,
+            &st,
+            DEFAULT_SEARCH_SIMS,
+            None,
+            |_obs, n, out| {
+                out[..n].fill(Val5 {
+                    c: 0.5,
+                    n: 0.25,
+                    r: 0.3,
+                    w: 0.7,
+                    m: 1.0,
+                });
+            },
+            |_obs, m_flat, n, out| {
+                for row in 0..n {
+                    let m = &m_flat[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    if m[44] && m[45] && m[46] && m[47] {
+                        o[44] = tie_lp[44];
+                        o[45] = tie_lp[45];
+                        o[46] = tie_lp[46];
+                        o[47] = tie_lp[47];
+                    } else {
+                        for (a, &ok) in m.iter().enumerate() {
+                            if ok {
+                                o[a] = 0.0;
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        assert_eq!(srch_tie.action, greedy_tie);
+        for c in &cls_tie {
+            assert_eq!(
+                srch_tie.pi_imp[c.rep].to_bits(),
+                c.prior.to_bits(),
+                "equal-Q search pi_imp drifted from prior at action {}",
+                c.rep
+            );
+        }
+    }
+
+    #[test]
+    fn empty_edge_non_terminal_child_does_not_propagate_exact_terminal() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d20 = data.find_drink_index_by_id(20).unwrap() as u8;
+        let mut st = ChallengeState::new(&data, 1);
+        st.phase = Phase::TrickPhase;
+        st.glass_drinks = [d10, d10, d20];
+        st.glass_intact = [true, false, false];
+        st.glass_opened = [false, false, false];
+        st.first_player_pick = Some(0);
+        st.player_alcohol = 10;
+        st.player_alcohol_max = 20;
+        st.trick_coin_cost = 0;
+        st.belief = BoardBelief::from_dealt([d10, d10, d20]);
+        st.hand = HandBuf::from_slice(&[HandCard {
+            kind: CardKind::Active(TRICK_BELL_OF_CONFUSION as u8),
+            remain_turns: -1,
+            sealed: false,
+        }]);
+
+        let mut tree = TreeSearch::new(&data, &st, MIN_SEARCH_SIMS, None);
+        let mut batch = WaveBatch::new();
+        while !tree.is_done() {
+            batch.clear();
+            tree.prepare_wave(&data, &mut batch);
+            if tree.is_done() {
+                break;
+            }
+            let nc = batch.critic_rows();
+            let na = batch.actor_rows();
+            let mut c_out = vec![Val5::ZERO; nc];
+            for (row, dst) in c_out.iter_mut().enumerate().take(nc) {
+                let c = 0.5 + 1.0e-5 * batch.critic_obs()[row * OBS_DIM + 40];
+                *dst = Val5 {
+                    c,
+                    n: 0.0,
+                    r: 0.0,
+                    w: 0.0,
+                    m: 0.0,
+                };
+            }
+            let mut a_out = vec![-1.0e9f32; na * NUM_ACTIONS];
+            for row in 0..na {
+                let m = &batch.actor_masks()[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                for (a, &ok) in m.iter().enumerate() {
+                    if ok {
+                        a_out[row * NUM_ACTIONS + a] = 0.0;
+                    }
+                }
+            }
+            tree.apply_wave(&data, &c_out, &a_out);
+        }
+        assert!(!tree.nodes[0].exact_terminal);
+        let res = tree.finish();
+        assert_eq!(res.candidates.len(), 2);
+        for c in &res.candidates {
+            assert!(
+                (0.45..=0.55).contains(&c.prob),
+                "expected smooth policy on empty non-terminal child, got {}",
+                c.prob
+            );
+        }
+    }
+
+    #[test]
+    fn wide_trick_phase_expands_all_root_classes_in_wave1_with_clean_in_flight() {
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d20 = data.find_drink_index_by_id(20).unwrap() as u8;
+        let mut st = ChallengeState::new(&data, 123);
+        st.phase = Phase::TrickPhase;
+        st.round = 10;
+        st.player_alcohol = 20;
+        st.player_alcohol_max = 100;
+        st.fam_alcohol = 0;
+        st.fam_alcohol_max = 100;
+        st.coins = 500;
+        st.trick_coin_cost = 0;
+        st.glass_drinks = [d10, d10, d20];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [false; 3];
+        st.glass_mult = [1, 2, 3];
+        st.belief = BoardBelief::from_dealt([d10, d10, d20]);
+        st.skill_ranks[TRICK_HEAVEN_OR_HELL] = 1;
+        st.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_DEMONS_BLESSING as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BREAKTHROUGH as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_HEAVEN_OR_HELL as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_DOUBLE_FIST as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_COOL_OFF as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BELL_OF_CONFUSION as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+        let mut legal = [false; NUM_ACTIONS];
+        st.legal_action_mask(&data, &mut legal);
+        let eff = effective_action_mask(&data, &st, &legal);
+        let expected_reps: Vec<usize> = collect_action_class_members(&st, &eff)
+            .into_iter()
+            .map(|c| c.rep())
+            .collect();
+        assert!(
+            expected_reps.len() >= 19,
+            "expected >= 19 classes, got {} ({expected_reps:?})",
+            expected_reps.len()
+        );
+
+        for sims in [MIN_SEARCH_SIMS, DEFAULT_SEARCH_SIMS] {
+            let mut tree = TreeSearch::new(&data, &st, sims, None);
+            let mut batch = WaveBatch::new();
+            let mut wave = 0usize;
+            while !tree.is_done() {
+                batch.clear();
+                tree.prepare_wave(&data, &mut batch);
+                if tree.is_done() {
+                    break;
+                }
+                let nc = batch.critic_rows();
+                let na = batch.actor_rows();
+                let c_out = vec![
+                    Val5 {
+                        c: 0.5,
+                        n: 0.3,
+                        r: 0.2,
+                        w: 0.6,
+                        m: 1.5,
+                    };
+                    nc
+                ];
+                let a_out = vec![0.0f32; na * NUM_ACTIONS];
+                tree.apply_wave(&data, &c_out, &a_out);
+                wave += 1;
+                assert!(tree.nodes.iter().all(|n| n.in_flight == 0));
+                assert!(tree.edges.iter().all(|e| e.in_flight == 0));
+                assert!(tree.outcomes.iter().all(|o| o.in_flight == 0));
+                if wave == 1 {
+                    let root_edges = node_edges(&tree.nodes[0], &tree.edges);
+                    let got_reps: Vec<usize> = root_edges.iter().map(|e| e.action).collect();
+                    assert_eq!(got_reps, expected_reps);
+                    assert!(root_edges.iter().all(|e| e.visits == 1));
+                    assert_eq!(tree.spent, expected_reps.len());
+                }
+            }
+            assert_eq!(
+                tree.spent, sims,
+                "open wide root must consume full budget {sims}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_terminal_preserves_symmetric_multiplicity_under_large_suboptimal_prior() {
+        // R2-01: End (2) loses with raw lp 0.0 while optimal Pukey Kiss (7) and symmetric Check
+        // class {9,10,11} share raw lp -1e9. Recomputing priors on optimal members restores 1:3.
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let d20 = data.find_drink_index_by_id(20).unwrap() as u8;
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 99;
+        st.player_level = 20;
+        st.player_alcohol = 33;
+        st.player_alcohol_max = 34;
+        st.fam_alcohol = 381;
+        st.fam_alcohol_max = 387;
+        st.lp = 0;
+        st.max_lp = 3;
+        st.total_busts = 3;
+        st.active_fam_rules = 0;
+        st.trick_coin_cost = 0;
+        st.phase = Phase::TrickPhase;
+        st.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_CHECK as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_PUKEY_KISS as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+        st.glass_drinks = [d10, d20, d20];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [false; 3];
+        st.glass_mult = [1; 3];
+        st.belief = BoardBelief::from_dealt([d10, d20, d20]);
+        st.validate(&data).unwrap();
+
+        let mut is_root = true;
+        let res = run_search_with(
+            &data,
+            &st,
+            MIN_SEARCH_SIMS,
+            None,
+            |_obs, n, out| out[..n].fill(Val5::ZERO),
+            |_obs, mask, n, out| {
+                for row in 0..n {
+                    let m = &mask[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    if is_root && m[2] && m[7] && m[9] && m[10] && m[11] {
+                        o[2] = 0.0;
+                        o[7] = -1.0e9;
+                        o[9] = -1.0e9;
+                        o[10] = -1.0e9;
+                        o[11] = -1.0e9;
+                        is_root = false;
+                    } else {
+                        for (a, &ok) in m.iter().enumerate() {
+                            if ok {
+                                o[a] = 0.0;
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        validate_search_decision(&res).unwrap();
+        assert_eq!(res.action, 9, "cands={:?}", res.candidates);
+        assert_eq!(res.pi_imp[2], 0.0);
+        assert!(
+            (res.pi_imp[7] - 0.25).abs() < 1e-6,
+            "pi_imp[7]={}",
+            res.pi_imp[7]
+        );
+        for (slot, &p) in res.pi_imp.iter().enumerate().take(12).skip(9) {
+            assert!((p - 0.25).abs() < 1e-6, "pi_imp[{slot}]={p}");
+        }
+        let check_cand = res.candidates.iter().find(|c| c.action == 9).unwrap();
+        let kiss_cand = res.candidates.iter().find(|c| c.action == 7).unwrap();
+        assert!((check_cand.prob - 0.75).abs() < 1e-6);
+        assert!((kiss_cand.prob - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exact_terminal_all_tied_root_copies_prior_bits_without_renormalization() {
+        // R2-02: all five classes win on R99 with identical Q; copying canonical priors avoids
+        // the 1-ULP re-normalization flip from greedy action 16 (Breakthrough) to 2 (End).
+        let data = GameData::load_default().unwrap();
+        let d10 = data.find_drink_index_by_id(10).unwrap() as u8;
+        let mut st = ChallengeState::new(&data, 1);
+        st.round = 99;
+        st.player_level = 20;
+        st.player_alcohol = 10;
+        st.player_alcohol_max = 34;
+        st.fam_alcohol = 386;
+        st.fam_alcohol_max = 387;
+        st.lp = 0;
+        st.max_lp = 3;
+        st.total_busts = 3;
+        st.active_fam_rules = 0;
+        st.trick_coin_cost = 0;
+        st.phase = Phase::TrickPhase;
+        st.hand = HandBuf::from_slice(&[
+            HandCard {
+                kind: CardKind::Active(TRICK_BELL_OF_CONFUSION as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+            HandCard {
+                kind: CardKind::Active(TRICK_BREAKTHROUGH as u8),
+                remain_turns: -1,
+                sealed: false,
+            },
+        ]);
+        st.glass_drinks = [d10, d10, d10];
+        st.glass_intact = [true; 3];
+        st.glass_opened = [true; 3];
+        st.glass_mult = [1, 2, 3];
+        st.belief = BoardBelief::from_dealt([d10, d10, d10]);
+        st.belief.observe_original_slot(0, d10);
+        st.belief.observe_original_slot(1, d10);
+        st.belief.observe_original_slot(2, d10);
+        st.validate(&data).unwrap();
+
+        let mut raw_lp = [-1.0e9f32; NUM_ACTIONS];
+        let root_acts = [2usize, 5, 15, 16, 17];
+        let root_logs = [
+            0xbf64_052fu32,
+            0xbfdc_044c,
+            0xc07d_0f43,
+            0xbfbb_bea3,
+            0xbfea_2845,
+        ];
+        for (&a, &bits) in root_acts.iter().zip(&root_logs) {
+            raw_lp[a] = f32::from_bits(bits);
+        }
+        let mut mask = [false; NUM_ACTIONS];
+        st.legal_action_mask(&data, &mut mask);
+        let eff = effective_action_mask(&data, &st, &mask);
+        let classes = build_action_classes(&st, &eff, &raw_lp);
+        assert_eq!(
+            classes.iter().map(|c| c.rep).collect::<Vec<_>>(),
+            root_acts.to_vec()
+        );
+        let greedy = crate::select_greedy_action(&st, &raw_lp, &eff);
+        assert_eq!(greedy, 16);
+
+        let mut is_root = true;
+        let res = run_search_with(
+            &data,
+            &st,
+            MIN_SEARCH_SIMS,
+            None,
+            |_obs, n, out| out[..n].fill(Val5::ZERO),
+            |_obs, m_flat, n, out| {
+                for row in 0..n {
+                    let m = &m_flat[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    let o = &mut out[row * NUM_ACTIONS..(row + 1) * NUM_ACTIONS];
+                    o.fill(-1.0e9);
+                    if is_root && root_acts.iter().all(|&a| m[a]) {
+                        o.copy_from_slice(&raw_lp);
+                        is_root = false;
+                    } else {
+                        for (a, &ok) in m.iter().enumerate() {
+                            if ok {
+                                o[a] = 0.0;
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        validate_search_decision(&res).unwrap();
+        assert_eq!(res.action, 16);
+        for c in &classes {
+            assert_eq!(
+                res.pi_imp[c.rep].to_bits(),
+                c.prior.to_bits(),
+                "all-tied exact terminal drifted at action {}",
+                c.rep
+            );
+        }
+    }
+
+    #[test]
+    fn validate_search_decision_checks_forced_terminal_and_tight_sum_tolerance() {
+        let data = GameData::load_default().unwrap();
+        let mut st_forced = ChallengeState::new(&data, 78);
+        st_forced.round = 2;
+        st_forced.coins = 0;
+        st_forced.phase = Phase::SoulShop;
+        st_forced.shop_is_lose = false;
+        st_forced.shop_searches_left = 1;
+        st_forced.trip_death_pending = false;
+        st_forced.shop_offers = [
+            data.find_soul_index_by_id("SOULS_COMMON_BLESSED01"),
+            None,
+            None,
+        ];
+        st_forced.validate(&data).unwrap();
+
+        let forced_ok = run_search_with(
+            &data,
+            &st_forced,
+            MIN_SEARCH_SIMS,
+            None,
+            |_obs, n, out| out[..n].fill(Val5::ZERO),
+            |_obs, _m, n, out| out[..n * NUM_ACTIONS].fill(0.0),
+        );
+        assert!(!forced_ok.is_choice);
+        assert_eq!(forced_ok.candidates.len(), 1);
+        assert_eq!(forced_ok.pi_imp[47], 1.0);
+        assert!(validate_search_decision(&forced_ok).is_ok());
+
+        let mut forced_nan = forced_ok.clone();
+        forced_nan.pi_imp[47] = f32::NAN;
+        assert!(validate_search_decision(&forced_nan).is_err());
+
+        let mut forced_neg = forced_ok.clone();
+        forced_neg.pi_imp[47] = -0.1;
+        assert!(validate_search_decision(&forced_neg).is_err());
+
+        let mut forced_zero = forced_ok.clone();
+        forced_zero.pi_imp.fill(0.0);
+        assert!(validate_search_decision(&forced_zero).is_err());
+
+        let mut st_term = ChallengeState::new(&data, 79);
+        st_term.phase = Phase::Terminal { cleared: true };
+        let term_ok = run_search_with(
+            &data,
+            &st_term,
+            MIN_SEARCH_SIMS,
+            None,
+            |_obs, n, out| out[..n].fill(Val5::ZERO),
+            |_obs, _m, n, out| out[..n * NUM_ACTIONS].fill(0.0),
+        );
+        assert!(!term_ok.is_choice);
+        assert!(term_ok.candidates.is_empty());
+        assert!(validate_search_decision(&term_ok).is_ok());
+
+        let mut term_nan = term_ok.clone();
+        term_nan.pi_imp[0] = f32::NAN;
+        assert!(validate_search_decision(&term_nan).is_err());
+
+        let mut term_one = term_ok.clone();
+        term_one.pi_imp[0] = 1.0;
+        assert!(validate_search_decision(&term_one).is_err());
+
+        let mut choice_bad_sum = forced_ok;
+        choice_bad_sum.is_choice = true;
+        choice_bad_sum.candidates.push(ActionCandidate {
+            action: 44,
+            equiv_mask: 0,
+            prior: 0.5,
+            prob: 0.5,
+            q_vec: Val5::ZERO,
+            visits: 1,
+        });
+        choice_bad_sum.pi_imp.fill(0.0);
+        choice_bad_sum.pi_imp[44] = 0.5;
+        choice_bad_sum.pi_imp[47] = 0.5005;
+        assert!(validate_search_decision(&choice_bad_sum).is_err());
     }
 }

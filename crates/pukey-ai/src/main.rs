@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use pukey_engine::Val5;
 use pukey_engine::cpu_infer::CpuNet;
-use pukey_engine::search::DEFAULT_SEARCH_SIMS;
+use pukey_engine::search::{DEFAULT_SEARCH_SIMS, MIN_SEARCH_SIMS};
 use pukey_sim::{ChallengeState, GameData, NUM_ACTIONS, OBS_DIM, Rng};
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -61,15 +61,13 @@ enum Command {
         episodes_per_iter: usize,
         #[arg(long, default_value_t = DEFAULT_SEARCH_SIMS)]
         sims: usize,
-        #[arg(long, default_value_t = 2)]
-        epochs: usize,
         #[arg(long, default_value_t = 2048)]
         minibatch_size: usize,
         #[arg(long, default_value = "auto")]
         device: String,
-        #[arg(long, default_value_t = 6e-5)]
+        #[arg(long, default_value_t = 2.4e-5)]
         lr_actor: f64,
-        #[arg(long, default_value_t = 6e-5)]
+        #[arg(long, default_value_t = 2.4e-5)]
         lr_critic: f64,
         #[arg(long, default_value_t = 5)]
         eval_every: usize,
@@ -146,10 +144,17 @@ fn validate_eval_args(mode: EvalModeArg, has_model: bool, sims: usize) -> Result
     if matches!(mode, EvalModeArg::Policy | EvalModeArg::Search) && !has_model {
         bail!("--model is required when --mode is policy or search");
     }
-    if sims == 0
+    if sims < MIN_SEARCH_SIMS
         && (matches!(mode, EvalModeArg::Search) || (matches!(mode, EvalModeArg::All) && has_model))
     {
-        bail!("--sims must be >= 1 when search evaluation is enabled");
+        bail!("--sims must be >= {MIN_SEARCH_SIMS} when search evaluation is enabled");
+    }
+    Ok(())
+}
+
+fn validate_diagnose_args(search_episodes: usize, sims: usize) -> Result<()> {
+    if search_episodes > 0 && sims < MIN_SEARCH_SIMS {
+        bail!("--sims must be >= {MIN_SEARCH_SIMS} when --search-episodes > 0");
     }
     Ok(())
 }
@@ -633,7 +638,6 @@ fn main() -> Result<()> {
             iters,
             episodes_per_iter,
             sims,
-            epochs,
             minibatch_size,
             device,
             lr_actor,
@@ -651,14 +655,13 @@ fn main() -> Result<()> {
                 None => Vec::new(),
             };
             println!(
-                "Starting Gumbel-PVI training on {dev:?}: Challenge Lv.1->20, iters={iters}, episodes_per_iter={episodes_per_iter}, sims={sims}, epochs={epochs}, mb={minibatch_size}, cliff_bench={}",
+                "Starting Gumbel-PVI training on {dev:?}: Challenge Lv.1->20, iters={iters}, episodes_per_iter={episodes_per_iter}, sims={sims}, mb={minibatch_size}, cliff_bench={}",
                 cliff_states.len()
             );
             let cfg = TrainConfig {
                 iters,
                 episodes_per_iter,
                 sims,
-                epochs,
                 minibatch_size,
                 device: dev,
                 lr_actor,
@@ -726,10 +729,10 @@ fn main() -> Result<()> {
                     seed,
                     autopsy,
                     trace_from_round,
-                );
+                )?;
                 println!("{}", serde_json::to_string_pretty(&s)?);
                 if let Some(ref cstates) = cliff_states {
-                    let cs = eval_cliff_snapshots(&data, net_opt.as_ref(), cstates, m, seed);
+                    let cs = eval_cliff_snapshots(&data, net_opt.as_ref(), cstates, m, seed)?;
                     eprintln!("{}", format_cliff_summary(&cs));
                     println!("{}", serde_json::to_string_pretty(&cs)?);
                 }
@@ -743,13 +746,11 @@ fn main() -> Result<()> {
             device,
             seed,
         } => {
-            if search_episodes > 0 && sims == 0 {
-                bail!("--sims must be >= 1 when --search-episodes > 0");
-            }
+            validate_diagnose_args(search_episodes, sims)?;
             let dev = select_device(&device)?;
             let net = PolicyValueNet::load_from_path(&model, dev, None)?;
             println!("Loaded {} ({:?})", model.display(), net.arch());
-            diagnose_model(&data, &net, episodes, search_episodes, sims, seed);
+            diagnose_model(&data, &net, episodes, search_episodes, sims, seed)?;
         }
         Command::ExportWeights { model, out } => {
             let net = PolicyValueNet::load_from_path(&model, Device::Cpu, None)?;
@@ -1223,8 +1224,7 @@ mod tests {
         let cfg = TrainConfig {
             iters: 1,
             episodes_per_iter: 2,
-            sims: 4,
-            epochs: 1,
+            sims: MIN_SEARCH_SIMS,
             minibatch_size: 32,
             device: Device::Cpu,
             lr_actor: 2e-4,
@@ -1241,18 +1241,17 @@ mod tests {
         let metrics_path = tmp_dir.path().join("metrics.json");
         let cliff_metrics_path = tmp_dir.path().join("cliff_metrics.json");
         let latest_cliff_path = tmp_dir.path().join("latest_cliff_metrics.json");
-        assert!(best_ot.exists());
         assert!(latest_ot.exists());
-        assert!(metrics_path.exists());
-        assert!(cliff_metrics_path.exists());
         assert!(latest_cliff_path.exists());
+        assert_eq!(best_ot.exists(), metrics_path.exists());
+        assert_eq!(best_ot.exists(), cliff_metrics_path.exists());
 
-        let cliff_json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&cliff_metrics_path).unwrap()).unwrap();
-        assert_eq!(cliff_json["snapshots"].as_u64(), Some(4));
-        assert_eq!(cliff_json["agent"].as_str(), Some("search-4"));
+        let latest_cliff_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&latest_cliff_path).unwrap()).unwrap();
+        assert_eq!(latest_cliff_json["snapshots"].as_u64(), Some(4));
+        assert_eq!(latest_cliff_json["agent"].as_str(), Some("search-25"));
 
-        run_training(&data, &cfg, Some(&best_ot)).expect("gumbel-pvi resume training completes");
+        run_training(&data, &cfg, Some(&latest_ot)).expect("gumbel-pvi resume training completes");
     }
 
     #[test]
@@ -1270,8 +1269,9 @@ mod tests {
         }
 
         let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
-        let rand_sum = eval_cliff_snapshots(&data, None, &loaded, AgentMode::Random, 42);
-        let pol_sum = eval_cliff_snapshots(&data, Some(&net), &loaded, AgentMode::Policy, 42);
+        let rand_sum = eval_cliff_snapshots(&data, None, &loaded, AgentMode::Random, 42).unwrap();
+        let pol_sum =
+            eval_cliff_snapshots(&data, Some(&net), &loaded, AgentMode::Policy, 42).unwrap();
         for s in [&rand_sum, &pol_sum] {
             assert_eq!(s.snapshots, 8);
             assert!(s.rescue_clear_rate.is_finite());
@@ -1811,7 +1811,7 @@ mod tests {
         cpu_net.infer_batch_full(&[], &[], 0, &mut empty_lp, &mut empty_v);
         let mut ev = WaveEvaluator::Cpu(&cpu_net);
         let (ev_zero, _) =
-            crate::eval::eval_greedy_policy_with_evaluator(&data, &mut ev, 0, 1, None);
+            crate::eval::eval_greedy_policy_with_evaluator(&data, &mut ev, 0, 1, None).unwrap();
         assert_eq!(ev_zero.episodes, 0);
 
         let mut special_masks = [false; NUM_ACTIONS * 3];
@@ -1858,7 +1858,7 @@ mod tests {
 
         // Verify batched eval_greedy_policy_with_evaluator matches single-episode results.
         let (batch_sum, batch_diags) =
-            crate::eval::eval_greedy_policy_with_evaluator(&data, &mut ev, 10, 500, None);
+            crate::eval::eval_greedy_policy_with_evaluator(&data, &mut ev, 10, 500, None).unwrap();
         assert_eq!(batch_sum.episodes, 10);
         for (e, bdiag) in batch_diags.iter().enumerate() {
             let (s_sum, s_diag) = crate::eval::eval_greedy_policy_with_evaluator(
@@ -1867,7 +1867,8 @@ mod tests {
                 1,
                 500 + e as u64,
                 None,
-            );
+            )
+            .unwrap();
             assert_eq!(bdiag.coins, s_diag[0].coins);
             assert_eq!(bdiag.lp, s_diag[0].lp);
             assert_eq!(s_sum.episodes, 1);
@@ -2372,7 +2373,6 @@ mod tests {
                 iters,
                 episodes_per_iter,
                 sims,
-                epochs,
                 minibatch_size,
                 lr_actor,
                 lr_critic,
@@ -2381,13 +2381,13 @@ mod tests {
                 assert_eq!(iters, 200);
                 assert_eq!(episodes_per_iter, 256);
                 assert_eq!(sims, DEFAULT_SEARCH_SIMS);
-                assert_eq!(epochs, 2);
                 assert_eq!(minibatch_size, 2048);
-                assert_eq!(lr_actor, 6e-5);
-                assert_eq!(lr_critic, 6e-5);
+                assert_eq!(lr_actor, 2.4e-5);
+                assert_eq!(lr_critic, 2.4e-5);
             }
             _ => panic!("expected Command::Train"),
         }
+        assert!(Cli::try_parse_from(["pukey-ai", "train", "--epochs", "2"]).is_err());
 
         let override_cli = Cli::try_parse_from([
             "pukey-ai",
@@ -2400,6 +2400,10 @@ mod tests {
             "64",
             "--minibatch-size",
             "4096",
+            "--lr-actor",
+            "1.5e-5",
+            "--lr-critic",
+            "3.0e-5",
         ])
         .unwrap();
         match override_cli.cmd {
@@ -2408,12 +2412,16 @@ mod tests {
                 episodes_per_iter,
                 sims,
                 minibatch_size,
+                lr_actor,
+                lr_critic,
                 ..
             } => {
                 assert_eq!(iters, 5);
                 assert_eq!(episodes_per_iter, 16);
                 assert_eq!(sims, 64);
                 assert_eq!(minibatch_size, 4096);
+                assert_eq!(lr_actor, 1.5e-5);
+                assert_eq!(lr_critic, 3.0e-5);
             }
             _ => panic!("expected Command::Train"),
         }
@@ -2457,15 +2465,64 @@ mod tests {
                 _ => panic!("expected Command::Eval"),
             }
         }
-        let zero_sims = Cli::try_parse_from([
-            "pukey-ai", "eval", "--mode", "search", "--model", "foo.ot", "--sims", "0",
+        for bad_sims in ["0", "24"] {
+            let cli = Cli::try_parse_from([
+                "pukey-ai", "eval", "--mode", "search", "--model", "foo.ot", "--sims", bad_sims,
+            ])
+            .unwrap();
+            match cli.cmd {
+                Command::Eval {
+                    mode, model, sims, ..
+                } => assert!(validate_eval_args(mode, model.is_some(), sims).is_err()),
+                _ => panic!("expected Command::Eval"),
+            }
+        }
+        // All with model requires sims >= 25; All without model, Policy, and Random allow sims=1.
+        assert!(validate_eval_args(EvalModeArg::All, true, 24).is_err());
+        assert!(validate_eval_args(EvalModeArg::All, true, 25).is_ok());
+        assert!(validate_eval_args(EvalModeArg::All, false, 1).is_ok());
+        assert!(validate_eval_args(EvalModeArg::Policy, true, 1).is_ok());
+        assert!(validate_eval_args(EvalModeArg::Random, false, 1).is_ok());
+
+        // Diagnose validates sims only when search_episodes > 0.
+        let diag_no_search = Cli::try_parse_from([
+            "pukey-ai",
+            "diagnose",
+            "--model",
+            "foo.ot",
+            "--search-episodes",
+            "0",
+            "--sims",
+            "1",
         ])
         .unwrap();
-        match zero_sims.cmd {
-            Command::Eval {
-                mode, model, sims, ..
-            } => assert!(validate_eval_args(mode, model.is_some(), sims).is_err()),
-            _ => panic!("expected Command::Eval"),
+        match diag_no_search.cmd {
+            Command::Diagnose {
+                search_episodes,
+                sims,
+                ..
+            } => assert!(validate_diagnose_args(search_episodes, sims).is_ok()),
+            _ => panic!("expected Command::Diagnose"),
         }
+        let diag_with_search = Cli::try_parse_from([
+            "pukey-ai",
+            "diagnose",
+            "--model",
+            "foo.ot",
+            "--search-episodes",
+            "1",
+            "--sims",
+            "24",
+        ])
+        .unwrap();
+        match diag_with_search.cmd {
+            Command::Diagnose {
+                search_episodes,
+                sims,
+                ..
+            } => assert!(validate_diagnose_args(search_episodes, sims).is_err()),
+            _ => panic!("expected Command::Diagnose"),
+        }
+        assert!(validate_diagnose_args(1, 25).is_ok());
     }
 }

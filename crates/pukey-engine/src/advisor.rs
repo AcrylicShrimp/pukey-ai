@@ -561,6 +561,17 @@ impl AdvisorSession {
         }
 
         let st = reconstruct_state_with_belief(data, snap, phase, next_belief)?;
+        if phase == Phase::TrickPhase && st.first_player_pick.is_some() {
+            self.last_seq = snap.seq;
+            self.board_gen = next_board_gen;
+            self.belief = next_belief;
+            self.belief_locked = next_locked;
+            return Ok(waiting_output(
+                snap,
+                "Waiting for Trick phase transition...",
+                start,
+            ));
+        }
         if phase == Phase::SelectGlass {
             let pickable_glasses = (0..3)
                 .filter(|&s| st.glass_intact[s] && st.first_player_pick != Some(s))
@@ -3454,5 +3465,110 @@ mod tests {
         assert_eq!(out_d4.status, "ok");
         assert!(out_d4.slots[0].certain);
         assert_eq!(out_d4.slots[0].top_drinks[0].drink_id, 20);
+    }
+
+    #[test]
+    fn trick_phase_with_first_player_pick_waits_cleanly() {
+        let data = GameData::load_default().expect("local GameData in data/");
+        let net = CpuNet::new_deterministic_for_test();
+        let mut session = AdvisorSession::new();
+        let bell_skill_id = data.active_tricks[pukey_sim::state::TRICK_BELL_OF_CONFUSION].id;
+        let snap = LiveStateSnapshot {
+            seq: 1,
+            overlay_mode: OverlayMode::Full,
+            phase: "TrickPhase".to_string(),
+            board_gen: 1,
+            round: 5,
+            turn_in_round: 1,
+            player_level: 4,
+            total_battle_xp: 120,
+            run_alcohol_consumed: 0,
+            player_alcohol: 10,
+            player_alcohol_max: 20,
+            persistent_alcohol_max_bonus: 0,
+            fam_alcohol: 0,
+            fam_alcohol_max: Some(25),
+            lp: 1,
+            max_lp: Some(1),
+            ui_reroll_cost: None,
+            hook_events: Vec::new(),
+            total_busts: Some(0),
+            coins: 100,
+            hand_limit: Some(4),
+            fam_rule_gauge: 0,
+            fam_rule_gauge_known: Some(true),
+            reroll_count: 0,
+            free_changes_left: 0,
+            double_fist_remaining: 0,
+            double_fist_proc_pct: 0,
+            first_player_pick: Some(0),
+            bell_of_confusion_active: false,
+            bell_proc_pct: 0,
+            skip_player_pick: false,
+            pukey_kiss_active: false,
+            pukey_kiss_keep_checks: 0,
+            pending_draw_checks: 0,
+            pending_doping_casts: [0; 4],
+            locked_trick_skill_id: None,
+            req_alcohol_addition: 0,
+            trick_coin_cost: 0,
+            fam_change_count: 0,
+            pending_fam_base_cost: None,
+            round_femme_penalty: None,
+            challenge_level4_battle: None,
+            unlocked_drink_ids: vec![10, 20],
+            skill_ranks: BTreeMap::new(),
+            owned_unique_soul_ids: Vec::new(),
+            active_fam_rule_ids: Vec::new(),
+            pending_fam_rule_ids: Vec::new(),
+            hand: vec![LiveHandCard {
+                skill_id: bell_skill_id,
+                remain_turns: -1,
+                sealed: false,
+                selected: false,
+            }],
+            discard_selection_uncertain: false,
+            dealt_drink_ids: [Some(10), Some(10), Some(20)],
+            glasses: [
+                LiveGlass {
+                    intact: true,
+                    opened: false,
+                    mult: 1,
+                    known_drink_id: None,
+                    overridden_drink_id: None,
+                },
+                LiveGlass {
+                    intact: false,
+                    opened: false,
+                    mult: 1,
+                    known_drink_id: None,
+                    overridden_drink_id: None,
+                },
+                LiveGlass {
+                    intact: false,
+                    opened: false,
+                    mult: 1,
+                    known_drink_id: None,
+                    overridden_drink_id: None,
+                },
+            ],
+            shop_is_lose: false,
+            trip_death_pending: Some(false),
+            hoh_attribution_ambiguous: false,
+            hoh_board_unattributed: false,
+            shop_searches_left: 0,
+            shop_total_offers: None,
+            shop_scanned_soul_ids: Vec::new(),
+            force_shop_advise: false,
+            passive_totals: None,
+            round_mods: LiveRoundModifiers::default(),
+            next_round_mods: LiveRoundModifiers::default(),
+            pending_next_round_soul_ids: Vec::new(),
+            next_round_draw_soul_id: None,
+            next_round_draw_count: 0,
+        };
+        let out = session.process_snapshot(&data, &net, &snap);
+        assert_eq!(out.status, "waiting");
+        assert!(out.message.contains("Trick phase transition"));
     }
 }
