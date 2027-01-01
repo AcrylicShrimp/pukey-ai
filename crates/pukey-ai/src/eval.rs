@@ -3905,7 +3905,11 @@ mod tests {
         }
         let mut bins: [CalibAgg; 9] = std::array::from_fn(|_| CalibAgg::default());
         accumulate_calib_trace(&trace, true, 0, &mut bins);
-        let mut res_obs = vec![(0, [0.0; OBS_DIM])];
+        let mut res_obs = vec![crate::train::ReservoirObs {
+            step_idx: 0,
+            weight: 1.0,
+            obs: [0.0; OBS_DIM],
+        }];
         let mut mc_out = Vec::new();
         crate::train::compute_episode_mc_targets(&events, &mut res_obs, true, 0, &mut mc_out);
         assert_eq!(bins[8].n, 98);

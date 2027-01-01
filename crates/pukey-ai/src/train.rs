@@ -28,10 +28,34 @@ const SELF_PLAY_CONCURRENCY: usize = 1024;
 const PAR_GROUP_THRESHOLD: usize = 24;
 const MAX_STEPS_PER_EPOCH: usize = 128;
 const CRITIC_REPLAY_ITERS: usize = 4;
-const CRITIC_MAX_SAMPLES_PER_EP: usize = 1024;
+const MAX_ROUNDS: usize = 99;
+const CRITIC_MAX_SAMPLES_PER_ROUND: usize = 10;
+const CRITIC_MAX_SAMPLES_PER_EP: usize = MAX_ROUNDS * CRITIC_MAX_SAMPLES_PER_ROUND;
+const ROUND_WEIGHT_HALF_SCALE: f64 = 8.0;
+const SHOP_WEIGHT_MULT: f64 = 4.0;
 const MAX_CRITIC_REPLAY_BYTES: usize = 4_000_000_000;
 const CRITIC_LABEL_SMOOTH: f64 = 1.0e-4;
 const CRITIC_TOAST_SCALE: f64 = 1.0 / 40.0;
+
+/// Pure `F_t`-measurable state importance weight flattening step-count imbalance across rounds
+/// `1..=99` and `SoulShop` without depending on future trajectory length or episode outcome.
+#[inline]
+pub(crate) fn state_importance_weight(round: usize, phase: Phase) -> f64 {
+    let r = round.clamp(1, MAX_ROUNDS) as f64;
+    let base = ROUND_WEIGHT_HALF_SCALE / (r + (ROUND_WEIGHT_HALF_SCALE - 1.0));
+    if phase == Phase::SoulShop {
+        base * SHOP_WEIGHT_MULT
+    } else {
+        base
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReservoirObs {
+    pub(crate) step_idx: usize,
+    pub(crate) weight: f32,
+    pub(crate) obs: [f32; OBS_DIM],
+}
 
 const EVENT_TOAST: u8 = 1 << 0;
 const EVENT_ROUND_CLEARED: u8 = 1 << 1;
@@ -60,6 +84,8 @@ pub(crate) struct ActorSample {
     obs: [f32; OBS_DIM],
     mask: [bool; NUM_ACTIONS],
     target_pi: [f32; NUM_ACTIONS],
+    weight: f32,
+    is_shop: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -199,8 +225,8 @@ struct CriticRingSlot {
 
 struct CriticReplayRing {
     slots: [CriticRingSlot; CRITIC_REPLAY_ITERS],
-    clean_steps_total: [u64; CRITIC_REPLAY_ITERS],
-    clean_steps_sq_sum: [f64; CRITIC_REPLAY_ITERS],
+    clean_ep_weight_sum: [f64; CRITIC_REPLAY_ITERS],
+    clean_ep_weight_sq_sum: [f64; CRITIC_REPLAY_ITERS],
     head: usize,
     total_samples: usize,
     total_ht_weight: f64,
@@ -211,8 +237,8 @@ impl CriticReplayRing {
     fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| CriticRingSlot::default()),
-            clean_steps_total: [0; CRITIC_REPLAY_ITERS],
-            clean_steps_sq_sum: [0.0; CRITIC_REPLAY_ITERS],
+            clean_ep_weight_sum: [0.0; CRITIC_REPLAY_ITERS],
+            clean_ep_weight_sq_sum: [0.0; CRITIC_REPLAY_ITERS],
             head: 0,
             total_samples: 0,
             total_ht_weight: 0.0,
@@ -245,16 +271,16 @@ impl CriticReplayRing {
     fn evict_next_slot(&mut self) {
         let slot = self.head;
         self.slots[slot] = CriticRingSlot::default();
-        self.clean_steps_total[slot] = 0;
-        self.clean_steps_sq_sum[slot] = 0.0;
+        self.clean_ep_weight_sum[slot] = 0.0;
+        self.clean_ep_weight_sq_sum[slot] = 0.0;
         self.recompute_totals();
     }
 
     fn push_iter(
         &mut self,
         chunks: Vec<Vec<CriticSample>>,
-        clean_steps_total: u64,
-        clean_steps_sq_sum: f64,
+        clean_ep_weight_sum: f64,
+        clean_ep_weight_sq_sum: f64,
     ) {
         let slot = self.head;
         let non_empty = chunks.iter().filter(|c| !c.is_empty()).count();
@@ -273,8 +299,8 @@ impl CriticReplayRing {
             offsets,
             len,
         };
-        self.clean_steps_total[slot] = clean_steps_total;
-        self.clean_steps_sq_sum[slot] = clean_steps_sq_sum;
+        self.clean_ep_weight_sum[slot] = clean_ep_weight_sum;
+        self.clean_ep_weight_sq_sum[slot] = clean_ep_weight_sq_sum;
         self.head = (self.head + 1) % CRITIC_REPLAY_ITERS;
         self.recompute_totals();
     }
@@ -321,10 +347,10 @@ impl CriticReplayRing {
                 }
             }
         }
-        let sum_l: f64 = self.clean_steps_total.iter().sum::<u64>() as f64;
-        let sum_l_sq: f64 = self.clean_steps_sq_sum.iter().sum();
-        let n_eff_ep = if sum_l_sq > 0.0 {
-            (sum_l * sum_l) / sum_l_sq
+        let sum_w: f64 = self.clean_ep_weight_sum.iter().sum();
+        let sum_w_sq: f64 = self.clean_ep_weight_sq_sum.iter().sum();
+        let n_eff_ep = if sum_w_sq > 0.0 {
+            (sum_w * sum_w) / sum_w_sq
         } else {
             0.0
         };
@@ -351,8 +377,8 @@ struct CollectedBatch {
     turn80_entries: usize,
     round_sum: usize,
     toasts_sum: usize,
-    clean_steps_total: u64,
-    clean_steps_sq_sum: f64,
+    clean_ep_weight_sum: f64,
+    clean_ep_weight_sq_sum: f64,
     waves: usize,
     total_crit_rows: usize,
     total_act_rows: usize,
@@ -385,8 +411,8 @@ impl CollectedBatch {
         self.turn80_entries += other.turn80_entries;
         self.round_sum += other.round_sum;
         self.toasts_sum += other.toasts_sum;
-        self.clean_steps_total += other.clean_steps_total;
-        self.clean_steps_sq_sum += other.clean_steps_sq_sum;
+        self.clean_ep_weight_sum += other.clean_ep_weight_sum;
+        self.clean_ep_weight_sq_sum += other.clean_ep_weight_sq_sum;
         self.waves += other.waves;
         self.total_crit_rows += other.total_crit_rows;
         self.total_act_rows += other.total_act_rows;
@@ -398,10 +424,10 @@ impl CollectedBatch {
 }
 
 /// Computes exact undiscounted reverse-pass MC targets `(Y_C, Y_N, Y_R, Y_W, Y_T)` over compact
-/// clean (`g = 0`) events, emitting Horvitz-Thompson weighted samples strictly for reservoir rows.
+/// clean (`g = 0`) events, emitting caller-weighted samples strictly for stratified reservoir rows.
 pub(crate) fn compute_episode_mc_targets(
     events: &[McStepEvent],
-    res_obs: &mut [(usize, [f32; OBS_DIM])],
+    res_obs: &mut [ReservoirObs],
     final_cleared: bool,
     final_busts: u16,
     out: &mut Vec<CriticSample>,
@@ -411,14 +437,13 @@ pub(crate) fn compute_episode_mc_targets(
     if l_i == 0 || m_i == 0 {
         return;
     }
-    res_obs.sort_unstable_by_key(|(idx, _)| *idx);
-    let ht_weight = (l_i as f64 / m_i as f64) as f32;
+    res_obs.sort_unstable_by_key(|e| e.step_idx);
     let mut acc = McReverseAcc::new(final_cleared, final_busts);
     let mut cursor = m_i;
 
     for (idx, &ev) in events.iter().enumerate().rev() {
         let targets = acc.step_rev(ev);
-        if cursor > 0 && res_obs[cursor - 1].0 == idx {
+        if cursor > 0 && res_obs[cursor - 1].step_idx == idx {
             cursor -= 1;
             let y_r = if targets.rem_rounds >= 99 {
                 1.0f32
@@ -426,13 +451,13 @@ pub(crate) fn compute_episode_mc_targets(
                 (targets.rem_rounds as f64 / 99.0) as f32
             };
             out.push(CriticSample {
-                obs: res_obs[cursor].1,
+                obs: res_obs[cursor].obs,
                 y_c: targets.y_c,
                 y_n: targets.y_n,
                 y_r,
                 y_w: targets.y_w,
                 y_t: targets.y_t as f32,
-                ht_weight,
+                ht_weight: res_obs[cursor].weight,
             });
         }
     }
@@ -552,7 +577,10 @@ fn validate_critic_memory_budget(episodes_per_iter: usize, minibatch_size: usize
         .checked_mul(std::mem::size_of::<CriticSample>())
         .ok_or_else(|| anyhow::anyhow!("critic per-episode sample byte overflow"))?;
     let ep_res_bytes = CRITIC_MAX_SAMPLES_PER_EP
-        .checked_mul(std::mem::size_of::<(usize, [f32; OBS_DIM])>())
+        .checked_mul(std::mem::size_of::<ReservoirObs>())
+        .and_then(|v| {
+            v.checked_add(MAX_ROUNDS.checked_mul(std::mem::size_of::<Vec<ReservoirObs>>())?)
+        })
         .ok_or_else(|| anyhow::anyhow!("critic reservoir byte estimate overflow"))?;
     let chunk_meta_sz = std::mem::size_of::<Vec<CriticSample>>() + std::mem::size_of::<usize>();
     let per_slot_ep_bytes = ep_sample_bytes
@@ -661,7 +689,8 @@ struct TrainEp {
     obs: [f32; OBS_DIM],
     mask: [bool; NUM_ACTIONS],
     clean_events: Vec<McStepEvent>,
-    clean_res_obs: Vec<(usize, [f32; OBS_DIM])>,
+    clean_round_counts: [usize; MAX_ROUNDS],
+    clean_round_res: Vec<Vec<ReservoirObs>>,
     actor_samples: Vec<ActorSample>,
     shop_actor_samples: usize,
     search: Option<TreeSearch>,
@@ -709,7 +738,8 @@ impl TrainEp {
             obs: [0.0; OBS_DIM],
             mask: [false; NUM_ACTIONS],
             clean_events: Vec::with_capacity(256),
-            clean_res_obs: Vec::with_capacity(256),
+            clean_round_counts: [0; MAX_ROUNDS],
+            clean_round_res: vec![Vec::new(); MAX_ROUNDS],
             actor_samples: Vec::with_capacity(128),
             shop_actor_samples: 0,
             search: None,
@@ -745,14 +775,20 @@ impl TrainEp {
     fn record_step(&mut self, data: &GameData, act: usize, choice_pi: Option<[f32; NUM_ACTIONS]>) {
         self.st.write_obs(data, &mut self.obs);
         self.st.legal_action_mask(data, &mut self.mask);
+        let pre_round = self.st.round;
+        let pre_phase = self.st.phase;
+        let step_alpha = state_importance_weight(pre_round, pre_phase) as f32;
         if let Some(pi_imp) = choice_pi {
-            if self.st.phase == Phase::SoulShop {
+            let is_shop = pre_phase == Phase::SoulShop;
+            if is_shop {
                 self.shop_actor_samples += 1;
             }
             self.actor_samples.push(ActorSample {
                 obs: self.obs,
                 mask: self.mask,
                 target_pi: pi_imp,
+                weight: step_alpha,
+                is_shop,
             });
         }
         let is_toast = is_toast_action(&self.st, act);
@@ -768,12 +804,24 @@ impl TrainEp {
             let t = self.clean_events.len();
             self.clean_events
                 .push(McStepEvent::from_step(busts_so_far, is_toast, &res));
-            if self.clean_res_obs.len() < CRITIC_MAX_SAMPLES_PER_EP {
-                self.clean_res_obs.push((t, self.obs));
+            let r_idx = pre_round.clamp(1, MAX_ROUNDS) - 1;
+            let r_cnt = self.clean_round_counts[r_idx];
+            self.clean_round_counts[r_idx] = r_cnt + 1;
+            let bucket = &mut self.clean_round_res[r_idx];
+            if bucket.len() < CRITIC_MAX_SAMPLES_PER_ROUND {
+                bucket.push(ReservoirObs {
+                    step_idx: t,
+                    weight: step_alpha,
+                    obs: self.obs,
+                });
             } else {
-                let j = gen_range_unbiased(&mut self.reservoir_rng, t + 1);
-                if j < CRITIC_MAX_SAMPLES_PER_EP {
-                    self.clean_res_obs[j] = (t, self.obs);
+                let j = gen_range_unbiased(&mut self.reservoir_rng, r_cnt + 1);
+                if j < CRITIC_MAX_SAMPLES_PER_ROUND {
+                    bucket[j] = ReservoirObs {
+                        step_idx: t,
+                        weight: step_alpha,
+                        obs: self.obs,
+                    };
                 }
             }
         }
@@ -824,18 +872,31 @@ impl TrainEp {
                     batch.no_deaths += 1;
                 }
             }
-            let l_i = self.clean_events.len() as u64;
-            batch.clean_steps_total += l_i;
-            batch.clean_steps_sq_sum += (l_i as f64) * (l_i as f64);
-            let mut local_critic = Vec::with_capacity(self.clean_res_obs.len());
+            let total_res: usize = self.clean_round_res.iter().map(Vec::len).sum();
+            let mut flat_res = Vec::with_capacity(total_res);
+            for r_idx in 0..MAX_ROUNDS {
+                let bucket = &mut self.clean_round_res[r_idx];
+                if bucket.is_empty() {
+                    continue;
+                }
+                let ht_r = self.clean_round_counts[r_idx] as f64 / bucket.len() as f64;
+                for mut entry in bucket.drain(..) {
+                    entry.weight = (f64::from(entry.weight) * ht_r) as f32;
+                    flat_res.push(entry);
+                }
+            }
+            let mut local_critic = Vec::with_capacity(flat_res.len());
             compute_episode_mc_targets(
                 &self.clean_events,
-                &mut self.clean_res_obs,
+                &mut flat_res,
                 cleared,
                 self.st.total_busts,
                 &mut local_critic,
             );
             debug_assert_eq!(local_critic.capacity(), local_critic.len());
+            let ep_w: f64 = local_critic.iter().map(|s| f64::from(s.ht_weight)).sum();
+            batch.clean_ep_weight_sum += ep_w;
+            batch.clean_ep_weight_sq_sum += ep_w * ep_w;
             if !local_critic.is_empty() {
                 batch.critic_samples_len += local_critic.len();
                 if batch.critic_chunks.capacity() == 0 {
@@ -1280,6 +1341,46 @@ fn collect_gumbel_pvi_episodes(
     out.wait_secs = wait_secs;
     out.tail_waves = tail_waves;
     Ok(out)
+}
+
+/// Samples `min(n, clamp(n/mb, 1, max_steps) * mb)` indices proportional to `weights`, falling
+/// back to an exact uniform permutation without replacement when `used == n` or weights are invalid.
+fn sample_weighted_epoch_indices(
+    weights: &[f32],
+    mb: usize,
+    max_steps: usize,
+    rng: &mut Rng,
+) -> Vec<usize> {
+    let n = weights.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let steps = (n / mb).clamp(1, max_steps);
+    let used = n.min(steps * mb);
+    if used == n {
+        return sample_epoch_indices(n, mb, max_steps, rng);
+    }
+    let mut cdf = Vec::with_capacity(n);
+    let mut total = 0.0f64;
+    for &w in weights {
+        let wf = f64::from(w);
+        if wf.is_finite() && wf > 0.0 {
+            total += wf;
+        }
+        cdf.push(total);
+    }
+    if !(total.is_finite() && total > 0.0) {
+        return sample_epoch_indices(n, mb, max_steps, rng);
+    }
+    let mut idxs = Vec::with_capacity(used);
+    let scale = 1.0 / ((1u64 << 53) as f64);
+    for _ in 0..used {
+        let u = ((rng.next_u64() >> 11) as f64) * scale;
+        let target = u * total;
+        let idx = cdf.partition_point(|&c| c <= target).min(n - 1);
+        idxs.push(idx);
+    }
+    idxs
 }
 
 /// Samples a uniform without-replacement shuffled subset capped to `min(n, clamp(n/mb, 1, max_steps) * mb)`.
@@ -1923,14 +2024,25 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         };
         critic_ring.push_iter(
             collected.critic_chunks,
-            collected.clean_steps_total,
-            collected.clean_steps_sq_sum,
+            collected.clean_ep_weight_sum,
+            collected.clean_ep_weight_sq_sum,
         );
         let (h_r, win_crt_pct, n_eff_ep) = critic_ring.stats();
 
-        let (act_loss, a_steps) = if !collected.actor_samples.is_empty() {
-            let a_idx = sample_epoch_indices(a_total, mb, MAX_STEPS_PER_EPOCH, &mut rng);
-            match pvi_graphs.as_mut() {
+        let (act_loss, a_steps, shop_eff_pct) = if !collected.actor_samples.is_empty() {
+            let act_weights: Vec<f32> = collected.actor_samples.iter().map(|s| s.weight).collect();
+            let a_idx =
+                sample_weighted_epoch_indices(&act_weights, mb, MAX_STEPS_PER_EPOCH, &mut rng);
+            let shop_eff_cnt = a_idx
+                .iter()
+                .filter(|&&i| collected.actor_samples[i].is_shop)
+                .count();
+            let shop_eff_pct = if !a_idx.is_empty() {
+                100.0 * shop_eff_cnt as f64 / a_idx.len() as f64
+            } else {
+                0.0
+            };
+            let (loss, steps) = match pvi_graphs.as_mut() {
                 Some(g) => {
                     g.train_actor_epoch(&collected.actor_samples, &a_idx, &mut actor_opt, lr_a)
                 }
@@ -1943,9 +2055,10 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
                     lr_a,
                     cfg.device,
                 ),
-            }
+            };
+            (loss, steps, shop_eff_pct)
         } else {
-            (0.0, 0)
+            (0.0, 0, 0.0)
         };
         let (crt_loss, crt_heads, c_steps) = if critic_ring.total_len() > 0 {
             let c_idx =
@@ -1998,7 +2111,7 @@ pub fn run_training(data: &GameData, cfg: &TrainConfig, resume: Option<&Path>) -
         let avg_a = collected.total_act_rows as f64 / w_f;
         let r_ex = crt_heads[2] - h_r;
         println!(
-            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% clean_clr={clean_clr_pct:.1}%({}/{},inc={}) exp_clr={exp_clr_pct:.1}%({}/{},inc={}) nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={a_total} crt={c_iter_len} ring={} win_crt={win_crt_pct:.1}% n_eff_ep={n_eff_ep:.1} steps=({a_steps},{c_steps}) shop={shop_raw_pct:.2}% | loss=({act_loss:.4}, {crt_loss:.4}) c_head=({:.4},{:.4},{r_ex:.4},{:.4},{:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s (col={col_secs:.2}s[pa={:.2} s={:.2} w={:.2}] upd={upd_secs:.2}s waves={} tail={} avg_b={avg_c:.0}/{avg_a:.0})",
+            "iter {iter:3}/{}: eps={} inc={} t80={} clr={:.1}% clean_clr={clean_clr_pct:.1}%({}/{},inc={}) exp_clr={exp_clr_pct:.1}%({}/{},inc={}) nd={:.1}% mean_r={mean_r:.2} t/R={t_per_r:.2} | act={a_total} crt={c_iter_len} ring={} win_crt={win_crt_pct:.1}% n_eff_ep={n_eff_ep:.1} steps=({a_steps},{c_steps}) shop={shop_raw_pct:.2}%/{shop_eff_pct:.2}% | loss=({act_loss:.4}, {crt_loss:.4}) c_head=({:.4},{:.4},{r_ex:.4},{:.4},{:.4}) lr=({lr_a:.2e}, {lr_c:.2e}) wall={:.2}s (col={col_secs:.2}s[pa={:.2} s={:.2} w={:.2}] upd={upd_secs:.2}s waves={} tail={} avg_b={avg_c:.0}/{avg_a:.0})",
             cfg.iters,
             collected.episodes,
             collected.incomplete,
@@ -2168,8 +2281,12 @@ mod tests {
             mk_event(1, true, true, false, false, false),
             mk_event(1, true, true, false, true, true),
         ];
-        let mut res_obs: Vec<(usize, [f32; OBS_DIM])> = (0..events.len())
-            .map(|i| (i, [i as f32; OBS_DIM]))
+        let mut res_obs: Vec<ReservoirObs> = (0..events.len())
+            .map(|i| ReservoirObs {
+                step_idx: i,
+                weight: 1.0,
+                obs: [i as f32; OBS_DIM],
+            })
             .collect();
         let mut out = Vec::new();
         compute_episode_mc_targets(&events, &mut res_obs, true, 1, &mut out);
@@ -2208,7 +2325,11 @@ mod tests {
         for i in 0..98 {
             events_98.push(mk_event(0, true, true, false, i == 97, i == 97));
         }
-        let mut res_98 = vec![(0, [0.0; OBS_DIM])];
+        let mut res_98 = vec![ReservoirObs {
+            step_idx: 0,
+            weight: 1.0,
+            obs: [0.0; OBS_DIM],
+        }];
         let mut out_98 = Vec::new();
         compute_episode_mc_targets(&events_98, &mut res_98, true, 0, &mut out_98);
         assert_eq!(out_98.len(), 1);
@@ -2224,28 +2345,43 @@ mod tests {
             let is_last = i + 1 == l_i;
             events.push(mk_event(0, i % 3 == 0, is_last, false, is_last, is_last));
         }
-        let mut full_res: Vec<(usize, [f32; OBS_DIM])> =
-            (0..l_i).map(|i| (i, [i as f32; OBS_DIM])).collect();
+        let mut full_res: Vec<ReservoirObs> = (0..l_i)
+            .map(|i| ReservoirObs {
+                step_idx: i,
+                weight: 1.0,
+                obs: [i as f32; OBS_DIM],
+            })
+            .collect();
         let mut full_out = Vec::new();
         compute_episode_mc_targets(&events, &mut full_res, true, 0, &mut full_out);
 
         let mut rng = Rng::new(777);
-        let mut sub_res: Vec<(usize, [f32; OBS_DIM])> =
-            Vec::with_capacity(CRITIC_MAX_SAMPLES_PER_EP);
+        let mut sub_res: Vec<ReservoirObs> = Vec::with_capacity(CRITIC_MAX_SAMPLES_PER_ROUND);
         for i in 0..l_i {
-            if sub_res.len() < CRITIC_MAX_SAMPLES_PER_EP {
-                sub_res.push((i, [i as f32; OBS_DIM]));
+            if sub_res.len() < CRITIC_MAX_SAMPLES_PER_ROUND {
+                sub_res.push(ReservoirObs {
+                    step_idx: i,
+                    weight: 1.0,
+                    obs: [i as f32; OBS_DIM],
+                });
             } else {
                 let j = gen_range_unbiased(&mut rng, i + 1);
-                if j < CRITIC_MAX_SAMPLES_PER_EP {
-                    sub_res[j] = (i, [i as f32; OBS_DIM]);
+                if j < CRITIC_MAX_SAMPLES_PER_ROUND {
+                    sub_res[j] = ReservoirObs {
+                        step_idx: i,
+                        weight: 1.0,
+                        obs: [i as f32; OBS_DIM],
+                    };
                 }
             }
         }
+        let expected_ht = (l_i as f64 / CRITIC_MAX_SAMPLES_PER_ROUND as f64) as f32;
+        for entry in &mut sub_res {
+            entry.weight = expected_ht;
+        }
         let mut sub_out = Vec::new();
         compute_episode_mc_targets(&events, &mut sub_res, true, 0, &mut sub_out);
-        assert_eq!(sub_out.len(), CRITIC_MAX_SAMPLES_PER_EP);
-        let expected_ht = (l_i as f64 / CRITIC_MAX_SAMPLES_PER_EP as f64) as f32;
+        assert_eq!(sub_out.len(), CRITIC_MAX_SAMPLES_PER_ROUND);
         for s in &sub_out {
             assert!((s.ht_weight - expected_ht).abs() < 1e-6);
             let orig_idx = s.obs[0] as usize;
@@ -2257,7 +2393,7 @@ mod tests {
             assert_eq!(s.y_t, ref_s.y_t);
         }
 
-        // Drive real TrainEp::record_step + finish_into for L=0, L=1024, L=1025, and incomplete.
+        // Drive real TrainEp::record_step + finish_into for L=0, L=10, L=11 (round 1), and incomplete.
         let mut ep_empty = TrainEp::new(&data, 0, 500);
         ep_empty.st.phase = Phase::Terminal { cleared: false };
         let mut b_empty = CollectedBatch::default();
@@ -2280,59 +2416,67 @@ mod tests {
         assert_eq!(b_inc.clean_ep_incomplete, 1);
         assert_eq!(b_inc.critic_samples_len, 0);
 
-        // Drive real TrainEp::record_step at the 1024 -> 1025 reservoir boundary with deterministic
-        // seeds covering max-valid slot replacement (935), keep-all (1024), and rejection of 0 (905).
-        assert_eq!(
-            gen_range_unbiased(&mut Rng::new(u64::MAX - 1), CRITIC_MAX_SAMPLES_PER_EP + 1),
-            905
-        );
-        for (seed, expected_slot) in [
-            (1625u64, Some(935usize)),
-            (1521u64, None),
-            (0x6b2f_b644_ecce_ee15u64, Some(905usize)),
-        ] {
+        // Drive real TrainEp::record_step at the round-1 10 -> 11 reservoir boundary with
+        // deterministic seeds covering slot 0 replacement (14), keep-all (1), and slot 9 (27).
+        for (seed, expected_slot) in [(14u64, Some(0usize)), (1u64, None), (27u64, Some(9usize))] {
             let mut ep = TrainEp::new(&data, 4, seed);
+            assert_eq!(ep.st.round, 1);
             ep.st.phase = Phase::BoardReroll;
             ep.clean_events.resize(
-                CRITIC_MAX_SAMPLES_PER_EP,
+                CRITIC_MAX_SAMPLES_PER_ROUND,
                 mk_event(0, false, false, false, false, false),
             );
-            ep.clean_res_obs = (0..CRITIC_MAX_SAMPLES_PER_EP)
-                .map(|i| (i, [i as f32; OBS_DIM]))
+            ep.clean_round_counts[0] = CRITIC_MAX_SAMPLES_PER_ROUND;
+            ep.clean_round_res[0] = (0..CRITIC_MAX_SAMPLES_PER_ROUND)
+                .map(|i| ReservoirObs {
+                    step_idx: i,
+                    weight: 1.0,
+                    obs: [i as f32; OBS_DIM],
+                })
                 .collect();
             let mut mask = [false; NUM_ACTIONS];
             ep.st.legal_action_mask(&data, &mut mask);
             let accept_act = Action::AcceptBoard.to_index();
             assert!(mask[accept_act], "AcceptBoard must be legal in BoardReroll");
             ep.record_step(&data, accept_act, None);
-            assert_eq!(ep.clean_events.len(), CRITIC_MAX_SAMPLES_PER_EP + 1);
-            assert_eq!(ep.clean_res_obs.len(), CRITIC_MAX_SAMPLES_PER_EP);
-            for (slot, &(step_idx, ref obs_row)) in ep.clean_res_obs.iter().enumerate() {
+            assert_eq!(ep.clean_events.len(), CRITIC_MAX_SAMPLES_PER_ROUND + 1);
+            assert_eq!(ep.clean_round_counts[0], CRITIC_MAX_SAMPLES_PER_ROUND + 1);
+            assert_eq!(ep.clean_round_res[0].len(), CRITIC_MAX_SAMPLES_PER_ROUND);
+            for (slot, entry) in ep.clean_round_res[0].iter().enumerate() {
                 if Some(slot) == expected_slot {
                     assert_eq!(
-                        step_idx, CRITIC_MAX_SAMPLES_PER_EP,
+                        entry.step_idx, CRITIC_MAX_SAMPLES_PER_ROUND,
                         "seed={seed:#x} slot={slot} was not replaced"
                     );
-                    assert_eq!(*obs_row, ep.obs);
+                    assert_eq!(entry.obs, ep.obs);
                 } else {
                     assert_eq!(
-                        step_idx, slot,
+                        entry.step_idx, slot,
                         "seed={seed:#x} slot={slot} changed unexpectedly"
                     );
-                    assert_eq!(obs_row[0], slot as f32);
+                    assert_eq!(entry.obs[0], slot as f32);
                 }
             }
             ep.st.phase = Phase::Terminal { cleared: false };
             let mut b = CollectedBatch::default();
             ep.finish_into(&mut b);
-            assert_eq!(b.critic_samples_len, CRITIC_MAX_SAMPLES_PER_EP);
+            assert_eq!(b.critic_samples_len, CRITIC_MAX_SAMPLES_PER_ROUND);
             assert_eq!(b.critic_chunks.len(), 1);
-            assert_eq!(b.critic_chunks[0].len(), CRITIC_MAX_SAMPLES_PER_EP);
-            assert_eq!(b.critic_chunks[0].capacity(), CRITIC_MAX_SAMPLES_PER_EP);
-            assert_eq!(b.clean_steps_total, (CRITIC_MAX_SAMPLES_PER_EP + 1) as u64);
-            assert_eq!(b.clean_steps_sq_sum, 1_050_625.0);
-            let exp_ht =
-                ((CRITIC_MAX_SAMPLES_PER_EP + 1) as f64 / CRITIC_MAX_SAMPLES_PER_EP as f64) as f32;
+            assert_eq!(b.critic_chunks[0].len(), CRITIC_MAX_SAMPLES_PER_ROUND);
+            assert_eq!(b.critic_chunks[0].capacity(), CRITIC_MAX_SAMPLES_PER_ROUND);
+            let exp_ht = ((CRITIC_MAX_SAMPLES_PER_ROUND + 1) as f64
+                / CRITIC_MAX_SAMPLES_PER_ROUND as f64) as f32;
+            let exp_ep_w = CRITIC_MAX_SAMPLES_PER_ROUND as f64 * f64::from(exp_ht);
+            assert!(
+                (b.clean_ep_weight_sum - exp_ep_w).abs() < 1e-5,
+                "clean_ep_weight_sum={} vs {exp_ep_w}",
+                b.clean_ep_weight_sum
+            );
+            assert!(
+                (b.clean_ep_weight_sq_sum - exp_ep_w * exp_ep_w).abs() < 1e-4,
+                "clean_ep_weight_sq_sum={}",
+                b.clean_ep_weight_sq_sum
+            );
             assert!(
                 b.critic_chunks[0]
                     .iter()
@@ -2348,7 +2492,18 @@ mod tests {
             mk_event(0, true, false, false, false, false),
             mk_event(0, true, true, false, true, true),
         ];
-        let mut res_c = vec![(0, [0.0; OBS_DIM]), (1, [0.0; OBS_DIM])];
+        let mut res_c = vec![
+            ReservoirObs {
+                step_idx: 0,
+                weight: 1.0,
+                obs: [0.0; OBS_DIM],
+            },
+            ReservoirObs {
+                step_idx: 1,
+                weight: 1.0,
+                obs: [0.0; OBS_DIM],
+            },
+        ];
         let mut out_c = Vec::new();
         compute_episode_mc_targets(&trace_clear, &mut res_c, true, 0, &mut out_c);
         assert_eq!(out_c.len(), 2);
@@ -2361,7 +2516,18 @@ mod tests {
             mk_event(0, true, false, false, false, false),
             mk_event(0, true, false, true, true, false),
         ];
-        let mut res_b = vec![(0, [0.0; OBS_DIM]), (1, [0.0; OBS_DIM])];
+        let mut res_b = vec![
+            ReservoirObs {
+                step_idx: 0,
+                weight: 1.0,
+                obs: [0.0; OBS_DIM],
+            },
+            ReservoirObs {
+                step_idx: 1,
+                weight: 1.0,
+                obs: [0.0; OBS_DIM],
+            },
+        ];
         let mut out_b = Vec::new();
         compute_episode_mc_targets(&trace_bust, &mut res_b, false, 1, &mut out_b);
         assert_eq!(out_b.len(), 2);
@@ -2545,8 +2711,8 @@ mod tests {
         assert!(validate_train_config(&base).is_ok());
         assert!(validate_critic_memory_budget(256, 2048).is_ok());
         assert!(validate_critic_memory_budget(257, 2048).is_ok());
-        assert!(validate_critic_memory_budget(369, 2048).is_ok());
-        assert!(validate_critic_memory_budget(370, 2048).is_err());
+        assert!(validate_critic_memory_budget(378, 2048).is_ok());
+        assert!(validate_critic_memory_budget(379, 2048).is_err());
         assert!(validate_critic_memory_budget(256, 2_097_152).is_err());
         assert!(validate_critic_memory_budget(usize::MAX, 2048).is_err());
         assert!(validate_critic_memory_budget(1, usize::MAX).is_err());
@@ -2632,6 +2798,8 @@ mod tests {
             obs,
             mask,
             target_pi,
+            weight: 1.0,
+            is_shop: false,
         }];
 
         let net = PolicyValueNet::new_with_arch(Device::Cpu, crate::model::TEST_SMALL_ARCH);
@@ -2685,7 +2853,7 @@ mod tests {
             y_t: 0.0,
             ht_weight,
         };
-        // Distinct chunk lengths [1, 2, 0, 3, 4] matching clean_steps_total and clean_steps_sq_sum.
+        // Distinct chunk lengths [1, 2, 0, 3, 4] matching clean_ep_weight_sum and sq_sum.
         let lens = [1usize, 2, 0, 3, 4];
         for (i, &len) in lens.iter().enumerate() {
             let iter = i + 1;
@@ -2701,7 +2869,7 @@ mod tests {
                 } else {
                     vec![chunk]
                 },
-                len as u64,
+                len as f64,
                 (len * len) as f64,
             );
         }
@@ -2729,7 +2897,7 @@ mod tests {
         // Four consecutive empty pushes zero out ring stats cleanly.
         for _ in 0..4 {
             ring.evict_next_slot();
-            ring.push_iter(Vec::new(), 0, 0.0);
+            ring.push_iter(Vec::new(), 0.0, 0.0);
         }
         assert_eq!(ring.total_len(), 0);
         assert_eq!(ring.stats(), (0.0, 0.0, 0.0));
@@ -2742,7 +2910,7 @@ mod tests {
                 vec![mk_sample(10.0, 3.0), mk_sample(1.0, 1.0)],
                 vec![mk_sample(12.0, 2.0)],
             ],
-            5,
+            5.0,
             13.0,
         );
         assert_eq!(ring.total_len(), 3);
@@ -2758,7 +2926,7 @@ mod tests {
         );
         assert!((n_eff_w - (25.0 / 13.0)).abs() < 1e-6, "n_eff_w={n_eff_w}");
         ring.evict_next_slot();
-        ring.push_iter(Vec::new(), 0, 0.0);
+        ring.push_iter(Vec::new(), 0.0, 0.0);
 
         // Exact chunk capacity check on 257 episodes (no Vec::append doubling).
         let mut big_chunks = Vec::with_capacity(257);
@@ -2767,7 +2935,7 @@ mod tests {
             big_chunks.push(c);
         }
         ring.evict_next_slot();
-        ring.push_iter(big_chunks, 514, 257.0 * 4.0);
+        ring.push_iter(big_chunks, 514.0, 257.0 * 4.0);
         for slot in &ring.slots {
             for c in &slot.chunks {
                 assert_eq!(c.capacity(), c.len());
@@ -2792,6 +2960,129 @@ mod tests {
             assert!(!seen[idx], "duplicate index {idx}");
             seen[idx] = true;
         }
+    }
+
+    #[test]
+    fn stratified_round_reservoir_preserves_early_rounds_and_is_unbiased() {
+        let r1_n = 15usize;
+        let r99_n = 500usize;
+        let total_n = r1_n + r99_n;
+        let mut events = Vec::with_capacity(total_n);
+        for i in 0..total_n {
+            let is_last = i + 1 == total_n;
+            events.push(mk_event(
+                0,
+                false,
+                i == r1_n - 1 || is_last,
+                false,
+                is_last,
+                is_last,
+            ));
+        }
+        let w_r1 = state_importance_weight(1, Phase::TrickPhase);
+        let w_r99 = state_importance_weight(99, Phase::TrickPhase);
+        assert!((w_r1 - 1.0).abs() < 1e-12);
+        assert!((w_r99 - (8.0 / 106.0)).abs() < 1e-12);
+        assert!((state_importance_weight(1, Phase::SoulShop) - 4.0).abs() < 1e-12);
+
+        let trials = 4_000usize;
+        let mut r1_w_sum = 0.0f64;
+        let mut r99_w_sum = 0.0f64;
+        let mut r1_idx_w_sum = 0.0f64;
+        let mut r99_idx_w_sum = 0.0f64;
+        for seed in 0..trials {
+            let mut rng = Rng::new(0x1234_5678 ^ seed as u64);
+            let mut buckets: [Vec<ReservoirObs>; 2] = [Vec::new(), Vec::new()];
+            for i in 0..total_n {
+                let (b_idx, local_cnt, w) = if i < r1_n {
+                    (0, i, w_r1 as f32)
+                } else {
+                    (1, i - r1_n, w_r99 as f32)
+                };
+                let bucket = &mut buckets[b_idx];
+                if bucket.len() < CRITIC_MAX_SAMPLES_PER_ROUND {
+                    bucket.push(ReservoirObs {
+                        step_idx: i,
+                        weight: w,
+                        obs: [i as f32; OBS_DIM],
+                    });
+                } else {
+                    let j = gen_range_unbiased(&mut rng, local_cnt + 1);
+                    if j < CRITIC_MAX_SAMPLES_PER_ROUND {
+                        bucket[j] = ReservoirObs {
+                            step_idx: i,
+                            weight: w,
+                            obs: [i as f32; OBS_DIM],
+                        };
+                    }
+                }
+            }
+            assert_eq!(buckets[0].len(), CRITIC_MAX_SAMPLES_PER_ROUND);
+            assert_eq!(buckets[1].len(), CRITIC_MAX_SAMPLES_PER_ROUND);
+            let mut flat = Vec::with_capacity(2 * CRITIC_MAX_SAMPLES_PER_ROUND);
+            for (b_idx, cnt) in [(0usize, r1_n), (1usize, r99_n)] {
+                let ht = cnt as f64 / buckets[b_idx].len() as f64;
+                for mut entry in buckets[b_idx].drain(..) {
+                    entry.weight = (f64::from(entry.weight) * ht) as f32;
+                    flat.push(entry);
+                }
+            }
+            let mut out = Vec::with_capacity(flat.len());
+            compute_episode_mc_targets(&events, &mut flat, true, 0, &mut out);
+            for s in &out {
+                let idx = s.obs[0] as usize;
+                let w = f64::from(s.ht_weight);
+                if idx < r1_n {
+                    r1_w_sum += w;
+                    r1_idx_w_sum += w * idx as f64;
+                } else {
+                    r99_w_sum += w;
+                    r99_idx_w_sum += w * (idx - r1_n) as f64;
+                }
+            }
+        }
+        let exp_r1_w = r1_n as f64 * w_r1;
+        let exp_r99_w = r99_n as f64 * w_r99;
+        assert!(((r1_w_sum / trials as f64) - exp_r1_w).abs() < 1e-4);
+        assert!(((r99_w_sum / trials as f64) - exp_r99_w).abs() < 1e-4);
+        let mean_r1_idx = r1_idx_w_sum / r1_w_sum;
+        let mean_r99_idx = r99_idx_w_sum / r99_w_sum;
+        let exp_r1_idx = (r1_n - 1) as f64 / 2.0;
+        let exp_r99_idx = (r99_n - 1) as f64 / 2.0;
+        assert!(
+            ((mean_r1_idx - exp_r1_idx) / exp_r1_idx).abs() < 0.01,
+            "mean_r1_idx={mean_r1_idx} vs {exp_r1_idx}"
+        );
+        assert!(
+            ((mean_r99_idx - exp_r99_idx) / exp_r99_idx).abs() < 0.01,
+            "mean_r99_idx={mean_r99_idx} vs {exp_r99_idx}"
+        );
+    }
+
+    #[test]
+    fn weighted_actor_sampling_matches_target_proportions() {
+        let mut rng = Rng::new(999);
+        assert!(sample_weighted_epoch_indices(&[], 2048, MAX_STEPS_PER_EPOCH, &mut rng).is_empty());
+
+        let small_w = vec![1.0f32; 100];
+        let small = sample_weighted_epoch_indices(&small_w, 2048, MAX_STEPS_PER_EPOCH, &mut rng);
+        assert_eq!(small.len(), 100);
+        let mut seen = [false; 100];
+        for i in small {
+            assert!(!seen[i]);
+            seen[i] = true;
+        }
+
+        let mut weights = vec![1.0f32; 10_000];
+        weights[5_000..].fill(4.0);
+        let idxs = sample_weighted_epoch_indices(&weights, 2048, MAX_STEPS_PER_EPOCH, &mut rng);
+        assert_eq!(idxs.len(), 8192);
+        let high_cnt = idxs.iter().filter(|&&i| i >= 5_000).count();
+        let high_frac = high_cnt as f64 / idxs.len() as f64;
+        assert!(
+            (high_frac - 0.80).abs() < 0.02,
+            "expected ~0.80 high-weight share, got {high_frac}"
+        );
     }
 
     #[test]
