@@ -33,21 +33,25 @@ const CRITIC_MAX_SAMPLES_PER_ROUND: usize = 10;
 const CRITIC_MAX_SAMPLES_PER_EP: usize = MAX_ROUNDS * CRITIC_MAX_SAMPLES_PER_ROUND;
 const ROUND_WEIGHT_HALF_SCALE: f64 = 8.0;
 const SHOP_WEIGHT_MULT: f64 = 4.0;
+const ZERO_LP_WEIGHT_MULT: f64 = 3.0;
 const MAX_CRITIC_REPLAY_BYTES: usize = 4_000_000_000;
 const CRITIC_LABEL_SMOOTH: f64 = 1.0e-4;
 const CRITIC_TOAST_SCALE: f64 = 1.0 / 40.0;
 
 /// Pure `F_t`-measurable state importance weight flattening step-count imbalance across rounds
-/// `1..=99` and `SoulShop` without depending on future trajectory length or episode outcome.
+/// `1..=99`, `SoulShop`, and last-life (`lp <= 0`) states without depending on future trajectory
+/// length or episode outcome.
 #[inline]
-pub(crate) fn state_importance_weight(round: usize, phase: Phase) -> f64 {
+pub(crate) fn state_importance_weight(round: usize, phase: Phase, lp: i32) -> f64 {
     let r = round.clamp(1, MAX_ROUNDS) as f64;
-    let base = ROUND_WEIGHT_HALF_SCALE / (r + (ROUND_WEIGHT_HALF_SCALE - 1.0));
+    let mut w = ROUND_WEIGHT_HALF_SCALE / (r + (ROUND_WEIGHT_HALF_SCALE - 1.0));
     if phase == Phase::SoulShop {
-        base * SHOP_WEIGHT_MULT
-    } else {
-        base
+        w *= SHOP_WEIGHT_MULT;
     }
+    if lp <= 0 {
+        w *= ZERO_LP_WEIGHT_MULT;
+    }
+    w
 }
 
 #[derive(Clone, Debug)]
@@ -777,7 +781,8 @@ impl TrainEp {
         self.st.legal_action_mask(data, &mut self.mask);
         let pre_round = self.st.round;
         let pre_phase = self.st.phase;
-        let step_alpha = state_importance_weight(pre_round, pre_phase) as f32;
+        let pre_lp = self.st.lp;
+        let step_alpha = state_importance_weight(pre_round, pre_phase, pre_lp) as f32;
         if let Some(pi_imp) = choice_pi {
             let is_shop = pre_phase == Phase::SoulShop;
             if is_shop {
@@ -2427,10 +2432,11 @@ mod tests {
                 mk_event(0, false, false, false, false, false),
             );
             ep.clean_round_counts[0] = CRITIC_MAX_SAMPLES_PER_ROUND;
+            let exp_alpha = state_importance_weight(1, Phase::BoardReroll, ep.st.lp) as f32;
             ep.clean_round_res[0] = (0..CRITIC_MAX_SAMPLES_PER_ROUND)
                 .map(|i| ReservoirObs {
                     step_idx: i,
-                    weight: 1.0,
+                    weight: exp_alpha,
                     obs: [i as f32; OBS_DIM],
                 })
                 .collect();
@@ -2449,6 +2455,7 @@ mod tests {
                         "seed={seed:#x} slot={slot} was not replaced"
                     );
                     assert_eq!(entry.obs, ep.obs);
+                    assert_eq!(entry.weight, exp_alpha);
                 } else {
                     assert_eq!(
                         entry.step_idx, slot,
@@ -2464,8 +2471,9 @@ mod tests {
             assert_eq!(b.critic_chunks.len(), 1);
             assert_eq!(b.critic_chunks[0].len(), CRITIC_MAX_SAMPLES_PER_ROUND);
             assert_eq!(b.critic_chunks[0].capacity(), CRITIC_MAX_SAMPLES_PER_ROUND);
-            let exp_ht = ((CRITIC_MAX_SAMPLES_PER_ROUND + 1) as f64
-                / CRITIC_MAX_SAMPLES_PER_ROUND as f64) as f32;
+            let exp_ht = (f64::from(exp_alpha)
+                * ((CRITIC_MAX_SAMPLES_PER_ROUND + 1) as f64 / CRITIC_MAX_SAMPLES_PER_ROUND as f64))
+                as f32;
             let exp_ep_w = CRITIC_MAX_SAMPLES_PER_ROUND as f64 * f64::from(exp_ht);
             assert!(
                 (b.clean_ep_weight_sum - exp_ep_w).abs() < 1e-5,
@@ -2979,11 +2987,13 @@ mod tests {
                 is_last,
             ));
         }
-        let w_r1 = state_importance_weight(1, Phase::TrickPhase);
-        let w_r99 = state_importance_weight(99, Phase::TrickPhase);
+        let w_r1 = state_importance_weight(1, Phase::TrickPhase, 3);
+        let w_r99 = state_importance_weight(99, Phase::TrickPhase, 3);
         assert!((w_r1 - 1.0).abs() < 1e-12);
         assert!((w_r99 - (8.0 / 106.0)).abs() < 1e-12);
-        assert!((state_importance_weight(1, Phase::SoulShop) - 4.0).abs() < 1e-12);
+        assert!((state_importance_weight(1, Phase::SoulShop, 3) - 4.0).abs() < 1e-12);
+        assert!((state_importance_weight(1, Phase::TrickPhase, 0) - 3.0).abs() < 1e-12);
+        assert!((state_importance_weight(1, Phase::SoulShop, 0) - 12.0).abs() < 1e-12);
 
         let trials = 4_000usize;
         let mut r1_w_sum = 0.0f64;
